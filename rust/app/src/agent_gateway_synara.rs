@@ -3459,15 +3459,16 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
             let tasks: Vec<Value> = threads
                 .iter()
                 .map(|item| {
-                    let mut spec = json!({
-                        "prompt": item.get("prompt").cloned().unwrap_or(Value::Null),
-                    });
-                    for key in ["title", "projectId", "taskKey", "contextMessageIds"] {
-                        if let Some(v) = item.get(key) {
-                            spec.as_object_mut().unwrap().insert(key.into(), v.clone());
-                        }
+                    let mut spec = item.clone();
+                    if !spec.is_object() {
+                        spec = json!({
+                            "prompt": item.get("prompt").cloned().unwrap_or(Value::Null),
+                        });
                     }
-                    json!({"spec": spec, "title": item.get("title").cloned().unwrap_or(Value::Null)})
+                    json!({
+                        "spec": spec,
+                        "title": item.get("title").cloned().unwrap_or(Value::Null),
+                    })
                 })
                 .collect();
             // The calling turn's latest user message freezes as the source request.

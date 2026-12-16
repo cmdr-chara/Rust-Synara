@@ -1142,6 +1142,7 @@ fn logical_task_key(record: &Value) -> String {
     positional_task_key(record.get("taskIndex").and_then(Value::as_i64).unwrap_or(0) as usize)
 }
 
+#[derive(Debug)]
 pub(crate) struct SubmitOutcome {
     pub items: Vec<Value>,
     pub replayed: bool,
@@ -1156,6 +1157,90 @@ struct Decision {
     routing_reason: Option<String>,
 }
 
+fn coordinator_thread_runtime_mode(conn: &rusqlite::Connection, thread_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT runtime_mode FROM projection_threads WHERE thread_id = ?1",
+        [thread_id],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .flatten()
+    .map(|mode| mode.trim().to_string())
+    .filter(|mode| !mode.is_empty())
+}
+
+fn resolve_target_project(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<Option<(String, String)>, crate::todo::WsErr> {
+    let table_exists = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projection_projects'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?
+        .is_some();
+    if !table_exists {
+        return Ok(None);
+    }
+    let lookup = conn
+        .query_row(
+            "SELECT kind, workspace_root FROM projection_projects \
+             WHERE project_id = ?1 AND deleted_at IS NULL",
+            [project_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional();
+    let row = match lookup {
+        Ok(row) => row,
+        Err(_) => conn
+            .query_row(
+                "SELECT kind, workspace_root FROM projection_projects \
+                 WHERE project_id = ?1",
+                [project_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|e| err(e.to_string()))?,
+    };
+    row.map(Some)
+        .ok_or_else(|| err("Target project was not found."))
+}
+
+fn resolve_task_environment(
+    spec: &Value,
+    project_info: Option<&(String, String)>,
+) -> Result<String, crate::todo::WsErr> {
+    let requested = spec
+        .get("environment")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(environment) = requested {
+        if environment != "local" && environment != "worktree" {
+            return Err(err("environment must be \"local\" or \"worktree\"."));
+        }
+    }
+    let checks_repo = requested == Some("worktree")
+        || (requested.is_none()
+            && project_info.is_some_and(|(kind, _)| kind == "project"));
+    let is_repo = checks_repo
+        && project_info
+            .is_some_and(|(_, root)| crate::checkpointing::is_git_repo(std::path::Path::new(root)));
+    if requested == Some("worktree") && !is_repo {
+        return Err(err(
+            "Worktree workers require a Git repository. Pass its projectId or use environment: local.",
+        ));
+    }
+    Ok(requested
+        .map(str::to_string)
+        .unwrap_or_else(|| if is_repo { "worktree".into() } else { "local".into() }))
+}
+
 /// Submit a batch of hub tasks: creates queued work items exactly once per
 /// (project, scope, taskKey). The caller must be the hub coordinator thread.
 pub(crate) fn submit(
@@ -1168,6 +1253,24 @@ pub(crate) fn submit(
     let mut conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
+    submit_on(
+        &mut conn,
+        caller_thread,
+        caller_turn,
+        request_id,
+        source_messages,
+        tasks,
+    )
+}
+
+fn submit_on(
+    conn: &mut rusqlite::Connection,
+    caller_thread: &str,
+    caller_turn: Option<&str>,
+    request_id: &str,
+    source_messages: &[Value],
+    tasks: &[Value],
+) -> Result<SubmitOutcome, crate::todo::WsErr> {
     // The caller must be the coordinator thread of a hub config.
     let (project_id, config_json, enabled, paused_at, archived_at): (
         String,
@@ -1222,6 +1325,24 @@ pub(crate) fn submit(
                 .map(|id| (id.to_string(), m.clone()))
         })
         .collect();
+
+    let caller_runtime_mode = coordinator_thread_runtime_mode(&conn, caller_thread);
+    let mut target_projects: std::collections::HashMap<String, Option<(String, String)>> =
+        std::collections::HashMap::new();
+    for task in tasks {
+        let spec = task.get("spec").cloned().unwrap_or_else(|| task.clone());
+        let target = spec
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(project_id.as_str())
+            .to_string();
+        if !target_projects.contains_key(&target) {
+            let info = resolve_target_project(&conn, &target)?;
+            target_projects.insert(target, info);
+        }
+    }
 
     // A request id freezes its source scope and task set; take the write lock
     // before rechecking identity so concurrent plans cannot both be accepted.
@@ -1326,10 +1447,40 @@ pub(crate) fn submit(
                 "Task key '{task_key}' appears twice in one hub work plan."
             )));
         }
+        let target_project = spec
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(project_id.as_str());
+        let environment = resolve_task_environment(
+            &spec,
+            target_projects
+                .get(target_project)
+                .and_then(Option::as_ref),
+        )?;
+        let has_explicit_runtime_mode = spec
+            .get("runtimeMode")
+            .and_then(Value::as_str)
+            .is_some_and(|mode| !mode.trim().is_empty());
         let mut frozen_spec = spec.clone();
-        frozen_spec
-            .as_object_mut()
-            .map(|o| o.insert("taskKey".into(), json!(task_key)));
+        if let Some(object) = frozen_spec.as_object_mut() {
+            object.insert("taskKey".into(), json!(task_key));
+            object.insert("environment".into(), json!(environment));
+            if !has_explicit_runtime_mode {
+                if let Some(mode) = &caller_runtime_mode {
+                    object.insert("inheritedRuntimeMode".into(), json!(mode));
+                }
+            }
+            let source_ids: Vec<Value> = task_sources
+                .iter()
+                .filter_map(|message| message.get("messageId").and_then(Value::as_str))
+                .map(|id| json!(id))
+                .collect();
+            if source_ids.len() == task_sources.len() && !source_ids.is_empty() {
+                object.insert("contextMessageIds".into(), Value::Array(source_ids));
+            }
+        }
         // The routing reason annotates the decision but is not part of its identity.
         let mut decision_spec = frozen_spec.clone();
         decision_spec
@@ -2165,6 +2316,242 @@ pub(crate) fn reconcile_worker_states(project_id: &str) -> Result<(), crate::tod
     Ok(())
 }
 
+struct WorkerWorktree {
+    workspace_root: String,
+    path: String,
+    branch: String,
+}
+
+fn source_thread_modes(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Option<(String, String)> {
+    let query = |sql: &str| {
+        conn.query_row(sql, [thread_id], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        })
+        .optional()
+        .ok()
+        .flatten()
+    };
+    let (mode, env) = query(
+        "SELECT runtime_mode, env_mode FROM projection_threads WHERE thread_id = ?1",
+    )
+    .or_else(|| {
+        conn.query_row(
+            "SELECT runtime_mode, 'local' FROM projection_threads WHERE thread_id = ?1",
+            [thread_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    "local".to_string(),
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    })?;
+    Some((mode.trim().to_string(), env.trim().to_string()))
+}
+
+fn auto_runtime_mode_unavailable(runtime_mode: &str, model_selection: &Value) -> bool {
+    if runtime_mode != "auto" {
+        return false;
+    }
+    let provider = model_selection
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match provider {
+        "codex" => false,
+        "claudeAgent" => {
+            model_selection.get("supportsAutoMode").and_then(Value::as_bool) != Some(true)
+        }
+        _ => true,
+    }
+}
+
+fn resolve_worker_runtime_mode(
+    spec: &Value,
+    model_selection: &Value,
+    caller_runtime_mode: Option<&str>,
+) -> String {
+    if let Some(mode) = spec
+        .get("runtimeMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+    {
+        return mode.to_string();
+    }
+    if let Some(inherited) = spec
+        .get("inheritedRuntimeMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+    {
+        if inherited == "auto" && auto_runtime_mode_unavailable(inherited, model_selection) {
+            return "approval-required".to_string();
+        }
+        return inherited.to_string();
+    }
+    match caller_runtime_mode.filter(|mode| !mode.is_empty()) {
+        Some("auto") | None => "approval-required".to_string(),
+        Some(mode) => mode.to_string(),
+    }
+}
+
+fn runtime_privilege_rank(runtime_mode: &str) -> u8 {
+    match runtime_mode {
+        "full-access" => 2,
+        "auto" => 1,
+        _ => 0,
+    }
+}
+
+fn prepare_worker_worktree(
+    conn: &rusqlite::Connection,
+    record: &Value,
+    spec: &Value,
+    work_item_id: &str,
+    target_project: &str,
+) -> Result<WorkerWorktree, crate::todo::WsErr> {
+    if spec.get("branchName").is_some_and(|value| !value.is_null()) {
+        return Err(err(
+            "\"branchName\" is no longer supported for managed worktrees. Synara creates a managed temporary branch and renames it after the first prompt; create additional branches inside the new thread if needed.",
+        ));
+    }
+    let base_ref = spec
+        .get("baseRef")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let base_branch = spec
+        .get("baseBranch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let (Some(base_ref), Some(base_branch)) = (base_ref, base_branch) {
+        if base_ref != base_branch {
+            return Err(err(
+                "baseRef and its deprecated baseBranch alias must match.",
+            ));
+        }
+    }
+    let requested_ref = base_ref.or(base_branch).unwrap_or("HEAD");
+    if requested_ref.starts_with('-') {
+        return Err(err(format!(
+            "Git revision \"{requested_ref}\" is unavailable."
+        )));
+    }
+    let workspace_lookup = conn
+        .query_row(
+            "SELECT workspace_root FROM projection_projects \
+             WHERE project_id = ?1 AND deleted_at IS NULL",
+            [target_project],
+            |r| r.get::<_, String>(0),
+        )
+        .optional();
+    let workspace_root = match workspace_lookup {
+        Ok(row) => row,
+        Err(_) => conn
+            .query_row(
+                "SELECT workspace_root FROM projection_projects WHERE project_id = ?1",
+                [target_project],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| err(e.to_string()))?,
+    }
+    .ok_or_else(|| err(format!("Project \"{target_project}\" was not found.")))?;
+    if !crate::checkpointing::is_git_repo(std::path::Path::new(&workspace_root)) {
+        return Err(err(
+            "Worktree workers require a Git repository. Pass its projectId or use environment: local.",
+        ));
+    }
+    let source_thread = record
+        .get("sourceThreadId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let operation_id = format!(
+        "gateway:create:{}",
+        stable_gateway_digest(
+            &json!({
+                "principalKind": "hub-work",
+                "principalId": source_thread,
+                "callerTurnId": format!("hub-work:{work_item_id}"),
+                "requestId": work_item_id,
+            }),
+            32,
+        )
+    );
+    let path = format!(
+        "{}/{}",
+        crate::git_domain::worktrees_dir(),
+        stable_gateway_digest(&json!({"operationId": operation_id, "index": 0}), 12)
+    );
+    let branch = format!(
+        "synara/{}",
+        stable_gateway_digest(
+            &json!({
+                "operationId": operation_id,
+                "index": 0,
+                "resource": "worktree-branch",
+            }),
+            8,
+        )
+    );
+    let worktree_path = std::path::PathBuf::from(&path);
+    if worktree_path.exists() {
+        if worktree_path.is_dir() && crate::checkpointing::is_git_repo(&worktree_path) {
+            return Ok(WorkerWorktree {
+                workspace_root,
+                path,
+                branch,
+            });
+        }
+        return Err(err(format!(
+            "Worktree path \"{path}\" already exists. Synara will not reuse or remove a pre-existing path."
+        )));
+    }
+    if let Some(parent) = worktree_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| err(format!("Could not prepare worktree directory: {e}")))?;
+    }
+    crate::git_domain::handle(
+        "git.createWorktree",
+        &json!({
+            "cwd": workspace_root,
+            "branch": requested_ref,
+            "path": path,
+            "newBranch": branch,
+        }),
+    )
+    .map_err(|e| err(format!("Worktree preparation failed: {}", e.0)))?;
+    Ok(WorkerWorktree {
+        workspace_root,
+        path,
+        branch,
+    })
+}
+
+fn remove_worker_worktree(worktree: &WorkerWorktree) -> bool {
+    crate::git_domain::handle(
+        "git.removeWorktree",
+        &json!({
+            "cwd": worktree.workspace_root,
+            "path": worktree.path,
+            "force": true,
+            "reclaimTemporaryBranch": true,
+        }),
+    )
+    .is_ok()
+}
+
 /// Start the worker thread for a claimed item: create it in the target project
 /// with the frozen creation spec, start the first turn with the spec prompt,
 /// and record the worker mapping. Admission is exactly-once per item: the
@@ -2220,7 +2607,7 @@ fn start_worker_on(
         .to_string();
     let thread_id = format!("{work_item_id}-worker");
     let message_id = format!("{work_item_id}-message");
-    let task_model_selection: Option<Value> = conn
+    let configured_model_selection: Option<Value> = conn
         .query_row(
             "SELECT COALESCE(bp.task_model_selection_json, pac.coordinator_model_selection_json) \
              FROM project_agent_configs pac LEFT JOIN bot_profiles bp ON bp.project_id=pac.project_id \
@@ -2232,6 +2619,62 @@ fn start_worker_on(
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .filter(|v| v.is_object());
+    let model_selection = spec
+        .get("target")
+        .filter(|value| value.is_object())
+        .cloned()
+        .or(configured_model_selection);
+    let target_for_mode = model_selection.clone().unwrap_or(Value::Null);
+    let source_thread_id = record
+        .get("sourceThreadId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let source_modes = source_thread_id
+        .as_deref()
+        .and_then(|thread_id| source_thread_modes(conn, thread_id));
+    let caller_runtime_mode = source_modes.as_ref().map(|(mode, _)| mode.as_str());
+    let runtime_mode = resolve_worker_runtime_mode(&spec, &target_for_mode, caller_runtime_mode);
+    if let Some(caller_mode) = caller_runtime_mode.filter(|mode| !mode.is_empty()) {
+        if runtime_privilege_rank(&runtime_mode) > runtime_privilege_rank(caller_mode) {
+            let message = format!(
+                "Your thread runs in \"{caller_mode}\" mode, so created threads cannot use higher-privileged \"{runtime_mode}\"."
+            );
+            mark_worker_start_failed_on(conn, &work_item_id, &message);
+            return Err(err(message));
+        }
+    }
+    let caller_isolated = source_modes
+        .as_ref()
+        .is_some_and(|(_, env)| env == "worktree");
+    let environment = spec
+        .get("environment")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| if caller_isolated { "worktree".into() } else { "local".into() });
+    if environment != "local" && environment != "worktree" {
+        let message = "environment must be \"local\" or \"worktree\".".to_string();
+        mark_worker_start_failed_on(conn, &work_item_id, &message);
+        return Err(err(message));
+    }
+    if environment == "local" && caller_isolated {
+        let message = "Your thread runs in an isolated worktree, so created threads cannot use environment \"local\"."
+            .to_string();
+        mark_worker_start_failed_on(conn, &work_item_id, &message);
+        return Err(err(message));
+    }
+    let worktree = if environment == "worktree" {
+        match prepare_worker_worktree(conn, record, &spec, &work_item_id, &target_project) {
+            Ok(worktree) => Some(worktree),
+            Err(e) => {
+                mark_worker_start_failed_on(conn, &work_item_id, &e.0);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     let mut create = json!({
         "type": "thread.create",
         "commandId": format!("{work_item_id}-thread-create"),
@@ -2239,14 +2682,25 @@ fn start_worker_on(
         "projectId": target_project,
         "title": title,
         "createdAt": created_at,
+        "runtimeMode": runtime_mode.clone(),
+        "envMode": environment,
     });
-    if let Some(model) = task_model_selection.clone() {
+    if let Some(model) = model_selection.clone() {
         create.as_object_mut().map(|o| o.insert("modelSelection".into(), model));
+    }
+    if let Some(worktree) = &worktree {
+        create.as_object_mut().map(|o| {
+            o.insert("branch".into(), json!(worktree.branch));
+            o.insert("worktreePath".into(), json!(worktree.path));
+        });
     }
     if let Err(e) = dispatch(&create) {
         if !e.0.contains("UNIQUE") && !e.0.contains("already exists") {
             let message = format!("hub worker thread create: {}", e.0);
-            mark_worker_start_failed_on(conn, &work_item_id, &message);
+            let cleaned = worktree.as_ref().map_or(true, remove_worker_worktree);
+            if cleaned {
+                mark_worker_start_failed_on(conn, &work_item_id, &message);
+            }
             return Err(err(message));
         }
     }
@@ -2260,7 +2714,13 @@ fn start_worker_on(
     ) {
         Ok(attachments) => attachments,
         Err(e) => {
-            if compensate_worker_thread(dispatch, &thread_id, &work_item_id, &created_at) {
+            if compensate_worker_thread(
+                dispatch,
+                &thread_id,
+                &work_item_id,
+                &created_at,
+                worktree.as_ref(),
+            ) {
                 mark_worker_start_failed_on(conn, &work_item_id, &e.0);
             }
             return Err(e);
@@ -2273,18 +2733,25 @@ fn start_worker_on(
         "createdAt": created_at,
         "dispatchMode": "queue",
         "dispatchOrigin": "hubWork",
+        "runtimeMode": runtime_mode,
         "message": {
             "messageId": message_id,
             "text": prompt,
             "attachments": attachments,
         },
     });
-    if let Some(model) = task_model_selection {
+    if let Some(model) = model_selection {
         turn.as_object_mut().map(|o| o.insert("modelSelection".into(), model));
     }
     if let Err(e) = dispatch(&turn) {
         let message = format!("hub worker turn start: {}", e.0);
-        if compensate_worker_thread(dispatch, &thread_id, &work_item_id, &created_at) {
+        if compensate_worker_thread(
+            dispatch,
+            &thread_id,
+            &work_item_id,
+            &created_at,
+            worktree.as_ref(),
+        ) {
             mark_worker_start_failed_on(conn, &work_item_id, &message);
         }
         return Err(err(message));
@@ -2319,7 +2786,13 @@ fn start_worker_on(
         Ok(())
     })();
     if let Err(e) = attach {
-        if compensate_worker_thread(dispatch, &thread_id, &work_item_id, &created_at) {
+        if compensate_worker_thread(
+            dispatch,
+            &thread_id,
+            &work_item_id,
+            &created_at,
+            worktree.as_ref(),
+        ) {
             mark_worker_start_failed_on(conn, &work_item_id, &e.0);
         }
         return Err(e);
@@ -2438,14 +2911,17 @@ fn compensate_worker_thread(
     thread_id: &str,
     work_item_id: &str,
     created_at: &str,
+    worktree: Option<&WorkerWorktree>,
 ) -> bool {
-    dispatch(&json!({
+    let thread_removed = dispatch(&json!({
         "type": "thread.delete",
         "commandId": format!("{work_item_id}-thread-delete"),
         "threadId": thread_id,
         "createdAt": created_at,
     }))
-    .is_ok()
+    .is_ok();
+    let worktree_removed = worktree.is_none_or(remove_worker_worktree);
+    thread_removed && worktree_removed
 }
 
 /// Background admission loop: every few seconds each enabled hub project
@@ -3895,7 +4371,11 @@ mod tests {
                    scope_key TEXT NOT NULL DEFAULT '', task_index INTEGER NOT NULL DEFAULT 0,\
                    state TEXT NOT NULL, worker_thread_id TEXT,\
                    slot_held INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL,\
-                   record_json TEXT NOT NULL);",
+                   record_json TEXT NOT NULL);\
+                 CREATE TABLE projection_threads (\
+                   thread_id TEXT PRIMARY KEY,\
+                   runtime_mode TEXT NOT NULL DEFAULT 'full-access',\
+                   env_mode TEXT NOT NULL DEFAULT 'local');",
             )
             .unwrap();
         fx
@@ -4107,5 +4587,468 @@ mod tests {
         assert_eq!(row["state"], json!("starting"));
         assert_eq!(row["slotHeld"], json!(true));
         assert_eq!(row["workerThreadId"], Value::Null);
+    }
+
+    fn submit_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_agent_configs (\
+               project_id TEXT PRIMARY KEY, coordinator_thread_id TEXT,\
+               limits_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1,\
+               paused_at TEXT, archived_at TEXT);\
+             CREATE TABLE project_agent_work_items (\
+               sequence INTEGER PRIMARY KEY AUTOINCREMENT,\
+               work_item_id TEXT NOT NULL UNIQUE, project_id TEXT NOT NULL,\
+               scope_key TEXT NOT NULL, task_index INTEGER NOT NULL,\
+               state TEXT NOT NULL, worker_thread_id TEXT,\
+               slot_held INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL,\
+               record_json TEXT NOT NULL);\
+             CREATE TABLE project_agent_work_requests (\
+               project_id TEXT NOT NULL, request_id TEXT NOT NULL,\
+               scope_key TEXT NOT NULL, fingerprint TEXT NOT NULL,\
+               PRIMARY KEY (project_id, request_id));\
+             CREATE TABLE projection_threads (\
+               thread_id TEXT PRIMARY KEY,\
+               runtime_mode TEXT NOT NULL DEFAULT 'full-access',\
+               env_mode TEXT NOT NULL DEFAULT 'local');\
+             CREATE TABLE projection_projects (\
+               project_id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'project',\
+               workspace_root TEXT NOT NULL, deleted_at TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_configs \
+             (project_id, coordinator_thread_id, limits_json, enabled) \
+             VALUES ('hub', 'coord', '{\"maxNewWorkersPerTurn\":8}', 1)",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn submit_source(message_id: &str) -> Vec<Value> {
+        vec![json!({
+            "threadId": "coord",
+            "messageId": message_id,
+            "turnId": "turn-1",
+            "text": "Original human request",
+            "attachments": [],
+            "createdAt": CLONE_NOW,
+            "updatedAt": CLONE_NOW,
+        })]
+    }
+
+    struct TempDirGuard {
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDirGuard {
+        let path = std::env::temp_dir().join(format!(
+            "synara-hub-work-{}-{tag}-{}",
+            std::process::id(),
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        TempDirGuard { path }
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn init_repo(dir: &std::path::Path) {
+        assert!(git(dir, &["init", "-q"]).status.success());
+        assert!(
+            git(
+                dir,
+                &[
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "user.name=Test",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "init",
+                ],
+            )
+            .status
+            .success()
+        );
+    }
+
+    #[test]
+    fn submit_snapshots_inherited_runtime_mode_and_environment() {
+        let mut conn = submit_conn();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, runtime_mode) VALUES ('coord', 'auto')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, kind, workspace_root) \
+             VALUES ('hub', 'group', '/nonexistent-hub-workspace')",
+            [],
+        )
+        .unwrap();
+        let sources = submit_source("human-1");
+        let outcome = submit_on(
+            &mut conn,
+            "coord",
+            Some("turn-1"),
+            "req-inherit",
+            &sources,
+            &[json!({
+                "spec": {
+                    "prompt": "Task 1",
+                    "target": {"provider": "codex", "model": "fixture-model"},
+                },
+            })],
+        )
+        .unwrap();
+        let spec = &outcome.items[0]["creationSpec"];
+        assert_eq!(spec["environment"], json!("local"));
+        assert_eq!(spec["inheritedRuntimeMode"], json!("auto"));
+        assert!(spec.get("runtimeMode").is_none());
+        assert_eq!(spec["contextMessageIds"], json!(["human-1"]));
+
+        let explicit = submit_on(
+            &mut conn,
+            "coord",
+            Some("turn-1"),
+            "req-explicit",
+            &submit_source("human-2"),
+            &[json!({
+                "spec": {
+                    "prompt": "Task 2",
+                    "runtimeMode": "approval-required",
+                },
+            })],
+        )
+        .unwrap();
+        let spec = &explicit.items[0]["creationSpec"];
+        assert_eq!(spec["runtimeMode"], json!("approval-required"));
+        assert!(spec.get("inheritedRuntimeMode").is_none());
+    }
+
+    #[test]
+    fn submit_validates_worktree_environment_against_git_repository() {
+        let mut conn = submit_conn();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, runtime_mode) VALUES ('coord', 'approval-required')",
+            [],
+        )
+        .unwrap();
+        let non_git = temp_dir("non-git");
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, kind, workspace_root) \
+             VALUES ('hub', 'project', ?1)",
+            [non_git.path.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        let invalid = submit_on(
+            &mut conn,
+            "coord",
+            Some("turn-1"),
+            "req-worktree",
+            &submit_source("human-1"),
+            &[json!({
+                "spec": {
+                    "prompt": "Task 1",
+                    "environment": "worktree",
+                    "taskKey": "task:0",
+                },
+            })],
+        )
+        .unwrap_err();
+        assert!(invalid.0.contains("Worktree workers require a Git repository"));
+        let items: i64 = conn
+            .query_row("SELECT COUNT(*) FROM project_agent_work_items", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(items, 0);
+
+        let corrected = submit_on(
+            &mut conn,
+            "coord",
+            Some("turn-1"),
+            "req-local",
+            &submit_source("human-1"),
+            &[json!({
+                "spec": {
+                    "prompt": "Task 1",
+                    "environment": "local",
+                    "taskKey": "task:0",
+                },
+            })],
+        )
+        .unwrap();
+        assert_eq!(
+            corrected.items[0]["creationSpec"]["environment"],
+            json!("local")
+        );
+
+        let repo = temp_dir("project-repo");
+        init_repo(&repo.path);
+        conn.execute("DELETE FROM projection_projects", []).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, kind, workspace_root) \
+             VALUES ('hub', 'project', ?1)",
+            [repo.path.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        let defaulted = submit_on(
+            &mut conn,
+            "coord",
+            Some("turn-1"),
+            "req-default",
+            &submit_source("human-2"),
+            &[json!({
+                "spec": {
+                    "prompt": "Task 2",
+                    "taskKey": "task:0",
+                },
+            })],
+        )
+        .unwrap();
+        assert_eq!(
+            defaulted.items[0]["creationSpec"]["environment"],
+            json!("worktree")
+        );
+    }
+
+    fn worker_with_spec(
+        tag: &str,
+        work_item_id: &str,
+        target: Option<Value>,
+        inherited: Option<&str>,
+        explicit: Option<&str>,
+        environment: &str,
+    ) -> (DelegatedFixture, Value) {
+        let fx = worker_fixture(tag);
+        fx.conn
+            .execute(
+                "INSERT INTO projection_threads (thread_id, runtime_mode, env_mode) \
+                 VALUES ('coord', 'auto', 'local')",
+                [],
+            )
+            .unwrap();
+        let mut record = worker_record(work_item_id, json!([]));
+        if let Some(target) = target {
+            record["creationSpec"]["target"] = target;
+        }
+        if let Some(inherited) = inherited {
+            record["creationSpec"]["inheritedRuntimeMode"] = json!(inherited);
+        }
+        if let Some(explicit) = explicit {
+            record["creationSpec"]["runtimeMode"] = json!(explicit);
+        }
+        record["creationSpec"]["environment"] = json!(environment);
+        insert_worker_record(&fx, &record);
+        (fx, record)
+    }
+
+    #[test]
+    fn start_worker_propagates_runtime_mode_and_environment() {
+        for (target, inherited, explicit, expected) in [
+            (
+                Some(json!({"provider": "codex", "model": "fixture-model"})),
+                Some("auto"),
+                None,
+                "auto",
+            ),
+            (
+                Some(json!({"provider": "devin", "model": "fixture-model"})),
+                Some("auto"),
+                None,
+                "approval-required",
+            ),
+            (
+                Some(json!({"provider": "claudeAgent", "model": "fixture-model"})),
+                Some("auto"),
+                None,
+                "approval-required",
+            ),
+            (
+                Some(json!({
+                    "provider": "claudeAgent",
+                    "model": "fixture-model",
+                    "supportsAutoMode": true,
+                })),
+                Some("auto"),
+                None,
+                "auto",
+            ),
+            (
+                Some(json!({"provider": "codex", "model": "fixture-model"})),
+                Some("auto"),
+                Some("approval-required"),
+                "approval-required",
+            ),
+        ] {
+            let (fx, record) = worker_with_spec(
+                "runtime-mode",
+                "work-mode",
+                target.clone(),
+                inherited,
+                explicit,
+                "local",
+            );
+            let mut commands = Vec::new();
+            {
+                let mut dispatch = |command: &Value| -> Result<Value, crate::todo::WsErr> {
+                    commands.push(command.clone());
+                    Ok(json!({"sequence": commands.len()}))
+                };
+                start_worker_on("hub", &record, &fx.conn, &fx.root, &mut dispatch).unwrap();
+            }
+            assert_eq!(commands.len(), 2);
+            assert_eq!(commands[0]["runtimeMode"], json!(expected));
+            assert_eq!(commands[0]["envMode"], json!("local"));
+            assert_eq!(commands[1]["runtimeMode"], json!(expected));
+            if let Some(target) = &target {
+                assert_eq!(commands[0]["modelSelection"], target.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn start_worker_falls_back_to_source_thread_runtime_mode_and_rejects_escalation() {
+        let fx = worker_fixture("runtime-fallback");
+        fx.conn
+            .execute(
+                "INSERT INTO projection_threads (thread_id, runtime_mode, env_mode) \
+                 VALUES ('coord', 'approval-required', 'local')",
+                [],
+            )
+            .unwrap();
+        let record = worker_record("work-fallback", json!([]));
+        insert_worker_record(&fx, &record);
+        let mut commands = Vec::new();
+        {
+            let mut dispatch = |command: &Value| -> Result<Value, crate::todo::WsErr> {
+                commands.push(command.clone());
+                Ok(json!({"sequence": commands.len()}))
+            };
+            start_worker_on("hub", &record, &fx.conn, &fx.root, &mut dispatch).unwrap();
+        }
+        assert_eq!(commands[0]["runtimeMode"], json!("approval-required"));
+        assert_eq!(commands[1]["runtimeMode"], json!("approval-required"));
+
+        let fx = worker_fixture("runtime-escalation");
+        fx.conn
+            .execute(
+                "INSERT INTO projection_threads (thread_id, runtime_mode, env_mode) \
+                 VALUES ('coord', 'approval-required', 'local')",
+                [],
+            )
+            .unwrap();
+        let mut record = worker_record("work-escalation", json!([]));
+        record["creationSpec"]["runtimeMode"] = json!("full-access");
+        insert_worker_record(&fx, &record);
+        let mut commands = Vec::new();
+        {
+            let mut dispatch = |command: &Value| -> Result<Value, crate::todo::WsErr> {
+                commands.push(command.clone());
+                Ok(json!({"sequence": commands.len()}))
+            };
+            let failure = start_worker_on("hub", &record, &fx.conn, &fx.root, &mut dispatch)
+                .unwrap_err();
+            assert!(failure.0.contains("higher-privileged \"full-access\""));
+        }
+        assert!(commands.is_empty());
+        let row = load_record(&fx.conn, "work-escalation");
+        assert_eq!(row["state"], json!("failed"));
+        assert_eq!(row["slotHeld"], json!(false));
+    }
+
+    #[test]
+    fn start_worker_provisions_worktree_environment_idempotently() {
+        let repo = temp_dir("worktree-repo");
+        init_repo(&repo.path);
+        let fx = worker_fixture("worktree-worker");
+        fx.conn
+            .execute_batch(
+                "CREATE TABLE projection_projects (\
+                   project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL,\
+                   deleted_at TEXT);",
+            )
+            .unwrap();
+        fx.conn
+            .execute(
+                "INSERT INTO projection_projects (project_id, workspace_root) \
+                 VALUES ('hub', ?1)",
+                [repo.path.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        fx.conn
+            .execute(
+                "INSERT INTO projection_threads (thread_id, runtime_mode, env_mode) \
+                 VALUES ('coord', 'approval-required', 'local')",
+                [],
+            )
+            .unwrap();
+        let mut record = worker_record("work-worktree", json!([]));
+        record["creationSpec"]["environment"] = json!("worktree");
+        record["creationSpec"]["inheritedRuntimeMode"] = json!("approval-required");
+        insert_worker_record(&fx, &record);
+
+        let mut commands = Vec::new();
+        {
+            let mut dispatch = |command: &Value| -> Result<Value, crate::todo::WsErr> {
+                commands.push(command.clone());
+                Ok(json!({"sequence": commands.len()}))
+            };
+            start_worker_on("hub", &record, &fx.conn, &fx.root, &mut dispatch).unwrap();
+        }
+        assert_eq!(commands[0]["envMode"], json!("worktree"));
+        let worktree_path = commands[0]["worktreePath"].as_str().unwrap().to_string();
+        let branch = commands[0]["branch"].as_str().unwrap().to_string();
+        assert!(branch.starts_with("synara/"));
+        assert!(std::path::Path::new(&worktree_path).is_dir());
+
+        let cleanup = WorkerWorktree {
+            workspace_root: repo.path.to_string_lossy().to_string(),
+            path: worktree_path.clone(),
+            branch: branch.clone(),
+        };
+        fx.conn
+            .execute(
+                "UPDATE project_agent_work_items SET state = 'starting', worker_thread_id = NULL, \
+                 slot_held = 1, revision = 1, record_json = ?1 WHERE work_item_id = 'work-worktree'",
+                [record.to_string()],
+            )
+            .unwrap();
+        let first_commands = commands.clone();
+        commands.clear();
+        {
+            let mut dispatch = |command: &Value| -> Result<Value, crate::todo::WsErr> {
+                commands.push(command.clone());
+                Ok(json!({"sequence": 10}))
+            };
+            start_worker_on("hub", &record, &fx.conn, &fx.root, &mut dispatch).unwrap();
+        }
+        assert_eq!(commands, first_commands);
+        assert!(remove_worker_worktree(&cleanup));
+        let _ = std::fs::remove_dir(
+            std::path::Path::new(&worktree_path)
+                .parent()
+                .unwrap_or(std::path::Path::new(&worktree_path)),
+        );
+        let row = load_record(&fx.conn, "work-worktree");
+        assert_eq!(row["state"], json!("running"));
     }
 }
