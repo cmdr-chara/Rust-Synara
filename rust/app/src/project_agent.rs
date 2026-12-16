@@ -4296,50 +4296,208 @@ fn normalize_library_path(raw: &str) -> Result<String, WsErr> {
     Ok(normalized)
 }
 
-// Canonicalize the nearest existing ancestor and append the rest; the final
-// path must stay inside the canonicalized root.
-fn resolve_in_root(root: &PathBuf, normalized: &str, display: &str) -> Result<PathBuf, WsErr> {
-    let real_root = std::fs::canonicalize(root)
-        .map_err(|_| err("Could not resolve the library root.".to_string()))?;
-    let mut cursor = real_root.clone();
-    let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
-    let mut resolved_ok = true;
-    for (i, seg) in parts.iter().enumerate() {
-        cursor.push(seg);
-        match std::fs::canonicalize(&cursor) {
-            Ok(c) => cursor = c,
-            Err(_) => {
-                // Missing leaf component: allow it and everything after only
-                // when the parent chain stayed inside the root.
-                resolved_ok = cursor.starts_with(&real_root);
-                for rest in &parts[i + 1..] {
-                    cursor.push(rest);
+fn realpath_normalized(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(crate::server_lifecycle::normalize_real_path)
+}
+
+fn library_normal_os_components(path: &Path) -> Vec<std::ffi::OsString> {
+    lexically_normalize_path(path)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_os_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn library_relative_components(root: &Path, target: &Path) -> Option<Vec<std::ffi::OsString>> {
+    if !library_path_contains(root, target) {
+        return None;
+    }
+    let root_len = library_normal_os_components(root).len();
+    let target_parts = library_normal_os_components(target);
+    if target_parts.len() < root_len {
+        return None;
+    }
+    Some(target_parts[root_len..].to_vec())
+}
+
+fn resolve_real_path_within_library_root(
+    root: &Path,
+    target: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let real_root = realpath_normalized(root)?;
+    let real_target = realpath_normalized(target)?;
+    Ok(library_path_contains(&real_root, &real_target).then_some(real_target))
+}
+
+fn resolve_real_path_for_create_within_library_root(
+    root: &Path,
+    target: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let lexical_root = lexically_normalize_path(root);
+    let lexical_target = lexically_normalize_path(target);
+    if !library_path_contains(&lexical_root, &lexical_target) {
+        return Ok(None);
+    }
+    let real_root = realpath_normalized(&lexical_root)?;
+    let components = library_relative_components(&lexical_root, &lexical_target).unwrap_or_default();
+    let mut current_path = real_root.clone();
+    let mut index = 0usize;
+    while index < components.len() {
+        let candidate_path = current_path.join(&components[index]);
+        match realpath_normalized(&candidate_path) {
+            Ok(real_candidate) => {
+                if !library_path_contains(&real_root, &real_candidate) {
+                    return Ok(None);
                 }
-                break;
+                current_path = real_candidate;
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&candidate_path) {
+                    Ok(_) => return Err(error),
+                    Err(lstat_error) if lstat_error.kind() == std::io::ErrorKind::NotFound => {
+                        let mut unresolved_path = current_path.clone();
+                        for component in &components[index..] {
+                            unresolved_path.push(component);
+                        }
+                        return Ok(library_path_contains(&real_root, &unresolved_path)
+                            .then_some(unresolved_path));
+                    }
+                    Err(lstat_error) => return Err(lstat_error),
+                }
+            }
+            Err(error) => return Err(error),
         }
+        index += 1;
     }
-    if !resolved_ok || !cursor.starts_with(&real_root) {
-        return Err(err(format!(
-            "Library path \"{display}\" escapes the library root."
-        )));
+    Ok(Some(current_path))
+}
+
+fn prepare_real_path_for_write_within_library_root(
+    root: &Path,
+    target: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let lexical_root = lexically_normalize_path(root);
+    let lexical_target = lexically_normalize_path(target);
+    if !library_path_contains(&lexical_root, &lexical_target) {
+        return Ok(None);
     }
-    if cursor == real_root {
-        return Err(err(format!(
-            "Library path \"{display}\" addresses repository metadata."
-        )));
+    let real_root = realpath_normalized(&lexical_root)?;
+    let mut components = library_relative_components(&lexical_root, &lexical_target).unwrap_or_default();
+    let target_name = components.pop();
+    let mut current_path = real_root.clone();
+    for component in components {
+        let candidate_path = current_path.join(component);
+        let real_candidate = match realpath_normalized(&candidate_path) {
+            Ok(real_candidate) => real_candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&candidate_path) {
+                    Ok(_) => return Err(error),
+                    Err(lstat_error) if lstat_error.kind() == std::io::ErrorKind::NotFound => {
+                        if let Err(mkdir_error) = std::fs::create_dir(&candidate_path) {
+                            if mkdir_error.kind() != std::io::ErrorKind::AlreadyExists {
+                                return Err(mkdir_error);
+                            }
+                        }
+                    }
+                    Err(lstat_error) => return Err(lstat_error),
+                }
+                realpath_normalized(&candidate_path)?
+            }
+            Err(error) => return Err(error),
+        };
+        if !library_path_contains(&real_root, &real_candidate) {
+            return Ok(None);
+        }
+        if !std::fs::metadata(&real_candidate)?.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                format!("Workspace write parent is not a directory: {}", candidate_path.display()),
+            ));
+        }
+        current_path = real_candidate;
     }
-    // Reject .git segments that survived case-insensitive resolution.
-    let rel = cursor.strip_prefix(&real_root).unwrap_or(&cursor);
-    if rel
-        .iter()
-        .any(|s| s.to_string_lossy().eq_ignore_ascii_case(".git"))
+    let Some(target_name) = target_name else {
+        return Ok(Some(current_path));
+    };
+    resolve_real_path_for_create_within_library_root(&real_root, &current_path.join(target_name))
+}
+
+fn library_candidate(root: &Path, normalized: &str) -> PathBuf {
+    normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .fold(root.to_path_buf(), |path, segment| path.join(segment))
+}
+
+fn library_could_not_resolve(display: &str) -> WsErr {
+    err(format!("Could not resolve \"{display}\" inside the library."))
+}
+
+fn library_escapes_root(display: &str) -> WsErr {
+    err(format!("Library path \"{display}\" escapes the library root."))
+}
+
+fn reject_library_git_metadata(root: &Path, resolved: &Path, display: &str) -> Result<PathBuf, WsErr> {
+    let real_root = realpath_normalized(root)
+        .map_err(|_| err("Could not resolve the library root."))?;
+    let relative = resolved.strip_prefix(&real_root).unwrap_or(resolved);
+    if relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .any(|segment| segment.eq_ignore_ascii_case(".git"))
     {
         return Err(err(format!(
             "Library path \"{display}\" addresses repository metadata."
         )));
     }
-    Ok(cursor)
+    Ok(resolved.to_path_buf())
+}
+
+fn resolve_library_dir(root: &Path, normalized: &str) -> Result<PathBuf, WsErr> {
+    let display = if normalized.is_empty() { "." } else { normalized };
+    let candidate = library_candidate(root, normalized);
+    let resolved = resolve_real_path_within_library_root(root, &candidate)
+        .map_err(|_| library_could_not_resolve(display))?
+        .ok_or_else(|| library_escapes_root(display))?;
+    let resolved = reject_library_git_metadata(root, &resolved, display)?;
+    let stat = std::fs::metadata(&resolved).map_err(|_| {
+        err(format!("Library path \"{display}\" was not found."))
+    })?;
+    if !stat.is_dir() {
+        return Err(err(format!(
+            "Library path \"{normalized}\" is not a directory."
+        )));
+    }
+    Ok(resolved)
+}
+
+fn resolve_library_target(root: &Path, normalized: &str) -> Result<PathBuf, WsErr> {
+    let candidate = library_candidate(root, normalized);
+    let resolved = resolve_real_path_within_library_root(root, &candidate)
+        .map_err(|_| library_could_not_resolve(normalized))?
+        .ok_or_else(|| library_escapes_root(normalized))?;
+    reject_library_git_metadata(root, &resolved, normalized)
+}
+
+fn resolve_library_create_target(root: &Path, normalized: &str) -> Result<PathBuf, WsErr> {
+    let candidate = library_candidate(root, normalized);
+    let resolved = resolve_real_path_for_create_within_library_root(root, &candidate)
+        .map_err(|_| library_could_not_resolve(normalized))?
+        .ok_or_else(|| library_escapes_root(normalized))?;
+    reject_library_git_metadata(root, &resolved, normalized)
+}
+
+fn resolve_library_write_target(root: &Path, normalized: &str) -> Result<PathBuf, WsErr> {
+    let candidate = library_candidate(root, normalized);
+    let resolved = prepare_real_path_for_write_within_library_root(root, &candidate)
+        .map_err(|_| library_could_not_resolve(normalized))?
+        .ok_or_else(|| library_escapes_root(normalized))?;
+    reject_library_git_metadata(root, &resolved, normalized)
 }
 
 fn library_list(payload: &Value) -> Result<Value, WsErr> {
@@ -4361,20 +4519,9 @@ fn library_list(payload: &Value) -> Result<Value, WsErr> {
     let normalized = if rel.is_empty() {
         String::new()
     } else {
-        normalize_doc_path(rel).map_err(|_| {
-            err(format!(
-                "Library path \"{rel}\" is not a valid relative path."
-            ))
-        })?
+        normalize_library_path(rel)?
     };
-    let dir = if normalized.is_empty() {
-        root.clone()
-    } else {
-        root.join(&normalized)
-    };
-    if !dir.starts_with(&root) || !dir.is_dir() {
-        return Err(err("Failed to list the library directory."));
-    }
+    let dir = resolve_library_dir(&root, &normalized)?;
     let mut entries: Vec<Value> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
@@ -4448,7 +4595,7 @@ fn library_mkdir(payload: &Value) -> Result<Value, WsErr> {
     let (root, _pid, _m) = library_write_root(payload)?;
     let rel = payload["relativePath"].as_str().unwrap_or_default();
     let normalized = normalize_library_path(rel)?;
-    let target = resolve_in_root(&root, &normalized, &normalized)?;
+    let target = resolve_library_create_target(&root, &normalized)?;
     std::fs::create_dir_all(&target).map_err(|_| {
         err(format!(
             "Could not create library directory \"{normalized}\"."
@@ -4469,8 +4616,8 @@ fn library_rename(payload: &Value) -> Result<Value, WsErr> {
     let to = payload["to"].as_str().unwrap_or_default();
     let from_n = normalize_library_path(from)?;
     let to_n = normalize_library_path(to)?;
-    let source = resolve_in_root(&root, &from_n, &from_n)?;
-    let destination = resolve_in_root(&root, &to_n, &to_n)?;
+    let source = resolve_library_target(&root, &from_n)?;
+    let destination = resolve_library_create_target(&root, &to_n)?;
     if destination.exists() {
         return Err(err(format!(
             "A library entry already exists at \"{to_n}\"."
@@ -4485,15 +4632,29 @@ fn library_delete(payload: &Value) -> Result<Value, WsErr> {
     let (root, _pid, _m) = library_write_root(payload)?;
     let rel = payload["relativePath"].as_str().unwrap_or_default();
     let normalized = normalize_library_path(rel)?;
-    let target = resolve_in_root(&root, &normalized, &normalized)?;
+    let (parent_relative, leaf) = match normalized.rfind('/') {
+        Some(index) => (&normalized[..index], &normalized[index + 1..]),
+        None => ("", normalized.as_str()),
+    };
+    let parent_dir = resolve_library_dir(&root, parent_relative)?;
+    let target = parent_dir.join(leaf);
     let meta = std::fs::symlink_metadata(&target)
         .map_err(|_| err(format!("Library path \"{normalized}\" was not found.")))?;
-    if meta.is_dir() && !meta.file_type().is_symlink() {
+    let removal = if meta.is_dir() && !meta.file_type().is_symlink() {
         std::fs::remove_dir_all(&target)
+    } else if meta.file_type().is_symlink() && cfg!(windows) {
+        if std::fs::metadata(&target)
+            .map(|target_meta| target_meta.is_dir())
+            .unwrap_or(false)
+        {
+            std::fs::remove_dir(&target)
+        } else {
+            std::fs::remove_file(&target).or_else(|_| std::fs::remove_dir(&target))
+        }
     } else {
         std::fs::remove_file(&target)
-    }
-    .map_err(|_| err(format!("Could not delete library entry \"{normalized}\".")))?;
+    };
+    removal.map_err(|_| err(format!("Could not delete library entry \"{normalized}\".")))?;
     commit_library_change(&root, &format!("Delete {normalized}"))
 }
 
@@ -5666,6 +5827,73 @@ mod seed_document_tests {
             move_library_root(&source, &source, "project-a").unwrap(),
             false
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn library_realpath_resolution_tracks_links_without_letting_them_escape() {
+        let temp = crate::server_lifecycle::normalize_real_path(
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir()),
+        );
+        let base = temp.join(format!(
+            "synara-library-realpath-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let root = base.join("root");
+        let inside = root.join("inside");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        #[cfg(windows)]
+        let link_results = [
+            std::os::windows::fs::symlink_dir(&inside, root.join("inside-link")),
+            std::os::windows::fs::symlink_dir(&outside, root.join("outside-link")),
+            std::os::windows::fs::symlink_dir(base.join("missing-target"), root.join("dangling")),
+        ];
+        #[cfg(unix)]
+        let link_results = [
+            std::os::unix::fs::symlink(&inside, root.join("inside-link")),
+            std::os::unix::fs::symlink(&outside, root.join("outside-link")),
+            std::os::unix::fs::symlink(base.join("missing-target"), root.join("dangling")),
+        ];
+        if link_results.iter().any(|result| result.is_err()) {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+
+        let resolved = resolve_library_create_target(&root, "inside-link/new/file.txt").unwrap();
+        assert!(
+            library_path_contains(&inside, &resolved),
+            "an in-root directory symlink remains usable: {resolved:?}"
+        );
+        assert!(
+            !root.join("inside-link").join("new").exists(),
+            "create-target resolution does not materialize missing parents"
+        );
+
+        let write_target = resolve_library_write_target(&root, "fresh/nested/file.txt").unwrap();
+        assert!(root.join("fresh").join("nested").is_dir());
+        assert!(!write_target.exists());
+        assert!(write_target.ends_with("file.txt"));
+
+        let escaped = resolve_library_create_target(&root, "outside-link/file.txt")
+            .map_err(|error| error.0)
+            .unwrap_err();
+        assert!(escaped.contains("escapes the library root"));
+        let escaped_existing = resolve_library_target(&root, "outside-link")
+            .map_err(|error| error.0)
+            .unwrap_err();
+        assert!(escaped_existing.contains("escapes the library root"));
+        let dangling = resolve_library_create_target(&root, "dangling/file.txt")
+            .map_err(|error| error.0)
+            .unwrap_err();
+        assert!(dangling.contains("Could not resolve"));
+
+        let create_only = resolve_library_create_target(&root, "createonly/nested/file.txt").unwrap();
+        assert!(create_only.ends_with("file.txt"));
+        assert!(!root.join("createonly").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }
