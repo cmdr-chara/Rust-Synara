@@ -1605,7 +1605,7 @@ mod state {
         pub terminal_font_family_input: TextEdit,
         pub terminal_searches: std::collections::HashMap<String, TerminalSearchState>,
         pub attachments: Vec<String>,
-        pub todos: Vec<(String, String, bool)>,
+        pub todos: Vec<(String, String, bool, Option<String>)>,
         pub automations: Vec<AutomationRow>,
         pub review_items: Vec<ReviewRow>,
         pub review_selected: Option<String>,
@@ -1852,6 +1852,7 @@ mod state {
         pub seen_provider_toast_keys: std::collections::HashSet<String>,
         pub surface: String,
         pub tasks_view: String,
+        pub kanban_project_id: Option<String>,
         pub model_explicit: bool,
         pub settings_section: String,
         pub settings_search_input: rune::TextEdit,
@@ -2583,6 +2584,7 @@ mod state {
                 seen_provider_toast_keys: std::collections::HashSet::new(),
                 surface: "chat".into(),
                 tasks_view: "list".to_string(),
+                kanban_project_id: None,
                 model_explicit: false,
                 settings_section: "general".into(),
                 settings_search_input: rune::TextEdit::default(),
@@ -4428,6 +4430,9 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                     } else {
                         s.sidebar_mode = "home".into();
                         s.surface = surface.clone();
+                        if surface == "tasks" {
+                            s.kanban_project_id = None;
+                        }
                         if surface == "inbox" || surface == "synbot" {
                             crate::commands::send(crate::commands::ShellCommand::FetchRecap);
                         }
@@ -5075,7 +5080,7 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32) -> El {
     );
     }
     bar = bar.child(el().key("tab-spacer").grow(1.0));
-    if s.surface == "tasks" {
+    if s.surface == "tasks" && !kanban_project_selected(s) {
         // upstream: the List/Kanban segmented control lives in the chrome row
         bar = bar.child(
             row().key("tasks-view-toggle")
@@ -5092,6 +5097,7 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32) -> El {
                         .child(text("List".to_string()).font(type_::LABEL).color(if s.tasks_view == "list" { k.c.text_base } else { k.c.text_muted }))
                         .on_press(|s: &mut ShellState| {
                             s.tasks_view = "list".to_string();
+                            s.kanban_project_id = None;
                         }),
                 )
                 .child(
@@ -5105,6 +5111,7 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32) -> El {
                         .child(text("Kanban".to_string()).font(type_::LABEL).color(if s.tasks_view == "kanban" { k.c.text_base } else { k.c.text_muted }))
                         .on_press(|s: &mut ShellState| {
                             s.tasks_view = "kanban".to_string();
+                            s.kanban_project_id = None;
                         }),
                 ),
         );
@@ -6516,7 +6523,7 @@ pub fn inbox_summary_line(s: &crate::state::ShellState) -> String {
         .map(|a| a.runs.iter().filter(|r| r.unread).count())
         .sum();
     let needs = threads_n + reviews_n + automation_n;
-    let open_tasks = s.todos.iter().filter(|(_, _, d)| !d).count();
+    let open_tasks = s.todos.iter().filter(|(_, _, d, _)| !d).count();
     let task_summary = if open_tasks > 0 {
         format!(" {} {} to do.", open_tasks, if open_tasks == 1 { "task" } else { "tasks" })
     } else { String::new() };
@@ -6591,7 +6598,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                     row().key("inbox-tab-today")
                                         .gap(6.0)
                                         .child(text("Today's tasks").font(rune::TextStyle::new(12.0, 400.0).lh(18.0)).color(k.c.text_muted))
-                                        .child(text(format!("{}", s.todos.iter().filter(|(_, _, d)| !d).count())).font(rune::TextStyle::new(12.0, 400.0).lh(18.0)).color(k.c.text_muted)),
+                                        .child(text(format!("{}", s.todos.iter().filter(|(_, _, d, _)| !d).count())).font(rune::TextStyle::new(12.0, 400.0).lh(18.0)).color(k.c.text_muted)),
                                 )
                                 .child(el().key("inbox-tabs-spacer").grow(1.0))
                                 .child(text("All tasks").font(rune::TextStyle::new(12.0, 400.0).lh(18.0)).color(k.c.text_muted)),
@@ -6959,14 +6966,42 @@ fn inbox_tile(key: &str, lead: String, value: String, detail: String, k: &Kit) -
         )
 }
 
+fn kanban_project_selected(s: &ShellState) -> bool {
+    if s.tasks_view != "kanban" {
+        return false;
+    }
+    let Some(project_id) = s.kanban_project_id.as_deref() else {
+        return false;
+    };
+    s.projects.iter().any(|project| project.id == project_id)
+}
+
 fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
     // upstream kanban board: columns In progress / Awaiting you / Draft / Done.
     // simple non-delegated todos land in Draft (open) or Done (completed);
     // delegation-driven columns stay empty until tasks are handed to agents.
-    let draft: Vec<&(String, String, bool)> = s.todos.iter().filter(|(_, _, d)| !d).collect();
-    let done: Vec<&(String, String, bool)> = s.todos.iter().filter(|(_, _, d)| *d).collect();
+    let scoped_project = s
+        .kanban_project_id
+        .as_deref()
+        .and_then(|project_id| s.projects.iter().find(|project| project.id == project_id));
+    let scoped_project_id = scoped_project.map(|project| project.id.as_str());
+    let in_scope = |project_id: &Option<String>| match scoped_project_id {
+        Some(id) => project_id.as_deref() == Some(id),
+        None => true,
+    };
+    let draft: Vec<&(String, String, bool, Option<String>)> = s
+        .todos
+        .iter()
+        .filter(|(_, _, done, project_id)| !done && in_scope(project_id))
+        .collect();
+    let done: Vec<&(String, String, bool, Option<String>)> = s
+        .todos
+        .iter()
+        .filter(|(_, _, done, project_id)| *done && in_scope(project_id))
+        .collect();
+    let total = draft.len() + done.len();
     let mut board = row().key("kanban-board").grow(1.0).w_full().px(16.0).py(16.0).gap(12.0).items_start();
-    let columns: [(&str, Vec<&(String, String, bool)>); 4] = [
+    let columns: [(&str, Vec<&(String, String, bool, Option<String>)>); 4] = [
         ("In progress", Vec::new()),
         ("Awaiting you", Vec::new()),
         ("Draft", draft),
@@ -6991,7 +7026,7 @@ fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
         if cards.is_empty() {
             c = c.child(text("No tasks".to_string()).font(type_::LABEL).color(k.c.text_muted));
         } else {
-            for (id, title, _) in cards.iter() {
+            for (id, title, _, _) in cards.iter() {
                 c = c.child(
                     col().key(format!("kanban-card-{}", &id[..8.min(id.len())]))
                         .w_full()
@@ -7006,12 +7041,47 @@ fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
         }
         board = board.child(c);
     }
-    col().key("tasks")
+    let mut surface = col().key("tasks")
         .grow(1.0)
         .w_full()
-        .fill(k.c.bg_base)
-        .child(board)
-        .into()
+        .fill(k.c.bg_base);
+    if let Some(project) = scoped_project {
+        surface = surface.child(
+            row().key("kanban-project-header")
+                .w_full()
+                .h(44.0)
+                .px(16.0)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    el().key("kanban-back-to-overview")
+                        .role("button")
+                        .label("Back to all projects")
+                        .size(24.0, 24.0)
+                        .radius(6.0)
+                        .center()
+                        .hover_fill(k.c.layer_02)
+                        .child(text("‹".to_string()).font(type_::TITLE).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.kanban_project_id = None;
+                        }),
+                )
+                .child(
+                    el().key("kanban-project-title").shrink().min_w(0.0).child(
+                        text(project.name.clone())
+                            .font(type_::TITLE)
+                            .color(k.c.text_base)
+                            .truncate(),
+                    ),
+                )
+                .child(
+                    text(format!("{total} tasks"))
+                        .font(type_::LABEL)
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+    surface.child(board).into()
 }
 
 fn task_circle_glyph(done: bool, k: &Kit) -> El {
@@ -7033,9 +7103,9 @@ fn task_circle_glyph(done: bool, k: &Kit) -> El {
 fn todo_rows(s: &ShellState, k: &Kit) -> El {
     // upstream: rows gap-0.5, min-h-10.5 rounded-xl px-3, then quick-add with dashed circle below
     let mut list = col().key("task-rows").gap(2.0);
-    let open: Vec<&(String, String, bool)> = s.todos.iter().filter(|(_, _, d)| !d).collect();
-    let done: Vec<&(String, String, bool)> = s.todos.iter().filter(|(_, _, d)| *d).collect();
-    for (id, title, d) in open.iter() {
+    let open: Vec<&(String, String, bool, Option<String>)> = s.todos.iter().filter(|(_, _, d, _)| !d).collect();
+    let done: Vec<&(String, String, bool, Option<String>)> = s.todos.iter().filter(|(_, _, d, _)| *d).collect();
+    for (id, title, d, _) in open.iter() {
         let idc = id.to_string();
         let dc = *d;
         list = list.child(
@@ -7091,7 +7161,7 @@ fn todo_rows(s: &ShellState, k: &Kit) -> El {
     let mut outer = col().key("task-lists").gap(2.0).child(list);
     if !done.is_empty() {
         let mut donecol = col().key("task-done-rows").gap(2.0);
-        for (id, title, d) in done.iter() {
+        for (id, title, d, _) in done.iter() {
             let idc = id.to_string();
             let dc = *d;
             donecol = donecol.child(
@@ -7125,7 +7195,7 @@ fn tasks_surface(s: &ShellState, k: &Kit) -> El {
     if s.tasks_view == "kanban" {
         return tasks_kanban_surface(s, k);
     }
-    let open_count = s.todos.iter().filter(|(_, _, d)| !d).count();
+    let open_count = s.todos.iter().filter(|(_, _, d, _)| !d).count();
     let caption = if s.todos.is_empty() {
         "Add anything you need to do".to_string()
     } else if open_count == 0 {
@@ -16053,6 +16123,23 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
             }
         }),
     );
+    let pid_kanban = project_id.clone();
+    panel = panel.child(
+        pmenu_row(
+            "open-in-kanban",
+            &crate::central_icons::CI_COLUMNS_3_WIDE,
+            "Open in Kanban",
+            k,
+        )
+        .on_press(move |s: &mut ShellState| {
+            s.project_menu = None;
+            s.project_menu_space_open = false;
+            s.surface = "tasks".into();
+            s.tasks_view = "kanban".into();
+            s.kanban_project_id = Some(pid_kanban.clone());
+            crate::commands::send(crate::commands::ShellCommand::FetchTodos);
+        }),
+    );
     panel = panel.child(
         pmenu_row(
             "copy-path",
@@ -17614,6 +17701,7 @@ fn activate_sidebar_palette_target_inner(
             }
             "go-tasks" => {
                 s.surface = "tasks".into();
+                s.kanban_project_id = None;
                 crate::commands::send(crate::commands::ShellCommand::FetchTodos);
             }
             "go-automations" => {
@@ -22566,6 +22654,64 @@ mod project_bulk_archive_entry_tests {
         assert!(rt.presented("project-menu-toggle-pin").is_some());
         assert!(rt.presented("project-menu-sep-threads").is_none());
         assert!(rt.presented("project-menu-archive-threads").is_none());
+    }
+
+    #[test]
+    fn project_menu_open_in_kanban_scopes_board_to_project_and_back_returns_to_overview() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.projects.push(state::ProjectRow {
+            id: "project-2".into(),
+            name: "Other".into(),
+            root: "/other".into(),
+            kind: "project".into(),
+            ..Default::default()
+        });
+        s.todos = vec![
+            ("alpha0001".into(), "Alpha task".into(), false, Some("project-1".into())),
+            ("beta0002".into(), "Beta task".into(), true, Some("project-2".into())),
+            ("gamma0003".into(), "Unscoped".into(), false, None),
+        ];
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented("project-menu-open-in-kanban").is_some());
+
+        let (x, y) = rt
+            .find("project-menu-open-in-kanban")
+            .expect("open in kanban item position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+        assert!(rt.state.project_menu.is_none());
+        assert!(!rt.state.project_menu_space_open);
+        assert_eq!(rt.state.surface, "tasks");
+        assert_eq!(rt.state.tasks_view, "kanban");
+        assert_eq!(rt.state.kanban_project_id.as_deref(), Some("project-1"));
+        assert!(rt.presented("kanban-project-header").is_some());
+        assert!(rt.presented("kanban-back-to-overview").is_some());
+        assert!(rt.presented("kanban-card-alpha000").is_some());
+        assert!(rt.presented("kanban-card-beta0002").is_none());
+        assert!(rt.presented("kanban-card-gamma000").is_none());
+        assert!(rt.presented("tasks-view-toggle").is_none());
+
+        let (x, y) = rt
+            .find("kanban-back-to-overview")
+            .expect("back to overview position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.048);
+        assert!(rt.state.kanban_project_id.is_none());
+        for _ in 0..20 {
+            rt.frame(0.016);
+        }
+        assert!(rt.presented("kanban-project-header").is_none());
+        assert!(rt.presented("kanban-card-alpha000").is_some());
+        assert!(rt.presented("kanban-card-beta0002").is_some());
+        assert!(rt.presented("kanban-card-gamma000").is_some());
+        assert!(rt.presented("tasks-view-toggle").is_some());
     }
 
     #[test]

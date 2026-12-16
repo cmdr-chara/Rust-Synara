@@ -462,7 +462,7 @@ fn uuid() -> String {
 
 /// stats.getRecap wiring for the inbox "Your day so far" card: today's window
 /// and yesterday's window in local time, real prompt/token totals.
-fn parse_todos(v: serde_json::Value) -> Vec<(String, String, bool)> {
+fn parse_todos(v: serde_json::Value) -> Vec<(String, String, bool, Option<String>)> {
     let arr = if let Some(a) = v.as_array() {
         a.clone()
     } else if let Some(a) = v.get("todos").and_then(|t| t.as_array()) {
@@ -475,7 +475,11 @@ fn parse_todos(v: serde_json::Value) -> Vec<(String, String, bool)> {
             let id = t.get("id")?.as_str()?.to_string();
             let title = t.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let done = t.get("completedAt").map(|x| !x.is_null()).unwrap_or(false);
-            Some((id, title, done))
+            let project_id = t
+                .get("projectId")
+                .and_then(|x| x.as_str())
+                .map(str::to_string);
+            Some((id, title, done, project_id))
         })
         .collect()
 }
@@ -7633,5 +7637,21 @@ mod project_pin_command_tests {
         s.projects[0].space_id = Some("space-2".into());
         revert_project_space(&mut s, "project-1", Some("space-1"), None);
         assert_eq!(s.projects[0].space_id.as_deref(), Some("space-2"));
+    }
+
+    #[test]
+    fn parse_todos_reads_project_association() {
+        let rows = parse_todos(serde_json::json!({
+            "todos": [
+                {"id": "todo-1", "title": "Alpha", "projectId": "project-1", "completedAt": null},
+                {"id": "todo-2", "title": "Beta", "projectId": null, "completedAt": "2026-01-01T00:00:00.000Z"},
+                {"id": "todo-3", "title": "Gamma"}
+            ]
+        }));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].3.as_deref(), Some("project-1"));
+        assert_eq!(rows[1].3, None);
+        assert!(rows[1].2);
+        assert_eq!(rows[2].3, None);
     }
 }
