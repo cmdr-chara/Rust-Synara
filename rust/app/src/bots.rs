@@ -1467,9 +1467,9 @@ fn end_delegation(
     cascade: bool,
     visited: &mut std::collections::HashSet<String>,
     interrupted: &mut Vec<Value>,
-) {
+) -> Result<(), WsErr> {
     if !visited.insert(id.to_string()) {
-        return;
+        return Ok(());
     }
     let row: Option<(String, String, String, String, String, i64, String, String)> = conn2
         .query_row(
@@ -1478,15 +1478,41 @@ fn end_delegation(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .ok();
-    let Some((state, target_thread, message_id, target_project, root_id, depth, created_at, task_ids_raw)) = row else { return };
+    let Some((state, target_thread, message_id, target_project, root_id, depth, created_at, task_ids_raw)) = row else { return Ok(()) };
     if matches!(state.as_str(), "completed" | "cancelled" | "failed") {
-        return;
+        return Ok(());
     }
     let mut turn_ids = std::collections::HashSet::<String>::new();
     let mut claimed_item_ids: Vec<String> = Vec::new();
     if state != "awaiting-start" {
         let (included, ids) = delegation_turns(conn2, &target_thread, &message_id);
         turn_ids = ids;
+        // Upstream refuses to end a hand-off whose start turn has not opened yet:
+        // the pending start row is cleared only when its turn begins, and a turn
+        // already running for this delegation is allowed through.
+        let active_turn_id: Option<String> = conn2
+            .query_row(
+                "SELECT active_turn_id FROM projection_thread_sessions WHERE thread_id=?1",
+                [&target_thread],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .filter(|value| !value.is_empty() && turn_ids.contains(value));
+        let pending_start: bool = conn2
+            .query_row(
+                "SELECT COUNT(*) FROM projection_turns WHERE thread_id=?1 AND turn_id IS NULL AND state='pending' AND pending_message_id=?2",
+                params![&target_thread, &message_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false);
+        if active_turn_id.is_none() && pending_start {
+            return Err(WsErr(
+                "This hand-off is starting. Stop it again once its turn opens.".into(),
+                Some("conflict"),
+            ));
+        }
         if included.iter().any(|t| matches!(t.2.as_str(), "pending" | "running")) {
             interrupt_thread_once(&target_thread, interrupted);
         }
@@ -1536,7 +1562,7 @@ fn end_delegation(
                 None => child_root == root_id && child_depth == depth + 1,
             };
             if belongs {
-                end_delegation(conn2, &child_id, "cancelled", None, true, visited, interrupted);
+                let _ = end_delegation(conn2, &child_id, "cancelled", None, true, visited, interrupted);
             }
         }
     }
@@ -1563,22 +1589,41 @@ fn end_delegation(
         "UPDATE bot_delegations SET state=?2,result_summary=CASE WHEN ?3 IS NULL THEN result_summary ELSE ?3 END,task_ids_json=?4,settled_at=?5,reported_at=?6,updated_at=?5 WHERE delegation_id=?1 AND state NOT IN ('completed','cancelled','failed')",
         params![id, end_state, result_summary, json!(task_ids).to_string(), stamp, reported_at],
     );
+    Ok(())
+}
+
+fn load_delegation(conn: &Connection, id: &str) -> Result<Value, WsErr> {
+    conn.query_row(
+        &format!("SELECT {DELEGATION_COLUMNS} FROM bot_delegations WHERE delegation_id=?1"),
+        [id],
+        delegation_json,
+    )
+    .map_err(|_| WsErr("Delegation was not found.".into(), Some("not-found")))
 }
 
 fn cancel_delegation(payload: &Value) -> Result<Value, WsErr> {
     let id = payload.get("delegationId").and_then(Value::as_str).unwrap_or("");
     let conn = conn()?;
+    cancel_delegation_in(&conn, id)
+}
+
+/// Upstream cancelDelegation: missing is not-found, an already terminal record
+/// is returned unchanged (idempotent Stop), and an open one ends as cancelled,
+/// returning the updated delegation record.
+fn cancel_delegation_in(conn: &Connection, id: &str) -> Result<Value, WsErr> {
     let state: Option<String> = conn
         .query_row("SELECT state FROM bot_delegations WHERE delegation_id=?1", [id], |r| r.get(0))
         .ok();
-    let Some(state) = state else { return Err(err("Delegation was not found or is already settled.")) };
+    let Some(state) = state else {
+        return Err(WsErr("Delegation was not found.".into(), Some("not-found")));
+    };
     if matches!(state.as_str(), "completed" | "cancelled" | "failed") {
-        return Err(err("Delegation was not found or is already settled."));
+        return load_delegation(conn, id);
     }
     let mut visited = std::collections::HashSet::new();
     let mut interrupted = Vec::new();
-    end_delegation(&conn, id, "cancelled", None, true, &mut visited, &mut interrupted);
-    Ok(json!({"cancelled":true,"delegationId":id,"interruptedThreadIds":interrupted}))
+    end_delegation(conn, id, "cancelled", None, true, &mut visited, &mut interrupted)?;
+    load_delegation(conn, id)
 }
 
 fn interrupt_thread_once(thread_id: &str, interrupted: &mut Vec<Value>) {
@@ -2907,7 +2952,7 @@ fn settle_removed_bot_delegations(
     bot_id: &str,
     name: &str,
     interrupted: &mut Vec<Value>,
-) -> Vec<String> {
+) -> Result<Vec<String>, WsErr> {
     let mut ended = Vec::new();
     for (delegation_id, to_project) in open_delegations_for_bot(conn, bot_id) {
         let mut visited = std::collections::HashSet::new();
@@ -2921,7 +2966,7 @@ fn settle_removed_bot_delegations(
                 false,
                 &mut visited,
                 interrupted,
-            );
+            )?;
         } else {
             end_delegation(
                 conn,
@@ -2931,11 +2976,11 @@ fn settle_removed_bot_delegations(
                 true,
                 &mut visited,
                 interrupted,
-            );
+            )?;
         }
         ended.push(delegation_id);
     }
-    ended
+    Ok(ended)
 }
 
 fn remove_bot(payload: &Value) -> Result<Value, WsErr> {
@@ -2946,7 +2991,7 @@ fn remove_bot(payload: &Value) -> Result<Value, WsErr> {
         return Ok(json!({"removed":false,"id":id}));
     };
     let mut interrupted = Vec::new();
-    settle_removed_bot_delegations(&conn, id, &name, &mut interrupted);
+    settle_removed_bot_delegations(&conn, id, &name, &mut interrupted)?;
     if let Some(title) = project_title {
         crate::project_agent::handle(
             "projectAgent.deleteGroup",
@@ -3608,8 +3653,13 @@ mod tests {
                 to_project_id TEXT,
                 to_thread_id TEXT,
                 message_id TEXT,
+                request_id TEXT,
                 root_id TEXT,
                 depth INTEGER,
+                chain_json TEXT NOT NULL DEFAULT '[]',
+                brief TEXT,
+                source_messages_json TEXT NOT NULL DEFAULT '[]',
+                human_rooted INTEGER NOT NULL DEFAULT 1,
                 state TEXT,
                 result_summary TEXT,
                 task_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -3626,6 +3676,10 @@ mod tests {
                 turn_id TEXT,
                 pending_message_id TEXT,
                 state TEXT
+             );
+             CREATE TABLE projection_thread_sessions (
+                thread_id TEXT PRIMARY KEY,
+                active_turn_id TEXT
              );
              CREATE TABLE project_agent_work_items (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3690,7 +3744,7 @@ mod tests {
         )
         .unwrap();
         let mut interrupted = Vec::new();
-        let ended = settle_removed_bot_delegations(&conn, "qa-proj", "QA", &mut interrupted);
+        let ended = settle_removed_bot_delegations(&conn, "qa-proj", "QA", &mut interrupted).unwrap();
         assert_eq!(ended, vec!["d-to".to_string(), "d-from".to_string()]);
         let (state, summary, reported, settled): (String, Option<String>, Option<String>, Option<String>) =
             conn.query_row(
@@ -3748,6 +3802,95 @@ mod tests {
             .unwrap();
         assert_eq!(other_state, "awaiting-start");
         assert!(interrupted.is_empty());
+    }
+
+    fn insert_delegation(conn: &Connection, id: &str, state: &str) {
+        conn.execute(
+            "INSERT INTO bot_delegations (delegation_id,request_id,root_id,depth,chain_json,from_project_id,from_thread_id,to_project_id,to_thread_id,message_id,brief,source_messages_json,human_rooted,state,result_summary,task_ids_json,created_at,updated_at) \
+             VALUES (?1,'req-1',?1,1,'[]','main-proj','main-thread','qa-proj','qa-thread',?2,'do it','[]',1,?3,NULL,'[]','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+            params![id, format!("synbot:delegation:{id}"), state],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cancel_delegation_is_not_found_only_when_missing() {
+        let conn = delegation_test_conn();
+        let err = cancel_delegation_in(&conn, "missing").unwrap_err();
+        assert_eq!(err.0, "Delegation was not found.");
+        assert_eq!(err.1, Some("not-found"));
+
+        insert_delegation(&conn, "d-done", "completed");
+        let done = cancel_delegation_in(&conn, "d-done").unwrap();
+        assert_eq!(done["id"], json!("d-done"));
+        assert_eq!(done["state"], json!("completed"));
+        let (state, settled): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state,settled_at FROM bot_delegations WHERE delegation_id='d-done'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "completed");
+        assert!(settled.is_none());
+    }
+
+    #[test]
+    fn cancel_delegation_returns_the_cancelled_delegation_and_marks_reported() {
+        let conn = delegation_test_conn();
+        insert_delegation(&conn, "d-open", "awaiting-start");
+        let cancelled = cancel_delegation_in(&conn, "d-open").unwrap();
+        assert_eq!(cancelled["id"], json!("d-open"));
+        assert_eq!(cancelled["state"], json!("cancelled"));
+        assert_eq!(cancelled["settledAt"].as_str().is_some(), true);
+        let reported: Option<String> = conn
+            .query_row(
+                "SELECT reported_at FROM bot_delegations WHERE delegation_id='d-open'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(reported.is_some());
+        // A terminal record is returned unchanged on a repeated Stop.
+        let again = cancel_delegation_in(&conn, "d-open").unwrap();
+        assert_eq!(again["state"], json!("cancelled"));
+    }
+
+    #[test]
+    fn cancel_delegation_refuses_a_handoff_still_starting() {
+        let conn = delegation_test_conn();
+        insert_delegation(&conn, "d-start", "working");
+        conn.execute_batch(
+            "INSERT INTO projection_turns (thread_id,turn_id,pending_message_id,state) \
+             VALUES ('qa-thread',NULL,'synbot:delegation:d-start','pending');",
+        )
+        .unwrap();
+        let err = cancel_delegation_in(&conn, "d-start").unwrap_err();
+        assert_eq!(err.0, "This hand-off is starting. Stop it again once its turn opens.");
+        assert_eq!(err.1, Some("conflict"));
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM bot_delegations WHERE delegation_id='d-start'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "working");
+    }
+
+    #[test]
+    fn cancel_delegation_interrupts_an_active_own_turn() {
+        let conn = delegation_test_conn();
+        insert_delegation(&conn, "d-running", "working");
+        conn.execute_batch(
+            "INSERT INTO projection_turns (thread_id,turn_id,pending_message_id,state) \
+             VALUES ('qa-thread','turn-1','synbot:delegation:d-running','running'); \
+             INSERT INTO projection_thread_sessions (thread_id,active_turn_id) \
+             VALUES ('qa-thread','turn-1');",
+        )
+        .unwrap();
+        let cancelled = cancel_delegation_in(&conn, "d-running").unwrap();
+        assert_eq!(cancelled["state"], json!("cancelled"));
     }
 
 }
