@@ -1,4 +1,4 @@
-//! `orchestration.getSnapshot` — the OrchestrationReadModel rebuilt natively
+//! `orchestration.getSnapshot` â€” the OrchestrationReadModel rebuilt natively
 //! from a byte copy of `state.sqlite` (the upstream process holds an exclusive
 //! lock). Column names in the projection tables mirror the wire fields in
 //! snake_case; `*_json` columns embed JSON sub-objects, INTEGER 0/1 columns
@@ -567,9 +567,13 @@ fn load_message_segments(
     by_message
 }
 
-fn load_thread_messages(conn: &Connection, thread_id: &str) -> Vec<Value> {
+fn load_thread_messages(
+    conn: &Connection,
+    thread_id: &str,
+    link_turn_requests: bool,
+) -> Vec<Value> {
     let escaped = thread_id.replace('\'', "''");
-    let mut messages = query_objects(
+    let messages = query_objects(
         conn,
         &format!(
             "SELECT message_id AS id, turn_id, role, text, is_streaming, created_at, \
@@ -598,10 +602,12 @@ fn load_thread_messages(conn: &Connection, thread_id: &str) -> Vec<Value> {
     // row. Without this, a provider that fails before launch leaves the
     // transcript waiting for attribution that can never arrive.
     let mut requested_turn_by_message = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT pending_message_id, turn_id FROM projection_turns \
-         WHERE thread_id = ?1 AND turn_id IS NOT NULL AND pending_message_id IS NOT NULL",
-    ) && let Ok(mut rows) = stmt.query([thread_id])
+    if link_turn_requests
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT pending_message_id, turn_id FROM projection_turns \
+             WHERE thread_id = ?1 AND turn_id IS NOT NULL AND pending_message_id IS NOT NULL",
+        )
+        && let Ok(mut rows) = stmt.query([thread_id])
     {
         while let Ok(Some(row)) = rows.next() {
             if let (Ok(message_id), Ok(turn_id)) =
@@ -611,20 +617,13 @@ fn load_thread_messages(conn: &Connection, thread_id: &str) -> Vec<Value> {
             }
         }
     }
-    for message in &mut messages {
-        let Some(obj) = message.as_object_mut() else {
+    let mut out = Vec::with_capacity(messages.len());
+    for message in &messages {
+        let Some(obj) = message.as_object() else {
             continue;
         };
-        // Legacy gateway rows predate the contract literal set
-        // (user|automation|agent); normalize so the wire decodes.
-        if obj.get("dispatchOrigin").and_then(Value::as_str) == Some("agentGateway") {
-            obj.insert("dispatchOrigin".into(), json!("agent"));
-        }
-        let message_id = obj
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        let raw_id = obj.get("id").cloned().unwrap_or(Value::Null);
+        let message_id = raw_id.as_str().unwrap_or_default().to_string();
         let streaming = obj.get("streaming").and_then(Value::as_bool).unwrap_or(false);
         let text_column = obj
             .get("text")
@@ -632,8 +631,9 @@ fn load_thread_messages(conn: &Connection, thread_id: &str) -> Vec<Value> {
             .unwrap_or_default()
             .to_string();
         let encoded = obj
-            .remove("encodedText")
-            .and_then(|v| v.as_str().map(str::to_string));
+            .get("encodedText")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let mut joined = encoded
             .as_deref()
             .and_then(decode_json_string)
@@ -645,24 +645,98 @@ fn load_thread_messages(conn: &Connection, thread_id: &str) -> Vec<Value> {
                 joined.push_str(chunk);
             }
         }
-        obj.insert("text".into(), json!(joined));
-        if let Some(segments) = segments_by_message.get(&message_id)
-            && !segments.is_empty()
+        let starts_new_turn = obj.get("startsNewTurn").and_then(Value::as_bool);
+        let mut turn_id = obj.get("turnId").cloned().unwrap_or(Value::Null);
+        if link_turn_requests
+            && turn_id.is_null()
+            && obj.get("role").and_then(Value::as_str) == Some("user")
+            && starts_new_turn != Some(false)
+            && let Some(bound) = requested_turn_by_message.get(&message_id)
         {
-            obj.insert("textSegments".into(), json!(segments));
+            turn_id = json!(bound);
         }
-        let missing_turn = obj.get("turnId").is_none_or(Value::is_null);
-        let starts_new_turn_false =
-            obj.get("startsNewTurn").and_then(Value::as_bool) == Some(false);
-        if obj.get("role").and_then(Value::as_str) == Some("user")
-            && missing_turn
-            && !starts_new_turn_false
-            && let Some(turn_id) = requested_turn_by_message.get(&message_id)
+        let mut dispatch_origin = obj
+            .get("dispatchOrigin")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        // Legacy gateway rows predate the contract literal set
+        // (user|automation|agent); normalize so the wire decodes.
+        if dispatch_origin == "agentGateway" {
+            dispatch_origin = "agent".to_string();
+        }
+        let mut projected = Map::new();
+        insert_projected_message(
+            &mut projected,
+            obj,
+            &message_id,
+            joined,
+            &segments_by_message,
+            streaming,
+            starts_new_turn,
+            turn_id,
+            &dispatch_origin,
+        );
+        out.push(Value::Object(projected));
+    }
+    out
+}
+
+fn insert_projected_message(
+    projected: &mut Map<String, Value>,
+    obj: &Map<String, Value>,
+    message_id: &str,
+    joined: String,
+    segments_by_message: &HashMap<String, Vec<Value>>,
+    streaming: bool,
+    starts_new_turn: Option<bool>,
+    turn_id: Value,
+    dispatch_origin: &str,
+) {
+    projected.insert("id".into(), obj.get("id").cloned().unwrap_or(Value::Null));
+    projected.insert("role".into(), obj.get("role").cloned().unwrap_or(Value::Null));
+    projected.insert("text".into(), json!(joined));
+    if let Some(segments) = segments_by_message.get(message_id)
+        && !segments.is_empty()
+    {
+        projected.insert("textSegments".into(), json!(segments));
+    }
+    for key in ["asyncUserInput", "attachments", "skills", "mentions"] {
+        if let Some(value) = obj.get(key)
+            && !value.is_null()
         {
-            obj.insert("turnId".into(), json!(turn_id));
+            projected.insert(key.into(), value.clone());
         }
     }
-    messages
+    if !dispatch_origin.is_empty() {
+        projected.insert("dispatchOrigin".into(), json!(dispatch_origin));
+    }
+    if let Some(mode) = obj
+        .get("dispatchMode")
+        .and_then(Value::as_str)
+        .filter(|mode| !mode.is_empty())
+    {
+        projected.insert("dispatchMode".into(), json!(mode));
+    }
+    if let Some(starts_new_turn) = starts_new_turn {
+        projected.insert("startsNewTurn".into(), json!(starts_new_turn));
+    }
+    projected.insert("turnId".into(), turn_id);
+    projected.insert("streaming".into(), Value::Bool(streaming));
+    let source = obj
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|source| !source.is_empty())
+        .unwrap_or("native");
+    projected.insert("source".into(), json!(source));
+    projected.insert(
+        "createdAt".into(),
+        obj.get("createdAt").cloned().unwrap_or(Value::Null),
+    );
+    projected.insert(
+        "updatedAt".into(),
+        obj.get("updatedAt").cloned().unwrap_or(Value::Null),
+    );
 }
 
 /// Link sources a stored `pull_requests_json` row may carry. Upstream refuses a whole
@@ -766,7 +840,72 @@ fn resolve_stored_pull_request_links(
     Vec::new()
 }
 
-fn load_threads(conn: &Connection) -> Vec<Value> {
+fn nullable_field(row: &Value, key: &str) -> Value {
+    row.get(key).cloned().unwrap_or(Value::Null)
+}
+
+fn non_null_field<'a>(row: &'a Value, key: &str) -> Option<&'a Value> {
+    row.get(key).filter(|value| !value.is_null())
+}
+
+fn bool_field(row: &Value, key: &str) -> bool {
+    row.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Mirrors upstream `toProjectedSession`: provider session/thread internals are
+/// not wire fields, while optional provider identity fields appear only when
+/// present.
+fn project_session(row: &Value) -> Value {
+    let mut out = Map::new();
+    out.insert("threadId".into(), nullable_field(row, "threadId"));
+    out.insert("status".into(), nullable_field(row, "status"));
+    out.insert("providerName".into(), nullable_field(row, "providerName"));
+    if let Some(instance_id) = row
+        .get("providerInstanceId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        out.insert("providerInstanceId".into(), json!(instance_id));
+    }
+    if let Some(steering) = row
+        .get("supportsNativeTurnSteering")
+        .filter(|value| !value.is_null())
+    {
+        out.insert("supportsNativeTurnSteering".into(), steering.clone());
+    }
+    out.insert("runtimeMode".into(), nullable_field(row, "runtimeMode"));
+    out.insert("activeTurnId".into(), nullable_field(row, "activeTurnId"));
+    out.insert("lastError".into(), nullable_field(row, "lastError"));
+    out.insert(
+        "lastActivityAt".into(),
+        nullable_field(row, "lastActivityAt"),
+    );
+    out.insert("lastProgressAt".into(), nullable_field(row, "lastProgressAt"));
+    out.insert("updatedAt".into(), nullable_field(row, "updatedAt"));
+    Value::Object(out)
+}
+
+/// Mirrors upstream `toProjectedActivity`: `sequence` and `sequenceSource`
+/// are optional wire fields and are omitted when absent.
+fn project_activity(row: &Value) -> Value {
+    let mut out = Map::new();
+    out.insert("id".into(), nullable_field(row, "id"));
+    out.insert("tone".into(), nullable_field(row, "tone"));
+    out.insert("kind".into(), nullable_field(row, "kind"));
+    out.insert("summary".into(), nullable_field(row, "summary"));
+    out.insert("payload".into(), nullable_field(row, "payload"));
+    out.insert("turnId".into(), nullable_field(row, "turnId"));
+    if let Some(sequence) = row.get("sequence").and_then(Value::as_i64) {
+        out.insert("sequence".into(), json!(sequence));
+    }
+    if row.get("sequenceSource").and_then(Value::as_str) == Some("orchestration") {
+        out.insert("sequenceSource".into(), json!("orchestration"));
+    }
+    out.insert("createdAt".into(), nullable_field(row, "createdAt"));
+    Value::Object(out)
+}
+
+fn load_threads(conn: &Connection, link_turn_requests: bool) -> Vec<Value> {
     let cols = "thread_id AS id, project_id, title, branch, worktree_path, latest_turn_id, \
         runtime_mode, interaction_mode, model_selection_json, handoff_json, env_mode, \
         fork_source_thread_id, fork_source_message_id, associated_worktree_path, \
@@ -815,7 +954,7 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         conn,
         &sql,
         // Keep the raw counts in the output (pendingApprovalCount /
-        // pendingUserInputCount) — the loop below derives hasPendingApprovals /
+        // pendingUserInputCount) â€” the loop below derives hasPendingApprovals /
         // hasPendingUserInput from them, and the shell can show the numbers.
         &[],
         &[],
@@ -863,7 +1002,8 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         let session = {
             let sql = "SELECT thread_id, status, provider_name, provider_session_id, \
                  provider_thread_id, active_turn_id, last_error, runtime_mode, \
-                 last_activity_at, last_progress_at, provider_instance_id, updated_at \
+                 last_activity_at, last_progress_at, provider_instance_id, \
+                 supports_native_turn_steering, updated_at \
                  FROM projection_thread_sessions WHERE thread_id = ?1";
             let mut out = Value::Null;
             if let Ok(mut stmt) = conn.prepare(sql) {
@@ -874,10 +1014,13 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
                         let mut obj = Map::new();
                         for (i, c) in names.iter().enumerate() {
                             if let Ok(v) = row.get_ref(i) {
-                                obj.insert(snake_to_camel(c), row_value(v, false, false));
+                                obj.insert(
+                                    snake_to_camel(c),
+                                    row_value(v, false, c == "supports_native_turn_steering"),
+                                );
                             }
                         }
-                        out = Value::Object(obj);
+                        out = project_session(&Value::Object(obj));
                     }
                 }
             }
@@ -899,7 +1042,7 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         tobj.insert(
             "activities".into(),
             if live {
-                json!(query_objects(
+                let rows = query_objects(
                     conn,
                     &format!(
                         "SELECT activity_id AS id, turn_id, tone, kind, summary, payload_json, \
@@ -918,7 +1061,8 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
                     &[],
                     &[],
                     &[],
-                ))
+                );
+                json!(rows.iter().map(project_activity).collect::<Vec<_>>())
             } else {
                 json!([])
             },
@@ -926,7 +1070,7 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         tobj.insert(
             "messages".into(),
             if live {
-                json!(load_thread_messages(conn, &tid))
+                json!(load_thread_messages(conn, &tid, link_turn_requests))
             } else {
                 json!([])
             },
@@ -1083,7 +1227,7 @@ fn snapshot_epoch() -> String {
     "1970-01-01T00:00:00.000Z".to_string()
 }
 
-/// Full read-model fence: every projected row family contributes — messages
+/// Full read-model fence: every projected row family contributes â€” messages
 /// and plans by `updatedAt`, activities by `createdAt`, pending interactions
 /// by their request/resolve timestamps, checkpoints by `completedAt`, latest
 /// turns by their lifecycle timestamps, and sessions by `updatedAt`.
@@ -1208,7 +1352,7 @@ pub fn shell_snapshot_cached() -> Option<(i64, std::sync::Arc<String>)> {
 fn read_model(conn: &Connection) -> Value {
     let spaces = load_spaces(conn);
     let projects = load_projects(conn);
-    let threads = load_threads(conn);
+    let threads = load_threads(conn, false);
     let sequence = snapshot_sequence(conn);
     let state_updated_at = projection_state_updated_at(conn);
     json!({
@@ -1233,40 +1377,10 @@ pub fn get_snapshot() -> Result<Value, WsErr> {
     if let Some(threads) = model.get_mut("threads").and_then(Value::as_array_mut) {
         for thread in threads {
             apply_derived_thread_summary(thread);
+            *thread = to_projected_thread(thread, false);
         }
     }
     Ok(model)
-}
-
-/// Heavy embeds carried by the full read model that the shell snapshot drops;
-/// `session` and `latestTurn` are shell fields and stay.
-const THREAD_HEAVY_KEYS: &[&str] = &[
-    "messages",
-    "activities",
-    "pendingInteractions",
-    "proposedPlans",
-    "activeTools",
-    "checkpoints",
-    "turnDiffSummaries",
-];
-
-/// Plain-text start of the newest finished assistant message: markup stripped,
-/// whitespace collapsed, at most 240 UTF-16 units ending in "…" when cut.
-fn latest_reply_preview(messages: &[Value]) -> Value {
-    let mut best: Option<&str> = None;
-    for m in messages {
-        if get(m, "role").as_str() == Some("assistant")
-            && !get(m, "streaming").as_bool().unwrap_or(false)
-        {
-            if let Some(t) = get(m, "text").as_str() {
-                if !t.trim().is_empty() {
-                    best = Some(t);
-                }
-            }
-        }
-    }
-    let Some(raw) = best else { return Value::Null };
-    preview_text_from_raw(raw)
 }
 
 fn preview_text_from_raw(raw: &str) -> Value {
@@ -1304,7 +1418,7 @@ fn preview_text_from_raw(raw: &str) -> Value {
     }
     if cleaned.chars().count() > 240 {
         let cut: String = cleaned.chars().take(240).collect();
-        Value::String(format!("{cut}…"))
+        Value::String(format!("{cut}â€¦"))
     } else {
         Value::String(cleaned)
     }
@@ -1436,176 +1550,337 @@ fn pending_background_task_count(activities: &[Value], session_status: Option<&s
     fold_outstanding_background_task_ids(&rows).len()
 }
 
+fn insert_nullable_fields(out: &mut Map<String, Value>, row: &Value, keys: &[&str]) {
+    for key in keys {
+        out.insert((*key).into(), nullable_field(row, key));
+    }
+}
+
+/// Mirrors upstream `toProjectedThreadShellFromStoredSummary`: a fixed shell
+/// field set built from the stored summary columns, without detail-only fields.
 fn to_thread_shell(thread: &Value) -> Value {
-    let Some(obj) = thread.as_object() else {
+    let Some(row) = thread.as_object() else {
         return thread.clone();
     };
-    let preview = latest_reply_preview(
-        obj.get("messages")
-            .and_then(|m| m.as_array())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-    );
-    let activities = obj
+    let activities = row
         .get("activities")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let session_status = obj
+    let session_status = row
         .get("session")
         .and_then(|session| session.get("status"))
         .and_then(Value::as_str);
     let pending_background_task_count = pending_background_task_count(activities, session_status);
+    let row = Value::Object(row.clone());
+    let row = &row;
     let mut shell = Map::new();
-    for (k, v) in obj {
-        if !THREAD_HEAVY_KEYS.contains(&k.as_str()) {
-            shell.insert(k.clone(), v.clone());
-        }
+    insert_nullable_fields(
+        &mut shell,
+        row,
+        &[
+            "usageLimitRecoverySource",
+            "usageLimitRecovery",
+            "usageLimitRecoveryCancelledAt",
+            "usageLimitRecoveryCancelledTurnId",
+            "usageLimitRecoveryLastResetAt",
+        ],
+    );
+    if bool_field(row, "isProjectImport") {
+        shell.insert("isProjectImport".into(), json!(true));
     }
-    // Shell rows always carry a goal string (`threadRow.goal ?? ""` upstream).
-    if !matches!(shell.get("goal"), Some(Value::String(_))) {
-        shell.insert("goal".into(), json!(""));
+    if let Some(review) = non_null_field(row, "claudeCacheReview") {
+        shell.insert("claudeCacheReview".into(), review.clone());
     }
-    // List snapshots carry no message rows (heavy keys are stripped), so the
-    // per-thread preview computed in load_threads must survive; only overwrite
-    // when real messages were present to compute from.
-    if !preview.is_null() || !shell.contains_key("latestReplyPreview") {
-        shell.insert("latestReplyPreview".into(), preview);
+    for key in [
+        "id",
+        "projectId",
+        "title",
+        "modelSelection",
+        "runtimeMode",
+        "interactionMode",
+        "envMode",
+    ] {
+        shell.insert(key.into(), nullable_field(row, key));
     }
+    insert_nullable_fields(
+        &mut shell,
+        row,
+        &[
+            "branch",
+            "worktreePath",
+            "workingDirectory",
+            "associatedWorktreePath",
+            "associatedWorktreeBranch",
+            "associatedWorktreeRef",
+        ],
+    );
+    shell.insert(
+        "createBranchFlowCompleted".into(),
+        json!(bool_field(row, "createBranchFlowCompleted")),
+    );
+    shell.insert("isPinned".into(), json!(bool_field(row, "isPinned")));
+    insert_nullable_fields(
+        &mut shell,
+        row,
+        &[
+            "parentThreadId",
+            "creationSource",
+            "sourceThreadId",
+            "sourceTurnId",
+            "gatewayOperationId",
+            "gatewayOperationIndex",
+            "subagentAgentId",
+            "subagentNickname",
+            "subagentRole",
+            "forkSourceThreadId",
+        ],
+    );
+    if let Some(message_id) = row
+        .get("forkSourceMessageId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        shell.insert("forkSourceMessageId".into(), json!(message_id));
+    }
+    insert_nullable_fields(
+        &mut shell,
+        row,
+        &[
+            "sidechatSourceThreadId",
+            "sidechatContext",
+            "sidechatLastActivityAt",
+            "sidechatExpiredAt",
+            "lastKnownPr",
+        ],
+    );
+    shell.insert(
+        "pullRequests".into(),
+        row.get("pullRequests")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    );
+    shell.insert("latestTurn".into(), nullable_field(row, "latestTurn"));
+    shell.insert(
+        "latestUserMessageAt".into(),
+        nullable_field(row, "latestUserMessageAt"),
+    );
+    shell.insert(
+        "latestHumanMessageAt".into(),
+        nullable_field(row, "latestHumanMessageAt"),
+    );
+    shell.insert(
+        "hasPendingApprovals".into(),
+        json!(bool_field(row, "hasPendingApprovals")),
+    );
+    shell.insert(
+        "hasPendingUserInput".into(),
+        json!(bool_field(row, "hasPendingUserInput")),
+    );
+    shell.insert(
+        "hasActionableProposedPlan".into(),
+        json!(bool_field(row, "hasActionableProposedPlan")),
+    );
+    shell.insert(
+        "goal".into(),
+        row.get("goal")
+            .and_then(Value::as_str)
+            .map(|goal| json!(goal))
+            .unwrap_or_else(|| json!("")),
+    );
+    insert_nullable_fields(
+        &mut shell,
+        row,
+        &[
+            "goalStartedAt",
+            "goalPausedAt",
+            "createdAt",
+            "updatedAt",
+            "archivedAt",
+            "settledAt",
+            "snoozedUntil",
+            "snoozeReminderAt",
+            "handoff",
+            "session",
+        ],
+    );
     shell.insert(
         "pendingBackgroundTaskCount".into(),
         json!(pending_background_task_count),
     );
+    if let Some(preview) = row
+        .get("latestReplyPreview")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        shell.insert("latestReplyPreview".into(), json!(preview));
+    }
     Value::Object(shell)
 }
 
-/// Keys whose null value is meaningful to the contract schema (`Schema.NullOr`
-/// required keys). Every other null-valued key is dropped: the client schema
-/// treats optional fields as absent-or-value and rejects present-but-null.
-const CONTRACT_KEEP_NULL_KEYS: &[&str] = &[
-    // Keys typed NullOr in the contract schemas accept (and when required,
-    // demand) a present null; every other null is stripped because optional
-    // non-nullable fields must be absent, never null.
-    "activeTurnId",
-    "assistantMessageId",
-    "branch",
-    "causationEventId",
-    "commandId",
-    "completedAt",
-    "correlationId",
-    "decision",
-    "defaultModelSelection",
-    "deletedAt",
-    "elapsedMs",
-    "goalStartedAt",
-    "handoff",
-    "implementationThreadId",
-    "implementedAt",
-    "label",
-    "lastError",
-    "lastReconciledAt",
-    "lastReconciledBy",
-    "lastReconciliationNote",
-    "lastReconciliationOutcome",
-    "latestTurn",
-    "latestUserMessageAt",
-    "lifecycleGeneration",
-    "providerName",
-    "recordedTurnId",
-    "resolvedAt",
-    "responseCommandId",
-    "responseRequestedAt",
-    "review",
-    "session",
-    "startedAt",
-    "turnId",
-    "worktreePath",
-    "additions",
-    "archivedAt",
-    "associatedWorktreeBranch",
-    "associatedWorktreePath",
-    "associatedWorktreeRef",
-    "changedFiles",
-    "claudeCacheReview",
-    "creationSource",
-    "deletions",
-    "discovered",
-    "dismissedAt",
-    "expectedReviewId",
-    "expectedSnoozedUntil",
-    "forkSourceMessageId",
-    "forkSourceThreadId",
-    "gatewayOperationId",
-    "gatewayOperationIndex",
-    "goalPausedAt",
-    "lastActivityAt",
-    "lastKnownPr",
-    "lastProgressAt",
-    "latestHumanMessageAt",
-    "parentThreadId",
-    "settledAt",
-    "snoozeReminderAt",
-    "snoozedUntil",
-    "sourceThreadId",
-    "sourceTurnId",
-    "spaceId",
-    "subagentAgentId",
-    "subagentNickname",
-    "subagentRole",
-    "usageLimitRecoveryCancelledAt",
-    "usageLimitRecoveryCancelledTurnId",
-    "workingDirectory",
-];
-
-fn normalize_contract_shape(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            let null_keys: Vec<String> = map
-                .iter()
-                .filter(|(k, v)| v.is_null() && !CONTRACT_KEEP_NULL_KEYS.contains(&k.as_str()))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in null_keys {
-                map.remove(&k);
-            }
-            for v in map.values_mut() {
-                normalize_contract_shape(v);
-            }
-        }
-        Value::Array(items) => {
-            for v in items.iter_mut() {
-                normalize_contract_shape(v);
-            }
-        }
-        _ => {}
+/// Mirrors upstream `toProjectedThread`: the full read model and thread detail
+/// share the same fixed field projection.
+fn to_projected_thread(thread: &Value, include_checkpoint_started_at: bool) -> Value {
+    let row = thread;
+    let mut out = Map::new();
+    insert_nullable_fields(
+        &mut out,
+        row,
+        &[
+            "usageLimitRecoverySource",
+            "usageLimitRecovery",
+            "usageLimitRecoveryCancelledAt",
+            "usageLimitRecoveryCancelledTurnId",
+            "usageLimitRecoveryLastResetAt",
+        ],
+    );
+    if bool_field(row, "isProjectImport") {
+        out.insert("isProjectImport".into(), json!(true));
     }
-}
-
-fn conform_thread_contract(thread: &mut Value) {
-    let Some(obj) = thread.as_object_mut() else {
-        return;
-    };
-    if obj.get("updatedAt").is_none_or(Value::is_null) {
-        let created = obj.get("createdAt").cloned().unwrap_or(Value::Null);
-        obj.insert("updatedAt".into(), created);
-    }
-    for key in ["latestTurn", "session"] {
-        if !obj.contains_key(key) {
-            obj.insert(key.into(), Value::Null);
-        }
+    if let Some(review) = non_null_field(row, "claudeCacheReview") {
+        out.insert("claudeCacheReview".into(), review.clone());
     }
     for key in [
-        "messages",
-        "activities",
-        "checkpoints",
-        "proposedPlans",
-        "pullRequests",
+        "id",
+        "projectId",
+        "title",
+        "modelSelection",
+        "runtimeMode",
+        "interactionMode",
+        "envMode",
     ] {
-        if !obj.contains_key(key) {
-            obj.insert(key.into(), json!([]));
+        out.insert(key.into(), nullable_field(row, key));
+    }
+    insert_nullable_fields(
+        &mut out,
+        row,
+        &[
+            "branch",
+            "worktreePath",
+            "workingDirectory",
+            "associatedWorktreePath",
+            "associatedWorktreeBranch",
+            "associatedWorktreeRef",
+        ],
+    );
+    out.insert(
+        "createBranchFlowCompleted".into(),
+        json!(bool_field(row, "createBranchFlowCompleted")),
+    );
+    out.insert("isPinned".into(), json!(bool_field(row, "isPinned")));
+    insert_nullable_fields(
+        &mut out,
+        row,
+        &[
+            "parentThreadId",
+            "creationSource",
+            "sourceThreadId",
+            "sourceTurnId",
+            "gatewayOperationId",
+            "gatewayOperationIndex",
+            "subagentAgentId",
+            "subagentNickname",
+            "subagentRole",
+            "forkSourceThreadId",
+        ],
+    );
+    if let Some(message_id) = row
+        .get("forkSourceMessageId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        out.insert("forkSourceMessageId".into(), json!(message_id));
+    }
+    insert_nullable_fields(
+        &mut out,
+        row,
+        &[
+            "sidechatSourceThreadId",
+            "sidechatContext",
+            "sidechatLastActivityAt",
+            "sidechatExpiredAt",
+            "lastKnownPr",
+        ],
+    );
+    out.insert(
+        "pullRequests".into(),
+        row.get("pullRequests")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    );
+    out.insert("latestTurn".into(), nullable_field(row, "latestTurn"));
+    out.insert(
+        "latestUserMessageAt".into(),
+        nullable_field(row, "latestUserMessageAt"),
+    );
+    out.insert(
+        "latestHumanMessageAt".into(),
+        nullable_field(row, "latestHumanMessageAt"),
+    );
+    out.insert(
+        "hasPendingApprovals".into(),
+        json!(bool_field(row, "hasPendingApprovals")),
+    );
+    out.insert(
+        "hasPendingUserInput".into(),
+        json!(bool_field(row, "hasPendingUserInput")),
+    );
+    out.insert(
+        "hasActionableProposedPlan".into(),
+        json!(bool_field(row, "hasActionableProposedPlan")),
+    );
+    insert_nullable_fields(
+        &mut out,
+        row,
+        &[
+            "createdAt",
+            "updatedAt",
+            "archivedAt",
+            "settledAt",
+            "snoozedUntil",
+            "snoozeReminderAt",
+            "deletedAt",
+            "handoff",
+        ],
+    );
+    for key in [
+        "pinnedMessages",
+        "notes",
+        "goal",
+        "goalStartedAt",
+        "goalPausedAt",
+        "goalAchievements",
+    ] {
+        if let Some(value) = non_null_field(row, key) {
+            out.insert(key.into(), value.clone());
         }
     }
-    normalize_contract_shape(thread);
+    for key in ["messages", "proposedPlans", "activities", "pendingInteractions"] {
+        out.insert(
+            key.into(),
+            row.get(key).cloned().unwrap_or_else(|| json!([])),
+        );
+    }
+    let checkpoints = row
+        .get("checkpoints")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|checkpoint| {
+                    let mut checkpoint = checkpoint.clone();
+                    if !include_checkpoint_started_at
+                        && let Some(obj) = checkpoint.as_object_mut()
+                    {
+                        obj.remove("startedAt");
+                    }
+                    checkpoint
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    out.insert("checkpoints".into(), json!(checkpoints));
+    out.insert("session".into(), nullable_field(row, "session"));
+    Value::Object(out)
 }
 
 fn live_rows(rows: Option<&Value>) -> Vec<Value> {
@@ -1689,15 +1964,23 @@ fn shell_snapshot_from_read_model(
     requires_empty_project_shell_repair: bool,
     empty_thread_shell_verified: Option<bool>,
 ) -> Value {
-    let spaces = live_rows(snap.get("spaces"));
-    let projects = live_rows(snap.get("projects"));
+    let strip_deleted_at = |mut row: Value| {
+        if let Some(obj) = row.as_object_mut() {
+            obj.remove("deletedAt");
+        }
+        row
+    };
+    let spaces = live_rows(snap.get("spaces"))
+        .into_iter()
+        .map(strip_deleted_at)
+        .collect::<Vec<_>>();
+    let projects = live_rows(snap.get("projects"))
+        .into_iter()
+        .map(strip_deleted_at)
+        .collect::<Vec<_>>();
     let threads = live_rows(snap.get("threads"))
         .iter()
         .map(to_thread_shell)
-        .map(|mut t| {
-            conform_thread_contract(&mut t);
-            t
-        })
         .collect::<Vec<_>>();
     let mut shell = json!({
         "snapshotSequence": snap.get("snapshotSequence"),
@@ -1747,11 +2030,11 @@ pub fn get_shell_snapshot() -> Result<Value, WsErr> {
 
 fn thread_detail_snapshot(conn: &Connection, thread_id: &str) -> Result<Value, WsErr> {
     let sequence = snapshot_sequence(conn);
-    for thread in load_threads(conn) {
+    for thread in load_threads(conn, true) {
         if get(&thread, "deletedAt").is_null() && get(&thread, "id").as_str() == Some(thread_id) {
             let mut thread = thread;
             apply_derived_thread_summary(&mut thread);
-            conform_thread_contract(&mut thread);
+            let thread = to_projected_thread(&thread, true);
             let history_revision = history_revision_sequence(conn, thread_id, sequence);
             return Ok(json!({
                 "snapshotSequence": sequence,
@@ -1834,10 +2117,10 @@ pub fn search_threads(payload: &Value) -> Result<Value, WsErr> {
             let end = (char_pos + lower_q.chars().count() + 240).min(text.chars().count());
             let mut s: String = text.chars().skip(start).take(end - start).collect();
             if start > 0 {
-                s = format!("…{s}");
+                s = format!("â€¦{s}");
             }
             if end < text.chars().count() {
-                s = format!("{s}…");
+                s = format!("{s}â€¦");
             }
             s.chars().take(SEARCH_MAX_EXCERPT).collect()
         } else {
@@ -1916,7 +2199,7 @@ mod tests {
         }
         insert_message(&conn, "thread-2", "other-thread-message", "2026-03-01T00:00:00.000Z", None);
 
-        let messages = load_thread_messages(&conn, "thread-1");
+        let messages = load_thread_messages(&conn, "thread-1", true);
         assert_eq!(messages.len(), 2_000);
         let ids: Vec<&str> = messages
             .iter()
@@ -1950,7 +2233,7 @@ mod tests {
             );
         }
 
-        let messages = load_thread_messages(&conn, "thread-1");
+        let messages = load_thread_messages(&conn, "thread-1", true);
         assert_eq!(messages.len(), 2_000);
         let ids: Vec<&str> = messages
             .iter()
@@ -2273,7 +2556,7 @@ mod tests {
         )
         .unwrap();
 
-        let messages = load_thread_messages(&conn, "thread-1");
+        let messages = load_thread_messages(&conn, "thread-1", true);
         assert_eq!(messages.len(), 2);
 
         let encoded = &messages[0];
@@ -2378,7 +2661,7 @@ mod tests {
         let conn = state_fixture();
         seed_live_and_deleted_threads(&conn);
 
-        let threads = load_threads(&conn);
+        let threads = load_threads(&conn, false);
         let find = |id: &str| {
             threads
                 .iter()
@@ -2469,7 +2752,7 @@ mod tests {
         .unwrap();
 
         // Stored summary columns still back the shell snapshot.
-        let raw = load_threads(&conn);
+        let raw = load_threads(&conn, false);
         let raw_thread = raw
             .iter()
             .find(|thread| get(thread, "id").as_str() == Some("thread-1"))
@@ -2523,7 +2806,7 @@ mod tests {
         )
         .unwrap();
 
-        let messages = load_thread_messages(&conn, "thread-1");
+        let messages = load_thread_messages(&conn, "thread-1", true);
         let turn_id = |id: &str| {
             messages
                 .iter()
@@ -2614,7 +2897,7 @@ mod tests {
             .unwrap();
         }
 
-        let threads = load_threads(&conn);
+        let threads = load_threads(&conn, false);
         let find = |id: &str| {
             threads
                 .iter()
@@ -2730,7 +3013,7 @@ mod tests {
             .unwrap();
         }
 
-        let threads = load_threads(&conn);
+        let threads = load_threads(&conn, false);
         let shell_count = |id: &str| {
             let thread = threads
                 .iter()
@@ -2883,7 +3166,7 @@ mod tests {
             }
         }
 
-        let threads = load_threads(&conn);
+        let threads = load_threads(&conn, false);
         let find = |id: &str| {
             threads
                 .iter()
@@ -2928,7 +3211,7 @@ mod tests {
             .unwrap();
         }
 
-        let threads = load_threads(&conn);
+        let threads = load_threads(&conn, false);
         let shell = |id: &str| {
             let thread = threads
                 .iter()
@@ -2968,7 +3251,7 @@ mod tests {
         .unwrap();
 
         let pull_requests = |conn: &Connection| {
-            let threads = load_threads(conn);
+            let threads = load_threads(conn, false);
             threads
                 .iter()
                 .find(|thread| get(thread, "id").as_str() == Some("thread-pr"))
@@ -3122,5 +3405,205 @@ mod tests {
             shell_updated_at(&model, projection_state_updated_at(&conn).as_deref()),
             "2026-07-24T00:00:01.000Z"
         );
+    }
+
+    fn object_keys(value: &Value) -> std::collections::BTreeSet<String> {
+        value
+            .as_object()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn thread_detail_and_shell_project_upstream_wire_fields() {
+        let conn = state_fixture();
+        let at = "2026-07-24T00:00:00.000Z";
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, model_selection_json, created_at, updated_at, \
+              latest_user_message_at, latest_human_message_at, pending_approval_count, \
+              pending_user_input_count, has_actionable_proposed_plan, goal, \
+              pinned_messages_json, notes) \
+             VALUES ('thread-1', 'project-1', 'Thread', \
+               '{\"provider\":\"codex\",\"model\":\"gpt-5\"}', ?1, ?1, ?1, ?1, 2, 0, 1, \
+               'Ship it', '[]', 'note')",
+            rusqlite::params![at],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions \
+             (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
+              active_turn_id, last_error, runtime_mode, last_activity_at, last_progress_at, \
+              provider_instance_id, supports_native_turn_steering, updated_at) \
+             VALUES ('thread-1', 'running', 'codex', 'ps-1', 'pt-1', 'turn-1', NULL, \
+               'full-access', NULL, NULL, 'inst-1', 1, ?1)",
+            rusqlite::params![at],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, started_at, completed_at, \
+              checkpoint_turn_count, checkpoint_ref, checkpoint_status, checkpoint_files_json) \
+             VALUES ('thread-1', 'turn-1', 'completed', ?1, ?1, ?1, 1, 'ref-1', 'ready', '[]')",
+            rusqlite::params![at],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, source) \
+             VALUES ('m-1', 'thread-1', NULL, 'user', 'hello', 0, ?1, ?1, 'native')",
+            rusqlite::params![at],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_activities \
+             (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
+             VALUES ('a-1', 'thread-1', NULL, 'info', 'runtime.note', 'note', '{}', ?1, NULL)",
+            rusqlite::params![at],
+        )
+        .unwrap();
+
+        let raw_threads = load_threads(&conn, true);
+        let raw = raw_threads
+            .iter()
+            .find(|thread| get(thread, "id").as_str() == Some("thread-1"))
+            .unwrap();
+        let shell = to_thread_shell(raw);
+        let mut derived = raw.clone();
+        apply_derived_thread_summary(&mut derived);
+        let detail = to_projected_thread(&derived, true);
+        let full = to_projected_thread(&derived, false);
+
+        let shell_keys = object_keys(&shell);
+        for key in [
+            "latestReplyPreview",
+            "latestTurnId",
+            "pendingApprovalCount",
+            "pendingUserInputCount",
+            "deletedAt",
+            "notes",
+            "pinnedMessages",
+            "goalAchievements",
+        ] {
+            assert!(!shell_keys.contains(key), "shell unexpectedly has {key}");
+        }
+        for key in [
+            "sidechatSourceThreadId",
+            "sidechatContext",
+            "sidechatLastActivityAt",
+            "sidechatExpiredAt",
+            "goalStartedAt",
+            "goalPausedAt",
+            "usageLimitRecoveryLastResetAt",
+            "usageLimitRecoverySource",
+        ] {
+            assert!(shell_keys.contains(key), "shell missing {key}");
+        }
+        assert_eq!(shell["goal"], json!("Ship it"));
+        assert_eq!(shell["hasPendingApprovals"], json!(true));
+        assert_eq!(shell["hasPendingUserInput"], json!(false));
+        assert_eq!(shell["hasActionableProposedPlan"], json!(true));
+        let session = &shell["session"];
+        assert_eq!(session["supportsNativeTurnSteering"], json!(true));
+        assert_eq!(session["providerInstanceId"], json!("inst-1"));
+        let session_keys = object_keys(session);
+        assert!(!session_keys.contains("providerSessionId"));
+        assert!(!session_keys.contains("providerThreadId"));
+
+        let detail_keys = object_keys(&detail);
+        for key in [
+            "latestReplyPreview",
+            "latestTurnId",
+            "pendingApprovalCount",
+            "pendingUserInputCount",
+        ] {
+            assert!(!detail_keys.contains(key), "detail unexpectedly has {key}");
+        }
+        assert_eq!(detail["notes"], json!("note"));
+        assert_eq!(detail["pinnedMessages"], json!([]));
+        assert_eq!(detail["goal"], json!("Ship it"));
+        assert_eq!(detail["latestHumanMessageAt"], json!(at));
+        assert!(!detail_keys.contains("goalStartedAt"));
+        assert!(detail["sidechatSourceThreadId"].is_null());
+        assert_eq!(detail["checkpoints"][0]["startedAt"], json!(at));
+        assert!(full["checkpoints"][0].get("startedAt").is_none());
+        let message = &detail["messages"][0];
+        let message_keys = object_keys(message);
+        for key in [
+            "attachments",
+            "skills",
+            "mentions",
+            "dispatchMode",
+            "dispatchOrigin",
+            "startsNewTurn",
+            "asyncUserInput",
+            "textSegments",
+            "sequence",
+            "encodedText",
+        ] {
+            assert!(
+                !message_keys.contains(key),
+                "message unexpectedly has {key}"
+            );
+        }
+        assert_eq!(message["source"], json!("native"));
+        assert_eq!(message["streaming"], json!(false));
+        assert!(message["turnId"].is_null());
+        let activity = &detail["activities"][0];
+        assert!(activity.get("sequence").is_none());
+        assert!(activity["turnId"].is_null());
+    }
+
+    #[test]
+    fn thread_summary_keeps_stored_latest_human_message_at() {
+        let conn = state_fixture();
+        let at = "2026-07-24T00:00:00.000Z";
+        let stored_human = "2021-01-01T00:00:00.000Z";
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, model_selection_json, created_at, updated_at, \
+              latest_user_message_at, latest_human_message_at) \
+             VALUES ('thread-1', 'project-1', 'Thread', \
+               '{\"provider\":\"codex\",\"model\":\"gpt-5\"}', ?1, ?1, \
+               '2020-01-01T00:00:00.000Z', ?2)",
+            rusqlite::params![at, stored_human],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, role, text, is_streaming, created_at, updated_at, \
+              source, dispatch_origin) \
+             VALUES ('m-1', 'thread-1', 'user', 'hello', 0, ?1, ?2, 'native', 'user')",
+            rusqlite::params!["2026-07-20T00:00:00.000Z", "2026-07-21T00:00:00.000Z"],
+        )
+        .unwrap();
+
+        let raw_threads = load_threads(&conn, true);
+        let raw = raw_threads
+            .iter()
+            .find(|thread| get(thread, "id").as_str() == Some("thread-1"))
+            .unwrap();
+        let mut derived = raw.clone();
+        apply_derived_thread_summary(&mut derived);
+        let detail = to_projected_thread(&derived, true);
+        assert_eq!(detail["latestUserMessageAt"], json!("2026-07-20T00:00:00.000Z"));
+        assert_eq!(detail["latestHumanMessageAt"], json!(stored_human));
+
+        conn.execute(
+            "UPDATE projection_threads SET latest_human_message_at = NULL WHERE thread_id = 'thread-1'",
+            [],
+        )
+        .unwrap();
+        let raw_threads = load_threads(&conn, true);
+        let raw = raw_threads
+            .iter()
+            .find(|thread| get(thread, "id").as_str() == Some("thread-1"))
+            .unwrap();
+        let shell = to_thread_shell(raw);
+        assert!(shell["latestHumanMessageAt"].is_null());
+        let mut derived = raw.clone();
+        apply_derived_thread_summary(&mut derived);
+        let detail = to_projected_thread(&derived, true);
+        assert!(detail["latestHumanMessageAt"].is_null());
     }
 }

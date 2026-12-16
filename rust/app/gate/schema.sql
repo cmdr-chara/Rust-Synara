@@ -113,7 +113,7 @@ CREATE TABLE projection_thread_sessions (
       active_turn_id TEXT,
       last_error TEXT,
       updated_at TEXT NOT NULL
-    , runtime_mode TEXT NOT NULL DEFAULT 'full-access', last_activity_at TEXT, last_progress_at TEXT, provider_instance_id TEXT);
+    , runtime_mode TEXT NOT NULL DEFAULT 'full-access', last_activity_at TEXT, last_progress_at TEXT, provider_instance_id TEXT, supports_native_turn_steering INTEGER CHECK (supports_native_turn_steering IN (0, 1)));
 CREATE TABLE projection_turns (
       row_id INTEGER PRIMARY KEY AUTOINCREMENT,
       thread_id TEXT NOT NULL,
