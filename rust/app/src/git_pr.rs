@@ -1271,18 +1271,19 @@ fn copy_checkout_changes(source: &str, worktree: &str) -> Result<(), WsErr> {
         let patch_path = tmp.join("changes.patch");
         std::fs::write(&patch_path, patch_bytes)
             .map_err(|e| err(format!("could not write the temporary worktree patch: {e}")))?;
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(worktree)
-            .args(["apply", "--whitespace=nowarn"])
-            .arg(&patch_path)
-            .output()
-            .map_err(|e| err(format!("failed to spawn git: {e}")))?;
+        let out = git_mutation_output(
+            worktree,
+            &[
+                "apply",
+                "--whitespace=nowarn",
+                patch_path.to_string_lossy().as_ref(),
+            ],
+        )?;
         drop(guard);
-        if !out.status.success() {
+        if !out.succeeded() {
             return Err(err(format!(
                 "git apply failed: {}",
-                String::from_utf8_lossy(&out.stderr)
+                out.stderr
                     .trim()
                     .lines()
                     .next()
@@ -2097,6 +2098,22 @@ fn git_bounded_output_with_optional_timeout(
     max_output_bytes: usize,
     timeout: Option<std::time::Duration>,
 ) -> Result<BoundedGitOutput, WsErr> {
+    git_bounded_output_with_optional_timeout_and_mode(
+        cwd,
+        args,
+        max_output_bytes,
+        timeout,
+        crate::process_command::CliOutputMode::Error,
+    )
+}
+
+fn git_bounded_output_with_optional_timeout_and_mode(
+    cwd: &str,
+    args: &[&str],
+    max_output_bytes: usize,
+    timeout: Option<std::time::Duration>,
+    output_mode: crate::process_command::CliOutputMode,
+) -> Result<BoundedGitOutput, WsErr> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -2107,7 +2124,7 @@ fn git_bounded_output_with_optional_timeout(
         .stderr(std::process::Stdio::piped());
     let options = crate::process_command::CliCommandOptions {
         max_buffer_bytes: max_output_bytes,
-        output_mode: crate::process_command::CliOutputMode::Error,
+        output_mode,
     };
     let output = match timeout {
         Some(timeout) => crate::process_command::run_command_capture_with_timeout(
@@ -2122,6 +2139,18 @@ fn git_bounded_output_with_optional_timeout(
         stderr: output.stderr,
         timed_out: output.timed_out,
     })
+}
+
+/// Local git mutation using upstream `GIT_MUTATION_OPTIONS`: no timeout and
+/// truncated stdout/stderr capture bounded by `DEFAULT_MAX_OUTPUT_BYTES`.
+fn git_mutation_output(cwd: &str, args: &[&str]) -> Result<BoundedGitOutput, WsErr> {
+    git_bounded_output_with_optional_timeout_and_mode(
+        cwd,
+        args,
+        DEFAULT_MAX_OUTPUT_BYTES,
+        None,
+        crate::process_command::CliOutputMode::Truncate,
+    )
 }
 
 fn git_bounded_output(
@@ -5787,6 +5816,57 @@ mod worktree_link_tests {
         let _ = std::fs::remove_dir_all(&missing);
         let error = worktree_transfer_plan(missing.to_str().unwrap(), None).unwrap_err();
         assert!(error.0.contains("git ls-files failed"), "{}", error.0);
+    }
+
+    #[test]
+    fn copy_checkout_changes_applies_patch_and_surfaces_apply_failures() {
+        let dir = temp_repo("apply");
+        let wt = std::env::temp_dir().join(format!(
+            "synara-wtl-apply-wt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&wt);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["worktree", "add", "--detach"])
+            .arg(&wt)
+            .arg("HEAD")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "worktree add: {}", String::from_utf8_lossy(&out.stderr));
+
+        std::fs::write(dir.join("a.txt"), "changed").unwrap();
+        copy_checkout_changes(dir.to_str().unwrap(), wt.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "changed");
+
+        let _ = std::fs::remove_dir_all(&wt);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["worktree", "prune"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "worktree prune: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["worktree", "add", "--detach"])
+            .arg(&wt)
+            .arg("HEAD")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "worktree add: {}", String::from_utf8_lossy(&out.stderr));
+        std::fs::write(wt.join("a.txt"), "conflicting").unwrap();
+        let error = copy_checkout_changes(dir.to_str().unwrap(), wt.to_str().unwrap()).unwrap_err();
+        assert!(error.0.contains("git apply failed"), "{}", error.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&wt);
     }
 
     #[cfg(unix)]
