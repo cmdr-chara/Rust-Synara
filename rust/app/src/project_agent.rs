@@ -14,6 +14,20 @@ fn err(message: impl Into<String>) -> WsErr {
     WsErr(message.into(), None)
 }
 
+fn upstream_provider_unavailable_message(status: Option<&Value>, display: &str) -> Option<String> {
+    let status = status?;
+    if status.get("available").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    Some(
+        status
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{display} is not installed or not on PATH.")),
+    )
+}
+
 fn hub_no_longer_empty_error() -> WsErr {
     err("This hub is no longer empty — finish setup or delete it from the hub's settings.")
 }
@@ -3021,11 +3035,11 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
             "{display} is disabled in Settings > Providers."
         )));
     }
-    let fallback_binary = if provider == "claudeAgent" { "claude" } else { provider };
-    let binary = pcfg["binaryPath"].as_str().unwrap_or(fallback_binary).to_string();
-    let on_path = crate::process_command::executable_on_path(&binary);
-    if !on_path {
-        return Err(err(format!("{display} is not installed or not on PATH.")));
+    let provider_status = crate::provider_cache::provider_statuses()
+        .into_iter()
+        .find(|status| status.get("provider").and_then(Value::as_str) == Some(provider));
+    if let Some(message) = upstream_provider_unavailable_message(provider_status.as_ref(), display) {
+        return Err(err(message));
     }
     let now = crate::todo::iso_now_ms();
     let coordinator_name = payload["coordinatorName"]
@@ -5001,6 +5015,30 @@ mod seed_document_tests {
         );
         assert!(PROJECT_BOT_PLAYBOOK.starts_with("# Hub coordinator playbook\n"));
         assert!(PROJECT_BOT_PLAYBOOK.ends_with("thread result you reviewed.\n"));
+    }
+
+    #[test]
+    fn provider_health_unavailable_message_matches_upstream_semantics() {
+        assert_eq!(upstream_provider_unavailable_message(None, "Codex"), None);
+        assert_eq!(
+            upstream_provider_unavailable_message(Some(&serde_json::json!({"available":true})), "Codex"),
+            None
+        );
+        assert_eq!(
+            upstream_provider_unavailable_message(Some(&serde_json::json!({"available":false})), "Codex"),
+            Some("Codex is not installed or not on PATH.".to_string())
+        );
+        assert_eq!(
+            upstream_provider_unavailable_message(
+                Some(&serde_json::json!({"available":false,"message":"Codex CLI (`codex`) is not installed or not on PATH."})),
+                "Codex"
+            ),
+            Some("Codex CLI (`codex`) is not installed or not on PATH.".to_string())
+        );
+        assert_eq!(
+            upstream_provider_unavailable_message(Some(&serde_json::json!({})), "Codex"),
+            Some("Codex is not installed or not on PATH.".to_string())
+        );
     }
 
     #[test]
