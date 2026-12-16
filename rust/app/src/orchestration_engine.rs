@@ -1105,6 +1105,27 @@ pub fn handles(tag: &str) -> bool {
     ) && true
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PROVIDER_TURNS_SUPPRESSED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_provider_turns_suppressed(suppressed: bool) {
+    TEST_PROVIDER_TURNS_SUPPRESSED.with(|slot| slot.set(suppressed));
+}
+
+#[cfg(test)]
+fn test_provider_turns_suppressed() -> bool {
+    TEST_PROVIDER_TURNS_SUPPRESSED.with(|slot| slot.get())
+}
+
+#[cfg(not(test))]
+fn test_provider_turns_suppressed() -> bool {
+    false
+}
+
 pub(crate) fn open_state_rw() -> Result<Connection, WsErr> {
     let db = PathBuf::from(state_dir()).join("state.sqlite");
     Connection::open(&db).map_err(|e| err(format!("could not open state.sqlite: {e}")))
@@ -2821,7 +2842,13 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             if let Some(t) = s(command, "threadId") {
                 cancel_any_provider_turn(&t);
             }
-            session_stop(command)
+            let result = session_stop(command);
+            if result.is_ok() {
+                if let Some(t) = s(command, "threadId") {
+                    drop_parked_provider_resources(&t);
+                }
+            }
+            result
         }
         "thread.session.set" => session_set(command),
         "thread.goal.continue" => goal_continue(command),
@@ -3287,11 +3314,7 @@ fn thread_delete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         json!({"threadId": thread_id, "deletedAt": occurred_at}),
     ));
     cancel_any_provider_turn(&thread_id);
-    crate::acp_runner::drop_thread_resources(&thread_id);
-    crate::codex_runner::drop_thread_resources(&thread_id);
-    crate::claude_runner::drop_thread_resources(&thread_id);
-    crate::opencode_runner::drop_thread_resources(&thread_id);
-    crate::pi_runner::drop_thread_resources(&thread_id);
+    drop_parked_provider_resources(&thread_id);
     crate::commandcode_runner::drop_thread_resources(&thread_id);
     crate::terminal::close_thread_sessions(&thread_id);
     // Reclaim the managed worktree while the projection row still names it.
@@ -5181,24 +5204,25 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         )
         .map_err(|e| err(e.to_string()))?;
         let provider = start_provider;
-        if provider
-            .as_deref()
-            .is_some_and(crate::codex_runner::supports_provider)
-            || provider
+        if !test_provider_turns_suppressed()
+            && (provider
                 .as_deref()
-                .is_some_and(crate::claude_runner::supports_provider)
-            || provider
-                .as_deref()
-                .is_some_and(crate::opencode_runner::supports_provider)
-            || provider
-                .as_deref()
-                .is_some_and(crate::pi_runner::supports_provider)
-            || provider
-                .as_deref()
-                .is_some_and(crate::commandcode_runner::supports_provider)
-            || provider
-                .as_deref()
-                .is_some_and(crate::acp_runner::supports_provider)
+                .is_some_and(crate::codex_runner::supports_provider)
+                || provider
+                    .as_deref()
+                    .is_some_and(crate::claude_runner::supports_provider)
+                || provider
+                    .as_deref()
+                    .is_some_and(crate::opencode_runner::supports_provider)
+                || provider
+                    .as_deref()
+                    .is_some_and(crate::pi_runner::supports_provider)
+                || provider
+                    .as_deref()
+                    .is_some_and(crate::commandcode_runner::supports_provider)
+                || provider
+                    .as_deref()
+                    .is_some_and(crate::acp_runner::supports_provider))
         {
             let cwd: Option<String> = conn
                 .query_row(
@@ -6525,6 +6549,14 @@ fn cancel_any_provider_turn(thread_id: &str) {
     crate::opencode_runner::cancel_turn(thread_id);
     crate::pi_runner::cancel_turn(thread_id);
     crate::commandcode_runner::cancel_turn(thread_id);
+}
+
+fn drop_parked_provider_resources(thread_id: &str) {
+    crate::acp_runner::drop_thread_resources(thread_id);
+    crate::codex_runner::drop_thread_resources(thread_id);
+    crate::claude_runner::drop_thread_resources(thread_id);
+    crate::opencode_runner::drop_thread_resources(thread_id);
+    crate::pi_runner::drop_thread_resources(thread_id);
 }
 
 pub(crate) const AUTO_REVIEW_MARKER: &str = "[auto-review]";
@@ -22798,6 +22830,53 @@ mod pending_interaction_settlement_tests {
         provider_session_exited(&conn, "t", None, now);
         assert_eq!(row(&conn, "approval", "req-legacy").status, "confirmed");
         assert_eq!(counts(&conn), (0, 0));
+    }
+
+    #[test]
+    fn parked_session_exit_stays_scoped_to_its_generation_after_rotation() {
+        let conn = interaction_fixture();
+        conn.execute(
+            "INSERT INTO provider_session_runtime \
+             (thread_id, provider_name, adapter_key, status, lifecycle_generation, last_seen_at) \
+             VALUES ('t', 'claudeAgent', 'claudeAgent', 'running', 'generation-b', ?1)",
+            params![CREATED],
+        )
+        .unwrap();
+        seed_row_on_turn(
+            &conn,
+            "approval",
+            "req-stale-parked",
+            "pending",
+            Some("generation-a"),
+            None,
+        );
+        seed_row_on_turn(
+            &conn,
+            "userInput",
+            "req-live-newer",
+            "pending",
+            Some("generation-b"),
+            Some("turn-live"),
+        );
+        refresh_pending_interaction_shell_counts(&conn, "t", CREATED).unwrap();
+
+        let now = "2026-07-14T12:00:03.000Z";
+        provider_session_exited(&conn, "t", Some("generation-a"), now);
+
+        assert_eq!(row(&conn, "approval", "req-stale-parked").status, "confirmed");
+        assert_eq!(row(&conn, "userInput", "req-live-newer").status, "pending");
+        assert_eq!(counts(&conn), (0, 1));
+        let runtime: (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, lifecycle_generation FROM provider_session_runtime WHERE thread_id = 't'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime,
+            ("running".to_string(), Some("generation-b".to_string()))
+        );
     }
 }
 

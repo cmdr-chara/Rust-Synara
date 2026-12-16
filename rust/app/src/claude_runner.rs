@@ -3295,6 +3295,7 @@ struct ParkedClaude {
     reader: ClaudeStdout,
     session_id: Option<String>,
     launch_key: String,
+    lifecycle_generation: Option<String>,
     fast_mode_signature: Option<String>,
     last_result_uuid: Option<String>,
     cache_observation: Option<Value>,
@@ -3368,9 +3369,22 @@ pub fn cache_observation(thread_id: &str) -> Option<Value> {
         None
     };
     if dead {
-        if let Ok(mut parked_map) = PARKED.lock() {
-            if let Some(parked) = parked_map.remove(thread_id) {
-                drop_parked(parked);
+        let parked = if let Ok(mut parked_map) = PARKED.lock() {
+            parked_map.remove(thread_id)
+        } else {
+            None
+        };
+        if let Some(parked) = parked {
+            let lifecycle_generation = parked.lifecycle_generation.clone();
+            drop_parked(parked);
+            crate::parked_lru::unregister(thread_id);
+            if let Ok(conn) = open_state_rw() {
+                crate::orchestration_engine::provider_session_exited(
+                    &conn,
+                    thread_id,
+                    lifecycle_generation.as_deref(),
+                    &iso_now_ms(),
+                );
             }
         }
     }
@@ -3378,9 +3392,22 @@ pub fn cache_observation(thread_id: &str) -> Option<Value> {
 }
 
 pub fn drop_thread_resources(thread_id: &str) {
-    if let Ok(mut parked_map) = PARKED.lock() {
-        if let Some(parked) = parked_map.remove(thread_id) {
-            drop_parked(parked);
+    let parked = if let Ok(mut parked_map) = PARKED.lock() {
+        parked_map.remove(thread_id)
+    } else {
+        None
+    };
+    if let Some(parked) = parked {
+        let lifecycle_generation = parked.lifecycle_generation.clone();
+        drop_parked(parked);
+        crate::parked_lru::unregister(thread_id);
+        if let Ok(conn) = open_state_rw() {
+            crate::orchestration_engine::provider_session_exited(
+                &conn,
+                thread_id,
+                lifecycle_generation.as_deref(),
+                &iso_now_ms(),
+            );
         }
     }
 }
@@ -7484,12 +7511,17 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
             if resumed_process {
                 token_accounting.mark_resumed_process();
             }
+            let lifecycle_generation =
+                crate::orchestration_engine::current_provider_lifecycle_generation(
+                    &conn, thread_id,
+                );
             let parked = ParkedClaude {
                 child,
                 stdin,
                 reader,
                 session_id: stored_session,
                 launch_key,
+                lifecycle_generation,
                 fast_mode_signature: None,
                 last_result_uuid: None,
                 cache_observation: None,
@@ -9452,6 +9484,7 @@ fn run_turn(
                 reader,
                 session_id: session_id.clone(),
                 launch_key,
+                lifecycle_generation: session_generation.clone(),
                 fast_mode_signature: last_fast_mode_signature.clone(),
                 last_result_uuid: last_result_uuid.clone(),
                 cache_observation: cache_observation.clone(),

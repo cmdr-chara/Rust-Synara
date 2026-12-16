@@ -23,6 +23,12 @@ const MAX_THREAD_ACTIVITIES: usize = 100;
 
 const FOLLOW_UP_MODES: [&str; 3] = ["auto", "queue", "steer"];
 const DEFAULT_FOLLOW_UP_MODE: &str = "auto";
+const THREAD_RUNTIME_MODES: [&str; 2] = ["approval-required", "full-access"];
+const THREAD_ENVIRONMENTS: [&str; 2] = ["local", "worktree"];
+const CONTEXT_MESSAGE_IDS_DESCRIPTION: &str = "IDs of original human messages in this coordinator conversation. Omit only when delegating the current human turn. Synara forwards their canonical text and attachments.";
+const TASK_KEY_DESCRIPTION: &str = "Stable identity of this task inside the request. In a Hub, pass one short lowercase key per task (letters, digits, '.', '_', ':', '-'). Synara freezes the key at the first decision, so retrying or restarting with the same key reuses the same worker instead of creating a second one, while a new key adds a new task from the same original message. Ignore this outside Hubs.";
+const ROUTING_REASON_DESCRIPTION: &str = "One short sentence explaining to the user why this task is routed to a worker. Recorded with the task card; it grants no permission.";
+const TARGET_OPTIONS_DESCRIPTION: &str = "Provider-specific target options. Use targetConstruction[provider].optionsByModel[model] when present; otherwise use providerOptions. Preserve each option's exact key and valueType. allowedValues are authoritative unless allowsCustomValue is true.";
 const FOLLOW_UP_MODE_DESCRIPTION: &str = "Dispatch mode: \"auto\" (default) never interrupts — it steers a live turn where the provider supports that natively and otherwise runs after it; \"queue\" always runs after the live turn; \"steer\" interrupts — natively where the provider supports it, otherwise Synara queues the message first and stops the running turn so it runs next. Use \"steer\" only when the change must land before the current turn finishes even at the cost of stopping it.";
 const FOLLOW_UP_DISPATCH_DESCRIPTION: &str = "Send a Synara follow-up message to an existing thread. Mode \"auto\" (default) delivers as early as it can without interrupting: it starts an idle thread, steers a live turn where the provider supports that natively, and otherwise waits for the current turn. Use mode \"queue\" when the follow-up must wait for the current turn. Use mode \"steer\" when it must take effect immediately — it steers the live turn where the provider supports that natively, and otherwise queues the message at the head and interrupts the running turn. With no live turn all modes start normally. The result's \"dispatched\" is the mode Synara resolved; a turn that settled in the meantime simply starts normally.";
 
@@ -564,34 +570,70 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
         ),
         def(
             "synara_create_thread",
-            "Create a new thread. Pass prompt to start it immediately, or omit it for a draft. requestId is the idempotency key: retries with the same requestId replay the original result exactly once.",
+            "Create exactly one standalone Synara thread and start it immediately with prompt. requestId is the idempotency key: retries with the same requestId replay the original result exactly once.",
             schema(
                 json!({
                     "requestId": {"type": "string", "maxLength": 256},
+                    "resumeCreatorOnComplete": {
+                        "type": "boolean",
+                        "description": "Resume this same local thread once the initial run finishes. On by default for a thread this thread creates for itself from a human-started turn; the result's completion.next says whether it is armed. Pass false to keep the result out of a later turn, for example when this turn waits for it or the thread is independent work the user will follow.",
+                    },
+                    "notifyCreatorOnComplete": {
+                        "type": "boolean",
+                        "description": "Passively return the initial run result to this creating thread on its next turn instead of resuming it; goal runs are unsupported.",
+                    },
+                    "contextMessageIds": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {"type": "string"},
+                        "description": CONTEXT_MESSAGE_IDS_DESCRIPTION,
+                    },
+                    "taskKey": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "description": TASK_KEY_DESCRIPTION,
+                    },
+                    "routingReason": {
+                        "type": "string",
+                        "maxLength": 500,
+                        "description": ROUTING_REASON_DESCRIPTION,
+                    },
                     "prompt": {"type": "string"},
                     "title": {"type": "string"},
                     "projectId": {"type": "string"},
                     "target": {
                         "type": "object",
+                        "description": TARGET_OPTIONS_DESCRIPTION,
                         "properties": {
                             "provider": {"type": "string", "enum": AUTOMATION_PROVIDER_KINDS},
-                            "instanceId": {"type": "string"},
-                            "model": {"type": "string"},
-                            "options": {"type": "object"},
+                            "instanceId": {
+                                "type": "string",
+                                "description": "Exact provider instance ID from synara_capabilities providers[].instances[].instanceId. Omit to use the provider's default account.",
+                            },
+                            "model": {
+                                "type": "string",
+                                "description": "Exact model slug from synara_capabilities providers[].models[].slug.",
+                            },
+                            "options": {"type": "object", "description": TARGET_OPTIONS_DESCRIPTION},
                         },
                         "required": ["provider", "model"],
                         "additionalProperties": false,
                     },
-                    "provider": {"type": "string"},
+                    "provider": {"type": "string", "enum": AUTOMATION_PROVIDER_KINDS},
                     "model": {"type": "string"},
                     "options": {
                         "type": "object",
-                        "description": "Optional provider target options, such as {\"agent\":\"plan\"} for OpenCode.",
+                        "description": TARGET_OPTIONS_DESCRIPTION,
                     },
                     "environment": {"type": "string", "enum": ["local", "worktree"]},
-                    "baseRef": {"type": "string", "description": "Local git revision the worktree is pinned at. Defaults to HEAD."},
+                    "baseRef": {"type": "string", "description": "Local Git revision, #PR, or GitHub pull-request URL the worktree is pinned at. Defaults to the selected checkout's HEAD."},
+                    "runtimeMode": {
+                        "type": "string",
+                        "enum": ["approval-required", "full-access"],
+                        "description": "Omit to inherit the creating Hub coordinator's approval mode, including Approve for me. An explicit mode takes precedence.",
+                    },
                 }),
-                &["requestId"],
+                &["requestId", "prompt"],
             ),
         ),
         def(
@@ -834,6 +876,10 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
             schema(
                 json!({
                     "requestId": {"type": "string", "maxLength": 256},
+                    "resumeCreatorOnComplete": {
+                        "type": "boolean",
+                        "description": "Resume this same local thread once all initial runs finish, if the creating turn still owns it. On by default for a batch this thread creates for itself from a human-started turn; the result's completion.next says whether it is armed. Pass false to keep the results out of a later turn, for example when this turn waits for them or the threads are independent work the user will follow.",
+                    },
                     "threads": {
                         "type": "array",
                         "minItems": 1,
@@ -841,6 +887,26 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                         "items": {
                             "type": "object",
                             "properties": {
+                                "notifyCreatorOnComplete": {
+                                    "type": "boolean",
+                                    "description": "Passively return the initial run result to this creating thread on its next turn instead of resuming it; goal runs are unsupported.",
+                                },
+                                "contextMessageIds": {
+                                    "type": "array",
+                                    "maxItems": 16,
+                                    "items": {"type": "string"},
+                                    "description": CONTEXT_MESSAGE_IDS_DESCRIPTION,
+                                },
+                                "taskKey": {
+                                    "type": "string",
+                                    "maxLength": 128,
+                                    "description": TASK_KEY_DESCRIPTION,
+                                },
+                                "routingReason": {
+                                    "type": "string",
+                                    "maxLength": 500,
+                                    "description": ROUTING_REASON_DESCRIPTION,
+                                },
                                 "prompt": {"type": "string"},
                                 "title": {"type": "string"},
                                 "projectId": {"type": "string"},
@@ -855,8 +921,19 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                                     "required": ["provider", "model"],
                                     "additionalProperties": false,
                                 },
+                                "environment": {"type": "string", "enum": ["local", "worktree"]},
+                                "baseRef": {
+                                    "type": "string",
+                                    "description": "Local git revision the worktree is pinned at. Defaults to HEAD.",
+                                },
+                                "runtimeMode": {
+                                    "type": "string",
+                                    "enum": ["approval-required", "full-access"],
+                                    "description": "Omit to inherit the creating Hub coordinator's approval mode, including Approve for me. An explicit mode takes precedence.",
+                                },
                             },
                             "required": ["prompt", "target"],
+                            "additionalProperties": false,
                         },
                     },
                 }),
@@ -1864,6 +1941,227 @@ fn read_model_selection_arg(args: &Value, key: &str) -> Result<Option<Value>, St
         selection.insert("options".into(), options.clone());
     }
     Ok(Some(Value::Object(selection)))
+}
+
+const THREAD_SPEC_ALLOWED_KEYS: &[&str] = &[
+    "prompt",
+    "title",
+    "projectId",
+    "target",
+    "environment",
+    "baseRef",
+    "baseBranch",
+    "branchName",
+    "runtimeMode",
+    "contextMessageIds",
+    "notifyCreatorOnComplete",
+    "taskKey",
+    "routingReason",
+    "enableComputerControl",
+];
+
+fn validate_thread_request_id(args: &Value) -> Result<String, String> {
+    let raw = match args.get("requestId") {
+        Some(Value::String(raw)) => raw,
+        _ => return Err("Missing required argument: requestId".into()),
+    };
+    if raw.trim().is_empty() {
+        return Err("Argument \"requestId\" must be a non-empty string.".into());
+    }
+    if raw.chars().count() > 256 {
+        return Err("Argument \"requestId\" must be at most 256 characters.".into());
+    }
+    Ok(raw.clone())
+}
+
+fn validate_resume_creator_on_complete(args: &Value, prefix: &str) -> Result<(), String> {
+    if let Some(value) = args.get("resumeCreatorOnComplete") {
+        if !matches!(value, Value::Null | Value::Bool(_)) {
+            return Err(format!("{prefix}resumeCreatorOnComplete must be a boolean."));
+        }
+    }
+    Ok(())
+}
+
+fn reject_unknown_thread_keys(value: &Value, allowed: &[&str], label: &str) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("{label} has unsupported property \"{key}\"."));
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_non_empty_string(
+    spec: &Value,
+    key: &str,
+    prefix: &str,
+    max_len: Option<usize>,
+) -> Result<(), String> {
+    match spec.get(key) {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(value)) => {
+            if value.trim().is_empty() {
+                return Err(format!("{prefix}{key} must be a non-empty string."));
+            }
+            if let Some(max) = max_len {
+                if value.chars().count() > max {
+                    return Err(format!("{prefix}{key} must be at most {max} characters."));
+                }
+            }
+            Ok(())
+        }
+        Some(_) => Err(format!("{prefix}{key} must be a non-empty string.")),
+    }
+}
+
+fn validate_thread_spec_fields(spec: &Value, prefix: &str) -> Result<(), String> {
+    match spec.get("prompt") {
+        None | Some(Value::Null) => {
+            return Err(format!("{prefix}prompt is required."));
+        }
+        Some(Value::String(prompt)) => {
+            if prompt.trim().is_empty() {
+                return Err(format!("{prefix}prompt must be a non-empty string."));
+            }
+        }
+        Some(_) => {
+            return Err(format!("{prefix}prompt must be a string."));
+        }
+    }
+    validate_optional_non_empty_string(spec, "title", prefix, None)?;
+    validate_optional_non_empty_string(spec, "projectId", prefix, None)?;
+    validate_optional_non_empty_string(spec, "baseRef", prefix, None)?;
+    validate_optional_non_empty_string(spec, "baseBranch", prefix, None)?;
+    validate_optional_non_empty_string(spec, "branchName", prefix, None)?;
+    validate_optional_non_empty_string(spec, "taskKey", prefix, Some(128))?;
+    match spec.get("routingReason") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(reason)) => {
+            if reason.chars().count() > 500 {
+                return Err(format!(
+                    "{prefix}routingReason must be at most 500 characters."
+                ));
+            }
+        }
+        Some(_) => return Err(format!("{prefix}routingReason must be a string.")),
+    }
+    match spec.get("runtimeMode") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(mode)) if THREAD_RUNTIME_MODES.contains(&mode.as_str()) => {}
+        _ => {
+            return Err(format!(
+                "{prefix}runtimeMode must be \"approval-required\" or \"full-access\"."
+            ))
+        }
+    }
+    match spec.get("environment") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(environment)) if THREAD_ENVIRONMENTS.contains(&environment.as_str()) => {}
+        _ => {
+            return Err(format!(
+                "{prefix}environment must be \"local\" or \"worktree\"."
+            ))
+        }
+    }
+    match spec.get("contextMessageIds") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            if items.len() > 16 {
+                return Err(format!(
+                    "{prefix}contextMessageIds must contain at most 16 message IDs."
+                ));
+            }
+            for item in items {
+                match item {
+                    Value::String(id) if !id.trim().is_empty() => {}
+                    _ => {
+                        return Err(format!(
+                            "{prefix}contextMessageIds must be an array of message IDs."
+                        ))
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "{prefix}contextMessageIds must be an array of message IDs."
+            ))
+        }
+    }
+    if let Some(value) = spec.get("notifyCreatorOnComplete") {
+        if !matches!(value, Value::Null | Value::Bool(_)) {
+            return Err(format!("{prefix}notifyCreatorOnComplete must be a boolean."));
+        }
+    }
+    if let Some(value) = spec.get("enableComputerControl") {
+        if !matches!(value, Value::Null | Value::Bool(_)) {
+            return Err(format!("{prefix}enableComputerControl must be a boolean."));
+        }
+    }
+    if let (Some(Value::String(base_ref)), Some(Value::String(base_branch))) =
+        (spec.get("baseRef"), spec.get("baseBranch"))
+    {
+        if base_ref != base_branch {
+            return Err(format!(
+                "{prefix}baseRef and its deprecated baseBranch alias must match."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_delegated_computer_control(spec: &Value) -> Result<(), String> {
+    if matches!(spec.get("enableComputerControl"), Some(Value::Bool(true))) {
+        return Err("Threads cannot delegate computer control to tasks they create.".into());
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn auto_runtime_mode_selection_issue(
+    runtime_mode: &str,
+    model_selection: Option<&Value>,
+) -> Option<String> {
+    if runtime_mode != "auto" {
+        return None;
+    }
+    let provider = model_selection
+        .and_then(|selection| selection.get("provider"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(provider, "codex" | "claudeAgent") {
+        return Some(format!(
+            "Provider \"{provider}\" does not support Auto runtime mode. Auto is available only for Codex and Claude Code."
+        ));
+    }
+    if provider == "claudeAgent" {
+        let supports_auto = model_selection
+            .and_then(|selection| selection.get("supportsAutoMode"))
+            .and_then(Value::as_bool);
+        if supports_auto != Some(true) {
+            let model = model_selection
+                .and_then(|selection| selection.get("model"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            return Some(if supports_auto == Some(false) {
+                format!("Claude model \"{model}\" does not support Auto mode.")
+            } else {
+                format!("Claude model \"{model}\" has not been verified to support Auto mode.")
+            });
+        }
+    }
+    None
+}
+
+fn provider_supports_delegated_runtime_mode(provider: &str, runtime_mode: &str) -> bool {
+    if provider == "antigravity" {
+        return runtime_mode == "full-access";
+    }
+    runtime_mode != "auto" || matches!(provider, "codex" | "claudeAgent")
 }
 
 #[derive(Clone, Debug)]
@@ -3550,8 +3848,68 @@ fn resolve_thread_creation_target(
     )?)
 }
 
+fn resolve_thread_runtime_mode(
+    conn: &rusqlite::Connection,
+    caller_thread: Option<&str>,
+    args: &Value,
+    resolved_target: Option<&Value>,
+) -> Result<String, SynaraToolError> {
+    let caller_runtime_mode = caller_thread.and_then(|t| {
+        conn.query_row(
+            "SELECT runtime_mode FROM projection_threads WHERE thread_id = ?1",
+            [t],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    });
+    let runtime_mode = match arg_str(args, "runtimeMode") {
+        Some(mode) => mode,
+        None => match caller_runtime_mode.as_deref() {
+            Some(mode) if !mode.is_empty() && mode != "auto" => mode.to_string(),
+            // Provider-session callers never inherit Auto upstream: Auto is
+            // preserved only for durable Hub-work creation, which carries an
+            // explicit inheritedRuntimeMode context this direct gateway path
+            // does not have.
+            Some("auto") => "approval-required".to_string(),
+            _ => "approval-required".to_string(),
+        },
+    };
+    if let Some(caller_mode) = caller_runtime_mode.as_deref() {
+        if !caller_mode.is_empty() && runtime_mode_escalates_privilege(caller_mode, &runtime_mode) {
+            return Err(format!(
+                "Your thread runs in \"{caller_mode}\" mode, so created threads cannot use higher-privileged \"{runtime_mode}\"."
+            )
+            .into());
+        }
+    }
+    if let Some(target) = resolved_target {
+        let provider = target.get("provider").and_then(Value::as_str).unwrap_or("");
+        if !provider_supports_delegated_runtime_mode(provider, &runtime_mode) {
+            let mut details = serde_json::Map::new();
+            details.insert("provider".into(), json!(provider));
+            if let Some(instance_id) = target.get("instanceId").and_then(Value::as_str) {
+                details.insert("instanceId".into(), json!(instance_id));
+            }
+            details.insert("runtimeMode".into(), json!(runtime_mode));
+            return Err(SynaraToolError::Gateway(
+                crate::automation_target::GatewayTargetError {
+                    code: "runtime_mode_unavailable",
+                    message: format!(
+                        "Provider \"{provider}\" cannot run in \"{runtime_mode}\" mode. Check compatibleRuntimeModes in synara_capabilities before selecting a target."
+                    ),
+                    details: Value::Object(details),
+                },
+            ));
+        }
+    }
+    Ok(runtime_mode)
+}
+
 fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, SynaraToolError> {
-    let request_id = arg_str(args, "requestId").ok_or("Missing required argument: requestId")?;
+    let request_id = validate_thread_request_id(args)?;
+    validate_resume_creator_on_complete(args, "")?;
+    validate_thread_spec_fields(args, "")?;
     let thread_id = deterministic_thread_id(&format!("gateway:{request_id}"));
     let conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
@@ -3590,6 +3948,9 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
             return Err(e.into());
         }
     }
+    let runtime_mode =
+        resolve_thread_runtime_mode(&conn, caller_thread, args, resolved_target.as_ref())?;
+    validate_delegated_computer_control(args)?;
     // Isolated worktree environment: the worktree is created before dispatch
     // so the thread projection is born pointing at it. Managed branch naming
     // matches the reclaim rule (`synara/*` branches are disposable).
@@ -3611,7 +3972,9 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
         if !is_repo {
             return Err("Worktree isolation requires a git repository workspace.".into());
         }
-        let base_ref = arg_str(args, "baseRef").unwrap_or_else(|| "HEAD".into());
+        let base_ref = arg_str(args, "baseRef")
+            .or_else(|| arg_str(args, "baseBranch"))
+            .unwrap_or_else(|| "HEAD".into());
         if base_ref.starts_with('#') || base_ref.starts_with("http") {
             return Err(
                 "Pull-request baseRef resolution is not supported yet; pass a local ref.".into(),
@@ -3653,19 +4016,6 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
         "title": title,
         "createdAt": now,
     });
-    let caller_runtime_mode = caller_thread.and_then(|t| {
-        conn.query_row(
-            "SELECT runtime_mode FROM projection_threads WHERE thread_id = ?1",
-            [t],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .ok()
-        .flatten()
-    });
-    let runtime_mode = match caller_runtime_mode.as_deref() {
-        Some(mode) if !mode.is_empty() && mode != "auto" => mode.to_string(),
-        _ => "approval-required".to_string(),
-    };
     let interaction_mode = resolved_target
         .as_ref()
         .map(|target| {
@@ -3694,6 +4044,7 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
         obj.insert("worktreePath".into(), json!(path));
         obj.insert("workingDirectory".into(), json!(path));
     }
+    drop(conn);
     if let Err(e) = dispatch_command(create) {
         if e.contains("UNIQUE") || e.contains("already exists") {
             return Ok(json!({"threadId": thread_id, "replayed": true}));
@@ -4767,7 +5118,13 @@ fn list_mcp_connectors_tool() -> Result<Value, String> {
 }
 
 fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Value, SynaraToolError> {
-    let request_id = arg_str(args, "requestId").ok_or("Missing required argument: requestId")?;
+    let request_id = validate_thread_request_id(args)?;
+    reject_unknown_thread_keys(
+        args,
+        &["requestId", "resumeCreatorOnComplete", "threads"],
+        "Creation plan",
+    )?;
+    validate_resume_creator_on_complete(args, "")?;
     let threads = args
         .get("threads")
         .and_then(Value::as_array)
@@ -4777,13 +5134,14 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
     }
     // Pre-validate everything before creating anything.
     for (i, item) in threads.iter().enumerate() {
-        match item.get("prompt").and_then(Value::as_str) {
-            Some(p) if !p.trim().is_empty() => {}
-            _ => return Err(format!("threads[{i}].prompt is required.").into()),
+        if !item.is_object() {
+            return Err(format!("threads[{i}] must be an object.").into());
         }
+        validate_thread_spec_fields(item, &format!("threads[{i}]."))?;
         if read_model_selection_arg(item, "target")?.is_none() {
             return Err(format!("threads[{i}].target is required.").into());
         }
+        reject_unknown_thread_keys(item, THREAD_SPEC_ALLOWED_KEYS, &format!("threads[{i}]"))?;
     }
     // Hub coordinators never create threads directly: their tasks go into the
     // durable hub work queue, where keys freeze at first decision and the
@@ -4801,6 +5159,9 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
             })
             .is_some();
         if is_coordinator {
+            for item in threads {
+                validate_delegated_computer_control(item)?;
+            }
             let tasks: Vec<Value> = threads
                 .iter()
                 .map(|item| {
@@ -4856,17 +5217,9 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
     }
     let mut prepared = Vec::with_capacity(threads.len());
     for (i, item) in threads.iter().enumerate() {
-        let mut item_args = json!({
-            "requestId": format!("batch-{request_id}-{i}"),
-            "prompt": item.get("prompt").cloned().unwrap_or(Value::Null),
-        });
-        for key in ["title", "projectId", "target"] {
-            if let Some(v) = item.get(key) {
-                item_args
-                    .as_object_mut()
-                    .unwrap()
-                    .insert(key.into(), v.clone());
-            }
+        let mut item_args = item.clone();
+        if let Some(object) = item_args.as_object_mut() {
+            object.insert("requestId".into(), json!(format!("batch-{request_id}-{i}")));
         }
         prepared.push(item_args);
     }
@@ -4875,10 +5228,17 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
     for item_args in &prepared {
         let conn = state_conn()?;
         let explicit_target = read_thread_target(item_args)?;
-        if let Some(target) = &explicit_target {
-            let project_id = resolve_thread_project_id(&conn, caller_thread, item_args)?;
-            resolve_thread_creation_target(&conn, &project_id, target)?;
-        }
+        let resolved_target = match &explicit_target {
+            Some(target) => {
+                let project_id = resolve_thread_project_id(&conn, caller_thread, item_args)?;
+                Some(resolve_thread_creation_target(&conn, &project_id, target)?)
+            }
+            None => None,
+        };
+        resolve_thread_runtime_mode(&conn, caller_thread, item_args, resolved_target.as_ref())?;
+        validate_delegated_computer_control(item_args)?;
+        let wants_local = arg_str(item_args, "environment").as_deref() != Some("worktree");
+        assert_may_drive_local(&conn, caller_thread, wants_local)?;
     }
     let mut results = Vec::new();
     for (i, item_args) in prepared.iter().enumerate() {
@@ -6248,6 +6608,7 @@ mod gateway_command_parity_tests {
             }
             crate::migrations::run_state_migrations().map_err(|e| e.0).unwrap();
             crate::automation_target::set_test_target_harness(default_test_target_harness());
+            crate::orchestration_engine::set_test_provider_turns_suppressed(true);
             Self {
                 _guard: guard,
                 home,
@@ -6264,6 +6625,7 @@ mod gateway_command_parity_tests {
 
     impl Drop for TestState {
         fn drop(&mut self) {
+            crate::orchestration_engine::set_test_provider_turns_suppressed(false);
             crate::automation_target::clear_test_target_harness();
             match &self.previous_home {
                 Some(value) => unsafe {
@@ -6878,6 +7240,7 @@ mod gateway_command_parity_tests {
         let created = create_thread_tool(
             &json!({
                 "requestId": "create-plan",
+                "prompt": "plan the work",
                 "projectId": "project-1",
                 "provider": "opencode",
                 "model": "openai/gpt-5",
@@ -6887,7 +7250,7 @@ mod gateway_command_parity_tests {
         )
         .expect("create thread");
         let thread_id = created["threadId"].as_str().unwrap().to_string();
-        assert_eq!(created["started"], json!(false));
+        assert_eq!(created["started"], json!(true));
 
         let conn = state.conn();
         let events = thread_events(&conn, &thread_id);
@@ -6919,6 +7282,7 @@ mod gateway_command_parity_tests {
 
         let missing_model = create(json!({
             "requestId": "create-bad-model",
+            "prompt": "do work",
             "projectId": "project-1",
             "provider": "codex",
             "model": "gpt-5.6-sol-low"
@@ -6938,6 +7302,7 @@ mod gateway_command_parity_tests {
 
         let invalid_option = create(json!({
             "requestId": "create-bad-option",
+            "prompt": "do work",
             "projectId": "project-1",
             "provider": "codex",
             "model": "gpt-5.6-sol",
@@ -6955,6 +7320,7 @@ mod gateway_command_parity_tests {
 
         let missing_instance = create(json!({
             "requestId": "create-bad-instance",
+            "prompt": "do work",
             "projectId": "project-1",
             "target": {
                 "provider": "codex",
@@ -6974,6 +7340,7 @@ mod gateway_command_parity_tests {
 
         let no_default = create(json!({
             "requestId": "create-pi-default",
+            "prompt": "do work",
             "projectId": "project-1",
             "provider": "pi"
         }))
@@ -7030,6 +7397,7 @@ mod gateway_command_parity_tests {
             "synara_create_thread",
             &json!({
                 "requestId": "create-alias",
+                "prompt": "alias task",
                 "projectId": "project-1",
                 "target": {
                     "provider": "claudeAgent",
@@ -7093,6 +7461,7 @@ mod gateway_command_parity_tests {
             "synara_create_thread",
             &json!({
                 "requestId": "create-default",
+                "prompt": "default task",
                 "projectId": "project-1",
                 "provider": "codex"
             }),
@@ -7110,7 +7479,6 @@ mod gateway_command_parity_tests {
             .unwrap();
         let stored_value = serde_json::from_str::<Value>(&stored).unwrap();
         assert_eq!(stored_value["model"], json!("gpt-6-astra"));
-        assert_eq!(stored_value["instanceId"], json!("codex"));
         assert!(
             stored_value.get("options").is_none(),
             "flat provider must not inherit the caller's options"
@@ -7138,6 +7506,7 @@ mod gateway_command_parity_tests {
         let stored_selection = |request_id: &str, extra: Value| -> Value {
             let mut args = json!({
                 "requestId": request_id,
+                "prompt": "default task",
                 "projectId": "project-1",
                 "provider": "codex"
             });
@@ -7167,7 +7536,6 @@ mod gateway_command_parity_tests {
         let defaulted = stored_selection("create-default-model", json!({}));
         assert_eq!(defaulted["provider"], json!("codex"));
         assert_eq!(defaulted["model"], json!("gpt-6-astra"));
-        assert_eq!(defaulted["instanceId"], json!("codex"));
         assert!(defaulted.get("options").is_none());
 
         let explicit_options = stored_selection(
@@ -7183,6 +7551,444 @@ mod gateway_command_parity_tests {
         );
         assert_eq!(explicit_model["model"], json!("gpt-5-codex"));
         assert!(explicit_model.get("options").is_none());
+    }
+
+    #[test]
+    fn thread_creation_schemas_advertise_upstream_contract_fields() {
+        let defs = synara_tool_definitions();
+        let single = defs
+            .iter()
+            .find(|d| d.get("name").and_then(Value::as_str) == Some("synara_create_thread"))
+            .expect("single tool");
+        let props = single["inputSchema"]["properties"]
+            .as_object()
+            .expect("single properties");
+        for key in [
+            "requestId",
+            "resumeCreatorOnComplete",
+            "notifyCreatorOnComplete",
+            "contextMessageIds",
+            "taskKey",
+            "routingReason",
+            "prompt",
+            "title",
+            "target",
+            "provider",
+            "model",
+            "options",
+            "projectId",
+            "environment",
+            "baseRef",
+            "runtimeMode",
+        ] {
+            assert!(props.contains_key(key), "missing single property {key}");
+        }
+        assert!(props.get("baseBranch").is_none());
+        assert!(props.get("branchName").is_none());
+        assert!(props.get("enableComputerControl").is_none());
+        assert_eq!(props["contextMessageIds"]["maxItems"], json!(16));
+        assert_eq!(single["inputSchema"]["required"], json!(["requestId", "prompt"]));
+        assert_eq!(single["inputSchema"]["additionalProperties"], json!(false));
+        assert_eq!(
+            props["runtimeMode"]["enum"],
+            json!(["approval-required", "full-access"])
+        );
+        assert_eq!(props["environment"]["enum"], json!(["local", "worktree"]));
+        assert_eq!(props["contextMessageIds"]["maxItems"], json!(16));
+        assert_eq!(props["taskKey"]["maxLength"], json!(128));
+        assert_eq!(props["routingReason"]["maxLength"], json!(500));
+
+        let batch = defs
+            .iter()
+            .find(|d| d.get("name").and_then(Value::as_str) == Some("synara_create_threads"))
+            .expect("batch tool");
+        let batch_props = batch["inputSchema"]["properties"]
+            .as_object()
+            .expect("batch properties");
+        assert!(batch_props.contains_key("resumeCreatorOnComplete"));
+        let items = &batch["inputSchema"]["properties"]["threads"]["items"];
+        assert_eq!(items["additionalProperties"], json!(false));
+        let item_props = items["properties"].as_object().expect("item properties");
+        for key in [
+            "prompt",
+            "title",
+            "projectId",
+            "target",
+            "environment",
+            "baseRef",
+            "runtimeMode",
+            "contextMessageIds",
+            "notifyCreatorOnComplete",
+            "taskKey",
+            "routingReason",
+        ] {
+            assert!(item_props.contains_key(key), "missing batch item property {key}");
+        }
+        assert_eq!(
+            item_props["runtimeMode"]["enum"],
+            json!(["approval-required", "full-access"])
+        );
+        assert_eq!(
+            item_props["environment"]["enum"],
+            json!(["local", "worktree"])
+        );
+    }
+
+    #[test]
+    fn thread_creation_input_decode_validates_contract_fields() {
+        let state = TestState::new("create-decode");
+        let conn = state.conn();
+        insert_project(&conn, "project-1", "C:\\synara-fixture");
+        insert_thread(&conn, "caller", "project-1", "approval-required", "default");
+        drop(conn);
+
+        let single = |args: Value| {
+            call_synara_tool_structured("synara_create_thread", &args, Some("caller"))
+        };
+        let base_single = |extra: Value| {
+            let mut args = json!({
+                "requestId": "decode-single",
+                "prompt": "decode task",
+                "projectId": "project-1",
+                "provider": "codex",
+                "model": "gpt-5-codex",
+            });
+            if let (Some(target), Some(source)) = (args.as_object_mut(), extra.as_object()) {
+                for (key, value) in source {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            args
+        };
+
+        let empty_request_id =
+            single(base_single(json!({"requestId": ""}))).expect_err("empty requestId");
+        assert!(empty_request_id.message().contains("requestId"));
+        let long_request_id = single(base_single(json!({"requestId": "r".repeat(257)})))
+            .expect_err("long requestId");
+        assert!(long_request_id.message().contains("at most 256"));
+        let bad_runtime = single(base_single(json!({"runtimeMode": "auto"})))
+            .expect_err("invalid runtimeMode");
+        assert!(bad_runtime.message().contains("runtimeMode"));
+        let bad_environment = single(base_single(json!({"environment": "cloud"})))
+            .expect_err("invalid environment");
+        assert!(bad_environment.message().contains("environment"));
+        let too_many_context_ids = single(base_single(json!({
+            "contextMessageIds": (0..17).map(|i| json!(format!("m{i}"))).collect::<Vec<_>>()
+        })))
+        .expect_err("too many contextMessageIds");
+        assert!(too_many_context_ids.message().contains("at most 16"));
+        let bad_context_id = single(base_single(json!({"contextMessageIds": [1]})))
+            .expect_err("non-string contextMessageId");
+        assert!(bad_context_id.message().contains("array of message IDs"));
+        let long_task_key =
+            single(base_single(json!({"taskKey": "k".repeat(129)}))).expect_err("long taskKey");
+        assert!(long_task_key.message().contains("at most 128"));
+        let long_reason = single(base_single(json!({"routingReason": "r".repeat(501)})))
+            .expect_err("long routingReason");
+        assert!(long_reason.message().contains("at most 500"));
+        let bad_notify = single(base_single(json!({"notifyCreatorOnComplete": "yes"})))
+            .expect_err("non-boolean notifyCreatorOnComplete");
+        assert!(bad_notify.message().contains("boolean"));
+        let bad_resume = single(base_single(json!({"resumeCreatorOnComplete": "no"})))
+            .expect_err("non-boolean resumeCreatorOnComplete");
+        assert!(bad_resume.message().contains("boolean"));
+        let empty_prompt =
+            single(base_single(json!({"prompt": ""}))).expect_err("empty prompt");
+        assert!(empty_prompt.message().contains("prompt"));
+        let missing_prompt =
+            single(base_single(json!({"prompt": null}))).expect_err("missing prompt");
+        assert!(missing_prompt.message().contains("prompt"));
+        let bad_computer_control = single(base_single(json!({"enableComputerControl": "yes"})))
+            .expect_err("non-boolean enableComputerControl");
+        assert!(bad_computer_control.message().contains("boolean"));
+        let delegated_computer_control = single(base_single(json!({"enableComputerControl": true})))
+            .expect_err("delegated computer control");
+        assert_eq!(
+            delegated_computer_control.message(),
+            "Threads cannot delegate computer control to tasks they create."
+        );
+
+        let batch = |args: Value| {
+            call_synara_tool_structured("synara_create_threads", &args, Some("caller"))
+        };
+        let valid_item = json!({
+            "prompt": "task",
+            "projectId": "project-1",
+            "target": {"provider": "codex", "model": "gpt-5-codex"},
+        });
+        let top_excess = batch(json!({
+            "requestId": "decode-batch",
+            "threads": [valid_item.clone()],
+            "unexpected": true,
+        }))
+        .expect_err("top-level excess property");
+        assert!(top_excess.message().contains("unsupported property \"unexpected\""));
+        let item_excess = batch(json!({
+            "requestId": "decode-batch",
+            "threads": [{
+                "prompt": "task",
+                "projectId": "project-1",
+                "target": {"provider": "codex", "model": "gpt-5-codex"},
+                "unexpected": 1,
+            }],
+        }))
+        .expect_err("item excess property");
+        assert!(
+            item_excess
+                .message()
+                .contains("threads[0] has unsupported property \"unexpected\"")
+        );
+        let item_bad_environment = batch(json!({
+            "requestId": "decode-batch",
+            "threads": [{
+                "prompt": "task",
+                "projectId": "project-1",
+                "environment": "cloud",
+                "target": {"provider": "codex", "model": "gpt-5-codex"},
+            }],
+        }))
+        .expect_err("item invalid environment");
+        assert!(item_bad_environment.message().contains("threads[0].environment"));
+        let bad_batch_resume = batch(json!({
+            "requestId": "decode-batch",
+            "resumeCreatorOnComplete": "yes",
+            "threads": [valid_item],
+        }))
+        .expect_err("batch resume must be boolean");
+        assert!(bad_batch_resume.message().contains("resumeCreatorOnComplete"));
+        let batch_computer_control = batch(json!({
+            "requestId": "decode-batch",
+            "threads": [{
+                "prompt": "task",
+                "projectId": "project-1",
+                "target": {"provider": "codex", "model": "gpt-5-codex"},
+                "enableComputerControl": true,
+            }],
+        }))
+        .expect_err("delegated computer control in batch");
+        assert_eq!(
+            batch_computer_control.message(),
+            "Threads cannot delegate computer control to tasks they create."
+        );
+
+        let conn = state.conn();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projection_threads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "decode failures must create no threads");
+        drop(conn);
+
+        // Upstream's single-thread handler builds its spec from a fixed
+        // whitelist before calling decodeCreateThreadsInput (AgentGateway.ts),
+        // so unknown single-thread arguments are ignored rather than rejected.
+        let created = single(json!({
+            "requestId": "decode-single-extra",
+            "prompt": "task",
+            "projectId": "project-1",
+            "provider": "codex",
+            "model": "gpt-5-codex",
+            "enableComputerControl": false,
+            "unexpected": true,
+        }))
+        .expect("single-thread unknown args are ignored");
+        assert!(created["threadId"].is_string());
+    }
+
+    #[test]
+    fn create_thread_runtime_mode_override_and_validation() {
+        let state = TestState::new("create-runtime-mode");
+        let conn = state.conn();
+        insert_project(&conn, "project-1", "C:\\synara-fixture");
+        insert_thread(&conn, "approval", "project-1", "approval-required", "default");
+        insert_thread(&conn, "elevated", "project-1", "full-access", "default");
+        insert_thread(&conn, "auto", "project-1", "auto", "default");
+        drop(conn);
+
+        let escalation = call_synara_tool_structured(
+            "synara_create_thread",
+            &json!({
+                "requestId": "rm-escalate",
+                "prompt": "escalate",
+                "projectId": "project-1",
+                "provider": "codex",
+                "model": "gpt-5-codex",
+                "runtimeMode": "full-access",
+            }),
+            Some("approval"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            escalation.message(),
+            "Your thread runs in \"approval-required\" mode, so created threads cannot use higher-privileged \"full-access\"."
+        );
+
+        let downgrade = call_synara_tool_structured(
+            "synara_create_thread",
+            &json!({
+                "requestId": "rm-downgrade",
+                "prompt": "downgrade",
+                "projectId": "project-1",
+                "provider": "codex",
+                "model": "gpt-5-codex",
+                "runtimeMode": "approval-required",
+            }),
+            Some("elevated"),
+        )
+        .expect("explicit lower runtime mode");
+        let downgrade_id = downgrade["threadId"].as_str().unwrap().to_string();
+        let conn = state.conn();
+        let events = thread_events(&conn, &downgrade_id);
+        let created_event = events
+            .iter()
+            .find(|(event_type, _, _, _)| event_type == "thread.created")
+            .expect("thread.created");
+        assert_eq!(created_event.1["runtimeMode"], json!("approval-required"));
+        drop(conn);
+
+        let unsupported = call_synara_tool_structured(
+            "synara_create_thread",
+            &json!({
+                "requestId": "rm-antigravity",
+                "prompt": "antigravity",
+                "projectId": "project-1",
+                "target": {
+                    "provider": "antigravity",
+                    "model": "Gemini 3.5 Flash",
+                },
+            }),
+            Some("approval"),
+        )
+        .unwrap_err();
+        let gateway = unsupported
+            .gateway()
+            .cloned()
+            .expect("runtime_mode_unavailable is structured");
+        assert_eq!(gateway.code, "runtime_mode_unavailable");
+        assert_eq!(gateway.details["provider"], json!("antigravity"));
+        assert_eq!(gateway.details["runtimeMode"], json!("approval-required"));
+
+        let batch_escalation = call_synara_tool_structured(
+            "synara_create_threads",
+            &json!({
+                "requestId": "rm-batch-escalate",
+                "threads": [
+                    {
+                        "prompt": "first",
+                        "projectId": "project-1",
+                        "target": {"provider": "codex", "model": "gpt-5-codex"},
+                    },
+                    {
+                        "prompt": "second",
+                        "projectId": "project-1",
+                        "target": {"provider": "codex", "model": "gpt-5-codex"},
+                        "runtimeMode": "full-access",
+                    },
+                ],
+            }),
+            Some("approval"),
+        )
+        .unwrap_err();
+        assert!(batch_escalation.message().contains("higher-privileged"));
+        let conn = state.conn();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projection_threads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 4,
+            "batch preflight must reject escalation before creating any thread"
+        );
+        drop(conn);
+
+        let batch_ok = call_synara_tool_structured(
+            "synara_create_threads",
+            &json!({
+                "requestId": "rm-batch-ok",
+                "threads": [{
+                    "prompt": "alt",
+                    "projectId": "project-1",
+                    "target": {"provider": "codex", "model": "gpt-5-codex"},
+                    "runtimeMode": "approval-required",
+                }],
+            }),
+            Some("elevated"),
+        )
+        .expect("batch forwards runtimeMode");
+        let batch_thread = batch_ok["threads"][0]["threadId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let conn = state.conn();
+        let events = thread_events(&conn, &batch_thread);
+        let created_event = events
+            .iter()
+            .find(|(event_type, _, _, _)| event_type == "thread.created")
+            .expect("thread.created");
+        assert_eq!(created_event.1["runtimeMode"], json!("approval-required"));
+
+        let created_runtime_mode = |request_id: &str, target: Value| -> String {
+            let created = call_synara_tool_structured(
+                "synara_create_thread",
+                &json!({
+                    "requestId": request_id,
+                    "prompt": "auto task",
+                    "projectId": "project-1",
+                    "target": target,
+                }),
+                Some("auto"),
+            )
+            .expect("auto caller creates thread");
+            let thread_id = created["threadId"].as_str().unwrap().to_string();
+            let conn = state.conn();
+            let events = thread_events(&conn, &thread_id);
+            let created_event = events
+                .iter()
+                .find(|(event_type, _, _, _)| event_type == "thread.created")
+                .expect("thread.created");
+            created_event.1["runtimeMode"].as_str().unwrap().to_string()
+        };
+
+        assert_eq!(
+            created_runtime_mode(
+                "rm-auto-codex",
+                json!({"provider": "codex", "model": "gpt-5-codex"}),
+            ),
+            "approval-required"
+        );
+        assert_eq!(
+            created_runtime_mode(
+                "rm-auto-devin",
+                json!({"provider": "devin", "model": "swe-2-1"}),
+            ),
+            "approval-required"
+        );
+        assert_eq!(
+            created_runtime_mode(
+                "rm-auto-claude-unverified",
+                json!({"provider": "claudeAgent", "model": "claude-sonnet-5"}),
+            ),
+            "approval-required"
+        );
+        let mut harness = default_test_target_harness();
+        harness.models.insert(
+            "claudeAgent".to_string(),
+            Ok(json!({
+                "source": "test",
+                "models": [{
+                    "slug": "claude-sonnet-5",
+                    "name": "Claude Sonnet 5",
+                    "supportsAutoMode": true,
+                }],
+            })),
+        );
+        crate::automation_target::set_test_target_harness(harness);
+        assert_eq!(
+            created_runtime_mode(
+                "rm-auto-claude-supported",
+                json!({"provider": "claudeAgent", "model": "claude-sonnet-5"}),
+            ),
+            "approval-required"
+        );
     }
 
     #[test]

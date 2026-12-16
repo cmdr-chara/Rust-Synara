@@ -199,9 +199,22 @@ pub fn drop_thread_resources(thread_id: &str) {
         let _ = settle_late_acp_assistants_for_thread(&conn, thread_id, &attachments_dir);
     }
     clear_late_acp_assistants_for_thread(thread_id);
-    if let Ok(mut parked_map) = PARKED.lock() {
-        if let Some(parked) = parked_map.remove(thread_id) {
-            drop_parked(parked);
+    let parked = if let Ok(mut parked_map) = PARKED.lock() {
+        parked_map.remove(thread_id)
+    } else {
+        None
+    };
+    if let Some(parked) = parked {
+        let lifecycle_generation = parked.lifecycle_generation.clone();
+        drop_parked(parked);
+        crate::parked_lru::unregister(thread_id);
+        if let Ok(conn) = open_state_rw() {
+            crate::orchestration_engine::provider_session_exited(
+                &conn,
+                thread_id,
+                lifecycle_generation.as_deref(),
+                &iso_now_ms(),
+            );
         }
     }
 }
@@ -2583,6 +2596,7 @@ struct ParkedSession {
     /// process. Devin/generic ACP model and effort stay outside that identity
     /// because session config options can switch them live.
     launch_key: String,
+    lifecycle_generation: Option<String>,
     active_model: Option<String>,
     active_effort: Option<String>,
     history: Arc<Mutex<Vec<String>>>,
@@ -5047,11 +5061,16 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
     })();
     match prepared {
         Ok(session_id) => {
+            let lifecycle_generation =
+                crate::orchestration_engine::current_provider_lifecycle_generation(
+                    &conn, thread_id,
+                );
             let parked = ParkedSession {
                 child,
                 rpc,
                 session_id,
                 launch_key,
+                lifecycle_generation,
                 active_model: selected_model.clone(),
                 active_effort: reasoning_effort.clone(),
                 history: Arc::new(Mutex::new(Vec::new())),
@@ -5819,7 +5838,17 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
             crate::parked_lru::register(thread_id, "acp");
         }
     } else {
+        let lifecycle_generation = parked.lifecycle_generation.clone();
         drop_parked(parked);
+        crate::parked_lru::unregister(thread_id);
+        if let Ok(conn) = open_state_rw() {
+            crate::orchestration_engine::provider_session_exited(
+                &conn,
+                thread_id,
+                lifecycle_generation.as_deref(),
+                &iso_now_ms(),
+            );
+        }
     }
     result
 }
@@ -8331,6 +8360,7 @@ fn run_turn(
                     rpc,
                     session_id: session_id_out.clone(),
                     launch_key,
+                    lifecycle_generation: session_generation.clone(),
                     active_model: active_model_out.clone(),
                     active_effort: active_effort_out.clone(),
                     history,

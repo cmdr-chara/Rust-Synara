@@ -36,6 +36,7 @@ struct ParkedPi {
     stdin: Arc<Mutex<ChildStdin>>,
     reader: BufReader<ChildStdout>,
     launch_key: String,
+    lifecycle_generation: Option<String>,
 }
 
 static PARKED: LazyLock<Mutex<HashMap<String, ParkedPi>>> =
@@ -63,9 +64,22 @@ fn take_parked(thread_id: &str, launch_key: &str) -> Option<ParkedPi> {
 }
 
 pub fn drop_thread_resources(thread_id: &str) {
-    if let Ok(mut parked_map) = PARKED.lock() {
-        if let Some(parked) = parked_map.remove(thread_id) {
-            drop_parked(parked);
+    let parked = if let Ok(mut parked_map) = PARKED.lock() {
+        parked_map.remove(thread_id)
+    } else {
+        None
+    };
+    if let Some(parked) = parked {
+        let lifecycle_generation = parked.lifecycle_generation.clone();
+        drop_parked(parked);
+        crate::parked_lru::unregister(thread_id);
+        if let Ok(conn) = open_state_rw() {
+            crate::orchestration_engine::provider_session_exited(
+                &conn,
+                thread_id,
+                lifecycle_generation.as_deref(),
+                &iso_now_ms(),
+            );
         }
     }
 }
@@ -516,7 +530,17 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
             parked_map.insert(thread_id.to_string(), parked);
         }
     } else {
+        let lifecycle_generation = parked.lifecycle_generation.clone();
         drop_parked(parked);
+        crate::parked_lru::unregister(thread_id);
+        if let Ok(conn) = open_state_rw() {
+            crate::orchestration_engine::provider_session_exited(
+                &conn,
+                thread_id,
+                lifecycle_generation.as_deref(),
+                &iso_now_ms(),
+            );
+        }
     }
     result
 }
@@ -582,6 +606,10 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         model_selection.get("instanceId").and_then(Value::as_str),
     )?;
     if let Ok(mut parked_map) = PARKED.lock() {
+        let lifecycle_generation =
+            crate::orchestration_engine::current_provider_lifecycle_generation(
+                &conn, thread_id,
+            );
         parked_map.insert(
             thread_id.to_string(),
             ParkedPi {
@@ -589,6 +617,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                 stdin: Arc::new(Mutex::new(stdin)),
                 reader: BufReader::new(stdout),
                 launch_key,
+                lifecycle_generation,
             },
         );
     }
@@ -853,6 +882,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     stdin,
                     reader,
                     launch_key,
+                    lifecycle_generation: session_generation.clone(),
                 },
             );
         } else {

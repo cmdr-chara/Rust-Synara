@@ -176,3 +176,44 @@
             .get("usageLimitRecoveryCancelledAt")
             .is_some_and(|value| value.is_string()));
     }
+
+    #[test]
+    fn dropping_parked_resources_without_a_parked_process_keeps_live_interactions() {
+        let state = TestState::new("parked-drop-no-process");
+        let conn = state.conn();
+        seed_stop_thread(&conn, None, None);
+        let now = iso_now_ms();
+        conn.execute(
+            "INSERT INTO provider_session_runtime \
+             (thread_id, provider_name, adapter_key, status, lifecycle_generation, last_seen_at) \
+             VALUES ('t', 'codex', 'codex', 'running', 'generation-a', ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_pending_interactions \
+             (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, decision, response_command_id, response_requested_at, created_at, resolved_at) \
+             VALUES ('approval', 'req-live', 't', NULL, 'generation-a', 'pending', NULL, NULL, NULL, ?1, NULL)",
+            params![now],
+        )
+        .unwrap();
+
+        drop_parked_provider_resources("t");
+
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM projection_pending_interactions WHERE request_id = 'req-live'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        let runtime_status: String = conn
+            .query_row(
+                "SELECT status FROM provider_session_runtime WHERE thread_id = 't'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(runtime_status, "running");
+    }
