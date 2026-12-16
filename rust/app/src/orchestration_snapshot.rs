@@ -855,7 +855,8 @@ pub fn shell_snapshot_cached() -> Option<(i64, std::sync::Arc<String>)> {
             }
         }
     }
-    let snapshot = get_shell_snapshot().ok()?;
+    let copy = open_state_copy()?;
+    let snapshot = build_shell_snapshot(&copy.conn, false);
     let serialized = serde_json::to_string(&snapshot).ok()?;
     let shared = std::sync::Arc::new(serialized);
     if let Ok(mut cache) = SHELL_SNAPSHOT_CACHE.lock() {
@@ -864,22 +865,25 @@ pub fn shell_snapshot_cached() -> Option<(i64, std::sync::Arc<String>)> {
     Some((sequence, shared))
 }
 
-pub fn get_snapshot() -> Result<Value, WsErr> {
-    let Some(copy) = open_state_copy() else {
-        return Err(err("state.sqlite is unavailable"));
-    };
-    let conn = &copy.conn;
+fn read_model(conn: &Connection) -> Value {
     let spaces = load_spaces(conn);
     let projects = load_projects(conn);
     let threads = load_threads(conn);
     let sequence = snapshot_sequence(conn);
-    Ok(json!({
+    json!({
         "snapshotSequence": sequence,
         "spaces": spaces,
         "projects": projects,
         "threads": threads,
         "updatedAt": projection_updated_at(&spaces, &projects, &threads),
-    }))
+    })
+}
+
+pub fn get_snapshot() -> Result<Value, WsErr> {
+    let Some(copy) = open_state_copy() else {
+        return Err(err("state.sqlite is unavailable"));
+    };
+    Ok(read_model(&copy.conn))
 }
 
 /// Heavy embeds carried by the full read model that the shell snapshot drops;
@@ -1260,7 +1264,75 @@ fn live_rows(rows: Option<&Value>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn shell_snapshot_from_read_model(snap: &Value, providers: Vec<Value>) -> Value {
+/// True when the raw (deletion-inclusive) row set contains any live row,
+/// mirroring the upstream `deletedAt === null` filters before projection.
+fn has_live_row(rows: Option<&Value>) -> bool {
+    rows.and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|row| get(row, "deletedAt").is_null()))
+}
+
+/// A durable `project.created` with no later `project.deleted` on the same
+/// stream means an empty shell lost a project the event journal still owns.
+fn empty_project_shell_repair_required(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM orchestration_events AS created \
+           WHERE created.aggregate_kind = 'project' \
+             AND created.event_type = 'project.created' \
+             AND NOT EXISTS ( \
+               SELECT 1 FROM orchestration_events AS deleted \
+               WHERE deleted.aggregate_kind = 'project' \
+                 AND deleted.stream_id = created.stream_id \
+                 AND deleted.event_type = 'project.deleted' \
+                 AND deleted.sequence > created.sequence \
+             ) \
+         )",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|exists| exists != 0)
+    .unwrap_or(false)
+}
+
+/// Any thread event at all, deletions included: once thread history exists in
+/// the journal, an empty thread projection can only be proven by a projector
+/// catch-up, so the shell stays unverified.
+fn thread_event_exists(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM orchestration_events WHERE aggregate_kind = 'thread')",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|exists| exists != 0)
+    .unwrap_or(true)
+}
+
+/// Shell repair/verification flags. `requiresEmptyProjectShellRepair` is only
+/// meaningful while nothing live remains; the empty-thread proof is requested
+/// by the queried snapshot only and is conservative about unapplied history.
+fn shell_flags(
+    snap: &Value,
+    conn: &Connection,
+    verify_empty_threads: bool,
+) -> (bool, Option<bool>) {
+    let has_live_projects = has_live_row(snap.get("projects"));
+    let has_live_threads = has_live_row(snap.get("threads"));
+    let requires_empty_project_shell_repair =
+        !has_live_projects && !has_live_threads && empty_project_shell_repair_required(conn);
+    let empty_thread_shell_verified = verify_empty_threads.then(|| {
+        !has_live_threads
+            && !requires_empty_project_shell_repair
+            && !thread_event_exists(conn)
+    });
+    (requires_empty_project_shell_repair, empty_thread_shell_verified)
+}
+
+fn shell_snapshot_from_read_model(
+    snap: &Value,
+    providers: Vec<Value>,
+    requires_empty_project_shell_repair: bool,
+    empty_thread_shell_verified: Option<bool>,
+) -> Value {
     let spaces = live_rows(snap.get("spaces"));
     let projects = live_rows(snap.get("projects"));
     let threads = live_rows(snap.get("threads"))
@@ -1271,22 +1343,43 @@ fn shell_snapshot_from_read_model(snap: &Value, providers: Vec<Value>) -> Value 
             t
         })
         .collect::<Vec<_>>();
-    json!({
+    let mut shell = json!({
         "snapshotSequence": snap.get("snapshotSequence"),
+        "requiresEmptyProjectShellRepair": requires_empty_project_shell_repair,
         "spaces": spaces,
         "projects": projects,
         "threads": threads,
         "updatedAt": snap.get("updatedAt"),
         "providers": providers,
-    })
+    });
+    if let Some(verified) = empty_thread_shell_verified {
+        if let Some(obj) = shell.as_object_mut() {
+            obj.insert("emptyThreadShellVerified".into(), json!(verified));
+        }
+    }
+    shell
+}
+
+/// Build the shell snapshot from a read model. The queried RPC snapshot proves
+/// an empty thread shell; subscription snapshots omit that proof to match the
+/// upstream `getShellSnapshot()` call without `verifyEmptyThreads`.
+fn build_shell_snapshot(conn: &Connection, verify_empty_threads: bool) -> Value {
+    let snap = read_model(conn);
+    let (requires_empty_project_shell_repair, empty_thread_shell_verified) =
+        shell_flags(&snap, conn, verify_empty_threads);
+    shell_snapshot_from_read_model(
+        &snap,
+        crate::provider_cache::provider_statuses(),
+        requires_empty_project_shell_repair,
+        empty_thread_shell_verified,
+    )
 }
 
 pub fn get_shell_snapshot() -> Result<Value, WsErr> {
-    let snap = get_snapshot()?;
-    Ok(shell_snapshot_from_read_model(
-        &snap,
-        crate::provider_cache::provider_statuses(),
-    ))
+    let Some(copy) = open_state_copy() else {
+        return Err(err("state.sqlite is unavailable"));
+    };
+    Ok(build_shell_snapshot(&copy.conn, true))
 }
 
 fn thread_detail_snapshot(conn: &Connection, thread_id: &str) -> Result<Value, WsErr> {
@@ -2036,7 +2129,7 @@ mod tests {
             ]
         });
 
-        let shell = shell_snapshot_from_read_model(&snap, vec![json!({"id": "codex"})]);
+        let shell = shell_snapshot_from_read_model(&snap, vec![json!({"id": "codex"})], false, None);
         let ids = |key: &str| -> Vec<String> {
             shell[key]
                 .as_array()
@@ -2217,5 +2310,115 @@ mod tests {
         };
         assert_eq!(shell_count("thread-running"), Some(1));
         assert_eq!(shell_count("thread-stopped"), Some(0));
+    }
+
+    fn insert_orchestration_event(
+        conn: &Connection,
+        event_id: &str,
+        aggregate_kind: &str,
+        stream_id: &str,
+        stream_version: i64,
+        event_type: &str,
+        occurred_at: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, \
+              occurred_at, actor_kind, payload_json, metadata_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'user', '{}', '{}')",
+            rusqlite::params![
+                event_id,
+                aggregate_kind,
+                stream_id,
+                stream_version,
+                event_type,
+                occurred_at
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn shell_flags_verify_empty_threads_conservatively() {
+        let conn = state_fixture();
+        let at = "2026-10-13T10:00:00.000Z";
+        let empty = json!({"projects": [], "threads": []});
+
+        // Empty journal: the empty thread shell is proven; nothing to repair.
+        assert_eq!(shell_flags(&empty, &conn, true), (false, Some(true)));
+        // Subscription snapshots never request the proof.
+        assert_eq!(shell_flags(&empty, &conn, false), (false, None));
+
+        // A durable project with no projection requires repair and is unverified.
+        insert_orchestration_event(
+            &conn,
+            "e-project-created",
+            "project",
+            "project-1",
+            0,
+            "project.created",
+            at,
+        );
+        assert_eq!(shell_flags(&empty, &conn, true), (true, Some(false)));
+
+        // A live project projection clears repair; still no thread history.
+        let projected = json!({
+            "projects": [{"id": "project-1", "deletedAt": null}],
+            "threads": []
+        });
+        assert_eq!(shell_flags(&projected, &conn, true), (false, Some(true)));
+
+        // Thread history in the journal blocks the empty-thread proof.
+        insert_orchestration_event(
+            &conn,
+            "e-thread-created",
+            "thread",
+            "thread-1",
+            0,
+            "thread.created",
+            at,
+        );
+        assert_eq!(shell_flags(&projected, &conn, true), (false, Some(false)));
+
+        // A live thread projection blocks it as well.
+        let live_thread = json!({
+            "projects": [{"id": "project-1", "deletedAt": null}],
+            "threads": [{"id": "thread-1", "deletedAt": null}]
+        });
+        assert_eq!(shell_flags(&live_thread, &conn, true), (false, Some(false)));
+    }
+
+    #[test]
+    fn shell_flags_treat_soft_deleted_projects_as_absent_for_repair() {
+        let conn = state_fixture();
+        let at = "2026-10-13T10:00:00.000Z";
+        insert_orchestration_event(
+            &conn,
+            "e-created",
+            "project",
+            "project-1",
+            0,
+            "project.created",
+            at,
+        );
+        let deleted = json!({
+            "projects": [{"id": "project-1", "deletedAt": at}],
+            "threads": []
+        });
+
+        // Soft-deleted project rows do not make the shell non-empty.
+        assert_eq!(shell_flags(&deleted, &conn, true), (true, Some(false)));
+
+        // Journal deletion clears the repair request; no thread history remains.
+        insert_orchestration_event(
+            &conn,
+            "e-deleted",
+            "project",
+            "project-1",
+            1,
+            "project.deleted",
+            at,
+        );
+        assert_eq!(shell_flags(&deleted, &conn, true), (false, Some(true)));
     }
 }
