@@ -126,6 +126,15 @@ impl AccountError {
     fn organization_required(&self) -> bool {
         self.code == "organization_required" && !self.organizations.is_empty()
     }
+    pub(crate) fn status(&self) -> u16 {
+        self.status
+    }
+    pub(crate) fn code(&self) -> &str {
+        &self.code
+    }
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
 }
 
 #[derive(Clone)]
