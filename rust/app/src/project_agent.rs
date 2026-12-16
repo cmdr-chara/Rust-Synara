@@ -14,6 +14,80 @@ fn err(message: impl Into<String>) -> WsErr {
     WsErr(message.into(), None)
 }
 
+fn hub_no_longer_empty_error() -> WsErr {
+    err("This hub is no longer empty — finish setup or delete it from the hub's settings.")
+}
+
+fn seed_document_content(logical_path: &str) -> Option<&'static str> {
+    match logical_path {
+        "overview.md" => Some("# Overview\n\nCoordinator is not configured.\n"),
+        "instructions.md" => Some("# Instructions\n\n"),
+        "notes.md" => Some("# Notes\n\n"),
+        "decisions.md" => Some("# Decisions\n\n"),
+        "archived.md" => Some("# Archived\n\n"),
+        "artifacts/index.md" => Some("# Artifacts\n\n"),
+        _ => None,
+    }
+}
+
+fn is_pristine_seed_document(logical_path: &str, content_hash: &str) -> bool {
+    seed_document_content(logical_path).is_some_and(|content| {
+        format!("{:x}", Sha256::digest(content.as_bytes())) == content_hash
+    })
+}
+
+fn list_visible_library_entries(dir: &PathBuf) -> Result<Vec<(String, bool)>, WsErr> {
+    const IGNORED: &[&str] = &[
+        ".DS_Store",
+        "Thumbs.db",
+        ".gitkeep",
+        ".gitignore",
+        ".gitattributes",
+        ".synara-library",
+    ];
+    let entries = std::fs::read_dir(dir)
+        .map_err(|_| err("Failed to list the hub library."))?;
+    let mut visible = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| err("Failed to list the hub library."))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if IGNORED.contains(&name.as_str()) || name.eq_ignore_ascii_case(".git") {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|_| err("Failed to list the hub library."))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            visible.push((name, true));
+        } else if file_type.is_file() {
+            visible.push((name, false));
+        }
+    }
+    Ok(visible)
+}
+
+fn library_is_empty(root: &PathBuf) -> Result<bool, WsErr> {
+    let metadata = match std::fs::metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(_) => return Err(err("Could not inspect the hub's library.")),
+    };
+    if !metadata.is_dir() {
+        return Ok(true);
+    }
+    let top = list_visible_library_entries(root)?;
+    if top.is_empty() {
+        return Ok(true);
+    }
+    if top.len() == 1 && top[0].0 == "Artifacts" && top[0].1 {
+        return Ok(list_visible_library_entries(&root.join("Artifacts"))?.is_empty());
+    }
+    Ok(false)
+}
+
 fn with_state_copy<T>(
     message: &'static str,
     f: impl FnOnce(&Connection) -> Result<T, WsErr>,
@@ -3415,14 +3489,46 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
     if confirm != title.trim() {
         return Err(err("Type the hub's name exactly to confirm deletion."));
     }
+    let config = config_row(&conn, &project_id).ok().flatten();
+    let library_path = config.as_ref().and_then(|c| cfg_get(c, 18));
+    let library_is_custom = library_path.is_some();
+    let library_root = resolve_library_root(&project_id, library_path)?;
+    let coord = config.as_ref().and_then(|c| cfg_get(c, 0));
     if payload["requireEmpty"].as_bool() == Some(true) {
-        let members: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM projection_threads WHERE project_id = ?1 AND deleted_at IS NULL",
-                [&project_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let mut has_non_coordinator_work = false;
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT thread_id FROM projection_threads WHERE project_id = ?1 AND deleted_at IS NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map([&project_id], |r| r.get::<_, String>(0)) {
+                for thread_id in rows.flatten() {
+                    if Some(&thread_id) != coord.as_ref() {
+                        has_non_coordinator_work = true;
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT thread_id FROM project_agent_thread_index WHERE project_id = ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map([&project_id], |r| r.get::<_, String>(0)) {
+                for thread_id in rows.flatten() {
+                    if Some(&thread_id) != coord.as_ref() {
+                        has_non_coordinator_work = true;
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT thread_id FROM project_agent_managed_workers WHERE project_id = ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map([&project_id], |r| r.get::<_, String>(0)) {
+                for thread_id in rows.flatten() {
+                    if Some(&thread_id) != coord.as_ref() {
+                        has_non_coordinator_work = true;
+                    }
+                }
+            }
+        }
         let tasks: i64 = conn
             .query_row(
                 "SELECT COUNT(1) FROM project_agent_tasks WHERE project_id = ?1",
@@ -3430,32 +3536,28 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        if members > 0 || tasks > 0 {
-            return Err(err(
-                "The hub still has work in it. Delete its threads and tasks first, or confirm deletion without the empty check.",
-            ));
+        if has_non_coordinator_work || tasks > 0 {
+            return Err(hub_no_longer_empty_error());
         }
-        let non_seed: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM project_agent_document_heads WHERE project_id = ?1 \
-                 AND logical_path NOT IN ('overview.md','instructions.md','notes.md','decisions.md','archived.md','artifacts/index.md')",
-                [&project_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if non_seed > 0 {
-            return Err(err(
-                "The hub still has work in it. Delete its threads and tasks first, or confirm deletion without the empty check.",
-            ));
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT logical_path, content_hash FROM project_agent_document_heads WHERE project_id = ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map([&project_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    if !is_pristine_seed_document(&row.0, &row.1) {
+                        return Err(hub_no_longer_empty_error());
+                    }
+                }
+            }
+        }
+        if !library_is_empty(&library_root)? {
+            return Err(hub_no_longer_empty_error());
         }
     }
-    let config = config_row(&conn, &project_id).ok().flatten();
-    let library_path = config.as_ref().and_then(|c| cfg_get(c, 18));
-    let library_is_custom = library_path.is_some();
-    let library_root = resolve_library_root(&project_id, library_path)?;
     // Threads first; upstream aborts the hub delete on the first failure so
     // the coordinator data is not torn down while a member is still alive.
-    let coord = config.as_ref().and_then(|c| cfg_get(c, 0));
     if let Some(ct) = &coord {
         dispatch_thread_result("thread.delete", ct)
             .map_err(|_| err("Failed to update hub threads."))?;
@@ -3492,7 +3594,7 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
         "project_agent_document_heads",
         "project_agent_evidence",
         "project_agent_memory_index",
-        "managed_workers",
+        "project_agent_managed_workers",
     ] {
         let _ = conn.execute(
             &format!("DELETE FROM {t} WHERE project_id = ?1"),
