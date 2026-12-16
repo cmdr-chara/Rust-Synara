@@ -1533,7 +1533,10 @@ pub(crate) fn provider_instance_unavailable_reason(
     }
 }
 
-pub(crate) fn provider_disabled_reason(definition: &AutomationDefinitionData) -> Option<String> {
+pub(crate) fn provider_disabled_reason_with_settings(
+    definition: &AutomationDefinitionData,
+    settings: &Value,
+) -> Option<String> {
     let model_selection = &definition.model_selection;
     let provider = model_selection
         .get("provider")
@@ -1544,8 +1547,12 @@ pub(crate) fn provider_disabled_reason(definition: &AutomationDefinitionData) ->
         .get("instanceId")
         .and_then(Value::as_str)
         .unwrap_or(provider);
+    provider_instance_unavailable_reason(settings, instance_id)
+}
+
+pub(crate) fn provider_disabled_reason(definition: &AutomationDefinitionData) -> Option<String> {
     let settings = crate::server_settings::current();
-    provider_instance_unavailable_reason(&settings, instance_id)
+    provider_disabled_reason_with_settings(definition, &settings)
 }
 
 /// Upstream `restartExhaustedBoundedDefinition`: a manual run on an exhausted

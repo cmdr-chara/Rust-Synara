@@ -19,7 +19,7 @@ use crate::automation::{
     automation_continues_thread, automation_requires_target_thread, continuation_eligibility,
     continuation_thread_id, definition_from_load_row, heartbeat_defer_state,
     heartbeat_thread_run_state, load_definition_data, make_permission_snapshot, parse_iso_ms_opt,
-    provider_disabled_reason,
+    provider_disabled_reason_with_settings,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
@@ -367,6 +367,16 @@ fn prepare_deferred_retry(
     run_id: &str,
     now: &str,
 ) -> Result<Option<PendingDispatch>, WsErr> {
+    let settings = crate::server_settings::current();
+    prepare_deferred_retry_with_settings(conn, run_id, now, &settings)
+}
+
+fn prepare_deferred_retry_with_settings(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    now: &str,
+    settings: &Value,
+) -> Result<Option<PendingDispatch>, WsErr> {
     let Some((automation_id, scheduled_for, stored_thread_id)) = load_deferred_run(conn, run_id)?
     else {
         return Ok(None);
@@ -377,7 +387,7 @@ fn prepare_deferred_retry(
     if definition.archived_at.is_some() || !definition.enabled {
         return Ok(None);
     }
-    if provider_disabled_reason(&definition).is_some() {
+    if provider_disabled_reason_with_settings(&definition, settings).is_some() {
         set_run_deferred(conn, run_id, &retry_after_now(now), now)?;
         return Ok(None);
     }
@@ -515,13 +525,28 @@ fn run_due_once_on<F>(
 where
     F: FnMut(&PendingDispatch) -> Result<(), WsErr>,
 {
+    let settings = crate::server_settings::current();
+    run_due_once_with_settings(conn, now, owner_id, pass_limit, &settings, dispatch)
+}
+
+fn run_due_once_with_settings<F>(
+    conn: &rusqlite::Connection,
+    now: &str,
+    owner_id: &str,
+    pass_limit: usize,
+    settings: &Value,
+    dispatch: &mut F,
+) -> Result<bool, WsErr>
+where
+    F: FnMut(&PendingDispatch) -> Result<(), WsErr>,
+{
     if !try_acquire_scheduler_lease(conn, owner_id, now)? {
         return Ok(false);
     }
     let deferred_runs = list_due_deferred_runs(conn, now, pass_limit)?;
     let mut dispatched_deferred = 0usize;
     for run_id in deferred_runs {
-        match prepare_deferred_retry(conn, &run_id, now) {
+        match prepare_deferred_retry_with_settings(conn, &run_id, now, settings) {
             Ok(Some(job)) => {
                 dispatched_deferred += 1;
                 if let Err(e) = dispatch(&job) {
@@ -560,7 +585,7 @@ where
             }
             continue;
         }
-        match fire_occurrence_on(conn, &automation, now) {
+        match fire_occurrence_on(conn, &automation, now, settings) {
             Ok(Some(job)) => {
                 if let Err(e) = dispatch(&job) {
                     eprintln!(
@@ -581,20 +606,101 @@ where
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn claim_scheduled_run_on(
+    conn: &rusqlite::Connection,
+    automation: &DueAutomation,
+    scheduled_for: &str,
+    now: &str,
+    next_run_at: Option<&str>,
+    consume_iteration: bool,
+    thread_id_override: Option<Option<&str>>,
+    deferred_until: Option<&str>,
+) -> Result<Option<String>, WsErr> {
+    let run_id = uuid_v4();
+    let continuation = continuation_thread_id(automation);
+    let thread_id: Option<String> = match thread_id_override {
+        Some(override_value) => override_value.map(str::to_string),
+        None => match &continuation {
+            None => Some(format!("{run_id}-thread")),
+            Some(thread_id) => {
+                if deferred_until.is_some() {
+                    None
+                } else {
+                    Some(thread_id.clone())
+                }
+            }
+        },
+    };
+    let thread_create_command_id = if continuation.is_none() {
+        Some(format!("{run_id}-thread-create"))
+    } else {
+        None
+    };
+    let permission_snapshot = make_permission_snapshot(automation, now).to_string();
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| err(format!("automation tx: {e}")))?;
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO automation_runs
+             (run_id, automation_id, project_id, thread_id, turn_id, trigger_type, status,
+              scheduled_for, deferred_until, claimed_by, claimed_at, lease_expires_at,
+              started_at, finished_at, thread_create_command_id, turn_start_command_id,
+              message_id, error, result_json, permission_snapshot_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, 'scheduled', 'pending', ?5, ?6, NULL, NULL, NULL,
+                     NULL, NULL, ?7, ?8, ?9, NULL, NULL, ?10, ?11, ?11)",
+            params![
+                run_id,
+                automation.id,
+                automation.project_id,
+                thread_id,
+                scheduled_for,
+                deferred_until,
+                thread_create_command_id,
+                format!("{run_id}-turn-start"),
+                format!("{run_id}-message"),
+                permission_snapshot,
+                now,
+            ],
+        )
+        .map_err(|e| err(format!("automation run insert: {e}")))?;
+    let inserted = inserted > 0;
+    let consume = if inserted && consume_iteration { 1 } else { 0 };
+    let updated = tx
+        .execute(
+            "UPDATE automation_definitions \
+             SET iteration_count = iteration_count + ?4, updated_at = ?2 \
+             WHERE automation_id = ?1 \
+               AND archived_at IS NULL \
+               AND enabled = 1 \
+               AND updated_at = ?3 \
+               AND (max_iterations IS NULL OR iteration_count < max_iterations)",
+            params![automation.id, now, automation.updated_at, consume],
+        )
+        .map_err(|e| err(format!("automation claim: {e}")))?;
+    if updated != 1 {
+        tx.rollback().ok();
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE automation_definitions SET next_run_at = ?2, updated_at = ?3 WHERE automation_id = ?1",
+        params![automation.id, next_run_at, now],
+    )
+    .map_err(|e| err(format!("automation schedule advance: {e}")))?;
+    tx.commit()
+        .map_err(|e| err(format!("automation tx commit: {e}")))?;
+    Ok(inserted.then_some(run_id))
+}
+
 fn fire_occurrence_on(
     conn: &rusqlite::Connection,
     automation: &DueAutomation,
     now: &str,
+    settings: &Value,
 ) -> Result<Option<PendingDispatch>, WsErr> {
     if automation.proposal_state.as_deref() == Some("pending") {
         return Ok(None);
-    }
-    if automation_requires_target_thread(&automation.mode)
-        && continuation_thread_id(automation).is_none()
-    {
-        return Err(err(
-            "Heartbeat automation has no target thread to continue.",
-        ));
     }
     let scheduled_for = automation.next_run_at.clone().unwrap_or_else(|| now.to_string());
     // Advance the schedule past NOW (coalescing downtime), never replaying
@@ -606,6 +712,48 @@ fn fire_occurrence_on(
         None,
     )
     .unwrap_or(None);
+    let schedule_type = automation
+        .schedule
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if let Some(disabled_reason) = provider_disabled_reason_with_settings(automation, settings) {
+        if schedule_type == "once" {
+            let deferred_until = retry_after_now(now);
+            claim_scheduled_run_on(
+                conn,
+                automation,
+                &scheduled_for,
+                now,
+                next.as_deref(),
+                true,
+                None,
+                Some(&deferred_until),
+            )?;
+            return Ok(None);
+        }
+        let claimed = claim_scheduled_run_on(
+            conn,
+            automation,
+            &scheduled_for,
+            now,
+            next.as_deref(),
+            false,
+            Some(None),
+            None,
+        )?;
+        if let Some(run_id) = claimed {
+            mark_run_skipped(conn, &run_id, &disabled_reason, now)?;
+        }
+        return Ok(None);
+    }
+    if automation_requires_target_thread(&automation.mode)
+        && continuation_thread_id(automation).is_none()
+    {
+        return Err(err(
+            "Heartbeat automation has no target thread to continue.",
+        ));
+    }
 
     let run_id = uuid_v4();
     let continuation = continuation_thread_id(automation);
@@ -716,11 +864,6 @@ fn fire_occurrence_on(
         tx.rollback().ok();
         return Ok(None);
     }
-    let schedule_type = automation
-        .schedule
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("");
     if schedule_type == "once"
         && (skipped_reason.is_some() || (eligibility_reason.is_none() && next.is_none()))
     {
@@ -2816,6 +2959,36 @@ mod tests {
         .unwrap();
     }
 
+    fn provider_disabled_settings() -> Value {
+        json!({
+            "providers": {
+                "codex": {"enabled": false},
+                "claudeAgent": {"enabled": false},
+                "cursor": {"enabled": false},
+                "opencode": {"enabled": false},
+                "droid": {"enabled": false}
+            },
+            "providerInstances": {
+                "codex": {"driver": "codex", "enabled": false},
+                "claudeAgent": {"driver": "claudeAgent", "enabled": false},
+                "cursor": {"driver": "cursor", "enabled": false},
+                "opencode": {"driver": "opencode", "enabled": false},
+                "droid": {"driver": "droid", "enabled": false}
+            },
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5-codex"}
+        })
+    }
+
+    fn provider_enabled_settings() -> Value {
+        json!({
+            "providers": {"codex": {"enabled": true}},
+            "providerInstances": {
+                "codex": {"driver": "codex", "enabled": true}
+            },
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5-codex"}
+        })
+    }
+
     #[test]
     fn scheduler_lease_is_exclusive_refreshes_and_reclaims_after_expiry() {
         let conn = test_conn();
@@ -3023,6 +3196,279 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hb_scheduled_runs, 0);
+    }
+
+    #[test]
+    fn provider_disabled_scheduled_recurring_skips_without_consuming_iteration_and_resumes() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-provider-disabled", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"interval\",\"everySeconds\":300}', \
+                 max_iterations = 1, stop_after_consecutive_failures = 1 \
+             WHERE automation_id = 'auto-provider-disabled'",
+            [],
+        )
+        .unwrap();
+        set_definition_due(&conn, "auto-provider-disabled", now);
+
+        let disabled_settings = provider_disabled_settings();
+        let mut dispatched = Vec::new();
+        let ran = run_due_once_with_settings(
+            &conn,
+            now,
+            "owner",
+            3,
+            &disabled_settings,
+            &mut |job| {
+                dispatched.push(job.run_id.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(ran);
+        assert!(dispatched.is_empty());
+
+        let (enabled, iterations, failures, next_run, disabled_reason): (
+            i64,
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT enabled, iteration_count, consecutive_failure_count, next_run_at, \
+                        disabled_reason FROM automation_definitions \
+                 WHERE automation_id = 'auto-provider-disabled'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(enabled, 1);
+        assert_eq!(iterations, 0);
+        assert_eq!(failures, 0);
+        assert_eq!(next_run.as_deref(), Some("2026-06-16T10:05:00.000Z"));
+        assert_eq!(disabled_reason, None);
+
+        let (status, error, finished_at, result_json, deferred_until, thread_id, scheduled_for, trigger_type): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT status, error, finished_at, result_json, deferred_until, thread_id, \
+                        scheduled_for, trigger_type FROM automation_runs \
+                 WHERE automation_id = 'auto-provider-disabled'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(status, "skipped");
+        assert_eq!(
+            error.as_deref(),
+            Some("Codex is disabled in Settings > Providers.")
+        );
+        assert_eq!(finished_at.as_deref(), Some(now));
+        assert_eq!(deferred_until, None);
+        assert_eq!(thread_id, None);
+        assert_eq!(scheduled_for, now);
+        assert_eq!(trigger_type, "scheduled");
+        let result: Value = serde_json::from_str(&result_json.unwrap()).unwrap();
+        assert_eq!(result["outcome"], json!("no-findings"));
+        assert_eq!(
+            result["summary"],
+            json!("Codex is disabled in Settings > Providers.")
+        );
+        assert_eq!(result["severity"], json!("info"));
+        assert_eq!(result["unread"], json!(false));
+        assert_eq!(result["archivedAt"], json!(now));
+
+        let enabled_settings = provider_enabled_settings();
+        let mut resumed = Vec::new();
+        let ran = run_due_once_with_settings(
+            &conn,
+            "2026-06-16T10:05:00.000Z",
+            "owner",
+            3,
+            &enabled_settings,
+            &mut |job| {
+                resumed.push((job.automation.id.clone(), job.run_id.clone()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(ran);
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].0, "auto-provider-disabled");
+        let (iterations, next_run): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT iteration_count, next_run_at FROM automation_definitions \
+                 WHERE automation_id = 'auto-provider-disabled'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(iterations, 1);
+        assert_eq!(next_run.as_deref(), Some("2026-06-16T10:10:00.000Z"));
+        let scheduled_runs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automation_runs \
+                 WHERE automation_id = 'auto-provider-disabled' \
+                   AND trigger_type = 'scheduled'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(scheduled_runs, 2);
+        let resumed_status: String = conn
+            .query_row(
+                "SELECT status FROM automation_runs WHERE run_id = ?1",
+                params![resumed[0].1],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(resumed_status, "pending");
+    }
+
+    #[test]
+    fn provider_disabled_scheduled_once_defers_until_provider_is_re_enabled() {
+        let conn = test_conn();
+        let run_at = "2026-06-16T10:00:15.000Z";
+        let deferred_until = "2026-06-16T10:00:30.000Z";
+        insert_definition(&conn, "auto-provider-disabled-once", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions SET schedule_json = ?1 \
+             WHERE automation_id = 'auto-provider-disabled-once'",
+            params![json!({"type": "once", "runAt": run_at}).to_string()],
+        )
+        .unwrap();
+        set_definition_due(&conn, "auto-provider-disabled-once", run_at);
+
+        let disabled_settings = provider_disabled_settings();
+        let mut dispatched = Vec::new();
+        let ran = run_due_once_with_settings(
+            &conn,
+            run_at,
+            "owner",
+            3,
+            &disabled_settings,
+            &mut |job| {
+                dispatched.push(job.run_id.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(ran);
+        assert!(dispatched.is_empty());
+
+        let (run_id, status, deferred, thread_id): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT run_id, status, deferred_until, thread_id FROM automation_runs \
+                 WHERE automation_id = 'auto-provider-disabled-once'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(deferred.as_deref(), Some(deferred_until));
+        let planned_thread_id = format!("{run_id}-thread");
+        assert_eq!(thread_id.as_deref(), Some(planned_thread_id.as_str()));
+        let (enabled, iterations, next_run, disabled_reason): (
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT enabled, iteration_count, next_run_at, disabled_reason \
+                 FROM automation_definitions WHERE automation_id = 'auto-provider-disabled-once'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(enabled, 1);
+        assert_eq!(iterations, 1);
+        assert_eq!(next_run, None);
+        assert_eq!(disabled_reason, None);
+
+        let enabled_settings = provider_enabled_settings();
+        let mut resumed = Vec::new();
+        let ran = run_due_once_with_settings(
+            &conn,
+            deferred_until,
+            "owner",
+            3,
+            &enabled_settings,
+            &mut |job| {
+                resumed.push((job.run_id.clone(), job.automation.id.clone()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(ran);
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].0, run_id);
+        assert_eq!(resumed[0].1, "auto-provider-disabled-once");
+        let (enabled, disabled_reason, next_run): (i64, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT enabled, disabled_reason, next_run_at FROM automation_definitions \
+                 WHERE automation_id = 'auto-provider-disabled-once'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(enabled, 0);
+        assert_eq!(disabled_reason.as_deref(), Some("schedule"));
+        assert_eq!(next_run, None);
+        let (status, deferred_until_after): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, deferred_until FROM automation_runs WHERE run_id = ?1",
+                params![run_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(deferred_until_after, None);
+        let scheduled_runs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automation_runs \
+                 WHERE automation_id = 'auto-provider-disabled-once' \
+                   AND trigger_type = 'scheduled'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(scheduled_runs, 1);
     }
 
     #[test]
