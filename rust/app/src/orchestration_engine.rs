@@ -1419,8 +1419,8 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             .get("command")
             .and_then(Value::as_object)
             .ok_or_else(|| err("orchestration.settleTurnDispatch expects a command object"))?;
-        let normalized_project_command = normalize_project_command_workspace(command)?;
-        return settle_turn_dispatch(normalized_project_command.as_ref().unwrap_or(command));
+        let normalized_command = normalize_dispatch_command(command)?;
+        return settle_turn_dispatch(normalized_command.as_ref().unwrap_or(command));
     }
     let command = payload
         .as_object()
@@ -1429,8 +1429,8 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| err("orchestration.dispatchCommand payload is missing type"))?;
-    let normalized_project_command = normalize_project_command_workspace(command)?;
-    let command = normalized_project_command.as_ref().unwrap_or(command);
+    let normalized_command = normalize_dispatch_command(command)?;
+    let command = normalized_command.as_ref().unwrap_or(command);
     let result = match command_type {
         "thread.create" => thread_create(command),
         "thread.handoff.create" => lineage_create(command, true),
@@ -5246,8 +5246,82 @@ fn canonicalize_additional_project_folders(
 }
 
 /// Project workspace commands entering through the public dispatch boundary are
-/// canonical before validation or journaling. Managed workspace scaffolding and
-/// attachment normalization are separate upstream slices.
+/// canonical before validation or journaling. Managed workspace scaffolding runs
+/// only after acceptance; turn-start attachment ids are normalized here.
+fn to_safe_thread_attachment_segment(thread_id: &str) -> Option<String> {
+    let lowered = thread_id.trim().to_lowercase();
+    let mut sanitized = String::with_capacity(lowered.len());
+    for ch in lowered.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            sanitized.push(ch);
+        } else if !sanitized.ends_with('-') {
+            sanitized.push('-');
+        }
+    }
+    let trimmed = sanitized.trim_start_matches(['-', '_']);
+    let truncated: String = trimmed.chars().take(80).collect();
+    let segment = truncated.trim_end_matches(['-', '_']);
+    if segment.is_empty() {
+        None
+    } else {
+        Some(segment.to_string())
+    }
+}
+
+fn create_attachment_id(thread_id: &str) -> Option<String> {
+    to_safe_thread_attachment_segment(thread_id).map(|segment| format!("{segment}-{}", uuid_v4()))
+}
+
+fn normalize_turn_start_assistant_selection_attachments(
+    command: &Map<String, Value>,
+) -> Result<Option<Map<String, Value>>, WsErr> {
+    if command.get("type").and_then(Value::as_str) != Some("thread.turn.start") {
+        return Ok(None);
+    }
+    let Some(message) = command.get("message").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(attachments) = message.get("attachments").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let thread_id = s(command, "threadId").unwrap_or_default();
+    let mut normalized_attachments = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let is_assistant_selection = attachment
+            .as_object()
+            .and_then(|attachment| attachment.get("type"))
+            .and_then(Value::as_str)
+            == Some("assistant-selection");
+        if !is_assistant_selection {
+            normalized_attachments.push(attachment.clone());
+            continue;
+        }
+        let attachment_object = attachment.as_object().cloned().unwrap_or_default();
+        let attachment_id = create_attachment_id(&thread_id)
+            .ok_or_else(|| err("Failed to create a safe attachment id."))?;
+        normalized_attachments.push(json!({
+            "type": "assistant-selection",
+            "id": attachment_id,
+            "assistantMessageId": attachment_object.get("assistantMessageId").cloned().unwrap_or(Value::Null),
+            "text": attachment_object.get("text").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    let mut normalized_message = message.clone();
+    normalized_message.insert("attachments".into(), Value::Array(normalized_attachments));
+    let mut normalized = command.clone();
+    normalized.insert("message".into(), Value::Object(normalized_message));
+    Ok(Some(normalized))
+}
+
+fn normalize_dispatch_command(
+    command: &Map<String, Value>,
+) -> Result<Option<Map<String, Value>>, WsErr> {
+    if let Some(normalized) = normalize_project_command_workspace(command)? {
+        return Ok(Some(normalized));
+    }
+    normalize_turn_start_assistant_selection_attachments(command)
+}
+
 fn normalize_project_command_workspace(
     command: &Map<String, Value>,
 ) -> Result<Option<Map<String, Value>>, WsErr> {
@@ -13101,6 +13175,75 @@ mod claude_cache_review_assessment_tests {
             .unwrap()
             .is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn turn_start_normalizes_assistant_selection_attachment_ids() {
+        let command = json!({
+            "type": "thread.turn.start",
+            "threadId": "  Thread.Foo/unsafe space__tail  ",
+            "message": {
+                "messageId": "m1",
+                "text": "use this",
+                "attachments": [
+                    {
+                        "type": "assistant-selection",
+                        "id": "../client-controlled",
+                        "assistantMessageId": "assistant-1",
+                        "text": "selected output",
+                        "extra": "dropped"
+                    },
+                    {"type": "image", "id": "att_v2_keep", "name": "image.png"}
+                ]
+            }
+        });
+        let normalized = normalize_dispatch_command(command.as_object().unwrap())
+            .unwrap()
+            .expect("turn start must be normalized");
+        let attachments = normalized
+            .get("message")
+            .and_then(|message| message.get("attachments"))
+            .and_then(Value::as_array)
+            .unwrap();
+        let selection = attachments[0].as_object().unwrap();
+        let generated = selection.get("id").and_then(Value::as_str).unwrap();
+        assert!(generated.starts_with("thread-foo-unsafe-space__tail-"));
+        assert!(generated.len() > "thread-foo-unsafe-space__tail-".len());
+        assert_ne!(generated, "../client-controlled");
+        assert_eq!(
+            selection.get("assistantMessageId").and_then(Value::as_str),
+            Some("assistant-1")
+        );
+        assert_eq!(
+            selection.get("text").and_then(Value::as_str),
+            Some("selected output")
+        );
+        assert!(!selection.contains_key("extra"));
+        assert_eq!(attachments[1].get("id").and_then(Value::as_str), Some("att_v2_keep"));
+
+        let unsafe_command = json!({
+            "type": "thread.turn.start",
+            "threadId": "!!!",
+            "message": {
+                "attachments": [{
+                    "type": "assistant-selection",
+                    "assistantMessageId": "assistant-1",
+                    "text": "selected output"
+                }]
+            }
+        });
+        let error = normalize_dispatch_command(unsafe_command.as_object().unwrap())
+            .expect_err("unsafe thread ids must reject attachment id generation");
+        assert_eq!(error.0, "Failed to create a safe attachment id.");
+
+        assert_eq!(
+            to_safe_thread_attachment_segment(&"x".repeat(100)).map(|segment| segment.len()),
+            Some(80)
+        );
+        assert_eq!(
+            to_safe_thread_attachment_segment("a//b---c__d--"),
+            Some("a-b-c__d".to_string())
+        );
     }
 
     #[test]
