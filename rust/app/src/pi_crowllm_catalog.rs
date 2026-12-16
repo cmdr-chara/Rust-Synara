@@ -148,7 +148,7 @@ fn crowllm_stored_credential_present(
     }
     match credential.get("key") {
         Some(Value::String(raw)) => {
-            crate::pi_opencode_catalog::auth_key_resolves(raw, &credential, env_value)
+            crate::pi_opencode_catalog::auth_key_resolves(raw, &credential, env_value, None)
         }
         Some(value) => crate::pi_opencode_catalog::credential_is_truthy(value),
         None => false,

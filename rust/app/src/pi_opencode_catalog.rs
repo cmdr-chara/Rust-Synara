@@ -12,13 +12,20 @@
 //! Everything fetched is public metadata: no credentials are read, written,
 //! or replayed — `auth.json` credentials are inspected only for the upstream
 //! Pi 1.4.0 configured-auth decision (credential type and key resolvability,
-//! never a usable key value), and `models.json` provider `apiKey` references
-//! are resolved only to the same boolean gate.
+//! including executing an `api_key` `!command` the way `AuthStorage.read` does
+//! through `resolveConfigValue`, never retaining a usable key value), and
+//! `models.json` provider `apiKey` references are resolved only to the same
+//! boolean gate.
 
 use crate::acp_runner::err;
+use crate::process_command::{
+    CliCommandError, CliCommandOptions, CliOutputMode, run_command_capture_with_timeout,
+};
 use crate::todo::WsErr;
 use serde_json::{Value, json};
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 const CATALOG_URL: &str = "https://pi.dev/api/models/providers/opencode";
 const INVENTORY_URL: &str = "https://opencode.ai/inference/v1/models";
@@ -238,6 +245,14 @@ pub(crate) fn credential_is_truthy(value: &Value) -> bool {
     }
 }
 
+const PI_AUTH_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const PI_AUTH_COMMAND_MAX_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Pi 1.4.0 `resolve-config-value.ts` caches every shell command result for
+/// the process lifetime under the full `!command` string (including failures).
+static PI_AUTH_COMMAND_CACHE: LazyLock<Mutex<std::collections::HashMap<String, Option<String>>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
 fn credential_env_value(credential: &Value, name: &str) -> Option<String> {
     credential
         .get("env")
@@ -248,17 +263,242 @@ fn credential_env_value(credential: &Value, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Upstream `resolveConfigValue` truthiness for a stored `api_key`: `$NAME`
+enum PiAuthShellError {
+    NotExecuted,
+    Failed,
+}
+
+fn spawn_missing_executable(message: &str) -> bool {
+    let normalized = message.to_ascii_lowercase();
+    normalized.contains("enoent")
+        || normalized.contains("os error 2")
+        || normalized.contains("cannot find the file")
+        || normalized.contains("program not found")
+        || normalized.contains("no such file")
+}
+
+fn run_pi_auth_shell(
+    mut command: ProcessCommand,
+    stdin_command: Option<&str>,
+    command_environment: Option<&[(String, String)]>,
+    timeout: Duration,
+) -> Result<Option<String>, PiAuthShellError> {
+    if let Some(environment) = command_environment {
+        command.env_clear();
+        for (key, value) in environment {
+            command.env(key, value);
+        }
+    }
+    if stdin_command.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let options = CliCommandOptions {
+        max_buffer_bytes: PI_AUTH_COMMAND_MAX_BUFFER_BYTES,
+        output_mode: CliOutputMode::Error,
+    };
+    match run_command_capture_with_timeout(
+        command,
+        timeout,
+        stdin_command.map(str::to_string),
+        options,
+    ) {
+        Ok(capture) => {
+            if capture.timed_out || capture.code != 0 {
+                return Ok(None);
+            }
+            let value = capture.stdout.trim();
+            Ok((!value.is_empty()).then(|| value.to_string()))
+        }
+        Err(CliCommandError::Spawn(message)) if spawn_missing_executable(&message) => {
+            Err(PiAuthShellError::NotExecuted)
+        }
+        Err(CliCommandError::Internal(_)) => Err(PiAuthShellError::Failed),
+        Err(_) => Ok(None),
+    }
+}
+
+#[cfg(windows)]
+fn find_pi_auth_bash_shell(env_value: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        let Some(base) = env_value(key).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let candidate = std::path::Path::new(&base)
+            .join("Git")
+            .join("bin")
+            .join("bash.exe");
+        if std::fs::metadata(&candidate).is_ok() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("bash.exe"));
+    }
+    if let Some(path) = env_value("PATH").filter(|value| !value.is_empty()) {
+        for directory in std::env::split_paths(std::ffi::OsStr::new(path.as_str())) {
+            candidates.push(directory.join("bash.exe"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| std::fs::metadata(candidate).is_ok())
+        .map(|candidate| candidate.to_string_lossy().to_string())
+}
+
+#[cfg(windows)]
+fn is_conventional_windows_wsl_bash_path(normalized: &str) -> bool {
+    let bytes = normalized.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_lowercase()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+    {
+        return false;
+    }
+    let rest = &normalized[2..];
+    rest == "\\windows\\system32\\bash.exe" || rest == "\\windows\\sysnative\\bash.exe"
+}
+
+#[cfg(windows)]
+fn is_legacy_wsl_bash_path(
+    path: &str,
+    env_value: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    let Some(system_root) = env_value("SystemRoot").filter(|value| !value.is_empty()) else {
+        return is_conventional_windows_wsl_bash_path(&normalized);
+    };
+    let root = system_root.replace('/', "\\").to_ascii_lowercase();
+    let root = root.trim_end_matches('\\');
+    let bytes = root.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_lowercase() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return false;
+    }
+    normalized == format!("{root}\\system32\\bash.exe")
+        || normalized == format!("{root}\\sysnative\\bash.exe")
+}
+
+#[cfg(windows)]
+fn execute_pi_auth_command_uncached(
+    command_config: &str,
+    env_value: &dyn Fn(&str) -> Option<String>,
+    command_environment: Option<&[(String, String)]>,
+    timeout: Duration,
+) -> Option<String> {
+    let command = command_config.strip_prefix('!')?;
+    if let Some(bash) = find_pi_auth_bash_shell(env_value) {
+        let stdin_command = if is_legacy_wsl_bash_path(&bash, env_value) {
+            Some(command.to_string())
+        } else {
+            None
+        };
+        let mut builder = ProcessCommand::new(&bash);
+        if stdin_command.is_some() {
+            builder.arg("-s");
+        } else {
+            builder.arg("-c").arg(command);
+        }
+        match run_pi_auth_shell(
+            builder,
+            stdin_command.as_deref(),
+            command_environment,
+            timeout,
+        ) {
+            Ok(value) => return value,
+            Err(PiAuthShellError::NotExecuted) => {}
+            Err(PiAuthShellError::Failed) => return None,
+        }
+    }
+    use std::os::windows::process::CommandExt;
+    let shell = env_value("ComSpec")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "cmd.exe".to_string());
+    let mut builder = ProcessCommand::new(shell);
+    builder.args(["/D", "/S", "/C"]);
+    // Node execSync passes the command line through `windowsVerbatimArguments`
+    // as one outer-quoted argument; `cmd /S` strips only that outer pair, so
+    // inner quotes are preserved instead of being backslash-escaped.
+    builder.raw_arg(format!("\"{command}\""));
+    match run_pi_auth_shell(builder, None, command_environment, timeout) {
+        Ok(value) => value,
+        Err(_) => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn execute_pi_auth_command_uncached(
+    command_config: &str,
+    _env_value: &dyn Fn(&str) -> Option<String>,
+    command_environment: Option<&[(String, String)]>,
+    timeout: Duration,
+) -> Option<String> {
+    let command = command_config.strip_prefix('!')?;
+    let mut builder = ProcessCommand::new("/bin/sh");
+    builder.args(["-c", command]);
+    match run_pi_auth_shell(builder, None, command_environment, timeout) {
+        Ok(value) => value,
+        Err(_) => None,
+    }
+}
+
+fn execute_pi_auth_command(
+    command_config: &str,
+    env_value: &dyn Fn(&str) -> Option<String>,
+    command_environment: Option<&[(String, String)]>,
+    timeout: Duration,
+) -> Option<String> {
+    if !command_config.starts_with('!') {
+        return None;
+    }
+    if let Some(cached) = PI_AUTH_COMMAND_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(command_config)
+    {
+        return cached.clone();
+    }
+    let result = execute_pi_auth_command_uncached(
+        command_config,
+        env_value,
+        command_environment,
+        timeout,
+    );
+    PI_AUTH_COMMAND_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(command_config.to_string(), result.clone());
+    result
+}
+
+/// Upstream `resolveConfigValue` for a stored `api_key`: `$NAME`
 /// interpolation consults the credential's `env` map first and then the
-/// effective environment, and the whole value must resolve. Command values are
-/// treated as configured without execution so credentials are never run here.
+/// effective environment, and the whole value must resolve. A leading
+/// `!command` is executed by `AuthStorage.read` with a 10s timeout, inherited
+/// effective environment, and trimmed stdout; empty output or a failed shell
+/// leaves the key unresolved.
 pub(crate) fn auth_key_resolves(
     raw: &str,
     credential: &Value,
     env_value: &dyn Fn(&str) -> Option<String>,
+    command_environment: Option<&[(String, String)]>,
 ) -> bool {
     if raw.starts_with('!') {
-        return true;
+        return execute_pi_auth_command(
+            raw,
+            env_value,
+            command_environment,
+            PI_AUTH_COMMAND_TIMEOUT,
+        )
+        .is_some();
     }
     let env_names = config_value_env_var_names(raw);
     if env_names.is_empty() {
@@ -277,13 +517,15 @@ pub(crate) fn auth_key_resolves(
 fn stored_credential_configured(
     credential: &Value,
     env_value: &dyn Fn(&str) -> Option<String>,
+    command_environment: Option<&[(String, String)]>,
 ) -> bool {
     let api_key_type = credential.get("type").and_then(Value::as_str) == Some("api_key");
     match credential.get("key") {
         None => opencode_env_configured(env_value),
         Some(Value::String(raw)) => {
             if api_key_type {
-                auth_key_resolves(raw, credential, env_value) || opencode_env_configured(env_value)
+                auth_key_resolves(raw, credential, env_value, command_environment)
+                    || opencode_env_configured(env_value)
             } else {
                 !raw.is_empty() || opencode_env_configured(env_value)
             }
@@ -1044,19 +1286,27 @@ fn opencode_radius_oauth_configured(agent_dir: &std::path::Path) -> bool {
 ///   references) and otherwise by `OPENCODE_API_KEY`;
 /// - with no stored credential, a `models.json` `apiKey` is authoritative, else
 ///   the built-in `OPENCODE_API_KEY` lookup applies.
-fn opencode_configured_auth_present(
+fn opencode_configured_auth_present_with_environment(
     agent_dir: &std::path::Path,
     env_value: &dyn Fn(&str) -> Option<String>,
+    command_environment: Option<&[(String, String)]>,
 ) -> bool {
     match stored_auth_credential(agent_dir, "opencode") {
         Some(credential) if credential_is_truthy(&credential) => {
             if credential.get("type").and_then(Value::as_str) == Some("oauth") {
                 return opencode_radius_oauth_configured(agent_dir);
             }
-            stored_credential_configured(&credential, env_value)
+            stored_credential_configured(&credential, env_value, command_environment)
         }
         _ => configured_auth_without_credential(agent_dir, env_value),
     }
+}
+
+fn opencode_configured_auth_present(
+    agent_dir: &std::path::Path,
+    env_value: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    opencode_configured_auth_present_with_environment(agent_dir, env_value, None)
 }
 
 const BUILTIN_OPENCODE_CHAT_APIS: [&str; 4] = [
@@ -1472,7 +1722,11 @@ fn refresh_pi_opencode_catalog_for_environment(
         return;
     }
     let env_value = |name: &str| environment_value(environment, name);
-    let auth_present = opencode_configured_auth_present(agent_dir, &env_value);
+    let auth_present = opencode_configured_auth_present_with_environment(
+        agent_dir,
+        &env_value,
+        Some(environment),
+    );
     refresh_pi_opencode_catalog_with_auth(agent_dir, auth_present);
 }
 
@@ -3400,6 +3654,330 @@ mod tests {
             opencode_model_ids(&read_models_json(&dir)),
             vec!["catalog-model"]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn command_trimmed_success() -> &'static str {
+        if cfg!(windows) {
+            "!echo    synthetic-key    "
+        } else {
+            "!printf '  synthetic-key  \\n'"
+        }
+    }
+
+    fn command_only_whitespace() -> &'static str {
+        if cfg!(windows) {
+            "!echo(   "
+        } else {
+            "!printf '     \\n'"
+        }
+    }
+
+    fn command_failed() -> &'static str {
+        "!exit 1"
+    }
+
+    fn command_prints_env(name: &str) -> String {
+        if cfg!(windows) {
+            format!("!if defined {name} echo configured")
+        } else {
+            format!("!test -n \"${name}\" && echo configured")
+        }
+    }
+
+    fn command_appends_marker(marker: &std::path::Path) -> String {
+        let marker = marker.to_string_lossy();
+        if cfg!(windows) {
+            format!("!echo x>>\"{marker}\" & echo configured")
+        } else {
+            format!("!echo x >> '{marker}' ; echo configured")
+        }
+    }
+
+    fn command_prints_cwd() -> &'static str {
+        if cfg!(windows) { "!cd" } else { "!pwd" }
+    }
+
+    fn command_hangs() -> &'static str {
+        if cfg!(windows) {
+            "!ping -n 3 127.0.0.1 >nul"
+        } else {
+            "!while :; do :; done"
+        }
+    }
+
+    fn command_writes_marker(marker: &std::path::Path) -> String {
+        let marker = marker.to_string_lossy();
+        if cfg!(windows) {
+            format!("!echo ran>\"{marker}\" & echo configured")
+        } else {
+            format!("!echo ran > '{marker}' ; echo configured")
+        }
+    }
+
+    #[test]
+    fn auth_json_command_keys_execute_like_pi_1_4_0() {
+        let no_env = |_: &str| -> Option<String> { None };
+        let empty_env: &[(String, String)] = &[];
+        let started = std::time::Instant::now();
+        assert_eq!(
+            execute_pi_auth_command(
+                command_trimmed_success(),
+                &no_env,
+                Some(empty_env),
+                Duration::from_secs(5)
+            )
+            .as_deref(),
+            Some("synthetic-key")
+        );
+        assert_eq!(
+            execute_pi_auth_command(
+                command_trimmed_success(),
+                &no_env,
+                None,
+                Duration::from_secs(5)
+            )
+            .as_deref(),
+            Some("synthetic-key")
+        );
+        assert_eq!(
+            execute_pi_auth_command(
+                command_only_whitespace(),
+                &no_env,
+                None,
+                Duration::from_secs(5)
+            ),
+            None
+        );
+        assert_eq!(
+            execute_pi_auth_command(
+                command_failed(),
+                &no_env,
+                None,
+                Duration::from_secs(5)
+            ),
+            None
+        );
+        let env_value = |_: &str| -> Option<String> { None };
+        let unset_probe = command_prints_env("SYNARA_CMD_PROBE_A");
+        let set_probe = command_prints_env("SYNARA_CMD_PROBE_B");
+        let with_probe: Vec<(String, String)> =
+            vec![("SYNARA_CMD_PROBE_B".to_string(), "1".to_string())];
+        assert_eq!(
+            execute_pi_auth_command(&unset_probe, &env_value, Some(empty_env), Duration::from_secs(5)),
+            None
+        );
+        assert_eq!(
+            execute_pi_auth_command(
+                &set_probe,
+                &env_value,
+                Some(&with_probe),
+                Duration::from_secs(5)
+            )
+            .as_deref(),
+            Some("configured")
+        );
+        let cwd = execute_pi_auth_command(
+            command_prints_cwd(),
+            &env_value,
+            Some(empty_env),
+            Duration::from_secs(5),
+        )
+        .expect("cwd output");
+        let current = std::env::current_dir()
+            .expect("current dir")
+            .to_string_lossy()
+            .to_string();
+        if cfg!(windows) {
+            assert!(cwd.eq_ignore_ascii_case(&current), "{cwd} != {current}");
+        } else {
+            assert_eq!(cwd, current);
+        }
+        let loaded = execute_pi_auth_command(
+            command_hangs(),
+            &env_value,
+            Some(empty_env),
+            Duration::from_millis(100),
+        );
+        assert!(loaded.is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn auth_json_command_gate_matches_pi_1_4_0() {
+        let no_env = |_: &str| -> Option<String> { None };
+        let only_opencode_env = env_with(&[("OPENCODE_API_KEY", "synthetic")]);
+        let empty_env: &[(String, String)] = &[];
+        let dir = temp_auth_dir("pi-catalog-command-gate");
+        let write_auth = |value: Value| {
+            std::fs::write(dir.join("auth.json"), value.to_string()).unwrap();
+        };
+
+        write_auth(json!({"opencode": {"type": "api_key", "key": command_trimmed_success()}}));
+        assert!(opencode_configured_auth_present_with_environment(
+            &dir,
+            &no_env,
+            Some(empty_env)
+        ));
+
+        for command in [command_only_whitespace(), command_failed()] {
+            write_auth(json!({"opencode": {"type": "api_key", "key": command}}));
+            assert!(!opencode_configured_auth_present_with_environment(
+                &dir,
+                &no_env,
+                Some(empty_env)
+            ));
+            assert!(opencode_configured_auth_present_with_environment(
+                &dir,
+                &only_opencode_env,
+                Some(empty_env)
+            ));
+        }
+
+        let auth_env_probe = command_prints_env("SYNARA_CMD_GATE_PROBE");
+        write_auth(json!({
+            "opencode": {
+                "type": "api_key",
+                "key": auth_env_probe,
+                "env": {"SYNARA_CMD_GATE_PROBE": "from-auth"}
+            }
+        }));
+        assert!(!opencode_configured_auth_present_with_environment(
+            &dir,
+            &no_env,
+            Some(empty_env)
+        ));
+        let gate_probe_command = command_prints_env("SYNARA_CMD_GATE_ENV");
+        write_auth(json!({
+            "opencode": {
+                "type": "api_key",
+                "key": gate_probe_command,
+            }
+        }));
+        let probe_env = vec![("SYNARA_CMD_GATE_ENV".to_string(), "1".to_string())];
+        let probe_lookup = env_with(&[("SYNARA_CMD_GATE_ENV", "1")]);
+        assert!(opencode_configured_auth_present_with_environment(
+            &dir,
+            &probe_lookup,
+            Some(&probe_env)
+        ));
+
+        let marker = dir.join("command-ran.txt");
+        let command = command_writes_marker(&marker);
+        write_auth(json!({"opencode": {"type": "api_key", "key": command}}));
+        assert!(!marker.exists());
+        assert!(opencode_configured_auth_present_with_environment(
+            &dir,
+            &no_env,
+            Some(empty_env)
+        ));
+        assert!(marker.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_json_command_results_are_cached_for_process_lifetime() {
+        let no_env = |_: &str| -> Option<String> { None };
+        let empty_env: &[(String, String)] = &[];
+        let dir = temp_auth_dir("pi-catalog-command-cache");
+        let marker = dir.join("cached-command-ran.txt");
+        let command = command_appends_marker(&marker);
+        std::fs::write(
+            dir.join("auth.json"),
+            json!({"opencode":{"type":"api_key","key":command}}).to_string(),
+        )
+        .unwrap();
+        assert!(opencode_configured_auth_present_with_environment(
+            &dir,
+            &no_env,
+            Some(empty_env)
+        ));
+        assert!(opencode_configured_auth_present_with_environment(
+            &dir,
+            &no_env,
+            Some(empty_env)
+        ));
+        let marker_text = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(
+            marker_text.lines().filter(|line| !line.trim().is_empty()).count(),
+            1,
+            "Pi caches a resolved command key by its full config string"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_json_object_api_keys_fail_closed_without_env_fallback() {
+        let no_env = |_: &str| -> Option<String> { None };
+        let only_opencode_env = env_with(&[("OPENCODE_API_KEY", "synthetic")]);
+        let empty_env: &[(String, String)] = &[];
+        let dir = temp_auth_dir("pi-catalog-object-key");
+        let configs = [
+            r#"{"opencode":{"type":"api_key","key":{"command":"echo hi"}}}"#,
+            r#"{"opencode":{"type":"api_key","key":null}}"#,
+            r#"{"opencode":{"type":"api_key","key":false}}"#,
+            r#"{"opencode":{"type":"api_key","key":0}}"#,
+            r#"{"opencode":{"type":"api_key","key":["echo"]}}"#,
+        ];
+        for content in configs {
+            std::fs::write(dir.join("auth.json"), content).unwrap();
+            assert!(!opencode_configured_auth_present_with_environment(&dir, &only_opencode_env, Some(empty_env)), "{content}");
+            assert!(!opencode_configured_auth_present_with_environment(&dir, &no_env, Some(empty_env)), "{content}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn models_json_command_is_counted_without_execution() {
+        let no_env = |_: &str| -> Option<String> { None };
+        let empty_env: &[(String, String)] = &[];
+        let dir = temp_auth_dir("pi-catalog-models-command");
+        let marker = dir.join("models-command-ran.txt");
+        let command = command_writes_marker(&marker);
+        std::fs::write(
+            dir.join("models.json"),
+            json!({"providers":{"opencode":{"apiKey": command}}}).to_string(),
+        )
+        .unwrap();
+        assert!(opencode_configured_auth_present_with_environment(&dir, &no_env, Some(empty_env)));
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_json_command_gate_refreshes_and_persists_catalog() {
+        let _catalog = lock_catalog();
+        let dir = temp_auth_dir("pi-catalog-command-refresh");
+        let marker = dir.join("refresh-marker.txt");
+        let command = command_writes_marker(&marker);
+        std::fs::write(
+            dir.join("auth.json"),
+            json!({"opencode":{"type":"api_key","key":command}}).to_string(),
+        )
+        .unwrap();
+        let sentinel = r#"{"providers":{"other":{"models":[]}}}"#;
+        std::fs::write(dir.join("models.json"), sentinel).unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        refresh_pi_opencode_catalog_for_environment(
+            &dir,
+            &[("PI_OFFLINE".to_string(), String::new())],
+        );
+        assert!(!marker.exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models.json")).unwrap(),
+            sentinel
+        );
+        refresh_pi_opencode_catalog_for_environment(&dir, &[]);
+        assert!(marker.exists());
+        let written = read_models_json(&dir);
+        assert_eq!(opencode_model_ids(&written), vec!["catalog-model"]);
+        assert_eq!(store_model_ids(&read_store(&dir)), vec!["catalog-model"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
