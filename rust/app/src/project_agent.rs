@@ -7,11 +7,155 @@ use crate::todo::{WsErr, state_dir};
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 fn err(message: impl Into<String>) -> WsErr {
     WsErr(message.into(), None)
+}
+
+fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Clone, Copy)]
+enum KeyedLibraryLockKind {
+    RootResolution,
+    RootContents,
+}
+
+struct KeyedLibraryLockEntry {
+    state: Mutex<KeyedLibraryLockState>,
+    available: Condvar,
+    users: AtomicUsize,
+}
+
+struct KeyedLibraryLockState {
+    next_ticket: u64,
+    serving: u64,
+}
+
+struct KeyedLibraryLockPermit {
+    kind: KeyedLibraryLockKind,
+    key: String,
+    entry: Arc<KeyedLibraryLockEntry>,
+    ticket: u64,
+}
+
+impl Drop for KeyedLibraryLockPermit {
+    fn drop(&mut self) {
+        {
+            let mut state = lock_recover(&self.entry.state);
+            state.serving = state.serving.max(self.ticket + 1);
+            self.entry.available.notify_all();
+        }
+        let mut locks = lock_recover(keyed_library_locks(self.kind));
+        let remaining_users = self
+            .entry
+            .users
+            .fetch_sub(1, Ordering::SeqCst)
+            .saturating_sub(1);
+        if remaining_users == 0
+            && locks
+                .get(&self.key)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &self.entry))
+        {
+            locks.remove(&self.key);
+        }
+    }
+}
+
+fn keyed_library_locks(
+    kind: KeyedLibraryLockKind,
+) -> &'static Mutex<HashMap<String, Arc<KeyedLibraryLockEntry>>> {
+    static ROOT_RESOLUTION: OnceLock<Mutex<HashMap<String, Arc<KeyedLibraryLockEntry>>>> =
+        OnceLock::new();
+    static ROOT_CONTENTS: OnceLock<Mutex<HashMap<String, Arc<KeyedLibraryLockEntry>>>> =
+        OnceLock::new();
+    match kind {
+        KeyedLibraryLockKind::RootResolution => {
+            ROOT_RESOLUTION.get_or_init(|| Mutex::new(HashMap::new()))
+        }
+        KeyedLibraryLockKind::RootContents => ROOT_CONTENTS.get_or_init(|| Mutex::new(HashMap::new())),
+    }
+}
+
+fn acquire_keyed_library_lock(
+    kind: KeyedLibraryLockKind,
+    key: String,
+) -> KeyedLibraryLockPermit {
+    let entry = {
+        let mut locks = lock_recover(keyed_library_locks(kind));
+        let entry = locks.entry(key.clone()).or_insert_with(|| {
+            Arc::new(KeyedLibraryLockEntry {
+                state: Mutex::new(KeyedLibraryLockState {
+                    next_ticket: 0,
+                    serving: 0,
+                }),
+                available: Condvar::new(),
+                users: AtomicUsize::new(0),
+            })
+        });
+        entry.users.fetch_add(1, Ordering::SeqCst);
+        Arc::clone(entry)
+    };
+    let ticket = {
+        let mut state = lock_recover(&entry.state);
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
+        while ticket != state.serving {
+            state = entry
+                .available
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        ticket
+    };
+    KeyedLibraryLockPermit {
+        kind,
+        key,
+        entry,
+        ticket,
+    }
+}
+
+fn acquire_library_root_lock(project_id: &str) -> KeyedLibraryLockPermit {
+    acquire_keyed_library_lock(
+        KeyedLibraryLockKind::RootResolution,
+        project_id.to_string(),
+    )
+}
+
+fn canonical_library_lock_key(root: &Path) -> String {
+    let canonical = canonicalize_library_location(root);
+    let text = canonical.to_string_lossy().to_string();
+    if cfg!(windows) {
+        text.replace('/', "\\").to_lowercase()
+    } else {
+        text
+    }
+}
+
+fn acquire_library_queue_lock(root: &Path) -> KeyedLibraryLockPermit {
+    acquire_keyed_library_lock(
+        KeyedLibraryLockKind::RootContents,
+        canonical_library_lock_key(root),
+    )
+}
+
+fn acquire_library_queue_locks(roots: &[&Path]) -> Vec<KeyedLibraryLockPermit> {
+    let mut keys: Vec<String> = roots
+        .iter()
+        .map(|root| canonical_library_lock_key(root))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .map(|key| acquire_keyed_library_lock(KeyedLibraryLockKind::RootContents, key))
+        .collect()
 }
 
 fn upstream_provider_unavailable_message(status: Option<&Value>, display: &str) -> Option<String> {
@@ -3270,6 +3414,7 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
         .as_ref()
         .and_then(|e| cfg_get(e, 23))
         .or(Some("[]".into()));
+    let mut library_path_move: Option<(Option<String>, Option<String>)> = None;
     if let Some(input_value) = payload.get("libraryPath") {
         let input_library_path = if input_value.is_null() {
             None
@@ -3278,23 +3423,39 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
         };
         let existing_library_path = existing.as_ref().and_then(|e| cfg_get(e, 18));
         if input_value.is_null() || input_library_path != existing_library_path {
-            let previous_root = resolve_library_root(&project_id, existing_library_path.clone())?;
-            let next_root = resolve_library_root(&project_id, input_library_path)?;
-            validate_project_library_root(&next_root, &project_id, true)
-                .map_err(|_| err("Failed to validate the new library path."))?;
+            library_path_move = Some((existing_library_path, input_library_path));
+        }
+    }
+    let expected_revision = existing
+        .as_ref()
+        .and_then(|e| cfg_get(e, 9).and_then(|r| r.parse().ok()));
+    if let Some((existing_library_path, input_library_path)) = library_path_move {
+        let _root_permit = acquire_library_root_lock(&project_id);
+        let previous_root = resolve_library_root(&project_id, existing_library_path)?;
+        let next_root = resolve_library_root(&project_id, input_library_path)?;
+        validate_project_library_root(&next_root, &project_id, true)
+            .map_err(|_| err("Failed to validate the new library path."))?;
+        {
+            let _queue_permits = acquire_library_queue_locks(&[&previous_root, &next_root]);
             move_library_root(&previous_root, &next_root, &project_id)
                 .map_err(|error| err(format!("Could not move the hub library: {}", error.0)))?;
         }
+        save_config(
+            &conn,
+            &project_id,
+            &c,
+            expected_revision,
+            "Failed to save coordinator configuration.",
+        )?;
+    } else {
+        save_config(
+            &conn,
+            &project_id,
+            &c,
+            expected_revision,
+            "Failed to save coordinator configuration.",
+        )?;
     }
-    save_config(
-        &conn,
-        &project_id,
-        &c,
-        existing
-            .as_ref()
-            .and_then(|e| cfg_get(e, 9).and_then(|r| r.parse().ok())),
-        "Failed to save coordinator configuration.",
-    )?;
     // seed docs + digest when there are no document heads
     let head_count: i64 = conn
         .query_row(
@@ -3630,6 +3791,7 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
     if confirm != title.trim() {
         return Err(err("Type the hub's name exactly to confirm deletion."));
     }
+    let _library_root_permit = acquire_library_root_lock(&project_id);
     let config = config_row(&conn, &project_id).ok().flatten();
     let library_path = config.as_ref().and_then(|c| cfg_get(c, 18));
     let library_is_custom = library_path.is_some();
@@ -4505,6 +4667,7 @@ fn library_list(payload: &Value) -> Result<Value, WsErr> {
         .as_str()
         .unwrap_or_default()
         .to_string();
+    let _root_permit = acquire_library_root_lock(&project_id);
     let copy = open_state_copy().ok_or_else(|| err("Failed to list the hub library."))?;
     let conn = &copy.conn;
     require_hub_project(conn, &project_id)?;
@@ -4513,6 +4676,7 @@ fn library_list(payload: &Value) -> Result<Value, WsErr> {
         .unwrap_or(None)
         .and_then(|c| cfg_get(&c, 18))
         .is_none();
+    let _queue_permit = acquire_library_queue_lock(&root);
     ensure_library_repo(&root, managed, &project_id)
         .map_err(|_| err("Failed to prepare the hub library."))?;
     let rel = payload["relativePath"].as_str().unwrap_or("");
@@ -4587,12 +4751,14 @@ fn library_write_root(payload: &Value) -> Result<(PathBuf, String, bool), WsErr>
         .unwrap_or(None)
         .and_then(|c| cfg_get(&c, 18))
         .is_none();
-    ensure_library_repo(&root, managed, &project_id)?;
     Ok((root, project_id, managed))
 }
 
 fn library_mkdir(payload: &Value) -> Result<Value, WsErr> {
-    let (root, _pid, _m) = library_write_root(payload)?;
+    let _root_permit = acquire_library_root_lock(payload["projectId"].as_str().unwrap_or_default());
+    let (root, project_id, managed) = library_write_root(payload)?;
+    let _queue_permit = acquire_library_queue_lock(&root);
+    ensure_library_repo(&root, managed, &project_id)?;
     let rel = payload["relativePath"].as_str().unwrap_or_default();
     let normalized = normalize_library_path(rel)?;
     let target = resolve_library_create_target(&root, &normalized)?;
@@ -4611,7 +4777,10 @@ fn library_mkdir(payload: &Value) -> Result<Value, WsErr> {
 }
 
 fn library_rename(payload: &Value) -> Result<Value, WsErr> {
-    let (root, _pid, _m) = library_write_root(payload)?;
+    let _root_permit = acquire_library_root_lock(payload["projectId"].as_str().unwrap_or_default());
+    let (root, project_id, managed) = library_write_root(payload)?;
+    let _queue_permit = acquire_library_queue_lock(&root);
+    ensure_library_repo(&root, managed, &project_id)?;
     let from = payload["from"].as_str().unwrap_or_default();
     let to = payload["to"].as_str().unwrap_or_default();
     let from_n = normalize_library_path(from)?;
@@ -4629,7 +4798,10 @@ fn library_rename(payload: &Value) -> Result<Value, WsErr> {
 }
 
 fn library_delete(payload: &Value) -> Result<Value, WsErr> {
-    let (root, _pid, _m) = library_write_root(payload)?;
+    let _root_permit = acquire_library_root_lock(payload["projectId"].as_str().unwrap_or_default());
+    let (root, project_id, managed) = library_write_root(payload)?;
+    let _queue_permit = acquire_library_queue_lock(&root);
+    ensure_library_repo(&root, managed, &project_id)?;
     let rel = payload["relativePath"].as_str().unwrap_or_default();
     let normalized = normalize_library_path(rel)?;
     let (parent_relative, leaf) = match normalized.rfind('/') {
@@ -4663,6 +4835,7 @@ fn library_history(payload: &Value) -> Result<Value, WsErr> {
         .as_str()
         .unwrap_or_default()
         .to_string();
+    let _root_permit = acquire_library_root_lock(&project_id);
     let copy = open_state_copy().ok_or_else(|| err("Failed to load library history."))?;
     let conn = &copy.conn;
     require_hub_project(conn, &project_id)?;
@@ -4671,6 +4844,7 @@ fn library_history(payload: &Value) -> Result<Value, WsErr> {
         .unwrap_or(None)
         .and_then(|c| cfg_get(&c, 18))
         .is_none();
+    let _queue_permit = acquire_library_queue_lock(&root);
     ensure_library_repo(&root, managed, &project_id)?;
     let rel = payload["relativePath"].as_str();
     let normalized = match rel {
@@ -4703,7 +4877,10 @@ fn library_history(payload: &Value) -> Result<Value, WsErr> {
 }
 
 fn library_restore(payload: &Value) -> Result<Value, WsErr> {
-    let (root, _pid, _m) = library_write_root(payload)?;
+    let _root_permit = acquire_library_root_lock(payload["projectId"].as_str().unwrap_or_default());
+    let (root, project_id, managed) = library_write_root(payload)?;
+    let _queue_permit = acquire_library_queue_lock(&root);
+    ensure_library_repo(&root, managed, &project_id)?;
     let rel = payload["relativePath"].as_str().unwrap_or_default();
     let normalized = normalize_library_path(rel)?;
     let sha = payload["sha"].as_str().unwrap_or_default();
@@ -4804,6 +4981,7 @@ fn library_status(payload: &Value) -> Result<Value, WsErr> {
         .as_str()
         .unwrap_or_default()
         .to_string();
+    let _root_permit = acquire_library_root_lock(&project_id);
     let copy = open_state_copy().ok_or_else(|| err("Failed to load library status."))?;
     let conn = &copy.conn;
     require_hub_project(conn, &project_id)?;
@@ -5896,5 +6074,56 @@ mod seed_document_tests {
         assert!(!root.join("createonly").exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keyed_library_locks_are_fifo_and_drop_unused_entries() {
+        let key = format!(
+            "synara-library-lock-test-{}",
+            crate::orchestration_engine::uuid_v4()
+        );
+        let first = acquire_keyed_library_lock(KeyedLibraryLockKind::RootContents, key.clone());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut threads = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for index in 1..=2usize {
+            let key = key.clone();
+            let order = Arc::clone(&order);
+            threads.push(std::thread::spawn(move || {
+                let _permit =
+                    acquire_keyed_library_lock(KeyedLibraryLockKind::RootContents, key);
+                lock_recover(&order).push(index);
+            }));
+            let expected_ticket = index as u64;
+            while lock_recover(&first.entry.state).next_ticket <= expected_ticket {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "queued library lock waiters did not register"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(lock_recover(&order).is_empty());
+        drop(first);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(*lock_recover(&order), vec![1, 2]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while keyed_library_locks(KeyedLibraryLockKind::RootContents)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&key)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unused keyed library lock was not dropped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let root = std::env::temp_dir().join("synara-library-lock-same-root");
+        let permits = acquire_library_queue_locks(&[&root, &root]);
+        assert_eq!(permits.len(), 1);
     }
 }
