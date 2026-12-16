@@ -20,8 +20,10 @@ use rusqlite::params;
 use serde_json::{Map, Value, json};
 
 use crate::acp_runner::{
-    append_activity, append_assistant_text, err, redact_sensitive_json_fields, session_set_event,
-    set_session, set_turn_state,
+    append_activity, append_assistant_text, approval_request_kind_from_type,
+    approval_requested_summary, err, redact_sensitive_json_fields,
+    requested_mcp_tool_call_presentation, session_set_event, set_session, set_turn_state,
+    truncate_activity_detail,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
@@ -746,13 +748,17 @@ fn open_sse_stream(port: u16, auth: &str, path: &str) -> Result<TcpStream, WsErr
     Ok(stream)
 }
 
-fn permission_request_kind(action: &str) -> &'static str {
+fn permission_request_type(action: &str) -> &'static str {
     match action {
-        "shell" | "bash" => "command",
-        "read" => "file-read",
-        "edit" | "write" | "patch" => "file-change",
-        _ => "tool",
+        "shell" | "bash" => "command_execution_approval",
+        "read" => "file_read_approval",
+        "edit" | "write" | "patch" => "file_change_approval",
+        _ => "tool_approval",
     }
+}
+
+fn permission_request_kind(action: &str) -> &'static str {
+    approval_request_kind_from_type(permission_request_type(action)).unwrap_or("tool")
 }
 
 /// Bridge one native V2 permission request into Synara's pending-interaction
@@ -791,6 +797,12 @@ fn handle_permission_request(
     } else {
         detail.clone()
     };
+    let request_type = permission_request_type(action);
+    let request_kind = permission_request_kind(action);
+    let metadata = data
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let reply_for = |decision: &str| match decision {
         "accept" | "acceptForSession" => {
             if decision == "acceptForSession" {
@@ -828,10 +840,11 @@ fn handle_permission_request(
         return Ok(());
     }
 
+    let mut lifecycle_generation: Option<String> = None;
     if let Ok(c) = open_state_rw() {
         let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
         let now = iso_now_ms();
-        let lifecycle_generation =
+        lifecycle_generation =
             crate::orchestration_engine::current_provider_lifecycle_generation(&c, thread_id);
         if let Err(e) = c.execute(
             "INSERT OR REPLACE INTO projection_pending_interactions              (interaction_kind, request_id, thread_id, turn_id,               lifecycle_generation, status, decision,               response_command_id, response_requested_at,               created_at, resolved_at)              VALUES ('approval', ?1, ?2, ?3, ?4, 'pending', NULL,               NULL, NULL, ?5, NULL)",
@@ -847,23 +860,32 @@ fn handle_permission_request(
         }
         let mut activity_payload = json!({
             "requestId": request_id,
-            "requestKind": permission_request_kind(action),
+            "requestKind": request_kind,
+            "requestType": request_type,
             "toolName": title,
-            "detail": title,
+            "detail": truncate_activity_detail(&title),
             "providerMethod": "permission.asked",
             "providerPayload": redact_sensitive_json_fields(data),
-            "sessionApprovalAvailable": true,
         });
+        if let Some(available) = metadata
+            .get("sessionApprovalAvailable")
+            .and_then(Value::as_bool)
+        {
+            activity_payload["sessionApprovalAvailable"] = json!(available);
+        }
         if let Some(generation) = lifecycle_generation.as_deref() {
             activity_payload["lifecycleGeneration"] = json!(generation);
+        }
+        for (key, value) in requested_mcp_tool_call_presentation(request_type, &metadata) {
+            activity_payload[key] = value;
         }
         let _ = append_activity(
             &c,
             thread_id,
             turn_id,
-            "warn",
+            "approval",
             "approval.requested",
-            "Approval requested",
+            approval_requested_summary(Some(request_kind)),
             &activity_payload,
         );
     }
@@ -919,14 +941,23 @@ fn handle_permission_request(
         return Err(err(detail));
     }
     if let Ok(c) = open_state_rw() {
+        let mut payload = json!({
+            "requestId": request_id,
+            "requestKind": request_kind,
+            "requestType": request_type,
+            "decision": decision,
+        });
+        if let Some(generation) = lifecycle_generation.as_deref() {
+            payload["lifecycleGeneration"] = json!(generation);
+        }
         let _ = append_activity(
             &c,
             thread_id,
             turn_id,
-            "info",
+            "approval",
             "approval.resolved",
             "Approval resolved",
-            &json!({"requestId": request_id, "decision": decision}),
+            &payload,
         );
     }
     Ok(())
@@ -3445,6 +3476,41 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn permission_request_types_match_projection_kinds() {
+        assert_eq!(
+            super::permission_request_type("bash"),
+            "command_execution_approval"
+        );
+        assert_eq!(
+            super::permission_request_type("shell"),
+            "command_execution_approval"
+        );
+        assert_eq!(
+            super::permission_request_type("read"),
+            "file_read_approval"
+        );
+        assert_eq!(
+            super::permission_request_type("edit"),
+            "file_change_approval"
+        );
+        assert_eq!(
+            super::permission_request_type("write"),
+            "file_change_approval"
+        );
+        assert_eq!(
+            super::permission_request_type("external_directory"),
+            "tool_approval"
+        );
+        assert_eq!(super::permission_request_kind("bash"), "command");
+        assert_eq!(super::permission_request_kind("read"), "file-read");
+        assert_eq!(super::permission_request_kind("edit"), "file-change");
+        assert_eq!(
+            super::permission_request_kind("external_directory"),
+            "tool"
+        );
+    }
+
     /// End-to-end verification of upstream #2349 routing: a fake `opencode
     /// serve` binary (python) emits SSE events for a root session and a child
     /// subagent session; the runner must materialize a native child thread

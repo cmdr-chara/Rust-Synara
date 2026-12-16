@@ -20,10 +20,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::acp_runner::{
-    AssistantTextTracker, append_activity, append_context_window_updated, append_event, err,
+    AssistantTextTracker, append_activity, append_context_window_updated, append_event,
+    approval_request_kind_from_type, approval_requested_summary, err,
     next_provider_runtime_sequence, readable_reasoning_detail, redact_sensitive_json_fields,
-    requested_permission_profile, session_set_event, set_session, set_turn_state,
-    turn_start_delivery_mode, upsert_reasoning_activity,
+    requested_mcp_tool_call_presentation, requested_permission_profile, session_set_event,
+    set_session, set_turn_state, truncate_activity_detail, turn_start_delivery_mode,
+    upsert_reasoning_activity,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
@@ -1817,6 +1819,21 @@ fn codex_request_type(method: &str) -> Option<&'static str> {
     }
 }
 
+fn codex_approval_detail(params: &Value) -> Option<&str> {
+    ["command", "reason", "prompt", "message"]
+        .iter()
+        .find_map(|key| params.get(*key).and_then(Value::as_str))
+        .filter(|detail| !detail.is_empty())
+}
+
+fn codex_mcp_session_persist_advertised(params: &Value) -> bool {
+    match params.pointer("/_meta/persist") {
+        Some(Value::Array(items)) => items.iter().any(|entry| entry.as_str() == Some("session")),
+        Some(Value::String(value)) => value == "session",
+        _ => false,
+    }
+}
+
 fn codex_approval_request_payload(
     request_id: &str,
     method: &str,
@@ -1824,20 +1841,39 @@ fn codex_approval_request_payload(
     title: &str,
     params: &Value,
 ) -> Value {
+    let request_type = codex_request_type(method);
+    let request_kind = request_type
+        .and_then(approval_request_kind_from_type)
+        .unwrap_or(request_kind);
+    let detail = codex_approval_detail(params).unwrap_or(title);
     let mut payload = json!({
         "requestId": request_id,
         "requestKind": request_kind,
         "toolName": title,
-        "detail": title,
+        "detail": truncate_activity_detail(detail),
         "providerMethod": method,
         "providerPayload": redact_sensitive_json_fields(params),
-        "sessionApprovalAvailable": true,
     });
-    if let Some(request_type) = codex_request_type(method) {
+    if let Some(request_type) = request_type {
         payload["requestType"] = json!(request_type);
         if let Some(permission_profile) = requested_permission_profile(request_type, params) {
             payload["permissionProfile"] = permission_profile;
         }
+        for (key, value) in requested_mcp_tool_call_presentation(request_type, params) {
+            payload[key] = value;
+        }
+    }
+    let session_approval_available = if is_mcp_tool_approval(method, params)
+        && !codex_mcp_session_persist_advertised(params)
+    {
+        Some(false)
+    } else {
+        params
+            .get("sessionApprovalAvailable")
+            .and_then(Value::as_bool)
+    };
+    if let Some(available) = session_approval_available {
+        payload["sessionApprovalAvailable"] = json!(available);
     }
     payload
 }
@@ -2196,9 +2232,10 @@ impl Rpc {
         if let Some(assistant_text) = ctx.assistant_text.as_deref() {
             assistant_text.flush_as_row_boundary();
         }
+        let mut lifecycle_generation: Option<String> = None;
         if let Ok(c) = open_state_rw() {
             let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
-            let lifecycle_generation =
+            lifecycle_generation =
                 crate::orchestration_engine::current_provider_lifecycle_generation(
                     &c,
                     &ctx.thread_id,
@@ -2229,9 +2266,13 @@ impl Rpc {
                 &c,
                 &ctx.thread_id,
                 &ctx.turn_id,
-                "warn",
+                "approval",
                 "approval.requested",
-                "Approval requested",
+                approval_requested_summary(Some(
+                    codex_request_type(method)
+                        .and_then(approval_request_kind_from_type)
+                        .unwrap_or(request_kind),
+                )),
                 &payload,
             );
         }
@@ -2270,14 +2311,8 @@ impl Rpc {
                     "decline" => "decline",
                     _ => "cancel",
                 };
-                let persist_session = decision == "acceptForSession"
-                    && match params.pointer("/_meta/persist") {
-                        Some(Value::Array(items)) => {
-                            items.iter().any(|x| x.as_str() == Some("session"))
-                        }
-                        Some(Value::String(s)) => s == "session",
-                        _ => false,
-                    };
+                let persist_session =
+                    decision == "acceptForSession" && codex_mcp_session_persist_advertised(&params);
                 json!({
                     "action": action,
                     "content": null,
@@ -2312,14 +2347,28 @@ impl Rpc {
         }
 
         if let Ok(c) = open_state_rw() {
+            let request_kind = codex_request_type(method)
+                .and_then(approval_request_kind_from_type)
+                .unwrap_or(request_kind);
+            let mut payload = json!({
+                "requestId": request_id,
+                "requestKind": request_kind,
+                "decision": decision,
+            });
+            if let Some(request_type) = codex_request_type(method) {
+                payload["requestType"] = json!(request_type);
+            }
+            if let Some(generation) = lifecycle_generation.as_deref() {
+                payload["lifecycleGeneration"] = json!(generation);
+            }
             let _ = append_activity(
                 &c,
                 &ctx.thread_id,
                 &ctx.turn_id,
-                "info",
+                "approval",
                 "approval.resolved",
                 "Approval resolved",
-                &json!({"requestId": request_id, "decision": decision}),
+                &payload,
             );
         }
         if decision == "cancel" && matches!(request_kind, "permissions" | "tool") {
@@ -4672,7 +4721,57 @@ exec python3 '{}' \"$@\"
             &json!({"command": "cargo test", "permissions": {"network": {"enabled": true}}}),
         );
         assert_eq!(command["requestType"], "command_execution_approval");
+        assert_eq!(command["detail"], "cargo test");
         assert!(command.get("permissionProfile").is_none());
+    }
+
+    #[test]
+    fn mcp_tool_approval_payload_shapes_presentation_and_session_policy() {
+        let advertised = super::codex_approval_request_payload(
+            "request-3",
+            "mcpServer/elicitation/request",
+            "tool",
+            "mcp__synara__computer_launch_app",
+            &json!({
+                "message": "Allow Synara to launch the calculator?",
+                "_meta": {
+                    "codex_approval_kind": "mcp_tool_call",
+                    "persist": ["session"],
+                    "tool_name": "computer_launch_app",
+                    "tool_title": "Open Calculator",
+                    "tool_params_display": [
+                        {"name": "app", "value": "kcalc", "display_name": "app"}
+                    ]
+                }
+            }),
+        );
+        assert_eq!(advertised["requestType"], "tool_approval");
+        assert_eq!(advertised["requestKind"], "tool");
+        assert_eq!(advertised["detail"], "Allow Synara to launch the calculator?");
+        assert_eq!(advertised["title"], "Open Calculator");
+        assert_eq!(advertised["toolName"], "computer_launch_app");
+        assert_eq!(
+            advertised["toolParamsDisplay"],
+            json!([{"display_name": "app", "name": "app", "value": "kcalc"}])
+        );
+        assert!(advertised.get("sessionApprovalAvailable").is_none());
+
+        let unadvertised = super::codex_approval_request_payload(
+            "request-4",
+            "mcpServer/elicitation/request",
+            "tool",
+            "mcp__synara__computer_launch_app",
+            &json!({
+                "message": "Allow Synara to launch the calculator?",
+                "_meta": {
+                    "codex_approval_kind": "mcp_tool_call",
+                    "persist": ["turn"],
+                    "tool_name": "computer_launch_app"
+                }
+            }),
+        );
+        assert_eq!(unadvertised["sessionApprovalAvailable"], false);
+        assert!(unadvertised.get("toolParamsDisplay").is_none());
     }
 
     fn assistant_delivery_test_conn() -> rusqlite::Connection {

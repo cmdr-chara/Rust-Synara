@@ -16,8 +16,10 @@ use rusqlite::params;
 use serde_json::{Value, json};
 
 use crate::acp_runner::{
-    append_activity, append_assistant_text, err, redact_sensitive_json_fields, session_set_event,
-    set_session, set_turn_state,
+    append_activity, append_assistant_text, approval_request_kind_from_type,
+    approval_requested_summary, err, redact_sensitive_json_fields,
+    requested_mcp_tool_call_presentation, session_set_event, set_session, set_turn_state,
+    truncate_activity_detail,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
@@ -1681,8 +1683,11 @@ fn claude_merge_buffered_tool_output_data(
     Value::Object(base)
 }
 
-/// Upstream `summarizeToolRequest`.
-fn claude_tool_request_detail(tool_name: &str, input: &Value) -> String {
+fn claude_tool_request_detail_from_serialized(
+    tool_name: &str,
+    input: &Value,
+    serialized: &str,
+) -> String {
     let command_value = input
         .get("command")
         .filter(|value| !value.is_null())
@@ -1696,11 +1701,22 @@ fn claude_tool_request_detail(tool_name: &str, input: &Value) -> String {
             );
         }
     }
-    let serialized = serde_json::to_string(input).unwrap_or_else(|_| "null".to_string());
-    if claude_utf16_len(&serialized) <= 400 {
+    if claude_utf16_len(serialized) <= 400 {
         return format!("{tool_name}: {serialized}");
     }
-    format!("{tool_name}: {}...", claude_take_utf16(&serialized, 397))
+    format!("{tool_name}: {}...", claude_take_utf16(serialized, 397))
+}
+
+/// Upstream `summarizeToolRequest`.
+fn claude_tool_request_detail(tool_name: &str, input: &Value) -> String {
+    let serialized = serde_json::to_string(input).unwrap_or_else(|_| "null".to_string());
+    claude_tool_request_detail_from_serialized(tool_name, input, &serialized)
+}
+
+fn claude_approval_request_detail(tool_name: &str, input: &Value) -> String {
+    let serialized = serde_json::to_string(&redact_sensitive_json_fields(input))
+        .unwrap_or_else(|_| "null".to_string());
+    claude_tool_request_detail_from_serialized(tool_name, input, &serialized)
 }
 
 fn claude_worker_effort_tier(subagent_type: &str) -> Option<&'static str> {
@@ -4379,13 +4395,48 @@ pub fn start_turn_with_config(
     });
 }
 
-fn permission_kind(tool_name: &str) -> &'static str {
-    match tool_name {
-        "Bash" => "command",
-        "Read" | "Glob" | "Grep" => "file-read",
-        "Edit" | "Write" | "NotebookEdit" => "file-change",
-        _ => "tool",
+fn claude_is_read_only_tool_name(tool_name: &str) -> bool {
+    let normalized = tool_name.to_lowercase();
+    normalized == "read"
+        || normalized.contains("read file")
+        || normalized.contains("view")
+        || normalized.contains("grep")
+        || normalized.contains("glob")
+        || normalized.contains("search")
+}
+
+/// Upstream `classifyRequestType`: MCP tools always remain generic tool
+/// approvals; read-only tools are file reads; otherwise the item type selects
+/// command/file-change.
+fn claude_permission_request_type(tool_name: &str) -> &'static str {
+    if tool_name.starts_with("mcp__") {
+        return "tool_approval";
     }
+    if claude_is_read_only_tool_name(tool_name) {
+        return "file_read_approval";
+    }
+    match claude_tool_item_type(tool_name) {
+        "command_execution" => "command_execution_approval",
+        "file_change" => "file_change_approval",
+        _ => "tool_approval",
+    }
+}
+
+fn claude_permission_kind(tool_name: &str) -> &'static str {
+    approval_request_kind_from_type(claude_permission_request_type(tool_name)).unwrap_or("tool")
+}
+
+fn claude_permission_tool_call_id(request: &Value) -> Option<String> {
+    ["tool_use_id", "toolUseId", "toolUseID"]
+        .iter()
+        .find_map(|key| {
+            request
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
 }
 
 fn normalize_ask_questions(input: &Value) -> Vec<Value> {
@@ -4479,8 +4530,14 @@ fn handle_can_use_tool(
         .and_then(Value::as_str)
         .unwrap_or("tool");
     let input = request.get("input").cloned().unwrap_or(json!({}));
-    let detail = serde_json::to_string(&redact_sensitive_json_fields(&input))
-        .unwrap_or_else(|_| tool_name.to_string());
+    let request_type = claude_permission_request_type(tool_name);
+    let request_kind = claude_permission_kind(tool_name);
+    let tool_call_id = claude_permission_tool_call_id(request);
+    let session_approval_available = request
+        .get("permission_suggestions")
+        .and_then(Value::as_array)
+        .is_some_and(|suggestions| !suggestions.is_empty());
+    let detail = truncate_activity_detail(&claude_approval_request_detail(tool_name, &input));
     let respond = |result: Value| -> Result<(), WsErr> {
         write_line(
             stdin,
@@ -4662,10 +4719,11 @@ fn handle_can_use_tool(
         return respond(json!({"behavior": "allow", "updatedInput": input}));
     }
 
+    let mut lifecycle_generation: Option<String> = None;
     if let Ok(c) = open_state_rw() {
         let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
         let now = iso_now_ms();
-        let lifecycle_generation =
+        lifecycle_generation =
             crate::orchestration_engine::current_provider_lifecycle_generation(&c, thread_id);
         let _ = c.execute(
             "INSERT OR REPLACE INTO projection_pending_interactions \
@@ -4679,25 +4737,44 @@ fn handle_can_use_tool(
                 now
             ],
         );
+        let mut args = serde_json::Map::new();
+        args.insert("toolName".to_string(), json!(tool_name));
+        args.insert("input".to_string(), input.clone());
+        args.insert(
+            "sessionApprovalAvailable".to_string(),
+            json!(session_approval_available),
+        );
+        if let Some(tool_call_id) = tool_call_id.as_deref() {
+            args.insert("toolUseId".to_string(), json!(tool_call_id));
+        }
+        let presentation =
+            requested_mcp_tool_call_presentation(request_type, &Value::Object(args));
         let mut activity_payload = json!({
             "requestId": request_id,
-            "requestKind": permission_kind(tool_name),
+            "requestKind": request_kind,
+            "requestType": request_type,
             "toolName": tool_name,
             "detail": detail,
             "providerMethod": "can_use_tool",
             "providerPayload": redact_sensitive_json_fields(request),
-            "sessionApprovalAvailable": request.get("permission_suggestions").is_some(),
+            "sessionApprovalAvailable": session_approval_available,
         });
+        if let Some(tool_call_id) = tool_call_id.as_deref() {
+            activity_payload["toolCallId"] = json!(tool_call_id);
+        }
         if let Some(generation) = lifecycle_generation.as_deref() {
             activity_payload["lifecycleGeneration"] = json!(generation);
+        }
+        for (key, value) in presentation {
+            activity_payload[key] = value;
         }
         let _ = append_activity(
             &c,
             thread_id,
             turn_id,
-            "warn",
+            "approval",
             "approval.requested",
-            "Approval requested",
+            approval_requested_summary(Some(request_kind)),
             &activity_payload,
         );
     }
@@ -4751,14 +4828,26 @@ fn handle_can_use_tool(
         return Err(error);
     }
     if let Ok(c) = open_state_rw() {
+        let mut payload = json!({
+            "requestId": request_id,
+            "requestKind": request_kind,
+            "requestType": request_type,
+            "decision": decision,
+        });
+        if let Some(tool_call_id) = tool_call_id.as_deref() {
+            payload["toolCallId"] = json!(tool_call_id);
+        }
+        if let Some(generation) = lifecycle_generation.as_deref() {
+            payload["lifecycleGeneration"] = json!(generation);
+        }
         let _ = append_activity(
             &c,
             thread_id,
             turn_id,
-            "info",
+            "approval",
             "approval.resolved",
             "Approval resolved",
-            &json!({"requestId": request_id, "decision": decision}),
+            &payload,
         );
     }
     Ok(())
@@ -14775,6 +14864,56 @@ finally:
             scalar,
             serde_json::json!({"rawOutput": {"output": "hello"}})
         );
+    }
+
+    #[test]
+    fn claude_approval_classification_detail_and_tool_call_id_match_upstream() {
+        assert_eq!(
+            super::claude_permission_request_type("Bash"),
+            "command_execution_approval"
+        );
+        assert_eq!(
+            super::claude_permission_request_type("Read"),
+            "file_read_approval"
+        );
+        assert_eq!(
+            super::claude_permission_request_type("Grep"),
+            "file_read_approval"
+        );
+        assert_eq!(
+            super::claude_permission_request_type("Edit"),
+            "file_change_approval"
+        );
+        assert_eq!(
+            super::claude_permission_request_type("NotebookEdit"),
+            "file_change_approval"
+        );
+        assert_eq!(
+            super::claude_permission_request_type("Agent"),
+            "tool_approval"
+        );
+        assert_eq!(
+            super::claude_permission_request_type("mcp__github__create_issue"),
+            "tool_approval"
+        );
+        assert_eq!(
+            super::claude_permission_request_type("run_command"),
+            "command_execution_approval"
+        );
+        assert_eq!(super::claude_permission_kind("Read"), "file-read");
+        assert_eq!(super::claude_permission_kind("Edit"), "file-change");
+        assert_eq!(
+            super::claude_permission_tool_call_id(
+                &serde_json::json!({"tool_use_id": " toolu_1 "})
+            ),
+            Some("toolu_1".to_string())
+        );
+        let detail = super::claude_approval_request_detail(
+            "mcp__github__create_issue",
+            &serde_json::json!({"repo": "synara", "token": "ghp_live_secret"}),
+        );
+        assert!(detail.contains("[redacted]"));
+        assert!(!detail.contains("ghp_live_secret"));
     }
 
     #[test]

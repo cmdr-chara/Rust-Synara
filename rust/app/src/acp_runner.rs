@@ -2272,6 +2272,234 @@ pub(crate) fn requested_permission_profile(request_type: &str, args: &Value) -> 
     Some(bound_activity_data(&redacted))
 }
 
+/// Upstream `requestKindFromCanonicalRequestType`: canonical approval request
+/// types map onto the renderable request kinds, including legacy Claude
+/// `dynamic_tool_call` rows.
+pub(crate) fn approval_request_kind_from_type(request_type: &str) -> Option<&'static str> {
+    match request_type {
+        "command_execution_approval" | "exec_command_approval" => Some("command"),
+        "file_read_approval" => Some("file-read"),
+        "permissions_approval" => Some("permissions"),
+        "tool_approval" | "dynamic_tool_call" => Some("tool"),
+        "file_change_approval" | "apply_patch_approval" => Some("file-change"),
+        _ => None,
+    }
+}
+
+/// Upstream summary selection for `approval.requested` activities.
+pub(crate) fn approval_requested_summary(request_kind: Option<&str>) -> &'static str {
+    match request_kind {
+        Some("command") => "Command approval requested",
+        Some("file-read") => "File-read approval requested",
+        Some("file-change") => "File-change approval requested",
+        Some("permissions") => "Permission approval requested",
+        Some("tool") => "Tool approval requested",
+        _ => "Approval requested",
+    }
+}
+
+/// Upstream `truncateDetail(value, MAX_ACTIVITY_DATA_STRING_CHARS)`.
+pub(crate) fn truncate_activity_detail(value: &str) -> String {
+    truncate_activity_detail_to(value, MAX_ACTIVITY_DATA_STRING_CHARS)
+}
+
+fn truncate_activity_detail_to(value: &str, limit: usize) -> String {
+    if js_string_len(value) <= limit {
+        return value.to_string();
+    }
+    let keep = limit.saturating_sub(3);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in value.chars() {
+        let width = ch.len_utf16();
+        if used + width > keep {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out.push_str("...");
+    out
+}
+
+const MAX_TOOL_PRESENTATION_ROWS: usize = 12;
+const MAX_TOOL_PRESENTATION_NAME_CHARS: usize = 128;
+const MAX_TOOL_PRESENTATION_VALUE_CHARS: usize = 900;
+
+fn redact_sensitive_json_fields_tracked(value: &Value) -> (Value, bool) {
+    match value {
+        Value::Object(object) => {
+            let mut redacted = serde_json::Map::new();
+            let mut changed = false;
+            for (key, entry) in object {
+                if is_sensitive_key(key) {
+                    changed = true;
+                    redacted.insert(
+                        key.clone(),
+                        Value::String(REDACTED_SENSITIVE_VALUE.to_string()),
+                    );
+                } else {
+                    let (entry, entry_changed) = redact_sensitive_json_fields_tracked(entry);
+                    changed = changed || entry_changed;
+                    redacted.insert(key.clone(), entry);
+                }
+            }
+            (Value::Object(redacted), changed)
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            let redacted = items
+                .iter()
+                .map(|entry| {
+                    let (entry, entry_changed) = redact_sensitive_json_fields_tracked(entry);
+                    changed = changed || entry_changed;
+                    entry
+                })
+                .collect();
+            (Value::Array(redacted), changed)
+        }
+        other => (other.clone(), false),
+    }
+}
+
+fn redact_structured_tool_param_string(value: &str) -> String {
+    let trimmed = value.trim();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return value.to_string();
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(value) else {
+        return value.to_string();
+    };
+    if !parsed.is_object() && !parsed.is_array() {
+        return value.to_string();
+    }
+    let (redacted, changed) = redact_sensitive_json_fields_tracked(&parsed);
+    if changed {
+        serde_json::to_string(&redacted).unwrap_or_else(|_| value.to_string())
+    } else {
+        value.to_string()
+    }
+}
+
+fn tool_param_display_value(
+    name: Option<&str>,
+    display_name: Option<&str>,
+    value: Option<&Value>,
+) -> String {
+    if name.is_some_and(is_sensitive_key) || display_name.is_some_and(is_sensitive_key) {
+        return REDACTED_SENSITIVE_VALUE.to_string();
+    }
+    match value {
+        Some(Value::String(text)) => redact_structured_tool_param_string(text),
+        Some(other) => serde_json::to_string(&redact_sensitive_json_fields(other))
+            .unwrap_or_else(|_| other.to_string()),
+        None => "undefined".to_string(),
+    }
+}
+
+/// Upstream `requestedMcpToolCallPresentation`: approval cards render
+/// `toolParamsDisplay` rows for tool approvals, flattening raw tool input and
+/// redacting/bounding every displayed name and value before persistence.
+pub(crate) fn requested_mcp_tool_call_presentation(
+    request_type: &str,
+    args: &Value,
+) -> serde_json::Map<String, Value> {
+    let mut presentation = serde_json::Map::new();
+    if request_type != "tool_approval" && request_type != "dynamic_tool_call" {
+        return presentation;
+    }
+    let Some(args_obj) = args.as_object() else {
+        return presentation;
+    };
+    let metadata = args_obj
+        .get("_meta")
+        .and_then(Value::as_object);
+    let title = metadata
+        .and_then(|metadata| metadata.get("tool_title"))
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty());
+    let tool_name = metadata
+        .and_then(|metadata| metadata.get("tool_name"))
+        .and_then(Value::as_str)
+        .or_else(|| args_obj.get("toolName").and_then(Value::as_str))
+        .filter(|name| !name.is_empty());
+    let raw_params: Option<Vec<Value>> =
+        if let Some(Value::Array(items)) = metadata.and_then(|metadata| metadata.get("tool_params_display"))
+        {
+            Some(items.clone())
+        } else {
+            match args_obj.get("input").and_then(Value::as_object) {
+                Some(input) if !input.is_empty() => Some(
+                    input
+                        .iter()
+                        .map(|(name, value)| json!({"name": name, "value": value}))
+                        .collect(),
+                ),
+                _ => None,
+            }
+        };
+
+    if let Some(title) = title {
+        presentation.insert(
+            "title".to_string(),
+            Value::String(truncate_json_string(
+                title,
+                MAX_TOOL_PRESENTATION_NAME_CHARS,
+            )),
+        );
+    }
+    if let Some(tool_name) = tool_name {
+        presentation.insert("toolName".to_string(), Value::String(tool_name.to_string()));
+    }
+    if let Some(raw_params) = raw_params {
+        let rows = raw_params
+            .iter()
+            .take(MAX_TOOL_PRESENTATION_ROWS)
+            .map(|entry| {
+                let row = entry.as_object();
+                let name = row
+                    .and_then(|row| row.get("name"))
+                    .and_then(Value::as_str);
+                let display_name = row
+                    .and_then(|row| row.get("display_name"))
+                    .and_then(Value::as_str);
+                let value = row.and_then(|row| row.get("value"));
+                let mut retained = serde_json::Map::new();
+                if let Some(display_name) = display_name.filter(|name| !name.is_empty()) {
+                    retained.insert(
+                        "display_name".to_string(),
+                        Value::String(truncate_json_string(
+                            display_name,
+                            MAX_TOOL_PRESENTATION_NAME_CHARS,
+                        )),
+                    );
+                }
+                retained.insert(
+                    "name".to_string(),
+                    Value::String(truncate_json_string(
+                        name.unwrap_or("argument"),
+                        MAX_TOOL_PRESENTATION_NAME_CHARS,
+                    )),
+                );
+                let display_value = tool_param_display_value(name, display_name, value);
+                retained.insert(
+                    "value".to_string(),
+                    Value::String(truncate_json_string(
+                        &display_value,
+                        MAX_TOOL_PRESENTATION_VALUE_CHARS,
+                    )),
+                );
+                Value::Object(retained)
+            })
+            .collect();
+        presentation.insert(
+            "toolParamsDisplay".to_string(),
+            Value::Array(rows),
+        );
+    }
+    presentation
+}
+
 fn bound_activity_payload(payload: &Value) -> Value {
     let Some(object) = payload.as_object() else {
         return payload.clone();
@@ -6120,13 +6348,19 @@ struct ApprovalCtx {
     assistant_text: Option<Arc<AssistantTextTracker>>,
 }
 
-fn approval_request_kind(acp_kind: &str) -> &'static str {
+/// Upstream `canonicalRequestTypeFromAcpKind`: every remaining ACP tool kind
+/// maps onto the canonical generic tool approval.
+fn approval_request_type(acp_kind: &str) -> &'static str {
     match acp_kind {
-        "execute" => "command",
-        "read" => "file-read",
-        "edit" | "delete" | "move" => "file-change",
-        _ => "tool",
+        "execute" => "exec_command_approval",
+        "read" => "file_read_approval",
+        "edit" | "delete" | "move" => "file_change_approval",
+        _ => "tool_approval",
     }
+}
+
+fn approval_request_kind(acp_kind: &str) -> &'static str {
+    approval_request_kind_from_type(approval_request_type(acp_kind)).unwrap_or("tool")
 }
 
 fn merge_acp_tool_call_update(tracked: &mut Value, update: &Value) {
@@ -6816,12 +7050,13 @@ impl Rpc {
                 }
             }
         }
-        let request_id = tool_call
+        let acp_tool_call_id = tool_call
             .get("toolCallId")
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(uuid_v4);
+            .map(str::to_string);
+        let request_id = acp_tool_call_id.clone().unwrap_or_else(uuid_v4);
         let title = tool_call
             .get("title")
             .and_then(Value::as_str)
@@ -6832,6 +7067,9 @@ impl Rpc {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let acp_kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
+        let request_type = approval_request_type(acp_kind);
+        let request_kind = approval_request_kind(acp_kind);
         if ctx.cancelled.load(Ordering::SeqCst) {
             if let Some(rid) = v.get("id").cloned() {
                 crate::orchestration_engine::write_claimed_interaction_response(
@@ -6920,14 +7158,14 @@ impl Rpc {
         if let Some(assistant_text) = ctx.assistant_text.as_deref() {
             assistant_text.flush_as_row_boundary();
         }
+        let mut lifecycle_generation: Option<String> = None;
         if let Ok(c) = open_state_rw() {
             let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
             let now = iso_now_ms();
-            let lifecycle_generation =
-                crate::orchestration_engine::current_provider_lifecycle_generation(
-                    &c,
-                    &ctx.thread_id,
-                );
+            lifecycle_generation = crate::orchestration_engine::current_provider_lifecycle_generation(
+                &c,
+                &ctx.thread_id,
+            );
             if let Err(e) = c.execute(
                 "INSERT OR REPLACE INTO projection_pending_interactions \
                  (interaction_kind, request_id, thread_id, turn_id, \
@@ -6961,15 +7199,27 @@ impl Rpc {
             let card_label = permission_rule.clone().unwrap_or_else(|| title.clone());
             let mut payload = json!({
                 "requestId": request_id,
-                "requestKind": approval_request_kind(
-                    tool_call.get("kind").and_then(Value::as_str).unwrap_or(""),
-                ),
+                "requestKind": request_kind,
+                "requestType": request_type,
                 "toolName": card_label,
-                "detail": card_label,
-                "sessionApprovalAvailable": true,
             });
+            if !card_label.is_empty() {
+                payload["detail"] = json!(truncate_activity_detail(&card_label));
+            }
+            if let Some(tool_call_id) = acp_tool_call_id.as_deref() {
+                payload["toolCallId"] = json!(tool_call_id);
+            }
+            if let Some(available) = params
+                .get("sessionApprovalAvailable")
+                .and_then(Value::as_bool)
+            {
+                payload["sessionApprovalAvailable"] = json!(available);
+            }
             if let Some(generation) = lifecycle_generation.as_deref() {
                 payload["lifecycleGeneration"] = json!(generation);
+            }
+            for (key, value) in requested_mcp_tool_call_presentation(request_type, &params) {
+                payload[key] = value;
             }
             if let Some(rule) = permission_rule {
                 payload["permissionRule"] = json!(rule);
@@ -6978,9 +7228,9 @@ impl Rpc {
                 &c,
                 &ctx.thread_id,
                 &ctx.turn_id,
-                "warn",
+                "approval",
                 "approval.requested",
-                "Approval requested",
+                approval_requested_summary(Some(request_kind)),
                 &payload,
             ) {
                 eprintln!("acp_runner: approval activity: {}", e.0);
@@ -7043,15 +7293,23 @@ impl Rpc {
             return Err(error);
         }
         if let Ok(c) = open_state_rw() {
-            let payload = json!({
+            let mut payload = json!({
                 "requestId": request_id,
+                "requestKind": request_kind,
+                "requestType": request_type,
                 "decision": decision,
             });
+            if let Some(generation) = lifecycle_generation.as_deref() {
+                payload["lifecycleGeneration"] = json!(generation);
+            }
+            if let Some(tool_call_id) = acp_tool_call_id.as_deref() {
+                payload["toolCallId"] = json!(tool_call_id);
+            }
             if let Err(e) = append_activity(
                 &c,
                 &ctx.thread_id,
                 &ctx.turn_id,
-                "info",
+                "approval",
                 "approval.resolved",
                 "Approval resolved",
                 &payload,
@@ -8914,6 +9172,200 @@ mod tests {
         assert_eq!(approval_request_kind("edit"), "file-change");
         assert_eq!(approval_request_kind("delete"), "file-change");
         assert_eq!(approval_request_kind("other"), "tool");
+        assert_eq!(approval_request_type("execute"), "exec_command_approval");
+        assert_eq!(approval_request_type("read"), "file_read_approval");
+        assert_eq!(approval_request_type("move"), "file_change_approval");
+        assert_eq!(approval_request_type("other"), "tool_approval");
+    }
+
+    #[test]
+    fn approval_summary_and_request_kind_match_upstream_projection() {
+        assert_eq!(
+            approval_requested_summary(Some("command")),
+            "Command approval requested"
+        );
+        assert_eq!(
+            approval_requested_summary(Some("file-read")),
+            "File-read approval requested"
+        );
+        assert_eq!(
+            approval_requested_summary(Some("file-change")),
+            "File-change approval requested"
+        );
+        assert_eq!(
+            approval_requested_summary(Some("permissions")),
+            "Permission approval requested"
+        );
+        assert_eq!(
+            approval_requested_summary(Some("tool")),
+            "Tool approval requested"
+        );
+        assert_eq!(approval_requested_summary(None), "Approval requested");
+        assert_eq!(
+            approval_request_kind_from_type("command_execution_approval"),
+            Some("command")
+        );
+        assert_eq!(
+            approval_request_kind_from_type("exec_command_approval"),
+            Some("command")
+        );
+        assert_eq!(
+            approval_request_kind_from_type("file_read_approval"),
+            Some("file-read")
+        );
+        assert_eq!(
+            approval_request_kind_from_type("file_change_approval"),
+            Some("file-change")
+        );
+        assert_eq!(
+            approval_request_kind_from_type("apply_patch_approval"),
+            Some("file-change")
+        );
+        assert_eq!(
+            approval_request_kind_from_type("permissions_approval"),
+            Some("permissions")
+        );
+        assert_eq!(
+            approval_request_kind_from_type("tool_approval"),
+            Some("tool")
+        );
+        assert_eq!(
+            approval_request_kind_from_type("dynamic_tool_call"),
+            Some("tool")
+        );
+        assert_eq!(approval_request_kind_from_type("unknown"), None);
+    }
+
+    #[test]
+    fn approval_detail_truncation_matches_upstream_projection() {
+        let exact = "x".repeat(2_000);
+        assert_eq!(truncate_activity_detail(&exact), exact);
+        let longer = "y".repeat(2_001);
+        let truncated = truncate_activity_detail(&longer);
+        assert_eq!(js_string_len(&truncated), 2_000);
+        assert_eq!(truncated, format!("{}...", "y".repeat(1_997)));
+    }
+
+    #[test]
+    fn approval_tool_presentation_matches_upstream_projection() {
+        let claude = requested_mcp_tool_call_presentation(
+            "tool_approval",
+            &json!({
+                "toolName": "mcp__synara__computer_launch_app",
+                "input": {"app": "kcalc", "args": ["--hidpi"], "headless": false},
+                "sessionApprovalAvailable": true,
+                "toolUseId": "toolu_01"
+            }),
+        );
+        assert_eq!(
+            claude["toolName"],
+            json!("mcp__synara__computer_launch_app")
+        );
+        let rows = claude["toolParamsDisplay"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        let value_of = |name: &str| {
+            rows.iter()
+                .find(|row| row["name"] == json!(name))
+                .unwrap()["value"]
+                .clone()
+        };
+        assert_eq!(value_of("app"), json!("kcalc"));
+        assert_eq!(value_of("args"), json!("[\"--hidpi\"]"));
+        assert_eq!(value_of("headless"), json!("false"));
+
+        let empty = requested_mcp_tool_call_presentation(
+            "tool_approval",
+            &json!({"toolName": "Agent", "input": {}}),
+        );
+        assert_eq!(empty["toolName"], json!("Agent"));
+        assert!(empty.get("toolParamsDisplay").is_none());
+
+        let command = requested_mcp_tool_call_presentation(
+            "command_execution_approval",
+            &json!({"toolName": "Bash", "input": {"command": "ls"}}),
+        );
+        assert!(command.is_empty());
+
+        let meta = requested_mcp_tool_call_presentation(
+            "tool_approval",
+            &json!({
+                "_meta": {
+                    "tool_name": "computer_launch_app",
+                    "tool_title": "Open Calculator",
+                    "tool_params_display": [
+                        {"name": "app", "value": "kcalc", "display_name": "app"}
+                    ]
+                }
+            }),
+        );
+        assert_eq!(meta["title"], json!("Open Calculator"));
+        assert_eq!(meta["toolName"], json!("computer_launch_app"));
+        assert_eq!(
+            meta["toolParamsDisplay"],
+            json!([{"display_name": "app", "name": "app", "value": "kcalc"}])
+        );
+    }
+
+    #[test]
+    fn approval_tool_presentation_redacts_credentials_before_persistence() {
+        let claude = requested_mcp_tool_call_presentation(
+            "tool_approval",
+            &json!({
+                "toolName": "mcp__github__create_issue",
+                "input": {
+                    "repo": "synara",
+                    "token": "ghp_live_secret",
+                    "headers": {"Authorization": "Bearer live-secret", "Accept": "application/json"},
+                    "max_tokens": 5
+                }
+            }),
+        );
+        let rows = claude["toolParamsDisplay"].as_array().unwrap();
+        let value_of = |name: &str| {
+            rows.iter()
+                .find(|row| row["name"] == json!(name))
+                .unwrap()["value"]
+                .clone()
+        };
+        assert_eq!(value_of("repo"), json!("synara"));
+        assert_eq!(value_of("token"), json!("[redacted]"));
+        let headers: Value =
+            serde_json::from_str(value_of("headers").as_str().unwrap()).unwrap();
+        assert_eq!(headers["Authorization"], json!("[redacted]"));
+        assert_eq!(headers["Accept"], json!("application/json"));
+        assert_eq!(value_of("max_tokens"), json!("5"));
+
+        let codex = requested_mcp_tool_call_presentation(
+            "tool_approval",
+            &json!({
+                "_meta": {
+                    "tool_name": "deploy",
+                    "tool_params_display": [
+                        {"name": "api_key", "value": "sk-live-secret"},
+                        {"name": "target", "value": "staging", "display_name": "Target"},
+                        {"name": "options", "value": {"clientSecret": "live-secret", "dryRun": true}},
+                        {"name": "headers", "value": "{\"Authorization\":\"Bearer live-secret\",\"Accept\":\"application/json\"}"},
+                        {"name": "config", "value": "{ \"dryRun\": true }"}
+                    ]
+                }
+            }),
+        );
+        let rows = codex["toolParamsDisplay"].as_array().unwrap();
+        let row = |name: &str| -> Value {
+            rows.iter()
+                .find(|row| row["name"] == json!(name))
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(row("api_key")["value"], json!("[redacted]"));
+        assert_eq!(row("target")["display_name"], json!("Target"));
+        let options: Value =
+            serde_json::from_str(row("options")["value"].as_str().unwrap()).unwrap();
+        assert_eq!(options["clientSecret"], json!("[redacted]"));
+        assert_eq!(options["dryRun"], json!(true));
+        assert_eq!(row("config")["value"], json!("{ \"dryRun\": true }"));
+        assert!(!serde_json::to_string(&codex).unwrap().contains("live-secret"));
+        assert!(!serde_json::to_string(&claude).unwrap().contains("ghp_live_secret"));
     }
 
     #[test]
