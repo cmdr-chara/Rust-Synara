@@ -208,11 +208,13 @@ pub fn drop_thread_resources(thread_id: &str) {
         let lifecycle_generation = parked.lifecycle_generation.clone();
         drop_parked(parked);
         crate::parked_lru::unregister(thread_id);
-        if let Ok(conn) = open_state_rw() {
+        if let Some(lifecycle_generation) = lifecycle_generation.as_deref()
+            && let Ok(conn) = open_state_rw()
+        {
             crate::orchestration_engine::provider_session_exited(
                 &conn,
                 thread_id,
-                lifecycle_generation.as_deref(),
+                Some(lifecycle_generation),
                 &iso_now_ms(),
             );
         }
@@ -5290,9 +5292,28 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
     match prepared {
         Ok(session_id) => {
             let lifecycle_generation =
-                crate::orchestration_engine::current_provider_lifecycle_generation(
+                if crate::orchestration_engine::current_provider_lifecycle_generation(
                     &conn, thread_id,
-                );
+                )
+                .is_some()
+                {
+                    match crate::orchestration_engine::provider_session_started(
+                        &conn,
+                        thread_id,
+                        provider,
+                        &turn_runtime_mode,
+                        &iso_now_ms(),
+                    ) {
+                        Ok(generation) => Some(generation),
+                        Err(error) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    None
+                };
             let parked = ParkedSession {
                 child,
                 rpc,
@@ -6069,11 +6090,13 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
         let lifecycle_generation = parked.lifecycle_generation.clone();
         drop_parked(parked);
         crate::parked_lru::unregister(thread_id);
-        if let Ok(conn) = open_state_rw() {
+        if let Some(lifecycle_generation) = lifecycle_generation.as_deref()
+            && let Ok(conn) = open_state_rw()
+        {
             crate::orchestration_engine::provider_session_exited(
                 &conn,
                 thread_id,
-                lifecycle_generation.as_deref(),
+                Some(lifecycle_generation),
                 &iso_now_ms(),
             );
         }
@@ -7817,8 +7840,25 @@ fn run_turn(
     let session_generation: Option<String>;
     let (mut child, mut rpc, stdin, reused_session_id) = match parked {
         Some(mut p) => {
-            session_generation =
-                crate::orchestration_engine::current_provider_lifecycle_generation(&conn, thread_id);
+            session_generation = if p.lifecycle_generation.is_none() {
+                match crate::orchestration_engine::provider_session_started(
+                    &conn,
+                    thread_id,
+                    provider,
+                    &turn_runtime_mode,
+                    &iso_now_ms(),
+                ) {
+                    Ok(generation) => Some(generation),
+                    Err(error) => {
+                        drop_parked(p);
+                        return Err(error);
+                    }
+                }
+            } else {
+                crate::orchestration_engine::current_provider_lifecycle_generation(
+                    &conn, thread_id,
+                )
+            };
             active_model_out = p.active_model.clone();
             active_effort_out = p.active_effort.clone();
             let stdin = p.rpc.stdin.clone();
