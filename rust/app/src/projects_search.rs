@@ -9,12 +9,14 @@
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::process_command::{
+    CliCommandCapture, CliCommandOptions, CliOutputMode, run_command_capture_with_timeout,
+};
 use crate::todo::WsErr;
 
 const QUERY_MAX: usize = 256;
@@ -24,6 +26,9 @@ const LOCAL_DEFAULT_LIMIT: usize = 50;
 const INDEX_TTL: Duration = Duration::from_secs(30);
 const WORKSPACE_INDEX_MAX_ENTRIES: usize = 25_000;
 const WORKSPACE_GIT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const WORKSPACE_GIT_REV_PARSE_MAX_OUTPUT_BYTES: usize = 4_096;
+const WORKSPACE_GIT_REV_PARSE_TIMEOUT: Duration = Duration::from_secs(5);
+const WORKSPACE_GIT_TIMEOUT: Duration = Duration::from_secs(20);
 const GIT_CHECK_IGNORE_MAX_STDIN_BYTES: usize = 256 * 1024;
 const WORKSPACE_GIT_HARDENED_CONFIG_ARGS: [&str; 4] = [
     "-c",
@@ -76,78 +81,42 @@ fn split_null_separated_paths(input: &str, truncated: bool) -> Vec<String> {
     parts
 }
 
-struct GitOutput {
-    status: std::process::ExitStatus,
-    stdout: Vec<u8>,
-    stdout_truncated: bool,
-}
-
-fn finish_git_process(mut child: std::process::Child) -> Option<GitOutput> {
-    let mut stdout = Vec::new();
-    let mut stdout_truncated = false;
-    if let Some(mut pipe) = child.stdout.take() {
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let remaining = WORKSPACE_GIT_MAX_OUTPUT_BYTES.saturating_sub(stdout.len());
-                    if n > remaining {
-                        stdout.extend_from_slice(&chunk[..remaining]);
-                        stdout_truncated = true;
-                    } else {
-                        stdout.extend_from_slice(&chunk[..n]);
-                    }
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        }
-    }
-    let status = child.wait().ok()?;
-    Some(GitOutput {
-        status,
-        stdout,
-        stdout_truncated,
-    })
-}
-
-fn run_git_bounded(root: &Path, args: &[&str]) -> Option<GitOutput> {
+fn run_git_capture(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    options: CliCommandOptions,
+    stdin: Option<String>,
+) -> Option<CliCommandCapture> {
     let mut command = Command::new("git");
     command
-        .arg("-C")
-        .arg(root)
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let child = command.spawn().ok()?;
-    finish_git_process(child)
-}
-
-fn run_git_bounded_with_stdin(root: &Path, args: &[&str], stdin: Vec<u8>) -> Option<GitOutput> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().ok()?;
-    let writer = child.stdin.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let _ = pipe.write_all(&stdin);
+        .current_dir(root)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
         })
-    });
-    let output = finish_git_process(child);
-    if let Some(handle) = writer {
-        let _ = handle.join();
-    }
-    output
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    run_command_capture_with_timeout(command, timeout, stdin, options).ok()
+}
+
+fn is_inside_git_work_tree(root: &Path) -> bool {
+    let options = CliCommandOptions {
+        max_buffer_bytes: WORKSPACE_GIT_REV_PARSE_MAX_OUTPUT_BYTES,
+        output_mode: CliOutputMode::Error,
+    };
+    let Some(output) = run_git_capture(
+        root,
+        &["rev-parse", "--is-inside-work-tree"],
+        WORKSPACE_GIT_REV_PARSE_TIMEOUT,
+        options,
+        None,
+    ) else {
+        return false;
+    };
+    !output.timed_out && output.code == 0 && output.stdout.trim() == "true"
 }
 
 /// Drop `relative_paths` that git considers ignored by any `.gitignore` rule
@@ -166,26 +135,40 @@ fn filter_git_ignored_paths(root: &Path, relative_paths: Vec<String>) -> Vec<Str
         if chunk.is_empty() {
             return true;
         }
-        let mut stdin = Vec::new();
+        let mut stdin = String::new();
         for &index in chunk.iter() {
-            stdin.extend_from_slice(relative_paths[index].as_bytes());
-            stdin.push(0);
+            stdin.push_str(&relative_paths[index]);
+            stdin.push('\0');
         }
         chunk.clear();
         *chunk_bytes = 0;
 
         let mut args = Vec::from(WORKSPACE_GIT_HARDENED_CONFIG_ARGS);
         args.extend(["check-ignore", "--no-index", "-z", "--stdin"]);
-        let Some(output) = run_git_bounded_with_stdin(root, &args, stdin) else {
+        let options = CliCommandOptions {
+            max_buffer_bytes: WORKSPACE_GIT_MAX_OUTPUT_BYTES,
+            output_mode: CliOutputMode::Truncate,
+        };
+        let Some(output) = run_git_capture(
+            root,
+            &args,
+            WORKSPACE_GIT_TIMEOUT,
+            options,
+            Some(stdin),
+        ) else {
             return false;
         };
+        if output.timed_out {
+            return false;
+        }
         // git-check-ignore exits with 1 when no paths match.
-        match output.status.code() {
-            Some(0) | Some(1) => {}
+        match output.code {
+            0 | 1 => {}
             _ => return false,
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for ignored_path in split_null_separated_paths(&stdout, output.stdout_truncated) {
+        for ignored_path in
+            split_null_separated_paths(&output.stdout, output.stdout_truncated)
+        {
             ignored.insert(ignored_path);
         }
         true
@@ -224,6 +207,13 @@ fn filter_git_ignored_paths(root: &Path, relative_paths: Vec<String>) -> Vec<Str
 }
 
 fn git_entry_list(root: &Path) -> Option<(Vec<IndexEntry>, bool)> {
+    if !is_inside_git_work_tree(root) {
+        return None;
+    }
+    let options = CliCommandOptions {
+        max_buffer_bytes: WORKSPACE_GIT_MAX_OUTPUT_BYTES,
+        output_mode: CliOutputMode::Truncate,
+    };
     let mut list_args = Vec::from(WORKSPACE_GIT_HARDENED_CONFIG_ARGS);
     list_args.extend([
         "ls-files",
@@ -232,8 +222,8 @@ fn git_entry_list(root: &Path) -> Option<(Vec<IndexEntry>, bool)> {
         "--exclude-standard",
         "-z",
     ]);
-    let listed = run_git_bounded(root, &list_args)?;
-    if !listed.status.success() {
+    let listed = run_git_capture(root, &list_args, WORKSPACE_GIT_TIMEOUT, options, None)?;
+    if listed.timed_out || listed.code != 0 {
         return None;
     }
     // `--cached` still lists tracked files deleted from disk but not staged
@@ -241,18 +231,17 @@ fn git_entry_list(root: &Path) -> Option<(Vec<IndexEntry>, bool)> {
     // a path that opens to ENOENT.
     let mut deleted_args = Vec::from(WORKSPACE_GIT_HARDENED_CONFIG_ARGS);
     deleted_args.extend(["ls-files", "--deleted", "-z"]);
-    let deleted = run_git_bounded(root, &deleted_args)?;
-    if !deleted.status.success() || deleted.stdout_truncated {
+    let deleted = run_git_capture(root, &deleted_args, WORKSPACE_GIT_TIMEOUT, options, None)?;
+    if deleted.timed_out || deleted.code != 0 || deleted.stdout_truncated {
         return None;
     }
-    let deleted_stdout = String::from_utf8_lossy(&deleted.stdout);
-    let deleted_paths: HashSet<String> = split_null_separated_paths(&deleted_stdout, false)
-        .into_iter()
-        .collect();
-    let listed_stdout = String::from_utf8_lossy(&listed.stdout);
+    let deleted_paths: HashSet<String> =
+        split_null_separated_paths(&deleted.stdout, false)
+            .into_iter()
+            .collect();
     let mut seen: HashSet<String> = HashSet::new();
     let mut file_paths: Vec<String> = Vec::new();
-    for raw in split_null_separated_paths(&listed_stdout, listed.stdout_truncated) {
+    for raw in split_null_separated_paths(&listed.stdout, listed.stdout_truncated) {
         if deleted_paths.contains(&raw) {
             continue;
         }
@@ -619,6 +608,22 @@ mod tests {
             split_null_separated_paths("src/a\0src/b", false),
             vec!["src/a".to_string(), "src/b".to_string()]
         );
+    }
+
+    #[test]
+    fn git_preflight_requires_work_tree() {
+        let dir = temp_dir("preflight");
+        write_file(&dir, "src/keep.ts");
+        assert!(!is_inside_git_work_tree(&dir));
+        assert!(git_entry_list(&dir).is_none());
+        if !run_git(&dir, &["init", "-q"]) {
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        assert!(is_inside_git_work_tree(&dir));
+        assert!(is_inside_git_work_tree(&dir.join("src")));
+        assert!(git_entry_list(&dir).is_some());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
