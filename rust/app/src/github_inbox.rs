@@ -1793,7 +1793,17 @@ fn load_inbox_snapshot(
                 let state = INBOX_SNAPSHOT_STATE.lock().unwrap();
                 state.entries.get(&key).cloned()
             };
-            stale_after_inbox_failure(&key, generation, existing, inbox_error_from_command(&error.0))
+            let error = inbox_error_from_command(&error.0);
+            if is_global_github_cli_error_message(&error.message) {
+                // gh setup failures affect every repository. They are retried on the
+                // next request instead of entering repository-specific backoff.
+                return InboxLoad {
+                    entry: existing,
+                    error: Some(error),
+                    retry_at_ms: None,
+                };
+            }
+            stale_after_inbox_failure(&key, generation, existing, error)
         }
     }
 }
@@ -1845,6 +1855,24 @@ fn rate_limited(message: &str) -> bool {
 fn is_global_github_cli_error_message(message: &str) -> bool {
     message.contains("GitHub CLI (`gh`) is required but not available on PATH")
         || message.contains("GitHub CLI is not authenticated")
+}
+
+fn github_setup_rpc_error(message: &str) -> WsErr {
+    let reason = if message.contains("required but not available on PATH") {
+        "gh-not-installed"
+    } else {
+        "gh-not-authenticated"
+    };
+    crate::pull_requests::unavailable(reason, summarize_inbox_error(message))
+}
+
+fn github_inbox_rate_limit_rpc_error(retry_at_ms: u64) -> WsErr {
+    let retry_at = iso_from_unix_ms(retry_at_ms);
+    let reason = Box::leak(format!("rate-limited\u{1f}{retry_at}").into_boxed_str());
+    WsErr(
+        "GitHub rate limit reached. Code review will refresh after the limit resets.".to_string(),
+        Some(Box::leak(format!("PR_UNAVAILABLE:{reason}").into_boxed_str())),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2110,12 +2138,20 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     let mut review_requested_count: i64 = 0;
     let mut review_incomplete = false;
     let mut recovery_contexts: Vec<PinRecoveryContext> = Vec::new();
+    let github_snapshot_count = snapshot_jobs.len();
+    let mut has_gitlab_rows = false;
+    let mut global_snapshot_error: Option<String> = None;
+    let mut rate_limited_empty_count = 0usize;
+    let mut rate_limit_retry_at_ms = 0u64;
 
     for (repo, owners) in &repo_projects {
         let cwd = &owners[0].workspace_root;
         if crate::gitlab_mrs::is_gitlab_repo(repo) {
             match crate::gitlab_mrs::list_issues(repo, state, sort, cwd) {
                 Ok((issues, truncated)) => {
+                    if !issues.is_empty() {
+                        has_gitlab_rows = true;
+                    }
                     batches.push(json!({
                         "repository": repo,
                         "projectIds": owners.iter().map(|p| p.id.clone()).collect::<Vec<_>>(),
@@ -2157,6 +2193,13 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
             .remove(&repo.to_lowercase())
             .unwrap_or_else(|| panic!("missing inbox snapshot load for {repo}"));
         if let Some(error) = &load.error {
+            if global_snapshot_error.is_none() && is_global_github_cli_error_message(&error.message) {
+                global_snapshot_error = Some(error.message.clone());
+            }
+            if error.reason == "rate-limited" && load.entry.is_none() {
+                rate_limited_empty_count += 1;
+                rate_limit_retry_at_ms = rate_limit_retry_at_ms.max(load.retry_at_ms.unwrap_or(0));
+            }
             let retry_at = load
                 .retry_at_ms
                 .map(iso_from_unix_ms)
@@ -2283,6 +2326,20 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
         }
     }
 
+    if !has_gitlab_rows {
+        if let Some(message) = global_snapshot_error {
+            return Err(github_setup_rpc_error(&message));
+        }
+        if github_snapshot_count > 0 && rate_limited_empty_count == github_snapshot_count {
+            let retry_at = if rate_limit_retry_at_ms > 0 {
+                rate_limit_retry_at_ms
+            } else {
+                unix_time_ms() + GITHUB_INBOX_RATE_LIMIT_FALLBACK_PAUSE_MS
+            };
+            return Err(github_inbox_rate_limit_rpc_error(retry_at));
+        }
+    }
+
     let mut present_keys = HashSet::new();
     for item in &items {
         let repository = str_at(item, "repository");
@@ -2397,6 +2454,17 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                 if !repository_key.is_empty() {
                     lookups.insert(repository_key, result);
                 }
+            }
+        }
+
+        if !has_gitlab_rows {
+            if let Some(error) = lookups.values().find_map(|result| {
+                result
+                    .as_ref()
+                    .err()
+                    .filter(|error| is_global_github_cli_error_message(&error.0))
+            }) {
+                return Err(github_setup_rpc_error(&error.0));
             }
         }
 

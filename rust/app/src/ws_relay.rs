@@ -2306,12 +2306,19 @@ async fn intercept_todo(
 }
 
 fn error_json(crate::todo::WsErr(message, code): crate::todo::WsErr) -> serde_json::Value {
-    if let Some(reason) = code.and_then(|c| c.strip_prefix("PR_UNAVAILABLE:")) {
-        return serde_json::json!({
+    if let Some(encoded_reason) = code.and_then(|c| c.strip_prefix("PR_UNAVAILABLE:")) {
+        let mut parts = encoded_reason.split('\u{1f}');
+        let reason = parts.next().unwrap_or(encoded_reason);
+        let retry_at = parts.next();
+        let mut error = serde_json::json!({
             "_tag": "PullRequestsUnavailableError",
             "reason": reason,
             "message": message,
         });
+        if let Some(retry_at) = retry_at {
+            error["retryAt"] = serde_json::Value::String(retry_at.to_string());
+        }
+        return error;
     }
     serde_json::json!({
         "_tag": "WsRpcError",

@@ -25,7 +25,7 @@ fn err(message: impl Into<String>) -> WsErr {
 
 /// Tagged `PullRequestsUnavailableError` — the relay's error_json translates the
 /// `PR_UNAVAILABLE:` code prefix into the schema-tagged wire shape.
-fn unavailable(reason: &str, message: impl Into<String>) -> WsErr {
+pub(crate) fn unavailable(reason: &str, message: impl Into<String>) -> WsErr {
     let code: &'static str = Box::leak(format!("PR_UNAVAILABLE:{reason}").into_boxed_str());
     WsErr(message.into(), Some(code))
 }
