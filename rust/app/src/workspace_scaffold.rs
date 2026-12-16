@@ -100,6 +100,83 @@ pub(crate) fn prepare_group_workspace_root(workspace_root: &str) -> Result<(), W
     Ok(())
 }
 
+pub(crate) struct GroupWorkspaceCleanupResult {
+    pub(crate) status: &'static str,
+    pub(crate) workspace_root: String,
+}
+
+fn normalize_root_for_compare(path: &Path) -> String {
+    let mut normalized = path.to_string_lossy().replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if cfg!(windows) {
+        normalized = normalized.to_lowercase();
+    }
+    normalized
+}
+
+/// Removes a deleted hub folder only when everything left in it was generated
+/// by Synara. Any user file, edited instruction file, symlink, nested folder,
+/// or filesystem uncertainty keeps the folder on disk.
+pub(crate) fn cleanup_group_workspace_root(
+    workspace_root: &str,
+    groups_workspace_root: &str,
+) -> GroupWorkspaceCleanupResult {
+    let skipped = || GroupWorkspaceCleanupResult {
+        status: "skipped",
+        workspace_root: workspace_root.to_string(),
+    };
+    let kept = || GroupWorkspaceCleanupResult {
+        status: "kept",
+        workspace_root: workspace_root.to_string(),
+    };
+    let root = Path::new(workspace_root);
+    let groups_root = Path::new(groups_workspace_root);
+    let Some(parent) = root.parent() else {
+        return skipped();
+    };
+    if normalize_root_for_compare(parent) != normalize_root_for_compare(groups_root) {
+        return skipped();
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(root) else {
+        return skipped();
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return skipped();
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return skipped();
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return skipped();
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".DS_Store" {
+            continue;
+        }
+        if INSTRUCTION_FILE_NAMES.contains(&name.as_str()) {
+            if let Ok(file_type) = entry.file_type() {
+                if file_type.is_file()
+                    && std::fs::read_to_string(entry.path())
+                        .is_ok_and(|contents| contents == GROUP_WORKSPACE_INSTRUCTIONS)
+                {
+                    continue;
+                }
+            }
+        }
+        return kept();
+    }
+    match std::fs::remove_dir_all(root) {
+        Ok(_) => GroupWorkspaceCleanupResult {
+            status: "removed",
+            workspace_root: workspace_root.to_string(),
+        },
+        Err(_) => skipped(),
+    }
+}
+
 /// Upstream retries the idempotent mkdir effect with exponential backoff
 /// starting at 100ms and bounded to two recurrence steps.
 pub(crate) fn with_workspace_prepare_retry(
@@ -166,5 +243,65 @@ mod tests {
             "existing instruction files must not be clobbered"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn group_workspace_cleanup_removes_only_generated_direct_children() {
+        let base = std::env::temp_dir().join(format!(
+            "synara-group-cleanup-{}",
+            crate::os_random::uuid_v4()
+        ));
+        let groups = base.join("Groups");
+        let root = groups.join("alpha");
+        std::fs::create_dir_all(&root).unwrap();
+        prepare_group_workspace_root(&root.to_string_lossy()).unwrap();
+        std::fs::write(root.join(".DS_Store"), b"").unwrap();
+        let result = cleanup_group_workspace_root(
+            &root.to_string_lossy(),
+            &groups.to_string_lossy(),
+        );
+        assert_eq!(result.status, "removed");
+        assert!(!root.exists());
+
+        std::fs::create_dir_all(&root).unwrap();
+        prepare_group_workspace_root(&root.to_string_lossy()).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "edited").unwrap();
+        let result = cleanup_group_workspace_root(
+            &root.to_string_lossy(),
+            &groups.to_string_lossy(),
+        );
+        assert_eq!(result.status, "kept");
+        assert!(root.exists());
+        std::fs::remove_file(root.join("AGENTS.md")).unwrap();
+        prepare_group_workspace_root(&root.to_string_lossy()).unwrap();
+        std::fs::write(root.join("user-output.txt"), "keep me").unwrap();
+        let result = cleanup_group_workspace_root(
+            &root.to_string_lossy(),
+            &groups.to_string_lossy(),
+        );
+        assert_eq!(result.status, "kept");
+        assert!(root.join("user-output.txt").is_file());
+
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let result = cleanup_group_workspace_root(
+            &nested.to_string_lossy(),
+            &groups.to_string_lossy(),
+        );
+        assert_eq!(result.status, "skipped");
+        let result = cleanup_group_workspace_root(
+            &groups.to_string_lossy(),
+            &groups.to_string_lossy(),
+        );
+        assert_eq!(result.status, "skipped");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let result = cleanup_group_workspace_root(
+            &outside.to_string_lossy(),
+            &groups.to_string_lossy(),
+        );
+        assert_eq!(result.status, "skipped");
+        assert!(outside.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

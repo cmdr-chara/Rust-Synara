@@ -3399,11 +3399,11 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
         return Ok(r);
     }
     require_hub_project(&conn, &project_id)?;
-    let title: String = conn
+    let (title, workspace_root): (String, String) = conn
         .query_row(
-            "SELECT title FROM projection_projects WHERE project_id = ?1",
+            "SELECT title, workspace_root FROM projection_projects WHERE project_id = ?1",
             [&project_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap_or_default();
     let confirm = payload["confirmName"].as_str().unwrap_or_default().trim();
@@ -3497,7 +3497,7 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
         let _ = std::fs::rename(&mirror_root, target);
     }
     // project.delete via orchestration
-    let _ = crate::orchestration_engine::handle(
+    crate::orchestration_engine::handle(
         "orchestration.dispatchCommand",
         &json!({
             "type": "project.delete",
@@ -3505,8 +3505,20 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
             "projectId": project_id,
             "createdAt": crate::todo::iso_now_ms(),
         }),
+    )
+    .map_err(|_| err("Failed to delete the hub project."))?;
+    let (_, _, _, groups_root) = crate::server_lifecycle::canonical_workspace_roots();
+    let cleanup = crate::workspace_scaffold::cleanup_group_workspace_root(
+        &workspace_root,
+        &groups_root.to_string_lossy(),
     );
-    let result = json!({"deletedProjectId": project_id});
+    let mut result = json!({
+        "deletedProjectId": project_id,
+        "workspaceLeftOnDiskPath": Value::Null,
+    });
+    if cleanup.status == "kept" {
+        result["workspaceLeftOnDiskPath"] = json!(cleanup.workspace_root);
+    }
     store_receipt(&conn, &request_id, &project_id, "deleteGroup", &result);
     Ok(result)
 }
