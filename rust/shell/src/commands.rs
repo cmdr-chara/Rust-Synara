@@ -68,7 +68,6 @@ pub enum ShellCommand {
         disable_future_reviews: bool,
     },
     ArchiveThread(String),
-    #[allow(dead_code)]
     ArchiveThreads(Vec<String>),
     UnarchiveThread(String),
     ArchiveUndoExpired(String, i64),
@@ -3493,7 +3492,7 @@ enum ArchiveThreadBatchItem {
     },
 }
 
-fn bulk_archive_target_ids(
+pub(crate) fn bulk_archive_target_ids(
     threads: &[crate::state::ThreadRow],
     requested: &[String],
 ) -> Vec<String> {
@@ -3537,6 +3536,18 @@ fn archive_thread_plural(count: usize) -> &'static str {
     } else {
         "threads"
     }
+}
+
+pub(crate) fn bulk_archive_confirmation_lines(project_name: &str, count: usize) -> (String, String) {
+    (
+        format!(
+            "Archive {} {} in \"{}\"?",
+            count,
+            archive_thread_plural(count),
+            project_name
+        ),
+        "Archived threads are hidden from the sidebar but can be restored later.".to_string(),
+    )
 }
 
 fn run_archive_thread_batch<F>(
@@ -3670,6 +3681,11 @@ fn push_bulk_archive_toast(s: &mut ShellState, toast: BulkArchiveToast) {
         body,
         ..Default::default()
     });
+}
+
+pub(crate) fn push_bulk_archive_empty_toast(s: &mut ShellState, project_name: &str) {
+    let toast = bulk_archive_empty_toast(project_name);
+    push_bulk_archive_toast(s, toast);
 }
 
 fn archive_delete_worktree_enabled(s: &ShellState) -> bool {
@@ -7158,6 +7174,24 @@ mod archive_cleanup_tests {
                 title: "Nothing to archive".into(),
                 body: "\"Synara\" has no threads to archive.".into(),
             },
+        );
+    }
+
+    #[test]
+    fn bulk_archive_confirmation_matches_upstream_title_and_description() {
+        assert_eq!(
+            bulk_archive_confirmation_lines("Synara", 1),
+            (
+                "Archive 1 thread in \"Synara\"?".into(),
+                "Archived threads are hidden from the sidebar but can be restored later.".into(),
+            ),
+        );
+        assert_eq!(
+            bulk_archive_confirmation_lines("Synara", 2),
+            (
+                "Archive 2 threads in \"Synara\"?".into(),
+                "Archived threads are hidden from the sidebar but can be restored later.".into(),
+            ),
         );
     }
 

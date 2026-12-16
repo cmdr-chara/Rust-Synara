@@ -1720,6 +1720,8 @@ mod state {
         pub expanded_group: Option<String>,
         pub thread_menu: Option<(String, f32, f32)>,
         pub thread_menu_delete_confirm: Option<String>,
+        pub project_menu: Option<(String, f32, f32)>,
+        pub archive_project_confirm: Option<ProjectBulkArchiveConfirm>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
         pub tools_overflow_open: bool,
@@ -2122,6 +2124,13 @@ mod state {
         pub default_model_selection: Value,
     }
 
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ProjectBulkArchiveConfirm {
+        pub project_id: String,
+        pub project_name: String,
+        pub thread_ids: Vec<String>,
+    }
+
     #[derive(Clone)]
     pub struct AutomationRunRow {
         pub id: String,
@@ -2488,6 +2497,8 @@ mod state {
             expanded_group: None,
             thread_menu: None,
             thread_menu_delete_confirm: None,
+            project_menu: None,
+            archive_project_confirm: None,
             rename_thread: None,
             rename_input: TextEdit::default(),
             tools_overflow_open: false,
@@ -3559,6 +3570,47 @@ fn thread_sidebar_visible(t: &state::ThreadRow) -> bool {
         && t.deleted_at.is_empty()
 }
 
+fn project_bulk_archive_targets(s: &ShellState, project_id: &str) -> Vec<String> {
+    let requested: Vec<String> = s
+        .threads
+        .iter()
+        .filter(|thread| thread.project_id == project_id && thread_sidebar_visible(thread))
+        .map(|thread| thread.id.clone())
+        .collect();
+    crate::commands::bulk_archive_target_ids(&s.threads, &requested)
+}
+
+fn begin_project_bulk_archive(s: &mut ShellState, project_id: &str) {
+    s.project_menu = None;
+    let Some(project_name) = s
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .map(|project| project.name.clone())
+    else {
+        return;
+    };
+    let targets = project_bulk_archive_targets(s, project_id);
+    if targets.is_empty() {
+        crate::commands::push_bulk_archive_empty_toast(s, &project_name);
+        return;
+    }
+    s.archive_project_confirm = Some(state::ProjectBulkArchiveConfirm {
+        project_id: project_id.to_string(),
+        project_name,
+        thread_ids: targets,
+    });
+}
+
+fn cancel_project_bulk_archive(s: &mut ShellState) {
+    s.archive_project_confirm = None;
+}
+
+fn take_project_bulk_archive_command(s: &mut ShellState) -> Option<crate::commands::ShellCommand> {
+    let confirm = s.archive_project_confirm.take()?;
+    Some(crate::commands::ShellCommand::ArchiveThreads(confirm.thread_ids))
+}
+
 pub(crate) fn shortcut_label_for_platform<'a>(is_macos: bool, macos: &'a str, other: &'a str) -> &'a str {
     if is_macos { macos } else { other }
 }
@@ -3701,6 +3753,7 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
     .pointer_buttons([rune::PointerButton::Secondary])
     .on_secondary_press(move |s: &mut ShellState, press, _tx| {
         s.thread_menu = Some((tid2.clone(), press.x, press.y));
+        s.project_menu = None;
     })
     .into()
 }
@@ -3900,6 +3953,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     } else {
         for p in &sidebar_projects {
             let pid = p.id.clone();
+            let pid_menu = p.id.clone();
             let pid_pin = p.id.clone();
             let pid_cr = p.id.clone();
             let pid_term = p.id.clone();
@@ -3917,6 +3971,12 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     .radius(7.0)
                     .hover_fill(k.c.layer_02)
                     .items_center()
+                    .pointer_buttons([rune::PointerButton::Secondary])
+                    .on_secondary_press(move |s: &mut ShellState, press, _tx| {
+                        s.project_menu = Some((pid_menu.clone(), press.x, press.y));
+                        s.thread_menu = None;
+                        s.thread_menu_delete_confirm = None;
+                    })
                     .child(
                         row().key(format!("proj-toggle-{}", p.id))
                             .role("button")
@@ -15880,6 +15940,140 @@ fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
+fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    let Some((project_id, x, y)) = s.project_menu.clone() else {
+        return el().key("project-menu-none");
+    };
+    if !s.projects.iter().any(|project| project.id == project_id)
+        || project_bulk_archive_targets(s, &project_id).is_empty()
+    {
+        return el().key("project-menu-none");
+    }
+    let pid = project_id;
+    let panel = col().key("project-menu")
+        .w(200.0)
+        .py(4.0)
+        .px(4.0)
+        .gap(1.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .pin(Some(x), Some(y), None, None)
+        .child(
+            row().key("project-menu-archive-threads")
+                .role("button")
+                .label("Archive threads")
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .gap(8.0)
+                .radius(6.0)
+                .items_center()
+                .hover_fill(k.c.layer_02)
+                .child(
+                    rune::icon(&crate::central_icons::CI_ARCHIVE, 12.0)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    text("Archive threads".to_string())
+                        .font(type_::LABEL)
+                        .color(k.c.text_base),
+                )
+                .on_press(move |s: &mut ShellState| begin_project_bulk_archive(s, &pid)),
+        );
+    el().key("project-menu-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .on_press(|s: &mut ShellState| {
+            s.project_menu = None;
+        })
+        .child(panel)
+        .into()
+}
+
+fn archive_project_confirm_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
+    let Some(confirm) = s.archive_project_confirm.as_ref() else {
+        return el().key("archive-project-confirm-none").w(0.0).h(0.0).into();
+    };
+    let (title, description) = crate::commands::bulk_archive_confirmation_lines(
+        &confirm.project_name,
+        confirm.thread_ids.len(),
+    );
+    let dark = s.ui_dark_theme();
+    let card = motion::dialog_pop_motion(
+        col().key("archive-project-confirm")
+            .w(400.0)
+            .radius(14.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .px(20.0)
+            .py(16.0)
+            .gap(10.0),
+    )
+        .child(
+            text(title)
+                .font(rune::TextStyle::new(15.0, 500.0))
+                .color(k.c.text_base),
+        )
+        .child(
+            text(description)
+                .font(type_::LABEL)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row().key("archive-project-confirm-actions")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(el().key("archive-project-confirm-spacer").grow(1.0))
+                .child(
+                    el().key("archive-project-confirm-cancel")
+                        .role("button")
+                        .label("Cancel")
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .child(
+                            text("Cancel".to_string())
+                                .font(type_::LABEL)
+                                .color(k.c.text_base),
+                        )
+                        .on_press(|s: &mut ShellState| cancel_project_bulk_archive(s)),
+                )
+                .child(
+                    el().key("archive-project-confirm-submit")
+                        .role("button")
+                        .label("Confirm")
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .fill(k.c.text_accent)
+                        .child(
+                            text("Confirm".to_string())
+                                .font(type_::LABEL)
+                                .color(crate::theme::c("#ffffff")),
+                        )
+                        .on_press(|s: &mut ShellState| {
+                            if let Some(command) = take_project_bulk_archive_command(s) {
+                                crate::commands::send(command);
+                            }
+                        }),
+                ),
+        );
+    let x_shift = (win_w - 1200.0) * 0.5;
+    let y_shift = (win_h - 800.0) * 0.5;
+    el().key("archive-project-confirm-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(crate::theme::c(if dark { "#00000066" } else { "#00000033" }))
+        .modal_trap()
+        .child(
+            el().key("archive-project-confirm-pos")
+                .pin(Some(400.0 + x_shift), Some(320.0 + y_shift), None, None)
+                .child(card),
+        )
+        .into()
+}
+
 fn default_account_menu_overlay(s: &ShellState, k: &Kit) -> El {
     if !s.default_account_menu_open {
         return el().key("default-account-menu-none");
@@ -19640,6 +19834,12 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.thread_menu.is_some() {
         overlays.push(thread_menu_overlay(s, &k));
     }
+    if s.project_menu.is_some() {
+        overlays.push(project_menu_overlay(s, &k));
+    }
+    if s.archive_project_confirm.is_some() {
+        overlays.push(archive_project_confirm_overlay(s, &k, win_w, win_h));
+    }
     if s.rename_thread.is_some() {
         overlays.push(rename_overlay(s, &k));
     }
@@ -21801,6 +22001,169 @@ mod feedback_tests {
         assert!(build_feedback_submission(&s).is_none());
         submit_feedback_dialog(&mut s);
         assert!(!s.feedback_sending);
+    }
+}
+
+#[cfg(test)]
+mod project_bulk_archive_entry_tests {
+    use super::*;
+
+    fn state_with_project(threads: Vec<state::ThreadRow>) -> state::ShellState {
+        let mut s = state::ShellState::default();
+        s.projects = vec![state::ProjectRow {
+            id: "project-1".into(),
+            name: "Synara".into(),
+            kind: "project".into(),
+            ..Default::default()
+        }];
+        s.threads = threads;
+        s
+    }
+
+    fn thread(id: &str, project_id: &str) -> state::ThreadRow {
+        state::ThreadRow {
+            id: id.into(),
+            title: format!("Thread {id}"),
+            project_id: project_id.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn project_bulk_archive_targets_match_backend_selection_rules() {
+        let mut archived = thread("thread-archived", "project-1");
+        archived.archived_at = "2026-09-01T00:00:00.000Z".into();
+        let mut child = thread("thread-child", "project-1");
+        child.parent_thread_id = "thread-a".into();
+        let mut sidechat = thread("thread-sidechat", "project-1");
+        sidechat.sidechat_source_thread_id = "thread-a".into();
+        let mut deleted = thread("thread-deleted", "project-1");
+        deleted.deleted_at = "2026-09-01T00:00:00.000Z".into();
+
+        let s = state_with_project(vec![
+            thread("thread-a", "project-1"),
+            archived,
+            child,
+            sidechat,
+            deleted,
+            thread("thread-b", "project-1"),
+            thread("thread-other", "project-2"),
+        ]);
+
+        assert_eq!(
+            project_bulk_archive_targets(&s, "project-1"),
+            vec!["thread-a".to_string(), "thread-b".to_string()],
+        );
+    }
+
+    #[test]
+    fn begin_project_bulk_archive_opens_upstream_confirmation_and_take_returns_command() {
+        let mut s = state_with_project(vec![
+            thread("thread-a", "project-1"),
+            thread("thread-b", "project-1"),
+        ]);
+        s.project_menu = Some(("project-1".into(), 12.0, 24.0));
+
+        begin_project_bulk_archive(&mut s, "project-1");
+
+        assert!(s.project_menu.is_none());
+        let confirm = s
+            .archive_project_confirm
+            .as_ref()
+            .expect("bulk archive confirmation should open");
+        assert_eq!(confirm.project_id, "project-1");
+        assert_eq!(confirm.project_name, "Synara");
+        assert_eq!(
+            confirm.thread_ids,
+            vec!["thread-a".to_string(), "thread-b".to_string()],
+        );
+        assert_eq!(
+            crate::commands::bulk_archive_confirmation_lines(
+                &confirm.project_name,
+                confirm.thread_ids.len(),
+            ),
+            (
+                "Archive 2 threads in \"Synara\"?".into(),
+                "Archived threads are hidden from the sidebar but can be restored later.".into(),
+            ),
+        );
+
+        let command = take_project_bulk_archive_command(&mut s)
+            .expect("confirmed bulk archive should produce the backend command");
+        match command {
+            crate::commands::ShellCommand::ArchiveThreads(ids) => {
+                assert_eq!(ids, vec!["thread-a".to_string(), "thread-b".to_string()]);
+            }
+            _ => panic!("expected ArchiveThreads command"),
+        }
+        assert!(s.archive_project_confirm.is_none());
+    }
+
+    #[test]
+    fn begin_project_bulk_archive_without_targets_shows_empty_toast_and_no_confirmation() {
+        let mut archived = thread("thread-archived", "project-1");
+        archived.archived_at = "2026-09-01T00:00:00.000Z".into();
+        let mut s = state_with_project(vec![archived]);
+        s.project_menu = Some(("project-1".into(), 0.0, 0.0));
+
+        begin_project_bulk_archive(&mut s, "project-1");
+
+        assert!(s.project_menu.is_none());
+        assert!(s.archive_project_confirm.is_none());
+        assert_eq!(s.toasts.len(), 1);
+        assert_eq!(s.toasts[0].title, "Nothing to archive");
+        assert_eq!(s.toasts[0].body, "\"Synara\" has no threads to archive.");
+    }
+
+    #[test]
+    fn cancel_project_bulk_archive_closes_only_the_confirmation() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        begin_project_bulk_archive(&mut s, "project-1");
+        cancel_project_bulk_archive(&mut s);
+        assert!(s.archive_project_confirm.is_none());
+        assert_eq!(s.threads.len(), 1);
+    }
+
+    #[test]
+    fn project_menu_opens_confirmation_and_confirmation_renders() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented("project-menu").is_some());
+        assert!(rt.presented("project-menu-archive-threads").is_some());
+
+        let (x, y) = rt
+            .find("project-menu-archive-threads")
+            .expect("archive threads item position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+        assert!(rt.state.project_menu.is_none());
+        assert!(rt.state.archive_project_confirm.is_some());
+
+        rt.frame(0.048);
+        assert!(rt.presented("archive-project-confirm").is_some());
+        assert!(rt.presented("archive-project-confirm-cancel").is_some());
+        assert!(rt.presented("archive-project-confirm-submit").is_some());
+    }
+
+    #[test]
+    fn project_menu_is_hidden_when_project_has_no_archivable_threads() {
+        let mut archived = thread("thread-archived", "project-1");
+        archived.archived_at = "2026-09-01T00:00:00.000Z".into();
+        let mut s = state_with_project(vec![archived]);
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented("project-menu").is_none());
+        assert!(rt.presented("project-menu-archive-threads").is_none());
     }
 }
 
@@ -23993,6 +24356,33 @@ fn main() {
             }
             return false;
         }
+        if s.archive_project_confirm.is_some() {
+            let bare = !ev.mods.logo && !ev.mods.ctrl && !ev.mods.alt;
+            if ev.key == rune::Key::Escape && bare && !ev.mods.shift {
+                cancel_project_bulk_archive(s);
+                return true;
+            }
+            if ev.key == rune::Key::Tab && bare {
+                return false;
+            }
+            let focused_key = tx.focused().unwrap_or("");
+            let on_button = matches!(
+                focused_key,
+                "archive-project-confirm-cancel" | "archive-project-confirm-submit"
+            );
+            let activates = ev.key == rune::Key::Enter
+                || matches!(&ev.key, rune::Key::Text(text) if text == " ");
+            if bare && !ev.mods.shift && activates && on_button {
+                return false;
+            }
+            if ev.key == rune::Key::Enter && bare && !ev.mods.shift {
+                if let Some(command) = take_project_bulk_archive_command(s) {
+                    crate::commands::send(command);
+                }
+                return true;
+            }
+            return true;
+        }
         if s.settings_restore_confirm {
             let bare = !ev.mods.logo && !ev.mods.ctrl && !ev.mods.alt;
             if ev.key == rune::Key::Escape && bare && !ev.mods.shift {
@@ -24274,6 +24664,8 @@ fn main() {
             if s.extras_menu_open { s.extras_menu_open = false; closed = true; }
             if s.account_popover_open { s.account_popover_open = false; closed = true; }
             if s.thread_menu.is_some() { s.thread_menu = None; closed = true; }
+            if s.project_menu.is_some() { s.project_menu = None; closed = true; }
+            if s.archive_project_confirm.is_some() { cancel_project_bulk_archive(s); closed = true; }
             if s.rename_thread.is_some() { s.rename_thread = None; closed = true; }
             if s.automation_dialog_open { s.automation_dialog_open = false; closed = true; }
             if s.automation_delete_confirm.is_some() { s.automation_delete_confirm = None; closed = true; }
