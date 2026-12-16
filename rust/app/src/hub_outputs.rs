@@ -140,10 +140,13 @@ pub(crate) fn diff_scans(before: &Scan, after: &Scan) -> Vec<String> {
 struct Baseline {
     root: PathBuf,
     files: Scan,
+    order: u64,
 }
 
 static BASELINES: LazyLock<Mutex<HashMap<String, Baseline>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_BASELINE_ORDER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Resolve the Hub scan root for a thread: group/studio container projects
 /// whose workspace is NOT a git repository (git repos get precise checkpoint
@@ -173,6 +176,11 @@ fn resolve_hub_scan_root(conn: &rusqlite::Connection, thread_id: &str) -> Option
 
 /// Snapshot the baseline before a turn starts. No-op for non-Hub threads.
 pub(crate) fn capture_baseline(thread_id: &str) {
+    // A retry replaces an earlier preparation for this thread. Remove it before
+    // scanning so a failed fresh capture cannot leave a stale baseline behind.
+    if let Ok(mut map) = BASELINES.lock() {
+        map.remove(thread_id);
+    }
     let Ok(conn) = crate::orchestration_engine::open_state_rw() else {
         return;
     };
@@ -182,14 +190,33 @@ pub(crate) fn capture_baseline(thread_id: &str) {
     let files = scan_workspace_files(&root);
     if let Ok(mut map) = BASELINES.lock() {
         if map.len() >= MAX_TRACKED_TURN_BASELINES {
-            // Evict the oldest entry (insertion order is not tracked; evicting
-            // an arbitrary key is still bounded and lossless for active turns).
-            if let Some(key) = map.keys().next().cloned() {
+            if let Some(key) = map
+                .iter()
+                .min_by_key(|(_, baseline)| baseline.order)
+                .map(|(key, _)| key.clone())
+            {
                 map.remove(&key);
             }
         }
-        map.insert(thread_id.to_string(), Baseline { root, files });
+        let order = NEXT_BASELINE_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        map.insert(
+            thread_id.to_string(),
+            Baseline {
+                root,
+                files,
+                order,
+            },
+        );
     }
+}
+
+fn captured_outputs_payload(paths: &[String]) -> Value {
+    json!({
+        "itemType": "studio_outputs",
+        "data": {
+            "files": paths.iter().map(|path| json!({ "path": path })).collect::<Vec<_>>(),
+        },
+    })
 }
 
 /// Rescan at turn completion and persist the diff as a captured-outputs
@@ -205,11 +232,8 @@ pub(crate) fn capture_outputs(thread_id: &str, turn_id: &str) {
     if changed.is_empty() {
         return;
     }
-    let payload = json!({
-        "threadId": thread_id,
-        "turnId": turn_id,
-        "paths": changed,
-    });
+    let payload = captured_outputs_payload(&changed);
+    let now = crate::todo::iso_now_ms();
     let activity = json!({
         "id": crate::orchestration_engine::uuid_v4(),
         "tone": "info",
@@ -217,7 +241,7 @@ pub(crate) fn capture_outputs(thread_id: &str, turn_id: &str) {
         "summary": "Studio outputs captured",
         "payload": payload,
         "turnId": turn_id,
-        "createdAt": crate::todo::iso_now_ms(),
+        "createdAt": now,
     });
     let mut cmd = serde_json::Map::new();
     cmd.insert("type".into(), json!("thread.activity.append"));
@@ -229,7 +253,7 @@ pub(crate) fn capture_outputs(thread_id: &str, turn_id: &str) {
         )),
     );
     cmd.insert("threadId".into(), json!(thread_id));
-    cmd.insert("createdAt".into(), json!(crate::todo::iso_now_ms()));
+    cmd.insert("createdAt".into(), json!(now));
     cmd.insert("activity".into(), activity);
     let _ =
         crate::orchestration_engine::handle("orchestration.dispatchCommand", &Value::Object(cmd));
@@ -273,6 +297,16 @@ mod tests {
         assert!(!scan.keys().any(|k| k.starts_with("inbox")));
         assert!(!scan.keys().any(|k| k == "AGENTS.md"));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn captured_payload_matches_upstream_activity_shape() {
+        let payload = captured_outputs_payload(&["b.txt".into(), "a/b.png".into()]);
+        assert_eq!(payload["itemType"], "studio_outputs");
+        assert_eq!(
+            payload["data"]["files"],
+            json!([{"path": "b.txt"}, {"path": "a/b.png"}])
+        );
     }
 
     #[test]

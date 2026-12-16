@@ -15,15 +15,10 @@ fn state_conn() -> Result<rusqlite::Connection, crate::todo::WsErr> {
 
 fn stable_digest(value: &Value, len: usize) -> String {
     // Upstream stableGatewayDigest: sha256 over the canonical JSON, truncated.
+    use sha2::Digest;
     let canonical = canonical_json(value);
-    let hash = {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        canonical.hash(&mut h);
-        format!("{:016x}{:016x}", h.finish(), h.finish().rotate_left(32))
-    };
-    hash.chars().take(len).collect()
+    let digest = sha2::Sha256::digest(canonical.as_bytes());
+    format!("{digest:x}").chars().take(len).collect()
 }
 
 fn canonical_json(value: &Value) -> String {
@@ -52,27 +47,38 @@ fn canonical_json(value: &Value) -> String {
 }
 
 fn normalize_task_key(key: &str) -> Option<String> {
-    let trimmed = key.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
+    let normalized = key.trim().to_lowercase();
+    if normalized.is_empty() || normalized.len() > 128 {
         return None;
     }
-    if trimmed
-        .chars()
+    let mut chars = normalized.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return None;
+    }
+    if chars
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | ':' | '-'))
     {
-        Some(trimmed.to_string())
+        Some(normalized)
     } else {
         None
     }
 }
 
 fn positional_task_key(position: usize) -> String {
-    format!("task-{position}")
+    format!("task:{position}")
 }
 
 fn work_item_id(project_id: &str, scope_key: &str, task_key: &str) -> String {
-    let digest = stable_digest(&json!([project_id, scope_key, task_key]), 32);
-    format!("hubwork-{digest}")
+    let digest = stable_digest(
+        &json!({
+            "projectId": project_id,
+            "scopeKey": scope_key,
+            "taskKey": task_key,
+        }),
+        40,
+    );
+    format!("hub-work:{digest}")
 }
 
 fn task_fingerprint(source_messages: &Value, spec: &Value, title: Option<&str>) -> String {
@@ -87,10 +93,12 @@ fn task_fingerprint(source_messages: &Value, spec: &Value, title: Option<&str>) 
 }
 
 fn request_fingerprint(source_messages: &Value, task_keys: &[String]) -> String {
+    let mut sorted = task_keys.to_vec();
+    sorted.sort();
     stable_digest(
         &json!({
             "sourceMessages": source_messages,
-            "taskKeys": task_keys,
+            "taskKeys": sorted,
         }),
         64,
     )
@@ -110,6 +118,15 @@ pub(crate) struct SubmitOutcome {
     pub replayed: bool,
 }
 
+struct Decision {
+    task_key: String,
+    fingerprint: String,
+    spec: Value,
+    task: Value,
+    task_sources: Vec<Value>,
+    routing_reason: Option<String>,
+}
+
 /// Submit a batch of hub tasks: creates queued work items exactly once per
 /// (project, scope, taskKey). The caller must be the hub coordinator thread.
 pub(crate) fn submit(
@@ -119,18 +136,35 @@ pub(crate) fn submit(
     source_messages: &[Value],
     tasks: &[Value],
 ) -> Result<SubmitOutcome, crate::todo::WsErr> {
-    let conn = state_conn()?;
+    let mut conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
-    // The caller must be the coordinator thread of an enabled hub config.
-    let (project_id, config_json): (String, String) = conn
+    // The caller must be the coordinator thread of a hub config.
+    let (project_id, config_json, enabled, paused_at, archived_at): (
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+    ) = conn
         .query_row(
-            "SELECT project_id, limits_json FROM project_agent_configs \
-             WHERE coordinator_thread_id = ?1 AND enabled = 1",
+            "SELECT project_id, limits_json, enabled, paused_at, archived_at \
+             FROM project_agent_configs WHERE coordinator_thread_id = ?1",
             [caller_thread],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            },
         )
         .map_err(|_| err("Only the hub coordinator can submit work."))?;
+    if enabled == 0 || paused_at.is_some() || archived_at.is_some() {
+        return Err(err("Resume this hub before starting work."));
+    }
     if tasks.is_empty() {
         return Err(err("The hub work plan has no tasks."));
     }
@@ -160,30 +194,55 @@ pub(crate) fn submit(
         })
         .collect();
 
-    // Frozen records already persisted for this scope.
-    let mut stmt = conn
-        .prepare(
-            "SELECT work_item_id, task_index, record_json FROM project_agent_work_items \
-             WHERE project_id = ?1 AND scope_key = ?2 ORDER BY task_index",
-        )
+    // A request id freezes its source scope and task set; take the write lock
+    // before rechecking identity so concurrent plans cannot both be accepted.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| err(e.to_string()))?;
-    let frozen_rows: Vec<(String, i64, String)> = stmt
-        .query_map(rusqlite::params![project_id, scope_key], |r| {
+
+    // Frozen records already persisted for this scope.
+    let frozen_rows: Vec<(String, i64, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT work_item_id, task_index, record_json FROM project_agent_work_items \
+                 WHERE project_id = ?1 AND scope_key = ?2 ORDER BY task_index",
+            )
+            .map_err(|e| err(e.to_string()))?;
+        stmt.query_map(rusqlite::params![project_id, scope_key], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .map_err(|e| err(e.to_string()))?
         .filter_map(|r| r.ok())
-        .collect();
+        .collect()
+    };
     let mut frozen_by_key: std::collections::HashMap<String, (String, Value)> =
         std::collections::HashMap::new();
     let mut max_index: i64 = -1;
+    let mut has_legacy_records = false;
     for (id, index, raw) in &frozen_rows {
         max_index = max_index.max(*index);
         let record = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({}));
+        if record
+            .get("taskFingerprint")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            has_legacy_records = true;
+        }
         frozen_by_key.insert(logical_task_key(&record), (id.clone(), record));
     }
+    // Records persisted before keyed routing carry the whole-plan digest of the
+    // time. Replays of those still compare against that frozen plan.
+    let legacy_plan_fingerprint = if has_legacy_records {
+        Some(stable_digest(
+            &json!({"sourceMessages": source_messages, "tasks": tasks}),
+            64,
+        ))
+    } else {
+        None
+    };
 
-    let mut decisions: Vec<(String, String, Value, Value)> = Vec::new(); // key, fingerprint, spec, task
+    let mut decisions: Vec<Decision> = Vec::new();
     let mut claimed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (position, task) in tasks.iter().enumerate() {
         let spec = task.get("spec").cloned().unwrap_or_else(|| task.clone());
@@ -249,22 +308,37 @@ pub(crate) fn submit(
             .map(|o| o.remove("routingReason"));
         let fingerprint = task_fingerprint(&json!(task_sources), &decision_spec, title.as_deref());
         if let Some((_id, existing)) = frozen_by_key.get(&task_key) {
-            let existing_fp = existing
-                .get("taskFingerprint")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if existing_fp != fingerprint {
+            let conflict = match existing.get("taskFingerprint").and_then(Value::as_str) {
+                Some(existing_fp) => existing_fp != fingerprint,
+                None => {
+                    existing.get("fingerprint").and_then(Value::as_str)
+                        != legacy_plan_fingerprint.as_deref()
+                }
+            };
+            if conflict {
                 return Err(err(format!(
                     "Task key '{task_key}' already names a different task in this hub request. Keep the frozen plan, or use a new taskKey for new work."
                 )));
             }
         }
-        decisions.push((task_key, fingerprint, frozen_spec, task.clone()));
+        let routing_reason = spec
+            .get("routingReason")
+            .and_then(Value::as_str)
+            .map(|reason| reason.trim().chars().take(500).collect::<String>())
+            .filter(|reason| !reason.is_empty());
+        decisions.push(Decision {
+            task_key,
+            fingerprint,
+            spec: frozen_spec,
+            task: task.clone(),
+            task_sources,
+            routing_reason,
+        });
     }
 
-    let fresh: Vec<&(String, String, Value, Value)> = decisions
+    let fresh: Vec<&Decision> = decisions
         .iter()
-        .filter(|(key, _, _, _)| !frozen_by_key.contains_key(key))
+        .filter(|decision| !frozen_by_key.contains_key(&decision.task_key))
         .collect();
     let max_new = serde_json::from_str::<Value>(&config_json)
         .ok()
@@ -274,21 +348,42 @@ pub(crate) fn submit(
         return Err(err("The hub work plan exceeds the per-turn task limit."));
     }
 
-    let task_keys: Vec<String> = decisions.iter().map(|(k, _, _, _)| k.clone()).collect();
+    let task_keys: Vec<String> = decisions
+        .iter()
+        .map(|decision| decision.task_key.clone())
+        .collect();
     let fingerprint = request_fingerprint(&json!(ordered_sources), &task_keys);
+
+    let existing_request: Option<(String, String)> = tx
+        .query_row(
+            "SELECT scope_key, fingerprint FROM project_agent_work_requests \
+             WHERE project_id = ?1 AND request_id = ?2",
+            rusqlite::params![project_id, request_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    if let Some((existing_scope, existing_fp)) = existing_request {
+        if existing_scope != scope_key
+            || (existing_fp != fingerprint
+                && Some(existing_fp.as_str()) != legacy_plan_fingerprint.as_deref())
+        {
+            return Err(err(
+                "This request ID already belongs to a different hub work plan.",
+            ));
+        }
+    }
+
     let now = crate::todo::iso_now_ms();
     let mut task_index = max_index;
     let mut inserted: Vec<Value> = Vec::new();
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| err(e.to_string()))?;
-    for (task_key, task_fp, spec, task) in &fresh {
+    for decision in &fresh {
         task_index += 1;
-        let id = work_item_id(&project_id, &scope_key, task_key);
+        let id = work_item_id(&project_id, &scope_key, &decision.task_key);
         let title = {
-            let explicit = task.get("title").and_then(Value::as_str);
-            let spec_title = spec.get("title").and_then(Value::as_str);
-            let prompt_first = spec
+            let explicit = decision.task.get("title").and_then(Value::as_str);
+            let spec_title = decision.spec.get("title").and_then(Value::as_str);
+            let prompt_first = decision
+                .spec
                 .get("prompt")
                 .and_then(Value::as_str)
                 .and_then(|p| p.lines().next());
@@ -300,25 +395,25 @@ pub(crate) fn submit(
                 trimmed
             }
         };
-        let first_source = source_messages
+        let first_source = decision
+            .task_sources
             .first()
-            .and_then(|m| m.get("messageId").and_then(Value::as_str))
-            .unwrap_or("");
-        let record = json!({
+            .and_then(|m| m.get("messageId").and_then(Value::as_str));
+        let mut record = json!({
             "workItemId": id,
             "projectId": project_id,
             "delegationTurnId": caller_turn,
-            "targetProjectId": spec.get("projectId").and_then(Value::as_str).unwrap_or(&project_id),
+            "targetProjectId": decision.spec.get("projectId").and_then(Value::as_str).unwrap_or(&project_id),
             "requestId": request_id,
             "scopeKey": scope_key,
             "fingerprint": fingerprint,
             "taskIndex": task_index,
-            "taskKey": task_key,
-            "taskFingerprint": task_fp,
+            "taskKey": decision.task_key.clone(),
+            "taskFingerprint": decision.fingerprint.clone(),
             "sourceThreadId": caller_thread,
             "sourceMessageId": first_source,
-            "sourceMessages": source_messages,
-            "creationSpec": spec,
+            "sourceMessages": decision.task_sources.clone(),
+            "creationSpec": decision.spec.clone(),
             "title": title,
             "workerThreadId": Value::Null,
             "state": "queued",
@@ -326,10 +421,20 @@ pub(crate) fn submit(
             "resultSummary": Value::Null,
             "progress": Value::Null,
             "slotHeld": false,
+            "admittedAt": Value::Null,
+            "admissionCommandId": Value::Null,
+            "admissionMessageId": Value::Null,
+            "admissionPreviousState": Value::Null,
+            "admissionPreviousSlotHeld": false,
             "revision": 0,
             "createdAt": now,
             "updatedAt": now,
         });
+        if let Some(reason) = &decision.routing_reason {
+            record
+                .as_object_mut()
+                .map(|o| o.insert("routingReason".into(), json!(reason)));
+        }
         tx.execute(
             "INSERT OR IGNORE INTO project_agent_work_items \
              (work_item_id, project_id, scope_key, task_index, state, worker_thread_id, \
@@ -339,17 +444,24 @@ pub(crate) fn submit(
         .map_err(|e| err(e.to_string()))?;
         inserted.push(record);
     }
+    tx.execute(
+        "INSERT OR IGNORE INTO project_agent_work_requests \
+         (project_id, request_id, scope_key, fingerprint) VALUES (?1,?2,?3,?4)",
+        rusqlite::params![project_id, request_id, scope_key, fingerprint],
+    )
+    .map_err(|e| err(e.to_string()))?;
     tx.commit().map_err(|e| err(e.to_string()))?;
-    let replayed = inserted.is_empty() && !decisions.is_empty();
-    // Replay: return the frozen rows for the claimed keys.
-    let items = if replayed {
-        decisions
-            .iter()
-            .filter_map(|(key, _, _, _)| frozen_by_key.get(key).map(|(_, r)| r.clone()))
-            .collect()
-    } else {
-        inserted
-    };
+
+    let replayed = fresh.is_empty();
+    let mut records_by_key = frozen_by_key;
+    for record in inserted {
+        records_by_key.insert(logical_task_key(&record), (String::new(), record));
+    }
+    let mut items: Vec<Value> = decisions
+        .iter()
+        .filter_map(|decision| records_by_key.get(&decision.task_key).map(|(_, r)| r.clone()))
+        .collect();
+    items.sort_by_key(|record| record.get("taskIndex").and_then(Value::as_i64).unwrap_or(0));
     Ok(SubmitOutcome { items, replayed })
 }
 
@@ -722,8 +834,10 @@ mod tests {
             normalize_task_key("valid-key_1.2:3"),
             Some("valid-key_1.2:3".into())
         );
+        assert_eq!(normalize_task_key(" UPPER "), Some("upper".into()));
         assert_eq!(normalize_task_key("has space"), None);
-        assert_eq!(normalize_task_key("UPPER"), None);
+        assert_eq!(normalize_task_key("-leading"), None);
+        assert_eq!(normalize_task_key(":leading"), None);
         assert_eq!(normalize_task_key(""), None);
         assert_eq!(normalize_task_key(&"x".repeat(129)), None);
         assert_eq!(
@@ -734,8 +848,8 @@ mod tests {
 
     #[test]
     fn positional_keys_are_stable() {
-        assert_eq!(positional_task_key(0), "task-0");
-        assert_eq!(positional_task_key(7), "task-7");
+        assert_eq!(positional_task_key(0), "task:0");
+        assert_eq!(positional_task_key(7), "task:7");
     }
 
     #[test]
@@ -752,7 +866,19 @@ mod tests {
         let other_key = work_item_id("proj", "source:x", "task-1");
         assert_eq!(first, second);
         assert_ne!(first, other_key);
-        assert!(first.starts_with("hubwork-"));
+        assert!(first.starts_with("hub-work:"));
+        assert_eq!(first.len(), "hub-work:".len() + 40);
+    }
+
+    #[test]
+    fn request_fingerprint_ignores_task_key_order() {
+        let msgs = json!([{"threadId": "t", "messageId": "m"}]);
+        let left = vec!["alpha".to_string(), "beta".to_string()];
+        let right = vec!["beta".to_string(), "alpha".to_string()];
+        assert_eq!(
+            request_fingerprint(&msgs, &left),
+            request_fingerprint(&msgs, &right)
+        );
     }
 
     #[test]
@@ -779,6 +905,6 @@ mod tests {
         let custom = json!({"taskKey": "my-key", "taskIndex": 3});
         assert_eq!(logical_task_key(&custom), "my-key");
         let positional = json!({"taskIndex": 3});
-        assert_eq!(logical_task_key(&positional), "task-3");
+        assert_eq!(logical_task_key(&positional), "task:3");
     }
 }
