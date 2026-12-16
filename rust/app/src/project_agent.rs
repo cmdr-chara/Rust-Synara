@@ -183,6 +183,11 @@ const PROJECT_BOT_HEARTBEAT_PROMPT: &str = concat!(
     "Synara's health monitor owns bounded retries. Report terminal failures and blockers; do not create replacement threads without a new explicit user request.",
     " Do not expand scope. Do not ask the user to start a goal. If everything is on track and nothing needs the user's attention, reply with exactly \"SILENT\" — no other text."
 );
+const PROJECT_BOT_WATCH_RULES: &str = concat!(
+    "Threads you start stay your job. Synara delivers completion and failure reports in this chat. Review each report and reply only when an outcome or blocker needs attention. ",
+    "Synara's health monitor owns bounded retries. Report terminal failures and blockers; do not create replacement threads without a new explicit user request.",
+    " Do not ask the user to start a goal. Goals are optional."
+);
 const MEMORY_SEED_CONTENT: &str =
     "# Memory\n\nCurated memory. Threads write their own notes under memory/threads/.\n";
 const SEED_DOCUMENTS: &[(&str, &str)] = &[
@@ -2390,6 +2395,149 @@ fn get_active_goal(conn: &Connection, project_id: &str) -> Result<Option<Value>,
     )
     .optional()
     .map_err(|e| err(e.to_string()))
+}
+
+// ---- synara_project_context (buildContextPacket) ----
+
+const PROJECT_BOT_PLAYBOOK_PATH: &str = "docs/project-bot.md";
+const PROJECT_AGENT_CONTEXT_BUDGET_CHARS: usize = 32_000;
+const CONTEXT_TRUNCATION_MARKER: &str = "\n\n[truncated]";
+
+/// Length of a string the way JavaScript `.length` counts it (UTF-16 code
+/// units, not bytes or scalar values). The upstream context budget is
+/// expressed in these units.
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// Longest prefix of `text` no longer than `max_units` UTF-16 code units that
+/// also ends on a char boundary.
+fn truncate_to_utf16_units(text: &str, max_units: usize) -> &str {
+    let mut units = 0usize;
+    for (index, ch) in text.char_indices() {
+        let width = ch.len_utf16();
+        if units + width > max_units {
+            return &text[..index];
+        }
+        units += width;
+    }
+    text
+}
+
+/// Mirror of `truncateToContextBudget` from `@synara/shared/projectAgent`.
+/// Returns the rendered packet together with its character count.
+fn truncate_to_context_budget(sections: &[(String, String)], budget: usize) -> (String, usize) {
+    let full = sections
+        .iter()
+        .map(|(label, text)| format!("## {label}\n{text}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let full_len = utf16_len(&full);
+    if full_len <= budget {
+        return (full, full_len);
+    }
+    let keep = budget.saturating_sub(utf16_len(CONTEXT_TRUNCATION_MARKER));
+    let packet = format!("{}{}", truncate_to_utf16_units(&full, keep), CONTEXT_TRUNCATION_MARKER);
+    let character_count = utf16_len(&packet).min(budget);
+    (packet, character_count)
+}
+
+/// Latest revision content for a logical path, or `None` when it does not
+/// exist. Mirrors `ProjectAgentRepository.readDocumentRevision`.
+fn latest_document_content(
+    conn: &Connection,
+    project_id: &str,
+    logical_path: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT content FROM project_agent_documents \
+         WHERE project_id = ?1 AND logical_path = ?2 ORDER BY revision DESC LIMIT 1",
+        rusqlite::params![project_id, logical_path],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+}
+
+fn build_context_packet(
+    conn: &Connection,
+    project_id: &str,
+    thread_id: &str,
+) -> Result<Value, WsErr> {
+    // Any agent thread must not read another hub's goal, instructions, or
+    // tasks: resolve the caller and require access to this project.
+    let principal = resolve_project_agent_thread_principal(conn, thread_id)?;
+    require_project_access(conn, &principal, project_id)?;
+    require_config_exists(conn, project_id)?;
+    let goal = get_active_goal(conn, project_id).map_err(|_| err("Failed to load project goal."))?;
+    let instructions = latest_document_content(conn, project_id, "instructions.md")
+        .map_err(|_| err("Failed to load instructions."))?
+        .unwrap_or_default();
+    let decisions = latest_document_content(conn, project_id, "decisions.md")
+        .map_err(|_| err("Failed to load decisions."))?
+        .unwrap_or_default();
+    let playbook = latest_document_content(conn, project_id, PROJECT_BOT_PLAYBOOK_PATH)
+        .map_err(|_| err("Failed to load project bot playbook."))?
+        .unwrap_or_else(|| PROJECT_BOT_PLAYBOOK.to_string());
+    let tasks = query_tasks(conn, project_id, None, false, 40, None)
+        .map_err(|_| err("Failed to load tasks for context."))?;
+    let historical_coverage = conn
+        .query_row(
+            "SELECT historical_coverage FROM project_agent_digests WHERE project_id = ?1",
+            [project_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|_| err("Failed to load digest coverage."))?
+        .unwrap_or_else(|| "none".to_string());
+    let goal_text = goal
+        .as_ref()
+        .and_then(|g| g["objective"].as_str())
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "None. Only create a goal if the user asked for one.".to_string());
+    let tasks_text = tasks
+        .iter()
+        .map(|task| {
+            format!(
+                "- {} {}",
+                task["status"].as_str().unwrap_or_default(),
+                task["title"].as_str().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sections = vec![
+        ("Watch".to_string(), PROJECT_BOT_WATCH_RULES.to_string()),
+        ("Goal".to_string(), goal_text),
+        ("Instructions".to_string(), instructions.clone()),
+        ("Decisions".to_string(), decisions.clone()),
+        ("Playbook".to_string(), playbook),
+        ("Tasks".to_string(), tasks_text),
+    ];
+    let (_, character_count) =
+        truncate_to_context_budget(&sections, PROJECT_AGENT_CONTEXT_BUDGET_CHARS);
+    Ok(json!({
+        "projectId": project_id,
+        "goal": goal.unwrap_or(Value::Null),
+        "instructions": instructions,
+        "relevantDecisions": decisions,
+        "tasks": tasks,
+        "documentReferences": [
+            "instructions.md",
+            "decisions.md",
+            "overview.md",
+            PROJECT_BOT_PLAYBOOK_PATH,
+        ],
+        "historicalCoverage": historical_coverage,
+        "characterCount": character_count,
+    }))
+}
+
+pub(crate) fn context_for_thread(args: &Value, caller_thread: &str) -> Result<Value, WsErr> {
+    let copy = open_state_copy().ok_or_else(|| err("Failed to load project context."))?;
+    let conn = &copy.conn;
+    let project_id = trimmed_tool_input(args, "projectId", usize::MAX, true)?.unwrap_or_default();
+    build_context_packet(conn, &project_id, caller_thread)
 }
 
 fn save_goal(conn: &Connection, g: &Value, expected_revision: Option<i64>) -> Result<(), WsErr> {
@@ -9670,5 +9818,264 @@ mod group_thread_tests {
         input.latest_turn_completed = true;
         input.session_status = Some("running".to_string());
         assert_eq!(resolve_group_thread_state(&input), "waiting");
+    }
+}
+
+#[cfg(test)]
+mod context_packet_tests {
+    use super::*;
+
+    fn make_hub(conn: &Connection, hub_id: &str, coordinator_thread: &str) {
+        let (_, _, _, groups) = crate::server_lifecycle::canonical_workspace_roots();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'group',?2,NULL)",
+            rusqlite::params![hub_id, groups.join(hub_id).to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_configs (project_id, coordinator_thread_id) VALUES (?1,?2)",
+            rusqlite::params![hub_id, coordinator_thread],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, project_id) VALUES (?1,?2)",
+            rusqlite::params![coordinator_thread, hub_id],
+        )
+        .unwrap();
+    }
+
+    fn context_test_conn() -> (Connection, String) {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_agent_configs (
+                project_id TEXT PRIMARY KEY, coordinator_thread_id TEXT NOT NULL
+            );
+            CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY, kind TEXT, workspace_root TEXT, deleted_at TEXT
+            );
+            CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY, project_id TEXT, creation_source TEXT,
+                source_thread_id TEXT
+            );
+            CREATE TABLE project_agent_thread_index (
+                project_id TEXT NOT NULL, thread_id TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_managed_workers (
+                project_id TEXT NOT NULL, thread_id TEXT PRIMARY KEY, task_id TEXT
+            );
+            CREATE TABLE project_agent_goals (
+                goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
+                authorization_source TEXT NOT NULL, scope_version INTEGER NOT NULL,
+                acceptance_criteria TEXT, limits_json TEXT, status TEXT NOT NULL,
+                continuation_count INTEGER NOT NULL, worker_creation_count INTEGER NOT NULL,
+                authorized_at TEXT NOT NULL, revision INTEGER NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_digests (
+                project_id TEXT PRIMARY KEY, historical_coverage TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_tasks (
+                task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, goal_id TEXT NOT NULL,
+                title TEXT NOT NULL, description TEXT, acceptance_criteria TEXT,
+                status TEXT NOT NULL, assigned_thread_id TEXT, repair_count INTEGER NOT NULL,
+                archived_at TEXT, revision INTEGER NOT NULL, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_task_dependencies (
+                task_id TEXT NOT NULL, depends_on_task_id TEXT NOT NULL, project_id TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_documents (
+                revision_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, logical_path TEXT NOT NULL,
+                revision INTEGER NOT NULL, content TEXT NOT NULL, content_hash TEXT,
+                author_kind TEXT, author_thread_id TEXT, sources_json TEXT, created_at TEXT
+            );",
+        )
+        .unwrap();
+
+        let hub_id = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        make_hub(&conn, &hub_id, "coord-1");
+
+        conn.execute(
+            "INSERT INTO project_agent_goals (goal_id, project_id, objective, \
+             authorization_source, scope_version, status, continuation_count, \
+             worker_creation_count, authorized_at, revision, created_at, updated_at) \
+             VALUES ('goal-1',?1,'Ship parity','user',1,'active',0,0, \
+             '2026-01-01T00:00:00.000Z',1,'2026-01-01T00:00:00.000Z','2026-01-02T00:00:00.000Z')",
+            [&hub_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_digests (project_id, historical_coverage) VALUES (?1,'partial')",
+            [&hub_id],
+        )
+        .unwrap();
+        for (path, content) in [
+            ("instructions.md", "# Instructions\n\nAlways run tests.\n"),
+            ("decisions.md", "# Decisions\n\n- 2026-01-01 chose Rust\n"),
+            ("docs/project-bot.md", "# Custom playbook\n"),
+        ] {
+            conn.execute(
+                "INSERT INTO project_agent_documents (revision_id, project_id, logical_path, \
+                 revision, content, content_hash, author_kind, sources_json, created_at) \
+                 VALUES (?1,?2,?3,1,?4,NULL,'system','[]','2026-01-01T00:00:00.000Z')",
+                rusqlite::params![
+                    crate::orchestration_engine::uuid_v4(),
+                    hub_id,
+                    path,
+                    content
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO project_agent_tasks (task_id, project_id, goal_id, title, status, \
+             repair_count, revision, created_at, updated_at) VALUES \
+             ('task-b',?1,'goal-1','Write docs','planned',0,1, \
+              '2026-01-02T00:00:00.000Z','2026-01-02T00:00:00.000Z'), \
+             ('task-a',?1,'goal-1','Fix bug','blocked',0,1, \
+              '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z'), \
+             ('task-arch',?1,'goal-1','Old work','done',0,1, \
+              '2026-01-05T00:00:00.000Z','2026-01-05T00:00:00.000Z')",
+            [&hub_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE project_agent_tasks SET archived_at = '2026-01-05T00:00:00.000Z' \
+             WHERE task_id = 'task-arch'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_task_dependencies (task_id, depends_on_task_id, project_id) \
+             VALUES ('task-b','task-a',?1)",
+            [&hub_id],
+        )
+        .unwrap();
+
+        (conn, hub_id)
+    }
+
+    #[test]
+    fn build_context_packet_matches_upstream_shape() {
+        let (conn, hub_id) = context_test_conn();
+        let packet = build_context_packet(&conn, &hub_id, "coord-1").unwrap();
+
+        assert_eq!(packet["projectId"], json!(hub_id));
+        assert_eq!(packet["goal"]["id"], json!("goal-1"));
+        assert_eq!(packet["goal"]["objective"], json!("Ship parity"));
+        assert_eq!(
+            packet["instructions"],
+            json!("# Instructions\n\nAlways run tests.\n")
+        );
+        assert_eq!(
+            packet["relevantDecisions"],
+            json!("# Decisions\n\n- 2026-01-01 chose Rust\n")
+        );
+        assert_eq!(
+            packet["documentReferences"],
+            json!([
+                "instructions.md",
+                "decisions.md",
+                "overview.md",
+                "docs/project-bot.md"
+            ])
+        );
+        assert_eq!(packet["historicalCoverage"], json!("partial"));
+
+        // Archived tasks are excluded and live tasks follow created_at DESC.
+        let tasks = packet["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0]["id"], json!("task-b"));
+        assert_eq!(tasks[0]["status"], json!("planned"));
+        assert_eq!(tasks[0]["dependsOnTaskIds"], json!(["task-a"]));
+        assert_eq!(tasks[1]["id"], json!("task-a"));
+
+        // The packet response is the structured contract, not a raw blob.
+        assert!(packet.get("packet").is_none());
+        assert!(packet.get("playbook").is_none());
+        let character_count = packet["characterCount"].as_u64().unwrap();
+        assert!(character_count > 0);
+        assert!(character_count <= 32_000);
+    }
+
+    #[test]
+    fn build_context_packet_defaults_for_empty_hub() {
+        let (conn, _) = context_test_conn();
+        let empty_hub = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        make_hub(&conn, &empty_hub, "coord-2");
+
+        let packet = build_context_packet(&conn, &empty_hub, "coord-2").unwrap();
+        assert_eq!(packet["projectId"], json!(empty_hub));
+        assert!(packet["goal"].is_null());
+        assert_eq!(packet["instructions"], json!(""));
+        assert_eq!(packet["relevantDecisions"], json!(""));
+        assert_eq!(packet["tasks"], json!([]));
+        assert_eq!(packet["historicalCoverage"], json!("none"));
+        let character_count = packet["characterCount"].as_u64().unwrap();
+        assert!(character_count > 0);
+        assert!(character_count <= 32_000);
+    }
+
+    #[test]
+    fn build_context_packet_enforces_access_and_configuration() {
+        let (conn, hub_id) = context_test_conn();
+        let other_hub = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        make_hub(&conn, &other_hub, "coord-other");
+
+        assert_eq!(
+            build_context_packet(&conn, &hub_id, "coord-other")
+                .unwrap_err()
+                .0,
+            "This thread cannot access another project's coordinator."
+        );
+        assert_eq!(
+            build_context_packet(&conn, &hub_id, "missing-thread")
+                .unwrap_err()
+                .0,
+            "Thread was not found."
+        );
+
+        // A hub member whose hub has no coordinator config is rejected.
+        let unconfigured = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        let (_, _, _, groups) = crate::server_lifecycle::canonical_workspace_roots();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'group',?2,NULL)",
+            rusqlite::params![unconfigured, groups.join(&unconfigured).to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, project_id) VALUES ('member-3',?1)",
+            [&unconfigured],
+        )
+        .unwrap();
+        assert_eq!(
+            build_context_packet(&conn, &unconfigured, "member-3")
+                .unwrap_err()
+                .0,
+            "Project Coordinator is not configured."
+        );
+    }
+
+    #[test]
+    fn truncate_to_context_budget_matches_shared_rules() {
+        let short = vec![("Goal".to_string(), "Ship parity".to_string())];
+        let (packet, count) = truncate_to_context_budget(&short, 32_000);
+        assert_eq!(packet, "## Goal\nShip parity");
+        assert_eq!(count, utf16_len(&packet));
+
+        let long = vec![("Goal".to_string(), "x".repeat(200))];
+        let (packet, count) = truncate_to_context_budget(&long, 40);
+        assert!(packet.ends_with("\n\n[truncated]"));
+        assert_eq!(count, 40);
+        assert!(utf16_len(&packet) <= 40);
+
+        // Multi-byte content never splits a char boundary; the count can land
+        // just under budget when the last whole char would overflow it.
+        let emoji = vec![("Notes".to_string(), "🙂".repeat(100))];
+        let (packet, count) = truncate_to_context_budget(&emoji, 33);
+        assert!(packet.ends_with("\n\n[truncated]"));
+        assert!(count <= 33);
+        assert_eq!(count, utf16_len(&packet));
+        assert!(packet.is_char_boundary(packet.len()));
     }
 }

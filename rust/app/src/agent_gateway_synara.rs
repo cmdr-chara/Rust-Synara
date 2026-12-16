@@ -2029,20 +2029,6 @@ fn delete_kanban_card(args: &Value) -> Result<Value, String> {
     Ok(json!({"threadId": thread_id, "deleted": true}))
 }
 
-fn doc_head(
-    conn: &rusqlite::Connection,
-    project_id: &str,
-    logical_path: &str,
-) -> Option<(String, i64)> {
-    conn.query_row(
-        "SELECT content, revision FROM project_agent_documents \
-         WHERE project_id = ?1 AND logical_path = ?2 ORDER BY revision DESC LIMIT 1",
-        rusqlite::params![project_id, logical_path],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-    )
-    .ok()
-}
-
 fn project_remember(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let caller = caller_thread.ok_or("This tool requires a calling thread.")?;
     crate::project_agent::remember_for_thread(args, caller).map_err(|error| error.0)
@@ -3051,73 +3037,9 @@ fn project_get_overview(args: &Value, caller_thread: Option<&str>) -> Result<Val
     crate::project_agent::get_overview_for_thread(args, caller).map_err(|error| error.0)
 }
 
-fn project_context(args: &Value) -> Result<Value, String> {
-    let project_id = arg_str(args, "projectId").ok_or("Missing required argument: projectId")?;
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
-    const CAP: usize = 32_000;
-    let mut packet = String::new();
-    let mut push_section = |title: &str, body: &str| {
-        if packet.len() >= CAP {
-            return;
-        }
-        let section = format!("## {title}\n\n{}\n\n", body.trim());
-        let remaining = CAP - packet.len();
-        if section.len() <= remaining {
-            packet.push_str(&section);
-        } else {
-            packet.push_str(&section[..remaining]);
-        }
-    };
-    if let Some((objective, status)) = conn
-        .query_row(
-            "SELECT objective, status FROM project_agent_goals \
-             WHERE project_id = ?1 ORDER BY created_at DESC LIMIT 1",
-            [&project_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
-        .ok()
-    {
-        push_section("Goal", &format!("{objective}\n\nStatus: {status}"));
-    }
-    for (title, path) in [
-        ("Instructions", "instructions.md"),
-        ("Memory index", "memory/MEMORY.md"),
-        ("Decisions", "decisions.md"),
-        ("Focus", "focus.md"),
-    ] {
-        if let Some((content, _rev)) = doc_head(&conn, &project_id, path) {
-            if !content.trim().is_empty() {
-                push_section(title, &content);
-            }
-        }
-    }
-    let mut tasks_stmt = conn
-        .prepare(
-            "SELECT task_id, title, status FROM project_agent_tasks \
-             WHERE project_id = ?1 AND archived_at IS NULL ORDER BY task_id LIMIT 100",
-        )
-        .map_err(|e| e.to_string())?;
-    let tasks: Vec<String> = tasks_stmt
-        .query_map([&project_id], |r| {
-            Ok(format!(
-                "- {} ({})",
-                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(2)?.unwrap_or_default()
-            ))
-        })
-        .map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect();
-    if !tasks.is_empty() {
-        push_section("Tasks", &tasks.join("\n"));
-    }
-    Ok(json!({
-        "projectId": project_id,
-        "packet": packet,
-        "truncated": packet.len() >= CAP,
-    }))
+fn project_context(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let caller = caller_thread.ok_or("This tool requires a calling thread.")?;
+    crate::project_agent::context_for_thread(args, caller).map_err(|error| error.0)
 }
 
 fn project_report_result(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
@@ -4601,6 +4523,7 @@ pub(crate) fn call_synara_tool(
             | "synara_project_list_tasks"
             | "synara_project_list_threads"
             | "synara_project_read_document"
+            | "synara_project_context"
     ) {
         // Linked-repository workers may use hub resources despite living in a
         // different project; the service resolves hub membership itself.
@@ -4652,7 +4575,7 @@ pub(crate) fn call_synara_tool(
         "synara_project_library_list" => library_list(args, caller_thread),
         "synara_project_library_add" => library_add(args, caller_thread),
         "synara_project_get_overview" => project_get_overview(args, caller_thread),
-        "synara_project_context" => project_context(args),
+        "synara_project_context" => project_context(args, caller_thread),
         "synara_project_report_result" => project_report_result(args, caller_thread),
         "synara_update_automation_memory" => update_automation_memory(args, caller_thread),
         "synara_report_automation_result" => report_automation_result(args, caller_thread),
