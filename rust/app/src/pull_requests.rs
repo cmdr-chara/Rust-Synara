@@ -95,7 +95,7 @@ fn valid_repo(repo: &str) -> bool {
     let Some((owner, name)) = repo.split_once('/') else {
         return false;
     };
-    if owner.is_empty() || name.contains('/') {
+    if owner.is_empty() || owner.len() > 39 || name.contains('/') {
         return false;
     }
     if !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -135,31 +135,30 @@ fn selector(repo: &str) -> String {
 /// `parseGitHubRepositoryNameWithOwnerFromRemoteUrl` — the four URL forms.
 fn repo_from_remote_url(url: &str) -> Option<String> {
     let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
     for prefix in [
         "git@github.com:",
         "ssh://git@github.com/",
         "https://github.com/",
         "git://github.com/",
     ] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-            let rest = rest.trim_end_matches('/');
-            let rest = rest.strip_suffix(".git").unwrap_or(rest);
-            let mut parts = rest.split('/');
-            if let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) {
-                let candidate = format!("{owner}/{name}");
-                if valid_repo(&candidate) {
-                    return Some(candidate);
-                }
-            }
+        if !lower.starts_with(prefix) {
+            continue;
+        }
+        let rest = &trimmed[prefix.len()..];
+        if rest.chars().any(char::is_whitespace) {
             return None;
         }
-    }
-    // Credential-stripping retry: https://user:pass@github.com/owner/repo
-    if let Some(pos) = trimmed.find("github.com/") {
-        let rest = &trimmed[pos + "github.com/".len()..];
-        let rest = rest.trim_end_matches('/');
-        let rest = rest.strip_suffix(".git").unwrap_or(rest);
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        let rest_lower = rest.to_ascii_lowercase();
+        let rest = if rest_lower.ends_with(".git") {
+            &rest[..rest.len() - ".git".len()]
+        } else {
+            rest
+        };
         let mut parts = rest.split('/');
         if let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) {
             let candidate = format!("{owner}/{name}");
@@ -167,26 +166,42 @@ fn repo_from_remote_url(url: &str) -> Option<String> {
                 return Some(candidate);
             }
         }
+        return None;
     }
     None
 }
 
 /// `normalizeGitHubPullRequestUrl` — canonical `https://github.com/o/r/pull/n`.
 fn normalize_pr_url(url: &str) -> Option<String> {
-    let rest = url.trim().strip_prefix("https://github.com/")?;
-    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-    let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
-    if parts.len() == 4 && parts[2] == "pull" {
-        if let Ok(n) = parts[3].parse::<i64>() {
-            if n > 0 {
-                let repo = format!("{}/{}", parts[0], parts[1]);
-                if valid_repo(&repo) {
-                    return Some(format!("https://github.com/{repo}/pull/{n}"));
-                }
-            }
-        }
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let prefix = if lower.starts_with("https://github.com/") {
+        "https://github.com/"
+    } else if lower.starts_with("http://github.com/") {
+        "http://github.com/"
+    } else {
+        return None;
+    };
+    let rest = &trimmed[prefix.len()..];
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() < 4 || parts[2] != "pull" {
+        return None;
     }
-    None
+    let number_text = parts[3]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(parts[3])
+        .trim_end_matches('/');
+    let number = number_text.parse::<i64>().ok().filter(|n| *n > 0)?;
+    let repo = format!("{}/{}", parts[0], parts[1]);
+    if valid_repo(&repo) {
+        Some(format!(
+            "https://github.com/{}/pull/{number}",
+            repo.to_lowercase()
+        ))
+    } else {
+        None
+    }
 }
 
 fn avatar_url_for(login: &str) -> Option<String> {
