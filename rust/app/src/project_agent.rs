@@ -2390,8 +2390,8 @@ fn group_thread_ids(conn: &Connection, project_id: &str) -> Vec<(String, bool)> 
     out
 }
 
-fn dispatch_thread(cmd_type: &str, thread_id: &str) {
-    let _ = crate::orchestration_engine::handle(
+fn dispatch_thread_result(cmd_type: &str, thread_id: &str) -> Result<(), WsErr> {
+    crate::orchestration_engine::handle(
         "orchestration.dispatchCommand",
         &json!({
             "type": cmd_type,
@@ -2399,7 +2399,12 @@ fn dispatch_thread(cmd_type: &str, thread_id: &str) {
             "threadId": thread_id,
             "createdAt": crate::todo::iso_now_ms(),
         }),
-    );
+    )
+    .map(|_| ())
+}
+
+fn dispatch_thread(cmd_type: &str, thread_id: &str) {
+    let _ = dispatch_thread_result(cmd_type, thread_id);
 }
 
 fn lifecycle_group(
@@ -3444,19 +3449,34 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
             ));
         }
     }
-    // delete group threads (members only), then wipe project-agent tables
+    // Threads first; upstream aborts the hub delete on the first failure so
+    // the coordinator data is not torn down while a member is still alive.
     let coord = config_row(&conn, &project_id)
         .ok()
         .flatten()
         .and_then(|c| cfg_get(&c, 0));
     if let Some(ct) = &coord {
-        dispatch_thread("thread.delete", ct);
+        dispatch_thread_result("thread.delete", ct)
+            .map_err(|_| err("Failed to update hub threads."))?;
     }
     for (tid, _) in group_thread_ids(&conn, &project_id) {
         if Some(&tid) != coord.as_ref() {
-            dispatch_thread("thread.delete", &tid);
+            dispatch_thread_result("thread.delete", &tid)
+                .map_err(|_| err("Failed to update hub threads."))?;
         }
     }
+    // The project row goes away before hub-local state. This keeps a failed
+    // project deletion from leaving a half-stripped hub behind.
+    crate::orchestration_engine::handle(
+        "orchestration.dispatchCommand",
+        &json!({
+            "type": "project.delete",
+            "commandId": crate::orchestration_engine::uuid_v4(),
+            "projectId": project_id,
+            "createdAt": crate::todo::iso_now_ms(),
+        }),
+    )
+    .map_err(|_| err("Failed to delete the hub project."))?;
     for t in [
         "project_agent_configs",
         "project_agent_tasks",
@@ -3496,17 +3516,6 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
         ));
         let _ = std::fs::rename(&mirror_root, target);
     }
-    // project.delete via orchestration
-    crate::orchestration_engine::handle(
-        "orchestration.dispatchCommand",
-        &json!({
-            "type": "project.delete",
-            "commandId": crate::orchestration_engine::uuid_v4(),
-            "projectId": project_id,
-            "createdAt": crate::todo::iso_now_ms(),
-        }),
-    )
-    .map_err(|_| err("Failed to delete the hub project."))?;
     let (_, _, _, groups_root) = crate::server_lifecycle::canonical_workspace_roots();
     let cleanup = crate::workspace_scaffold::cleanup_group_workspace_root(
         &workspace_root,
