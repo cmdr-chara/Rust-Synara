@@ -133,14 +133,10 @@ fn crowllm_models_provider_api_key(agent_dir: &std::path::Path) -> Option<String
 }
 
 fn crowllm_stored_credential_present(
-    agent_dir: &std::path::Path,
+    credential: &Value,
     env_value: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    let Some(credential) = crate::pi_opencode_catalog::stored_auth_credential(agent_dir, CROWLLM_PROVIDER)
-    else {
-        return false;
-    };
-    if !crate::pi_opencode_catalog::credential_is_truthy(&credential) {
+    if !crate::pi_opencode_catalog::credential_is_truthy(credential) {
         return false;
     }
     if credential.get("type").and_then(Value::as_str) == Some("oauth") {
@@ -148,7 +144,7 @@ fn crowllm_stored_credential_present(
     }
     match credential.get("key") {
         Some(Value::String(raw)) => {
-            crate::pi_opencode_catalog::auth_key_resolves(raw, &credential, env_value, None)
+            crate::pi_opencode_catalog::auth_key_resolves(raw, credential, env_value, None)
         }
         Some(value) => crate::pi_opencode_catalog::credential_is_truthy(value),
         None => false,
@@ -159,11 +155,20 @@ fn crowllm_configured_auth_present(
     agent_dir: &std::path::Path,
     env_value: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
+    let stored = crate::pi_opencode_catalog::read_stored_auth(agent_dir, CROWLLM_PROVIDER);
+    if matches!(
+        stored,
+        crate::pi_opencode_catalog::StoredAuthRead::Invalid
+    ) {
+        return false;
+    }
     if env_value("CROWLLM_API_KEY").is_some_and(|value| !value.trim().is_empty()) {
         return true;
     }
-    if crowllm_stored_credential_present(agent_dir, env_value) {
-        return true;
+    if let crate::pi_opencode_catalog::StoredAuthRead::Credential(credential) = &stored {
+        if crowllm_stored_credential_present(credential, env_value) {
+            return true;
+        }
     }
     crowllm_models_provider_api_key(agent_dir).is_some_and(|api_key| {
         crate::pi_opencode_catalog::configured_provider_api_key_present(&api_key, env_value)
@@ -418,6 +423,16 @@ mod tests {
             r#"{"crowllm":{"type":"oauth","key":"stored-key"}}"#,
         )
         .unwrap();
+        assert!(!crowllm_configured_auth_present(&dir, &absent));
+
+        // A malformed auth.json fails closed and blocks env/models fallback.
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers":{"crowllm":{"apiKey":"literal-key"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("auth.json"), r#"{"crowllm":"#).unwrap();
+        assert!(!crowllm_configured_auth_present(&dir, &env_present));
         assert!(!crowllm_configured_auth_present(&dir, &absent));
         let _ = std::fs::remove_dir_all(dir);
     }

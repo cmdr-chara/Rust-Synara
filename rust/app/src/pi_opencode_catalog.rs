@@ -317,38 +317,85 @@ fn ensure_pi_auth_file_exists(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-/// Read the cached `AuthStorage` data, reloading on a revision change. Like
-/// `AuthStorage.reload`/`readLatestData`, a missing or empty file is `{}`, and
-/// a malformed reload preserves the cached data/revision while reporting an
-/// error to the credential reader (fail closed).
-fn read_auth_snapshot(path: &std::path::Path) -> Result<Value, ()> {
-    let mut snapshots = AUTH_FILE_SNAPSHOTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let entry = snapshots
-        .entry(path.to_path_buf())
-        .or_insert_with(|| AuthFileSnapshot {
-            data: json!({}),
-            revision: None,
-        });
-    let revision = auth_file_revision(path);
-    if revision.is_some() && revision == entry.revision {
-        return Ok(entry.data.clone());
+/// Read the file contents the way upstream's `withLockAsync` callback does:
+/// `existsSync(path) ? readFileSync(path, "utf-8") : undefined`, where
+/// `parseStorageData` treats missing/empty content as `{}`. Node decodes
+/// invalid UTF-8 with replacement characters instead of throwing, so the
+/// bytes go through the same lossy UTF-8 conversion before parsing.
+fn read_auth_file_content(path: &std::path::Path) -> Result<String, ()> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(_) => Err(()),
     }
-    ensure_pi_auth_file_exists(path).map_err(|_| ())?;
-    let content = std::fs::read_to_string(path).map_err(|_| ())?;
-    let loaded_revision = auth_file_revision(path);
-    let parsed: Value = if content.is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(strip_bom(&content)).map_err(|_| ())?
-    };
-    entry.data = parsed;
-    entry.revision = loaded_revision;
-    Ok(entry.data.clone())
 }
 
-enum StoredAuthRead {
+/// Upstream `AuthStorage.parseStorageData`: empty/absent content is `{}`,
+/// otherwise a BOM-tolerant JSON parse.
+fn parse_auth_file_content(content: &str) -> Result<Value, ()> {
+    if content.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(strip_bom(content)).map_err(|_| ())
+}
+
+/// Read the cached `AuthStorage` data, reloading on a revision change.
+///
+/// Like `AuthStorage.reload`/`readLatestData`, the reload runs inside the
+/// cross-process `auth.json.lock` (`FileAuthStorageBackend.withLockAsync`)
+/// before reading content and statting the revision, so a concurrent writer
+/// cannot leave old bytes stamped with a new revision. A missing or empty
+/// file is `{}`; a malformed reload preserves the cached data/revision and
+/// reports an error (fail closed, matching `readLatestData` when a signal is
+/// supplied, as `Models.checkAuth` always does through `operationSignal`).
+fn read_auth_snapshot_with_options(
+    path: &std::path::Path,
+    lock_options: PiAuthLockOptions,
+) -> Result<Value, ()> {
+    {
+        let snapshots = AUTH_FILE_SNAPSHOTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = snapshots.get(path) {
+            let revision = auth_file_revision(path);
+            if revision.is_some() && revision == entry.revision {
+                return Ok(entry.data.clone());
+            }
+        }
+    }
+    ensure_pi_auth_file_exists(path).map_err(|_| ())?;
+    let lock = acquire_pi_auth_lock_with(
+        &pi_auth_lock_path(path),
+        lock_options,
+        std::time::SystemTime::now,
+    )?;
+    let outcome = (|| -> Result<Value, ()> {
+        lock.ensure_not_compromised()?;
+        let content = read_auth_file_content(path)?;
+        let parsed = parse_auth_file_content(&content)?;
+        let loaded_revision = auth_file_revision(path);
+        let data = {
+            let mut snapshots = AUTH_FILE_SNAPSHOTS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = snapshots
+                .entry(path.to_path_buf())
+                .or_insert_with(|| AuthFileSnapshot {
+                    data: json!({}),
+                    revision: None,
+                });
+            entry.data = parsed;
+            entry.revision = loaded_revision;
+            entry.data.clone()
+        };
+        lock.ensure_not_compromised()?;
+        Ok(data)
+    })();
+    let _ = lock.release();
+    outcome
+}
+
+pub(crate) enum StoredAuthRead {
     Missing,
     Credential(Value),
     /// The file exists but cannot be read/parsed, or its root is `null`, which
@@ -356,11 +403,13 @@ enum StoredAuthRead {
     Invalid,
 }
 
-/// Match Pi 1.4.0 `AuthStorage.read` for one provider: cached BOM-tolerant
-/// snapshot lookup that resolves a stored `api_key` value later in the gate.
-fn read_stored_auth(agent_dir: &std::path::Path, provider: &str) -> StoredAuthRead {
+fn read_stored_auth_with_options(
+    agent_dir: &std::path::Path,
+    provider: &str,
+    lock_options: PiAuthLockOptions,
+) -> StoredAuthRead {
     let path = agent_dir.join("auth.json");
-    let data = match read_auth_snapshot(&path) {
+    let data = match read_auth_snapshot_with_options(&path, lock_options) {
         Ok(data) => data,
         Err(()) => return StoredAuthRead::Invalid,
     };
@@ -374,8 +423,18 @@ fn read_stored_auth(agent_dir: &std::path::Path, provider: &str) -> StoredAuthRe
     }
 }
 
+/// Match Pi 1.4.0 `AuthStorage.read` for one provider: cached BOM-tolerant
+/// snapshot lookup that resolves a stored `api_key` value later in the gate.
+pub(crate) fn read_stored_auth(
+    agent_dir: &std::path::Path,
+    provider: &str,
+) -> StoredAuthRead {
+    read_stored_auth_with_options(agent_dir, provider, PiAuthLockOptions::default())
+}
+
 /// Match Pi 1.4.0 `AuthStorage.read` for one provider: a snapshot from the
 /// BOM-tolerant parse of `auth.json` returning the stored credential untouched.
+#[cfg(test)]
 pub(crate) fn stored_auth_credential(
     agent_dir: &std::path::Path,
     provider: &str,
@@ -1147,13 +1206,8 @@ where
     )?;
     let outcome = (|| -> Result<Option<Value>, ()> {
         lock.ensure_not_compromised()?;
-        let loaded_revision = auth_file_revision(path);
-        let content = std::fs::read_to_string(path).map_err(|_| ())?;
-        let parsed: Value = if content.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(strip_bom(&content)).map_err(|_| ())?
-        };
+        let content = read_auth_file_content(path)?;
+        let parsed = parse_auth_file_content(&content)?;
         let Value::Object(mut current_data) = parsed else {
             return Err(());
         };
@@ -1172,6 +1226,7 @@ where
                 Ok(Some(next_value))
             }
             None => {
+                let loaded_revision = auth_file_revision(path);
                 update_auth_snapshot(path, Value::Object(current_data), loaded_revision);
                 lock.ensure_not_compromised()?;
                 Ok(current_credential)
@@ -1223,7 +1278,7 @@ where
     let oauth_token_url = oauth_token_url?;
     let minimum_validity =
         PI_OAUTH_MINIMUM_VALIDITY_MS.max(minimum_validity_ms.unwrap_or(0));
-    let credential = match read_stored_auth(agent_dir, provider) {
+    let credential = match read_stored_auth_with_options(agent_dir, provider, lock_options) {
         StoredAuthRead::Credential(value) if credential_is_truthy(&value) => value,
         _ => return None,
     };
@@ -4419,6 +4474,84 @@ mod tests {
         assert!(!opencode_configured_auth_present(&dir, &opencode_env));
         std::fs::write(&auth_path, "[]").unwrap();
         assert!(opencode_configured_auth_present(&dir, &opencode_env));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_snapshot_reload_waits_for_lock_and_recovers_after_corruption() {
+        let dir = temp_auth_dir("pi-catalog-auth-lock-reload");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+
+        std::fs::write(
+            &auth_path,
+            r#"{"opencode":{"type":"api_key","key":"before-corruption"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            stored_auth_credential(&dir, "opencode").unwrap()["key"],
+            "before-corruption"
+        );
+
+        // A corrupt reload preserves the last valid snapshot and its revision,
+        // but AuthStorage.read rejects while the file stays malformed.
+        std::fs::write(&auth_path, r#"{"opencode":"#).unwrap();
+        assert!(stored_auth_credential(&dir, "opencode").is_none());
+        {
+            let snapshots = AUTH_FILE_SNAPSHOTS.lock().unwrap();
+            let snapshot = snapshots.get(&auth_path).expect("cached snapshot");
+            assert_eq!(snapshot.data["opencode"]["key"], "before-corruption");
+            assert!(snapshot.revision.is_some());
+        }
+
+        // A repaired file with a new revision reloads normally.
+        std::fs::write(
+            &auth_path,
+            r#"{"opencode":{"type":"api_key","key":"recovered"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            stored_auth_credential(&dir, "opencode").unwrap()["key"],
+            "recovered"
+        );
+
+        // Node's utf-8 read decodes invalid bytes with U+FFFD before parsing,
+        // so a credential string with a corrupt byte still parses.
+        std::fs::write(
+            &auth_path,
+            b"{\"opencode\":{\"type\":\"api_key\",\"key\":\"bad\xffkey\"}}",
+        )
+        .unwrap();
+        assert_eq!(
+            stored_auth_credential(&dir, "opencode").unwrap()["key"],
+            "bad\u{fffd}key"
+        );
+
+        // A concurrent auth.json writer holds the cross-process lock while
+        // rewriting the file. Like readLatestData's withLockAsync reload, the
+        // reader must wait for the lock and then read the post-release bytes.
+        std::fs::create_dir(&lock_path).unwrap();
+        std::fs::write(
+            &auth_path,
+            r#"{"opencode":{"type":"api_key","key":"in-progress"}}"#,
+        )
+        .unwrap();
+        let reader_dir = dir.clone();
+        let reader = std::thread::spawn(move || stored_auth_credential(&reader_dir, "opencode"));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!reader.is_finished(), "reader must wait for the lock holder");
+        std::fs::write(
+            &auth_path,
+            r#"{"opencode":{"type":"api_key","key":"under-lock"}}"#,
+        )
+        .unwrap();
+        std::fs::remove_dir(&lock_path).unwrap();
+        assert_eq!(
+            reader.join().unwrap().expect("credential")["key"],
+            "under-lock"
+        );
+        assert!(!lock_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
