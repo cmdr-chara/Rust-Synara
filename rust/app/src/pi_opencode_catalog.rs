@@ -220,6 +220,103 @@ fn opencode_auth_present(agent_dir: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+fn strip_bom(content: &str) -> &str {
+    content.strip_prefix('\u{feff}').unwrap_or(content)
+}
+
+/// Match upstream `stripJsonComments`: remove `//` line comments and trailing
+/// commas before `}`/`]` while leaving string literals untouched.
+fn strip_json_comments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut without_comments = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    let mut in_string = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            without_comments.push(byte);
+            if byte == b'\\' && index + 1 < bytes.len() {
+                without_comments.push(bytes[index + 1]);
+                index += 2;
+                continue;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            without_comments.push(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
+            index += 2;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        without_comments.push(byte);
+        index += 1;
+    }
+    let bytes = without_comments.as_slice();
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    let mut in_string = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            result.push(byte);
+            if byte == b'\\' && index + 1 < bytes.len() {
+                result.push(bytes[index + 1]);
+                index += 2;
+                continue;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            result.push(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b',' {
+            let mut next = index + 1;
+            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            if next < bytes.len() && matches!(bytes[next], b'}' | b']') {
+                index += 1;
+                continue;
+            }
+        }
+        result.push(byte);
+        index += 1;
+    }
+    String::from_utf8(result).unwrap_or_else(|_| input.to_string())
+}
+
+/// Upstream `ModelConfig.load` parses models.json as BOM-prefixed JSON with
+/// line comments and trailing commas; malformed content fails closed to an
+/// empty config.
+fn parse_models_json(text: &str) -> Option<Value> {
+    serde_json::from_str(&strip_json_comments(strip_bom(text))).ok()
+}
+
+fn read_models_json(agent_dir: &std::path::Path) -> Value {
+    std::fs::read_to_string(agent_dir.join("models.json"))
+        .ok()
+        .and_then(|text| parse_models_json(&text))
+        .unwrap_or_else(|| json!({}))
+}
+
 fn is_env_var_name(value: &str) -> bool {
     let bytes = value.as_bytes();
     matches!(bytes.first(), Some(byte) if byte.is_ascii_alphabetic() || *byte == b'_')
@@ -295,11 +392,7 @@ fn models_provider_api_key_configured(
     agent_dir: &std::path::Path,
     env_value: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    let models_path = agent_dir.join("models.json");
-    let existing: Value = std::fs::read_to_string(&models_path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .unwrap_or_else(|| json!({}));
+    let existing = read_models_json(agent_dir);
     existing
         .pointer("/providers/opencode/apiKey")
         .and_then(Value::as_str)
@@ -550,10 +643,7 @@ fn refresh_pi_opencode_catalog_with_auth(agent_dir: &std::path::Path, auth_prese
     // If the user's models.json already configures an opencode route outside
     // the pinned allowlist (including provider-level defaults), their
     // customization wins outright.
-    let existing: Value = std::fs::read_to_string(&models_path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or(json!({}));
+    let existing = read_models_json(agent_dir);
     let provider = existing.pointer("/providers/opencode");
     let provider_api = provider
         .and_then(|p| p.get("api"))
@@ -605,11 +695,17 @@ fn refresh_pi_opencode_catalog_with_auth(agent_dir: &std::path::Path, auth_prese
         .unwrap()
         .entry("providers".to_string())
         .or_insert_with(|| json!({}));
+    if !providers.is_object() {
+        *providers = json!({});
+    }
     let opencode = providers
         .as_object_mut()
         .unwrap()
         .entry("opencode".to_string())
         .or_insert_with(|| json!({}));
+    if !opencode.is_object() {
+        *opencode = json!({});
+    }
     let oc_obj = opencode.as_object_mut().unwrap();
     let user_ids: std::collections::HashSet<String> = oc_obj
         .get("models")
@@ -1268,5 +1364,155 @@ mod tests {
             config_value_env_var_names("$$MISSING $! $5 ${}"),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn strip_json_comments_matches_upstream_line_comments_and_trailing_commas() {
+        let parsed = parse_models_json(
+            "\u{feff}{
+                // leading comment
+                \"providers\": {
+                    \"opencode\": {
+                        \"apiKey\": \"literal//still a value\",
+                        \"models\": [
+                            {\"id\": \"m-1\", \"name\": \"http://example.com\"},
+                        ],
+                    },
+                },
+            }",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.pointer("/providers/opencode/apiKey"),
+            Some(&json!("literal//still a value"))
+        );
+        assert_eq!(
+            parsed.pointer("/providers/opencode/models/0/name"),
+            Some(&json!("http://example.com"))
+        );
+        assert!(parse_models_json("{\"providers\": ").is_none());
+    }
+
+    #[test]
+    fn models_json_comments_and_bom_grant_auth_and_merge_catalog() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-jsonc-auth-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("models.json"),
+            "\u{feff}{
+                // configured-key comment
+                \"providers\": {
+                    \"opencode\": {
+                        \"apiKey\": \"synthetic-key\",
+                        \"models\": [
+                            {\"id\": \"user-model\", \"api\": \"openai-responses\", \"baseUrl\": \"https://opencode.ai/zen/v1\"},
+                        ],
+                    },
+                },
+            }",
+        )
+        .unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("user-model"), valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+
+        refresh_pi_opencode_catalog_for_environment(&dir, &[]);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                .unwrap();
+        let ids: Vec<&str> = written
+            .pointer("/providers/opencode/models")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids.iter().filter(|id| **id == "user-model").count(), 1);
+        assert!(ids.contains(&"catalog-model"));
+        assert_eq!(
+            written.pointer("/providers/opencode/apiKey"),
+            Some(&json!("synthetic-key"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn models_json_comments_preserve_foreign_route_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-jsonc-foreign-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        let original = "\u{feff}{
+            // custom endpoint
+            \"providers\": {
+                \"opencode\": {
+                    \"models\": [
+                        {\"id\": \"custom\", \"api\": \"openai-responses\", \"baseUrl\": \"https://my-proxy.example.com/v1\"},
+                    ],
+                },
+            },
+        }";
+        std::fs::write(dir.join("models.json"), original).unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        refresh_pi_opencode_catalog(&dir);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models.json")).unwrap(),
+            original
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_models_json_fails_closed_without_panicking() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-malformed-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let malformed = r#"{"providers":{"opencode":{"apiKey":"synthetic-key""#;
+        std::fs::write(dir.join("models.json"), malformed).unwrap();
+        assert!(!models_provider_api_key_configured(&dir, &|_| None));
+        refresh_pi_opencode_catalog_for_environment(&dir, &[]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models.json")).unwrap(),
+            malformed
+        );
+
+        // Wrong-shaped JSON is normalized instead of panicking during merge.
+        let bad_shape = r#"{"providers":[]}"#;
+        std::fs::write(dir.join("models.json"), bad_shape).unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        refresh_pi_opencode_catalog_for_environment(
+            &dir,
+            &[("OPENCODE_API_KEY".to_string(), "synthetic".to_string())],
+        );
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                .unwrap();
+        assert!(
+            written
+                .pointer("/providers/opencode/models")
+                .and_then(Value::as_array)
+                .is_some_and(|models| !models.is_empty())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
