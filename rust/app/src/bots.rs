@@ -155,6 +155,13 @@ fn bot_from_row(conn: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or(Value::Null);
+    let config_revision: i64 = conn
+        .query_row(
+            "SELECT revision FROM project_agent_configs WHERE project_id=?1",
+            [&project_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     Ok(json!({
         "id": project_id,
         "kind": strv(row, 1),
@@ -174,7 +181,7 @@ fn bot_from_row(conn: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<
         "pinned": row.get::<_, i64>(8).unwrap_or(0) != 0,
         "threadId": thread_id,
         "status": status,
-        "revision": row.get::<_, i64>(9).unwrap_or(0),
+        "revision": config_revision + row.get::<_, i64>(9).unwrap_or(0),
         "createdAt": strv(row, 10),
         "updatedAt": strv(row, 11),
     }))
@@ -404,6 +411,26 @@ fn validate_mascot(mascot: &Value) -> Result<(), WsErr> {
         return Err(err("Bot mascot color must be a hex color like #ff6b0d."));
     }
     Ok(())
+}
+
+fn normalized_update_mascot(kind: &str, existing: &Value, input: Option<&Value>) -> Result<Value, WsErr> {
+    let Some(input) = input.filter(|value| !value.is_null()) else {
+        return existing
+            .get("mascot")
+            .cloned()
+            .ok_or_else(|| err("Bot mascot is missing."));
+    };
+    validate_mascot(input)?;
+    let color = input.get("color").and_then(Value::as_str).unwrap_or("#ff6b0d");
+    let shape = if kind == "main" {
+        "synara"
+    } else {
+        match input.get("shape").and_then(Value::as_str).unwrap_or("circle") {
+            "synara" => "circle",
+            other => other,
+        }
+    };
+    Ok(json!({"shape": shape, "color": color}))
 }
 
 fn validate_pinned_skills(skills: &Value) -> Result<(), WsErr> {
@@ -800,16 +827,44 @@ fn update_bot(payload: &Value) -> Result<Value, WsErr> {
     let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
     let conn = conn()?;
     let existing = load_bot(&conn, id)?;
+    let existing_config = conn
+        .query_row(
+            "SELECT worker_routing_json, limits_json, capture_enabled, revision, coordinator_name \
+             FROM project_agent_configs WHERE project_id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .ok()
+        .ok_or_else(|| WsErr("Mate was not found.".into(), Some("not-found")))?;
+    let (routing_raw, limits_raw, capture_enabled, config_revision, config_name) = existing_config;
     if let Some(expected) = payload.get("expectedRevision").and_then(Value::as_i64) {
         if expected != existing.get("revision").and_then(Value::as_i64).unwrap_or(0) {
-            return Err(err("Bot settings changed. Reload and retry."));
+            return Err(WsErr("The mate changed. Reload and retry.".into(), Some("conflict")));
         }
     }
-    let name = payload.get("name").and_then(Value::as_str).unwrap_or_else(|| existing.get("name").and_then(Value::as_str).unwrap_or(""));
+    let kind = existing.get("kind").and_then(Value::as_str).unwrap_or("bot").to_string();
+    let existing_name = existing.get("name").and_then(Value::as_str).unwrap_or("");
+    let config_name = config_name.filter(|value| !value.is_empty()).unwrap_or_else(|| existing_name.to_string());
+    if kind == "main" {
+        if let Some(requested) = payload.get("name").and_then(Value::as_str) {
+            if requested != config_name.as_str() {
+                return Err(WsErr("SynMate cannot be renamed.".into(), Some("forbidden")));
+            }
+        }
+    }
+    let name = payload.get("name").and_then(Value::as_str).unwrap_or(&config_name);
     let role = payload.get("role").and_then(Value::as_str).unwrap_or_else(|| existing.get("role").and_then(Value::as_str).unwrap_or(""));
     let autonomy = payload.get("autonomy").and_then(Value::as_str).unwrap_or_else(|| existing.get("autonomy").and_then(Value::as_str).unwrap_or("auto"));
     let scope = payload.get("scope").cloned().unwrap_or_else(|| existing.get("scope").cloned().unwrap_or(json!({"projects":"all","paths":[]})));
-    let mascot = payload.get("mascot").cloned().unwrap_or_else(|| existing.get("mascot").cloned().unwrap_or(json!({"shape":"circle","color":"#ff6b0d"})));
+    let mascot = normalized_update_mascot(&kind, &existing, payload.get("mascot"))?;
     let skills = payload.get("pinnedSkills").cloned().unwrap_or_else(|| existing.get("pinnedSkills").cloned().unwrap_or(json!([])));
     let pinned = payload.get("pinned").and_then(Value::as_bool).unwrap_or_else(|| existing.get("pinned").and_then(Value::as_bool).unwrap_or(false));
     let instructions = payload.get("instructions").and_then(Value::as_str).map(str::to_string);
@@ -822,54 +877,28 @@ fn update_bot(payload: &Value) -> Result<Value, WsErr> {
     validate_mascot(&mascot)?;
     validate_pinned_skills(&skills)?;
     validate_scope_project_ids(&conn, &scope)?;
-    conn.execute(
-        "UPDATE bot_profiles SET role=?2,mascot_shape=?3,mascot_color=?4,scope_json=?5,autonomy=?6,pinned_skills_json=?7,pinned=?8,task_model_selection_json=?10,revision=revision+1,updated_at=?9 WHERE project_id=?1",
-        params![id,role,mascot.get("shape").and_then(Value::as_str).unwrap_or("circle"),mascot.get("color").and_then(Value::as_str).unwrap_or("#ff6b0d"),scope.to_string(),autonomy,skills.to_string(),if pinned{1}else{0},now(),task_model.as_ref().map(Value::to_string)],
-    ).map_err(|e| err(format!("update bot profile: {e}")))?;
     let engine_changed = payload
         .get("name")
         .and_then(Value::as_str)
         .is_some()
         || payload.get("modelSelection").is_some_and(Value::is_object)
         || payload.get("taskModelSelection").is_some()
-        || payload.get("mascot").is_some_and(Value::is_object);
+        || payload.get("mascot").is_some_and(|value| !value.is_null());
     if engine_changed {
-        let existing_config = conn
-            .query_row(
-                "SELECT worker_routing_json, limits_json, capture_enabled, revision \
-                 FROM project_agent_configs WHERE project_id=?1",
-                [id],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                    ))
-                },
-            )
-            .ok();
-        let routing = existing_config
-            .as_ref()
-            .and_then(|(routing, _, _, _)| routing.as_deref())
+        let routing = routing_raw
+            .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .unwrap_or_else(|| json!({}));
-        let limits = existing_config
-            .as_ref()
-            .and_then(|(_, limits, _, _)| limits.as_deref())
+        let limits = limits_raw
+            .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .filter(Value::is_object);
-        let capture_enabled = existing_config
-            .as_ref()
-            .and_then(|(_, _, capture, _)| *capture)
-            .map(|value| value != 0)
-            .unwrap_or(true);
-        let config_revision = existing_config
-            .as_ref()
-            .and_then(|(_, _, _, revision)| *revision);
+        let capture_enabled = capture_enabled.map(|value| value != 0).unwrap_or(true);
+        let config_revision = config_revision.unwrap_or(0);
         let mut configure = json!({
             "projectId": id,
-            "requestId": format!("bot-update-{}:{}", id, config_revision.unwrap_or(0)),
+            "requestId": format!("bot-update-{}:{}", id, config_revision),
+            "expectedRevision": config_revision,
             "coordinatorName": name,
             "coordinatorModelSelection": payload.get("modelSelection").cloned().unwrap_or_else(|| existing.get("modelSelection").cloned().unwrap_or_else(default_model_selection)),
             "workerRouting": worker_routing_for(&routing, task_model.as_ref()),
@@ -879,10 +908,7 @@ fn update_bot(payload: &Value) -> Result<Value, WsErr> {
         if let Some(limits) = limits {
             configure["limits"] = limits;
         }
-        if let Some(revision) = config_revision {
-            configure["expectedRevision"] = json!(revision);
-        }
-        let _ = crate::project_agent::handle("projectAgent.configure", &configure);
+        crate::project_agent::handle("projectAgent.configure", &configure)?;
     }
     if let Some(text) = instructions {
         let head_revision: Option<i64> = conn
@@ -905,6 +931,10 @@ fn update_bot(payload: &Value) -> Result<Value, WsErr> {
         }
         crate::project_agent::handle("projectAgent.writeDocument", &document)?;
     }
+    conn.execute(
+        "UPDATE bot_profiles SET role=?2,mascot_shape=?3,mascot_color=?4,scope_json=?5,autonomy=?6,pinned_skills_json=?7,pinned=?8,task_model_selection_json=?10,revision=revision+1,updated_at=?9 WHERE project_id=?1",
+        params![id,role,mascot.get("shape").and_then(Value::as_str).unwrap_or("circle"),mascot.get("color").and_then(Value::as_str).unwrap_or("#ff6b0d"),scope.to_string(),autonomy,skills.to_string(),if pinned{1}else{0},now(),task_model.as_ref().map(Value::to_string)],
+    ).map_err(|e| err(format!("update bot profile: {e}")))?;
     sync_scope_links(&conn, id, &scope)?;
     bump_shell_sequence(&conn);
     load_bot(&conn, id)
@@ -3180,6 +3210,85 @@ mod tests {
         assert_eq!(drafts[0].get("name").and_then(Value::as_str),Some("Solo"));
         assert!(found.is_empty());
         assert!(message.contains("one project"));
+    }
+
+    #[test]
+    fn update_mascot_normalizes_synara_for_non_main_and_preserves_main_shape() {
+        let existing = json!({"mascot":{"shape":"synara","color":"#1a80fa"}});
+        let circle = normalized_update_mascot(
+            "bot",
+            &existing,
+            Some(&json!({"shape":"synara","color":"#ff6b0d"})),
+        )
+        .unwrap();
+        assert_eq!(circle, json!({"shape":"circle","color":"#ff6b0d"}));
+        let star = normalized_update_mascot(
+            "bot",
+            &existing,
+            Some(&json!({"shape":"star","color":"#d9a400"})),
+        )
+        .unwrap();
+        assert_eq!(star, json!({"shape":"star","color":"#d9a400"}));
+        let main = normalized_update_mascot(
+            "main",
+            &existing,
+            Some(&json!({"shape":"square","color":"#2fb36b"})),
+        )
+        .unwrap();
+        assert_eq!(main, json!({"shape":"synara","color":"#2fb36b"}));
+        assert_eq!(
+            normalized_update_mascot("main", &existing, None).unwrap(),
+            existing["mascot"]
+        );
+        assert!(normalized_update_mascot(
+            "bot",
+            &existing,
+            Some(&json!({"shape":"robot","color":"#ff6b0d"})),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn bot_revision_is_config_revision_plus_profile_revision() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE bot_profiles (
+                project_id TEXT, kind TEXT, role TEXT, mascot_shape TEXT, mascot_color TEXT,
+                scope_json TEXT, autonomy TEXT, pinned_skills_json TEXT, pinned INTEGER,
+                revision INTEGER, created_at TEXT, updated_at TEXT, task_model_selection_json TEXT
+             );
+             CREATE TABLE project_agent_configs (
+                project_id TEXT, coordinator_thread_id TEXT, coordinator_model_selection_json TEXT,
+                paused_at TEXT, enabled INTEGER, revision INTEGER
+             );
+             CREATE TABLE projection_projects (project_id TEXT, title TEXT);
+             CREATE TABLE projection_turns (thread_id TEXT, state TEXT);
+             CREATE TABLE projection_threads (
+                thread_id TEXT, pending_approval_count INTEGER, pending_user_input_count INTEGER
+             );
+             CREATE TABLE project_agent_work_items (project_id TEXT, state TEXT);
+             CREATE TABLE bot_delegations (to_project_id TEXT, state TEXT);
+             CREATE TABLE project_agent_documents (
+                project_id TEXT, logical_path TEXT, revision INTEGER, content TEXT
+             );
+             INSERT INTO bot_profiles VALUES (
+                'bot-1','bot','Role','circle','#ff6b0d',
+                '{\"projects\":\"all\",\"paths\":[]}','auto','[]',0,
+                3,'t0','t0',NULL
+             );
+             INSERT INTO project_agent_configs (project_id, coordinator_thread_id,
+                coordinator_model_selection_json, paused_at, enabled, revision)
+             VALUES ('bot-1','thread-1','{\"provider\":\"codex\",\"model\":\"x\"}',NULL,1,4);
+             INSERT INTO projection_projects VALUES ('bot-1','Bot');",
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare(&format!("SELECT {BOT_COLUMNS} FROM bot_profiles WHERE project_id='bot-1'"))
+            .unwrap();
+        let bot = stmt
+            .query_row([], |row| bot_from_row(&conn, row))
+            .unwrap();
+        assert_eq!(bot["revision"], json!(7));
     }
 
     #[test]
