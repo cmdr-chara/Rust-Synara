@@ -194,6 +194,11 @@ pub fn steer_turn(thread_id: &str, text: &str) -> bool {
 
 /// Whether a Devin turn is currently live for the thread.
 pub fn drop_thread_resources(thread_id: &str) {
+    if let Ok(conn) = open_state_rw() {
+        let attachments_dir = crate::provider_attachments::attachments_dir();
+        let _ = settle_late_acp_assistants_for_thread(&conn, thread_id, &attachments_dir);
+    }
+    clear_late_acp_assistants_for_thread(thread_id);
     if let Ok(mut parked_map) = PARKED.lock() {
         if let Some(parked) = parked_map.remove(thread_id) {
             drop_parked(parked);
@@ -205,6 +210,7 @@ pub fn drop_thread_resources(thread_id: &str) {
 /// processes are in-memory only; leaving them behind would keep provider
 /// sessions and local servers alive after Synara can no longer control them.
 pub fn drop_all_resources() {
+    settle_all_late_acp_assistants_for_exit();
     let parked = if let Ok(mut parked_map) = PARKED.lock() {
         parked_map
             .drain()
@@ -595,9 +601,10 @@ fn dispatch_final_assistant_text_segments(
 /// message and no async user-input payload; otherwise complete the message.
 /// Returns `true` when the message completed and `false` when an empty
 /// completion was skipped.
-pub(crate) fn finalize_assistant_message(
+fn finalize_assistant_message_with_command(
     conn: &Connection,
     input: &FinalizeAssistantMessageInput<'_>,
+    completion_command_id: Option<&str>,
 ) -> Result<bool, WsErr> {
     let text = if !input.buffered_text.is_empty() {
         input.buffered_text
@@ -629,8 +636,117 @@ pub(crate) fn finalize_assistant_message(
         async_questions,
         Some(&now),
         input.attachments_dir,
+        completion_command_id,
     )?;
     Ok(true)
+}
+
+pub(crate) fn finalize_assistant_message(
+    conn: &Connection,
+    input: &FinalizeAssistantMessageInput<'_>,
+) -> Result<bool, WsErr> {
+    finalize_assistant_message_with_command(conn, input, None)
+}
+
+fn late_assistant_completion_command_id(
+    thread_id: &str,
+    turn_id: &str,
+    message_id: &str,
+    sequence: Option<i64>,
+) -> String {
+    format!(
+        "provider:{thread_id}:{turn_id}:assistant-complete-late:{message_id}:{}",
+        sequence.unwrap_or(0)
+    )
+}
+
+/// An assistant delta observed after the turn's terminal event already
+/// finalized its message. Upstream re-settles the known finalized row with the
+/// delta instead of reopening it as streaming; a fresh row (the earlier empty
+/// completion created none) is written settled with the delta.
+fn append_late_settled_assistant_delta(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: &str,
+    turn_id: &str,
+    delta: &str,
+    created_at: &str,
+) -> Result<(), WsErr> {
+    let existing: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT role, is_streaming FROM projection_thread_messages \
+             WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| err(format!("assistant message lookup: {e}")))?;
+    match existing {
+        Some((role, streaming)) if role == "assistant" && streaming != 0 => {
+            return append_assistant_streaming_delta(
+                conn,
+                thread_id,
+                message_id,
+                turn_id,
+                delta,
+                None,
+                None,
+                created_at,
+            );
+        }
+        Some((role, _)) if role == "assistant" => {
+            conn.execute(
+                "UPDATE projection_thread_messages \
+                 SET text = text || ?3, is_streaming = 0, updated_at = ?4 \
+                 WHERE thread_id = ?1 AND message_id = ?2",
+                params![thread_id, message_id, delta, created_at],
+            )
+            .map_err(|e| err(format!("late assistant message: {e}")))?;
+        }
+        Some(_) => {
+            return Err(err("late assistant delta targets a non-assistant message"));
+        }
+        None => {
+            conn.execute(
+                "INSERT INTO projection_thread_messages \
+                 (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+                  attachments_json, source, starts_new_turn) \
+                 VALUES (?1, ?2, ?3, 'assistant', ?4, 0, ?5, ?5, '[]', 'native', 0) \
+                 ON CONFLICT(thread_id, message_id) DO UPDATE SET \
+                  text = projection_thread_messages.text || excluded.text, \
+                  is_streaming = 0, \
+                  updated_at = excluded.updated_at",
+                params![message_id, thread_id, turn_id, delta, created_at],
+            )
+            .map_err(|e| err(format!("late assistant message: {e}")))?;
+        }
+    }
+    let full_text: String = conn
+        .query_row(
+            "SELECT text FROM projection_thread_messages \
+             WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| err(format!("late assistant message text: {e}")))?;
+    append_event(
+        conn,
+        thread_id,
+        "thread.message-sent",
+        created_at,
+        json!({
+            "threadId": thread_id,
+            "messageId": message_id,
+            "role": "assistant",
+            "text": full_text,
+            "turnId": turn_id,
+            "streaming": false,
+            "source": "native",
+            "createdAt": created_at,
+            "updatedAt": created_at,
+        }),
+    )?;
+    Ok(())
 }
 
 /// Port of upstream `completeAssistantMessage`: snapshot inline assistant
@@ -653,6 +769,7 @@ pub(crate) fn complete_assistant_message(
         None,
         None,
         attachments_dir,
+        None,
     )
 }
 
@@ -665,11 +782,16 @@ fn complete_assistant_message_with_options(
     async_questions: Option<&Value>,
     created_at: Option<&str>,
     attachments_dir: &std::path::Path,
+    command_id_override: Option<&str>,
 ) -> Result<(), WsErr> {
     let now = created_at.map(str::to_string).unwrap_or_else(iso_now_ms);
-    let command_id = crate::provider_attachments::assistant_completion_command_id(
-        thread_id, turn_id, message_id,
-    );
+    let command_id = command_id_override
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            crate::provider_attachments::assistant_completion_command_id(
+                thread_id, turn_id, message_id,
+            )
+        });
     if crate::provider_attachments::assistant_completion_already_committed(
         conn, &command_id, thread_id, message_id,
     )? {
@@ -846,6 +968,15 @@ struct AssistantTextState {
     split_pending: bool,
     last_sequence: Option<i64>,
     last_started_new_segment: bool,
+    finalized: bool,
+    buffered_through_sequence: Option<i64>,
+    streamed_through_sequence: Option<i64>,
+    late_streamed_through_sequence: Option<i64>,
+    fallback_applied: bool,
+}
+
+fn already_applied(through: Option<i64>, sequence: i64) -> bool {
+    through.is_some_and(|applied| sequence <= applied)
 }
 
 impl AssistantTextState {
@@ -862,6 +993,11 @@ impl AssistantTextState {
             split_pending: false,
             last_sequence: None,
             last_started_new_segment: false,
+            finalized: false,
+            buffered_through_sequence: None,
+            streamed_through_sequence: None,
+            late_streamed_through_sequence: None,
+            fallback_applied: false,
         }
     }
 
@@ -912,50 +1048,67 @@ impl AssistantTextState {
             _ => !self.has_text || self.split_pending,
         };
         if self.buffered_delivery {
-            let next_text = format!("{}{}", self.buffered_text, delta);
-            if next_text.encode_utf16().count() > 24_000 {
-                // Safety valve: flush the whole buffered text to cap memory and
-                // fall back to a single-delta completion.
+            // A retried journal row whose buffering already committed must not
+            // append its delta again (upstream `bufferedThroughSequence`).
+            if !already_applied(self.buffered_through_sequence, sequence) {
+                let next_text = format!("{}{}", self.buffered_text, delta);
+                if next_text.encode_utf16().count() > 24_000 {
+                    // Safety valve: flush the whole buffered text to cap memory and
+                    // fall back to a single-delta completion.
+                    append_assistant_streaming_delta(
+                        conn,
+                        thread_id,
+                        message_id,
+                        turn_id,
+                        &next_text,
+                        None,
+                        None,
+                        &now,
+                    )?;
+                    self.buffered_text.clear();
+                    self.segments.clear();
+                    self.segments_spilled = true;
+                } else {
+                    self.buffered_text = next_text;
+                    if !self.segments_spilled {
+                        if starts_new_segment || self.segments.is_empty() {
+                            self.segments.push(AssistantTextSegment {
+                                text: delta,
+                                started_at: Some(started_at),
+                                sequence: Some(sequence),
+                            });
+                        } else if let Some(tail) = self.segments.last_mut() {
+                            tail.text.push_str(&delta);
+                        }
+                    }
+                }
+                self.buffered_through_sequence = Some(sequence);
+            }
+        } else if self.finalized {
+            // Late live delivery after the turn terminal event already settled
+            // its row: show the text immediately and keep the row settled.
+            if !already_applied(self.late_streamed_through_sequence, sequence) {
+                append_late_settled_assistant_delta(
+                    conn, thread_id, message_id, turn_id, &delta, &now,
+                )?;
+                self.late_streamed_through_sequence = Some(sequence);
+            }
+        } else {
+            if !already_applied(self.streamed_through_sequence, sequence) {
+                let segment_started_at = starts_new_segment.then_some(started_at.as_str());
+                let segment_sequence = starts_new_segment.then_some(sequence);
                 append_assistant_streaming_delta(
                     conn,
                     thread_id,
                     message_id,
                     turn_id,
-                    &next_text,
-                    None,
-                    None,
+                    &delta,
+                    segment_started_at,
+                    segment_sequence,
                     &now,
                 )?;
-                self.buffered_text.clear();
-                self.segments.clear();
-                self.segments_spilled = true;
-            } else {
-                self.buffered_text = next_text;
-                if !self.segments_spilled {
-                    if starts_new_segment || self.segments.is_empty() {
-                        self.segments.push(AssistantTextSegment {
-                            text: delta,
-                            started_at: Some(started_at),
-                            sequence: Some(sequence),
-                        });
-                    } else if let Some(tail) = self.segments.last_mut() {
-                        tail.text.push_str(&delta);
-                    }
-                }
+                self.streamed_through_sequence = Some(sequence);
             }
-        } else {
-            let segment_started_at = starts_new_segment.then_some(started_at.as_str());
-            let segment_sequence = starts_new_segment.then_some(sequence);
-            append_assistant_streaming_delta(
-                conn,
-                thread_id,
-                message_id,
-                turn_id,
-                &delta,
-                segment_started_at,
-                segment_sequence,
-                &now,
-            )?;
         }
         self.has_text = true;
         self.split_pending = false;
@@ -974,8 +1127,29 @@ impl AssistantTextState {
         fallback_text: Option<&str>,
     ) -> Result<bool, WsErr> {
         self.flush_pending(conn, thread_id, message_id, turn_id)?;
-        if self.buffered_delivery {
-            finalize_assistant_message(
+        let was_finalized = self.finalized;
+        let fallback_renderable = fallback_text.is_some_and(|fallback| !fallback.trim().is_empty());
+        let has_late_buffered = !self.buffered_text.is_empty()
+            || !self.segments.is_empty()
+            || self.segments_spilled;
+        if was_finalized
+            && !has_late_buffered
+            && (!fallback_renderable || self.fallback_applied)
+        {
+            // No late buffered text accumulated since the previous settlement:
+            // repeating finish is a no-op (no duplicate completion/fallback).
+            return Ok(false);
+        }
+        let completion_command_id = was_finalized.then(|| {
+            late_assistant_completion_command_id(
+                thread_id,
+                turn_id,
+                message_id,
+                self.buffered_through_sequence,
+            )
+        });
+        let completed = if self.buffered_delivery {
+            finalize_assistant_message_with_command(
                 conn,
                 &FinalizeAssistantMessageInput {
                     thread_id,
@@ -988,9 +1162,10 @@ impl AssistantTextState {
                     segments_spilled: self.segments_spilled,
                     attachments_dir,
                 },
+                completion_command_id.as_deref(),
             )
         } else {
-            finalize_assistant_message(
+            finalize_assistant_message_with_command(
                 conn,
                 &FinalizeAssistantMessageInput {
                     thread_id,
@@ -1003,8 +1178,68 @@ impl AssistantTextState {
                     segments_spilled: false,
                     attachments_dir,
                 },
+                completion_command_id.as_deref(),
             )
+        }?;
+        if fallback_renderable {
+            self.fallback_applied = true;
         }
+        self.finalized = true;
+        // Drop the settled buffer/segment state so the next late batch starts
+        // clean; the sequence watermarks above remain for retry idempotence.
+        self.buffered_text.clear();
+        self.segments.clear();
+        self.segments_spilled = false;
+        self.has_text = false;
+        self.split_pending = false;
+        self.last_sequence = None;
+        self.last_started_new_segment = false;
+        Ok(completed)
+    }
+
+    /// Native steer can change the active turn's delivery mode. Leaving
+    /// buffered delivery flushes the held text as streaming deltas (upstream
+    /// `flushBufferedAssistantMessagesForTurn`) without finalizing the message.
+    fn switch_delivery_mode(
+        &mut self,
+        conn: &Connection,
+        thread_id: &str,
+        message_id: &str,
+        turn_id: &str,
+        attachments_dir: &std::path::Path,
+        buffered: bool,
+    ) -> Result<bool, WsErr> {
+        if self.finalized || self.buffered_delivery == buffered {
+            return Ok(false);
+        }
+        if buffered {
+            self.buffered_delivery = true;
+            return Ok(false);
+        }
+        self.flush_pending(conn, thread_id, message_id, turn_id)?;
+        let mut flushed = false;
+        if has_renderable_assistant_text(&self.buffered_text) {
+            let now = iso_now_ms();
+            let input = FinalizeAssistantMessageInput {
+                thread_id,
+                message_id,
+                turn_id,
+                buffered_text: &self.buffered_text,
+                fallback_text: None,
+                async_questions: None,
+                segments: &self.segments,
+                segments_spilled: self.segments_spilled,
+                attachments_dir,
+            };
+            let text = self.buffered_text.clone();
+            dispatch_final_assistant_text_segments(conn, &input, &text, &now)?;
+            flushed = true;
+        }
+        self.buffered_text.clear();
+        self.segments.clear();
+        self.segments_spilled = false;
+        self.buffered_delivery = false;
+        Ok(flushed)
     }
 }
 
@@ -1131,6 +1366,247 @@ impl AssistantTextTracker {
     fn finish(&self) -> Result<bool, WsErr> {
         let conn = open_state_rw()?;
         self.finish_with_conn(&conn, &crate::provider_attachments::attachments_dir())
+    }
+
+    pub(crate) fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    pub(crate) fn message_id(&self) -> &str {
+        &self.message_id
+    }
+
+    pub(crate) fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    pub(crate) fn switch_delivery_mode_with_conn(
+        &self,
+        conn: &Connection,
+        attachments_dir: &std::path::Path,
+        buffered: bool,
+    ) -> Result<bool, WsErr> {
+        let mut state = self.state.lock().map_err(|_| err("assistant text lock"))?;
+        state.switch_delivery_mode(
+            conn,
+            &self.thread_id,
+            &self.message_id,
+            &self.turn_id,
+            attachments_dir,
+            buffered,
+        )
+    }
+}
+
+/// Active assistant trackers registered by the Codex and ACP runners so a
+/// native steer can switch the live turn's delivery mode without waiting for
+/// another turn lifecycle event.
+static ACTIVE_ASSISTANT_TRACKERS: LazyLock<
+    Mutex<HashMap<String, Vec<(String, Arc<AssistantTextTracker>)>>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) struct ActiveAssistantTrackerGuard {
+    thread_id: String,
+    message_id: String,
+}
+
+impl Drop for ActiveAssistantTrackerGuard {
+    fn drop(&mut self) {
+        let Ok(mut map) = ACTIVE_ASSISTANT_TRACKERS.lock() else {
+            return;
+        };
+        let remove_thread = if let Some(entries) = map.get_mut(&self.thread_id) {
+            entries.retain(|(message_id, _)| message_id != &self.message_id);
+            entries.is_empty()
+        } else {
+            false
+        };
+        if remove_thread {
+            map.remove(&self.thread_id);
+        }
+    }
+}
+
+pub(crate) fn register_active_assistant_tracker(
+    thread_id: &str,
+    tracker: Arc<AssistantTextTracker>,
+) -> ActiveAssistantTrackerGuard {
+    let message_id = tracker.message_id().to_string();
+    if let Ok(mut map) = ACTIVE_ASSISTANT_TRACKERS.lock() {
+        map.entry(thread_id.to_string())
+            .or_default()
+            .push((message_id.clone(), tracker));
+    }
+    ActiveAssistantTrackerGuard {
+        thread_id: thread_id.to_string(),
+        message_id,
+    }
+}
+
+/// Apply a native steer request's assistantDeliveryMode to the live turn:
+/// switching to streaming flushes held buffered text as streaming deltas.
+pub(crate) fn apply_assistant_delivery_mode_for_steer(
+    conn: &Connection,
+    thread_id: &str,
+    mode: &str,
+) -> Result<(), WsErr> {
+    let trackers: Vec<Arc<AssistantTextTracker>> = ACTIVE_ASSISTANT_TRACKERS
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(thread_id)
+                .map(|entries| entries.iter().map(|(_, t)| t.clone()).collect())
+        })
+        .unwrap_or_default();
+    let attachments_dir = crate::provider_attachments::attachments_dir();
+    let buffered = mode == "buffered";
+    for tracker in trackers {
+        tracker.switch_delivery_mode_with_conn(conn, &attachments_dir, buffered)?;
+    }
+    Ok(())
+}
+
+struct LateAcpAssistant {
+    session_id: String,
+    tracker: Arc<AssistantTextTracker>,
+}
+
+/// Finalized ACP turns whose late `session/update` notifications still belong
+/// to the settled turn. Late buffered text is held here until the next turn
+/// lifecycle boundary, exit, or drop settles it.
+static LATE_ACP_ASSISTANTS: LazyLock<Mutex<HashMap<String, LateAcpAssistant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn register_late_acp_assistant(
+    thread_id: &str,
+    session_id: &str,
+    tracker: Arc<AssistantTextTracker>,
+) {
+    if let Ok(mut map) = LATE_ACP_ASSISTANTS.lock() {
+        map.insert(
+            thread_id.to_string(),
+            LateAcpAssistant {
+                session_id: session_id.to_string(),
+                tracker,
+            },
+        );
+    }
+}
+
+fn clear_late_acp_assistants_for_thread(thread_id: &str) {
+    if let Ok(mut map) = LATE_ACP_ASSISTANTS.lock() {
+        map.remove(thread_id);
+    }
+}
+
+pub(crate) fn settle_late_acp_assistants_for_thread(
+    conn: &Connection,
+    thread_id: &str,
+    attachments_dir: &std::path::Path,
+) -> Result<bool, WsErr> {
+    let tracker = LATE_ACP_ASSISTANTS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(thread_id).map(|entry| entry.tracker.clone()));
+    let Some(tracker) = tracker else {
+        return Ok(false);
+    };
+    tracker.finish_with_conn(conn, attachments_dir)
+}
+
+fn apply_late_acp_update(
+    conn: &Connection,
+    tracker: &AssistantTextTracker,
+    update: &Value,
+    runtime_sequence: i64,
+) -> bool {
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "tool_call" | "tool_call_update" => {
+            tracker.flush_as_row_boundary_with_conn(conn);
+            let _ = runtime_sequence;
+            true
+        }
+        "agent_message_chunk" => {
+            let Some(text) = update.pointer("/content/text").and_then(Value::as_str) else {
+                return false;
+            };
+            tracker.push_chunk(text, &iso_now_ms(), runtime_sequence);
+            tracker.flush_pending_with_conn(conn);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn route_late_acp_notification(v: &Value) -> bool {
+    if v.get("method").and_then(Value::as_str) != Some("session/update") {
+        return false;
+    }
+    let Some(params) = v.get("params") else {
+        return false;
+    };
+    let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(update) = params.get("update") else {
+        return false;
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(kind, "agent_message_chunk" | "tool_call" | "tool_call_update") {
+        return false;
+    }
+    let tracker = LATE_ACP_ASSISTANTS.lock().ok().and_then(|map| {
+        map.values()
+            .find(|entry| entry.session_id == session_id)
+            .map(|entry| entry.tracker.clone())
+    });
+    let Some(tracker) = tracker else {
+        return false;
+    };
+    let Ok(conn) = open_state_rw() else {
+        return true;
+    };
+    let sequence = next_provider_runtime_sequence();
+    apply_late_acp_update(&conn, &tracker, update, sequence);
+    true
+}
+
+fn settle_all_late_acp_assistants_for_exit() {
+    let entries: Vec<(String, Arc<AssistantTextTracker>)> = LATE_ACP_ASSISTANTS
+        .lock()
+        .ok()
+        .map(|map| {
+            map.iter()
+                .map(|(thread_id, entry)| (thread_id.clone(), entry.tracker.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let Ok(conn) = open_state_rw() else {
+        clear_late_acp_assistants_for_thread_if_any();
+        return;
+    };
+    let attachments_dir = crate::provider_attachments::attachments_dir();
+    for (thread_id, tracker) in entries {
+        if let Err(e) = tracker.finish_with_conn(&conn, &attachments_dir) {
+            eprintln!(
+                "acp_runner: late assistant settle failed for {thread_id}: {}",
+                e.0
+            );
+        }
+    }
+    clear_late_acp_assistants_for_thread_if_any();
+}
+
+fn clear_late_acp_assistants_for_thread_if_any() {
+    if let Ok(mut map) = LATE_ACP_ASSISTANTS.lock() {
+        map.clear();
     }
 }
 
@@ -5070,10 +5546,42 @@ impl Rpc {
         }
     }
 
+    /// Complete JSON lines already sitting in the BufReader's internal buffer.
+    /// After a terminal prompt response this lets late notifications that
+    /// arrived in the same read chunk reach the finalized turn's tracker.
+    fn take_buffered_notifications(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        loop {
+            let next = {
+                let chunk = match self.reader.fill_buf() {
+                    Ok(chunk) => chunk,
+                    Err(_) => break,
+                };
+                let Some(pos) = chunk.iter().position(|byte| *byte == b'\n') else {
+                    break;
+                };
+                let line = String::from_utf8_lossy(&chunk[..pos]).trim().to_string();
+                Some((line, pos + 1))
+            };
+            let Some((line, consumed)) = next else {
+                break;
+            };
+            self.reader.consume(consumed);
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                out.push(value);
+            }
+        }
+        out
+    }
+
     fn call(&mut self, method: &str, params: Value) -> Result<Value, WsErr> {
         let id = self.next_id;
         self.next_id += 1;
         self.write_raw(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
+        let route_late = method != "session/load";
         loop {
             let v = self.read_msg()?;
             if v.get("id").and_then(Value::as_i64) == Some(id)
@@ -5086,6 +5594,9 @@ impl Rpc {
                     )));
                 }
                 return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if route_late && v.get("method").is_some() && route_late_acp_notification(&v) {
+                continue;
             }
             self.pending.push(v);
         }
@@ -5113,6 +5624,10 @@ impl Rpc {
         for v in std::mem::take(&mut self.pending) {
             if v.get("method").is_some() && v.get("id").is_some() {
                 self.dispatch_incoming(&v, &mut on_notify);
+            } else if v.get("method").and_then(Value::as_str) == Some("session/update") {
+                // Late updates for an already-finalized turn are claimed before
+                // the replay/notification remainder is dropped.
+                let _ = route_late_acp_notification(&v);
             }
         }
         loop {
@@ -6537,6 +7052,8 @@ fn run_turn(
                 },
             );
         }
+        let _active_assistant_guard =
+            register_active_assistant_tracker(thread_id, text_tracker.clone());
 
         set_session(
             &conn,
@@ -6568,7 +7085,14 @@ fn run_turn(
         if prompt_parts.is_empty() {
             return Err(err("turn requires non-empty text or attachments"));
         }
-        let result = rpc.call_streaming(
+        let attachments_dir = crate::provider_attachments::attachments_dir();
+        // The new prompt is the next turn lifecycle boundary: settle any late
+        // buffered text still held by the previous finalized turn.
+        if let Err(e) = settle_late_acp_assistants_for_thread(&conn, thread_id, &attachments_dir)
+        {
+            eprintln!("acp_runner: late assistant settle failed: {}", e.0);
+        }
+        let result = match rpc.call_streaming(
             "session/prompt",
             json!({
                 "sessionId": session_id,
@@ -6815,7 +7339,20 @@ fn run_turn(
                     last_flush = std::time::Instant::now();
                 }
             },
-        )?;
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                // Session exit/error still flushes the buffered or pending
+                // assistant text before the turn is marked errored.
+                if let Err(settle_error) = text_tracker.finish() {
+                    eprintln!(
+                        "acp_runner: final settle failed on error: {}",
+                        settle_error.0
+                    );
+                }
+                return Err(error);
+            }
+        };
         if devin_acp_provider(provider) && interaction_mode == "plan" {
             let file_markdown = devin_plan_file_path
                 .as_deref()
@@ -6875,6 +7412,14 @@ fn run_turn(
         if let Err(e) = text_tracker.finish() {
             eprintln!("acp_runner: final settle failed: {}", e.0);
         }
+        // Hold this finalized tracker for late provider notifications until
+        // the next turn lifecycle boundary or process drop settles them.
+        if !session_id_out.is_empty() {
+            register_late_acp_assistant(thread_id, &session_id_out, text_tracker.clone());
+        }
+        for late in rpc.take_buffered_notifications() {
+            let _ = route_late_acp_notification(&late);
+        }
         prompt_response_usage = result.get("usage").cloned().unwrap_or(Value::Null);
         Ok(result
             .get("stopReason")
@@ -6900,6 +7445,15 @@ fn run_turn(
         && !cancelled_flag
         && !session_id_out.is_empty()
         && matches!(child.try_wait(), Ok(None));
+    if !parkable {
+        // An exiting or errored session has no later lifecycle boundary:
+        // settle any held late buffered text now instead of losing it.
+        if let Ok(conn) = open_state_rw() {
+            let attachments_dir = crate::provider_attachments::attachments_dir();
+            let _ = settle_late_acp_assistants_for_thread(&conn, thread_id, &attachments_dir);
+        }
+        clear_late_acp_assistants_for_thread(thread_id);
+    }
     if parkable {
         let history = rpc
             .approval_ctx
@@ -8653,5 +9207,241 @@ mod tests {
         let second = next_provider_runtime_sequence();
         assert!(first >= 1);
         assert!(second > first);
+    }
+
+    #[test]
+    fn acp_late_item_completion_fallback_settles_skipped_empty_turn_once() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let tracker = AssistantTextTracker::new(true, "thread", "late-fallback", "turn");
+        assert!(!tracker.finish_with_conn(&conn, &attachments_dir).unwrap());
+        assert!(message_sent_payloads(&conn).is_empty());
+
+        assert!(
+            tracker
+                .finish_with_conn_and_fallback(&conn, &attachments_dir, Some("Late answer"))
+                .unwrap()
+        );
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["text"], "Late answer");
+        assert_eq!(payloads[1]["text"], "Late answer");
+        assert_eq!(payloads[1]["streaming"], false);
+        assert_eq!(
+            message_row(&conn, "late-fallback").unwrap(),
+            ("Late answer".to_string(), 0, None)
+        );
+        // The same fallback is not applied a second time.
+        assert!(
+            !tracker
+                .finish_with_conn_and_fallback(&conn, &attachments_dir, Some("Late answer"))
+                .unwrap()
+        );
+        assert_eq!(message_sent_payloads(&conn).len(), 2);
+    }
+
+    #[test]
+    fn acp_buffered_late_text_settles_idempotently_after_terminal() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let tracker = AssistantTextTracker::new(true, "thread", "late-buffered", "turn");
+        tracker.push_chunk("Answer.", "2026-01-01T00:00:00.000Z", 501);
+        tracker.flush_pending_with_conn(&conn);
+        assert!(tracker.finish_with_conn(&conn, &attachments_dir).unwrap());
+        assert_eq!(message_sent_payloads(&conn).len(), 2);
+        assert_eq!(
+            message_row(&conn, "late-buffered").unwrap(),
+            ("Answer.".to_string(), 0, None)
+        );
+
+        // Late buffered text after the terminal event stays held.
+        tracker.push_chunk(" Tail.", "2026-01-01T00:00:01.000Z", 502);
+        tracker.flush_pending_with_conn(&conn);
+        assert_eq!(message_sent_payloads(&conn).len(), 2);
+        assert_eq!(
+            message_row(&conn, "late-buffered").unwrap(),
+            ("Answer.".to_string(), 0, None)
+        );
+
+        assert!(tracker.finish_with_conn(&conn, &attachments_dir).unwrap());
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 4);
+        assert_eq!(payloads[2]["text"], " Tail.");
+        assert_eq!(payloads[2]["streaming"], true);
+        assert!(payloads[2]["segmentStartedAt"].is_string());
+        assert_eq!(payloads[2]["segmentSequence"], 502);
+        assert_eq!(payloads[3]["streaming"], false);
+        assert_eq!(payloads[3]["text"], "Answer. Tail.");
+        assert_eq!(
+            message_row(&conn, "late-buffered").unwrap(),
+            ("Answer. Tail.".to_string(), 0, None)
+        );
+
+        // Repeating the late settlement emits nothing new.
+        assert!(!tracker.finish_with_conn(&conn, &attachments_dir).unwrap());
+        assert_eq!(message_sent_payloads(&conn).len(), 4);
+
+        // A retried row with the already-applied sequence does not duplicate.
+        tracker.push_chunk(" Tail.", "2026-01-01T00:00:01.000Z", 502);
+        tracker.flush_pending_with_conn(&conn);
+        assert!(!tracker.finish_with_conn(&conn, &attachments_dir).unwrap());
+        assert_eq!(message_sent_payloads(&conn).len(), 4);
+        assert_eq!(
+            message_row(&conn, "late-buffered").unwrap(),
+            ("Answer. Tail.".to_string(), 0, None)
+        );
+
+        // A later late batch gets a fresh completion identity and appends.
+        tracker.push_chunk(" More.", "2026-01-01T00:00:02.000Z", 503);
+        tracker.flush_pending_with_conn(&conn);
+        assert!(tracker.finish_with_conn(&conn, &attachments_dir).unwrap());
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 6);
+        assert_eq!(payloads[4]["text"], " More.");
+        assert_eq!(payloads[5]["text"], "Answer. Tail. More.");
+        assert_eq!(payloads[5]["streaming"], false);
+        assert_eq!(
+            message_row(&conn, "late-buffered").unwrap(),
+            ("Answer. Tail. More.".to_string(), 0, None)
+        );
+    }
+
+    #[test]
+    fn acp_late_streaming_delta_keeps_settled_row_and_dedupes_retries() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let tracker = AssistantTextTracker::new(false, "thread", "late-streamed", "turn");
+        tracker.push_chunk("Answer.", "2026-01-01T00:00:00.000Z", 511);
+        tracker.flush_pending_with_conn(&conn);
+        assert!(tracker.finish_with_conn(&conn, &attachments_dir).unwrap());
+        assert_eq!(message_sent_payloads(&conn).len(), 2);
+        assert_eq!(
+            message_row(&conn, "late-streamed").unwrap(),
+            ("Answer.".to_string(), 0, None)
+        );
+
+        tracker.push_chunk(" Tail.", "2026-01-01T00:00:01.000Z", 512);
+        tracker.flush_pending_with_conn(&conn);
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 3);
+        assert_eq!(payloads[2]["text"], "Answer. Tail.");
+        assert_eq!(payloads[2]["streaming"], false);
+        assert_eq!(
+            message_row(&conn, "late-streamed").unwrap(),
+            ("Answer. Tail.".to_string(), 0, None)
+        );
+
+        // A repeated late sequence must not append the delta twice.
+        tracker.push_chunk(" Tail.", "2026-01-01T00:00:01.000Z", 512);
+        tracker.flush_pending_with_conn(&conn);
+        assert_eq!(message_sent_payloads(&conn).len(), 3);
+        assert_eq!(
+            message_row(&conn, "late-streamed").unwrap(),
+            ("Answer. Tail.".to_string(), 0, None)
+        );
+        // Finalizing a late-streamed message is a no-op.
+        assert!(!tracker.finish_with_conn(&conn, &attachments_dir).unwrap());
+    }
+
+    #[test]
+    fn acp_steer_to_streaming_flushes_buffered_text_live() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let tracker = AssistantTextTracker::new(true, "thread", "steered", "turn");
+        tracker.push_chunk("Plan: ", "2026-01-01T00:00:00.000Z", 521);
+        tracker.flush_pending_with_conn(&conn);
+        assert!(message_sent_payloads(&conn).is_empty());
+
+        assert!(
+            tracker
+                .switch_delivery_mode_with_conn(&conn, &attachments_dir, false)
+                .unwrap()
+        );
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["text"], "Plan: ");
+        assert_eq!(payloads[0]["streaming"], true);
+        assert_eq!(payloads[0]["segmentSequence"], 521);
+        assert_eq!(
+            message_row(&conn, "steered").unwrap(),
+            ("Plan: ".to_string(), 1, None)
+        );
+
+        // Following chunks now stream immediately instead of buffering.
+        tracker.push_chunk("live", "2026-01-01T00:00:01.000Z", 522);
+        tracker.flush_pending_with_conn(&conn);
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[1]["text"], "live");
+        assert_eq!(payloads[1]["streaming"], true);
+        assert!(payloads[1].get("segmentStartedAt").is_none());
+        assert!(tracker.finish_with_conn(&conn, &attachments_dir).unwrap());
+        assert_eq!(
+            message_row(&conn, "steered").unwrap(),
+            ("Plan: live".to_string(), 0, None)
+        );
+    }
+
+    #[test]
+    fn acp_late_update_routes_to_finalized_tracker_and_settles_on_boundary() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let tracker = Arc::new(AssistantTextTracker::new(
+            true,
+            "thread",
+            "late-route",
+            "turn",
+        ));
+        tracker.push_chunk("Answer.", "2026-01-01T00:00:00.000Z", 531);
+        tracker.flush_pending_with_conn(&conn);
+        assert!(tracker.finish_with_conn(&conn, &attachments_dir).unwrap());
+        assert_eq!(message_sent_payloads(&conn).len(), 2);
+
+        let update = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": " Tail."}
+        });
+        assert!(apply_late_acp_update(&conn, &tracker, &update, 532));
+        assert_eq!(message_sent_payloads(&conn).len(), 2);
+        assert_eq!(
+            message_row(&conn, "late-route").unwrap(),
+            ("Answer.".to_string(), 0, None)
+        );
+
+        let key = "late-acp-route-thread-test";
+        register_late_acp_assistant(key, "late-acp-session-test", tracker.clone());
+        assert!(settle_late_acp_assistants_for_thread(&conn, key, &attachments_dir).unwrap());
+        clear_late_acp_assistants_for_thread(key);
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 4);
+        assert_eq!(payloads[3]["text"], "Answer. Tail.");
+        assert_eq!(payloads[3]["streaming"], false);
+        assert_eq!(
+            message_row(&conn, "late-route").unwrap(),
+            ("Answer. Tail.".to_string(), 0, None)
+        );
+        // Settling again is a no-op.
+        assert!(!settle_late_acp_assistants_for_thread(&conn, key, &attachments_dir).unwrap());
+        assert_eq!(message_sent_payloads(&conn).len(), 4);
+    }
+
+    #[test]
+    fn acp_active_tracker_flush_on_steer_mode_applies_to_registered_turn() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let key = "late-acp-steer-thread-test";
+        let tracker = Arc::new(AssistantTextTracker::new(true, key, "msg", "turn"));
+        tracker.push_chunk("held", "2026-01-01T00:00:00.000Z", 541);
+        tracker.flush_pending_with_conn(&conn);
+        let guard = register_active_assistant_tracker(key, tracker.clone());
+        apply_assistant_delivery_mode_for_steer(&conn, key, "streaming").unwrap();
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["text"], "held");
+        assert_eq!(payloads[0]["streaming"], true);
+        drop(guard);
+        // Guard removal means a later steer no longer touches the tracker.
+        apply_assistant_delivery_mode_for_steer(&conn, key, "streaming").unwrap();
+        let _ = attachments_dir;
     }
 }

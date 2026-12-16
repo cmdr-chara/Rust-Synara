@@ -603,6 +603,11 @@ pub fn has_running_turn(thread_id: &str) -> bool {
 /// ignored by the runner's notification loop, so this is intentionally a
 /// fire-and-forget write like upstream's steer delivery surface.
 pub fn drop_thread_resources(thread_id: &str) {
+    if let Ok(conn) = open_state_rw() {
+        let attachments_dir = crate::provider_attachments::attachments_dir();
+        let _ = settle_late_codex_assistants_for_thread(&conn, thread_id, &attachments_dir);
+    }
+    clear_late_codex_assistants_for_thread(thread_id);
     if let Ok(mut parked_map) = PARKED.lock() {
         if let Some(parked) = parked_map.remove(thread_id) {
             drop_parked(parked);
@@ -614,6 +619,7 @@ pub fn drop_thread_resources(thread_id: &str) {
 /// processes are in-memory only; leaving them behind would keep provider
 /// sessions and local servers alive after Synara can no longer control them.
 pub fn drop_all_resources() {
+    settle_all_late_codex_assistants_for_exit();
     let parked = if let Ok(mut parked_map) = PARKED.lock() {
         parked_map
             .drain()
@@ -1014,6 +1020,229 @@ fn finish_codex_assistant_message(
     tracker.finish_with_conn_and_fallback(conn, attachments_dir, fallback_text)
 }
 
+struct LateCodexAssistant {
+    provider_turn_id: String,
+    tracker: Arc<AssistantTextTracker>,
+    completion_text: Option<String>,
+}
+
+/// Finalized Codex turns that can still receive late runtime events. Buffered
+/// late text is held here until a late item completion claims it or the next
+/// turn lifecycle boundary / exit settles it.
+static LATE_CODEX_ASSISTANTS: LazyLock<Mutex<HashMap<String, LateCodexAssistant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn codex_event_turn_id(params: &Value) -> Option<String> {
+    for key in ["turnId", "turn_id"] {
+        if let Some(value) = params
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(value.to_string());
+        }
+    }
+    if let Some(msg) = params.get("msg") {
+        for key in ["turnId", "turn_id"] {
+            if let Some(value) = msg
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn register_late_codex_assistant(
+    thread_id: &str,
+    provider_turn_id: &str,
+    tracker: Arc<AssistantTextTracker>,
+    completion_text: Option<String>,
+) {
+    if let Ok(mut map) = LATE_CODEX_ASSISTANTS.lock() {
+        map.insert(
+            thread_id.to_string(),
+            LateCodexAssistant {
+                provider_turn_id: provider_turn_id.to_string(),
+                tracker,
+                completion_text,
+            },
+        );
+    }
+}
+
+fn clear_late_codex_assistants_for_thread(thread_id: &str) {
+    if let Ok(mut map) = LATE_CODEX_ASSISTANTS.lock() {
+        map.remove(thread_id);
+    }
+}
+
+fn settle_late_codex_assistants_for_thread(
+    conn: &Connection,
+    thread_id: &str,
+    attachments_dir: &std::path::Path,
+) -> Result<bool, WsErr> {
+    let entry = LATE_CODEX_ASSISTANTS.lock().ok().and_then(|map| {
+        map.get(thread_id)
+            .map(|entry| (entry.tracker.clone(), entry.completion_text.clone()))
+    });
+    let Some((tracker, completion_text)) = entry else {
+        return Ok(false);
+    };
+    let fallback_text = if codex_assistant_message_has_text(conn, thread_id, tracker.message_id())?
+    {
+        None
+    } else {
+        completion_text
+    };
+    tracker.finish_with_conn_and_fallback(conn, attachments_dir, fallback_text.as_deref())
+}
+
+fn settle_all_late_codex_assistants_for_exit() {
+    let threads: Vec<String> = LATE_CODEX_ASSISTANTS
+        .lock()
+        .ok()
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default();
+    if !threads.is_empty() {
+        if let Ok(conn) = open_state_rw() {
+            let attachments_dir = crate::provider_attachments::attachments_dir();
+            for thread_id in &threads {
+                if let Err(e) =
+                    settle_late_codex_assistants_for_thread(&conn, thread_id, &attachments_dir)
+                {
+                    eprintln!(
+                        "codex_runner: late assistant settle failed for {thread_id}: {}",
+                        e.0
+                    );
+                }
+            }
+        }
+    }
+    if let Ok(mut map) = LATE_CODEX_ASSISTANTS.lock() {
+        map.clear();
+    }
+}
+
+fn try_apply_codex_late_runtime_event(
+    conn: &Connection,
+    thread_id: &str,
+    method: &str,
+    params: &Value,
+    runtime_sequence: i64,
+) -> Result<bool, WsErr> {
+    if method.is_empty() {
+        return Ok(false);
+    }
+    let interesting = method == "item/agentMessage/delta"
+        || method == "item/completed"
+        || codex_is_row_making_event(method, params);
+    if !interesting {
+        return Ok(false);
+    }
+    let entry = LATE_CODEX_ASSISTANTS.lock().ok().and_then(|map| {
+        map.get(thread_id).map(|entry| {
+            (
+                entry.provider_turn_id.clone(),
+                entry.tracker.clone(),
+                entry.completion_text.clone(),
+            )
+        })
+    });
+    let Some((provider_turn_id, tracker, mut completion_text)) = entry else {
+        return Ok(false);
+    };
+    if let Some(turn_id) = codex_event_turn_id(params)
+        && !provider_turn_id.is_empty()
+        && provider_turn_id != turn_id
+    {
+        return Ok(false);
+    }
+    let attachments_dir = crate::provider_attachments::attachments_dir();
+    apply_codex_assistant_runtime_event(
+        conn,
+        &tracker,
+        &mut completion_text,
+        method,
+        params,
+        runtime_sequence,
+        false,
+    );
+    if method == "item/agentMessage/delta" {
+        tracker.flush_pending_with_conn(conn);
+    }
+    if method == "item/completed" {
+        let item_type = codex_item_type_from_params(params)
+            .map(codex_canonical_item_type)
+            .unwrap_or("unknown");
+        if matches!(item_type, "assistant_message" | "review_exited") {
+            let fallback_text = if codex_assistant_message_has_text(
+                conn,
+                thread_id,
+                tracker.message_id(),
+            )? {
+                None
+            } else {
+                completion_text.clone()
+            };
+            tracker.finish_with_conn_and_fallback(
+                conn,
+                &attachments_dir,
+                fallback_text.as_deref(),
+            )?;
+        }
+    }
+    if let Ok(mut map) = LATE_CODEX_ASSISTANTS.lock()
+        && let Some(current) = map.get_mut(thread_id)
+        && Arc::ptr_eq(&current.tracker, &tracker)
+    {
+        current.completion_text = completion_text;
+    }
+    Ok(true)
+}
+
+fn route_late_codex_notification(thread_id: &str, v: &Value) -> bool {
+    let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+    if method.is_empty() || v.get("id").is_some() {
+        return false;
+    }
+    let has_entry = LATE_CODEX_ASSISTANTS
+        .lock()
+        .ok()
+        .is_some_and(|map| map.contains_key(thread_id));
+    if !has_entry {
+        return false;
+    }
+    let params = v.get("params").unwrap_or(v);
+    let Ok(conn) = open_state_rw() else {
+        return false;
+    };
+    let sequence = next_provider_runtime_sequence();
+    match try_apply_codex_late_runtime_event(&conn, thread_id, method, params, sequence) {
+        Ok(true) => {
+            let turn_id = LATE_CODEX_ASSISTANTS.lock().ok().and_then(|map| {
+                map.get(thread_id)
+                    .map(|entry| entry.tracker.turn_id().to_string())
+            });
+            crate::orchestration_engine::persist_runtime_event(
+                thread_id,
+                turn_id.as_deref(),
+                method,
+                params,
+            );
+            true
+        }
+        Ok(false) => false,
+        Err(error) => {
+            eprintln!("codex_runner: late assistant event failed: {}", error.0);
+            true
+        }
+    }
+}
+
 fn parse_codex_user_input_questions(params: &Value) -> Vec<Value> {
     params
         .get("questions")
@@ -1160,6 +1389,37 @@ impl Rpc {
         }
     }
 
+    /// Complete JSON lines already sitting in the BufReader's internal buffer.
+    /// After a terminal turn event this lets late notifications that arrived
+    /// in the same read chunk reach the finalized turn's tracker.
+    fn take_buffered_notifications(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        loop {
+            let next = {
+                let chunk = match self.reader.fill_buf() {
+                    Ok(chunk) => chunk,
+                    Err(_) => break,
+                };
+                let Some(pos) = chunk.iter().position(|byte| *byte == b'\n') else {
+                    break;
+                };
+                let line = String::from_utf8_lossy(&chunk[..pos]).trim().to_string();
+                Some((line, pos + 1))
+            };
+            let Some((line, consumed)) = next else {
+                break;
+            };
+            self.reader.consume(consumed);
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                out.push(value);
+            }
+        }
+        out
+    }
+
     fn call(&mut self, method: &str, params: Value) -> Result<Value, WsErr> {
         let id = self.next_id;
         self.next_id += 1;
@@ -1176,6 +1436,15 @@ impl Rpc {
                     )));
                 }
                 return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if v.get("method").and_then(Value::as_str).is_some()
+                && v.get("id").is_none()
+                && self
+                    .approval_ctx
+                    .as_ref()
+                    .is_some_and(|ctx| route_late_codex_notification(&ctx.thread_id, &v))
+            {
+                continue;
             }
             self.answer_server_request(&v);
         }
@@ -2333,6 +2602,15 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         &assistant_msg_id,
         &now,
     )?;
+    // This run is the next turn lifecycle boundary: settle any late buffered
+    // text still held by the previous finalized turn.
+    if let Err(error) = settle_late_codex_assistants_for_thread(
+        &conn,
+        thread_id,
+        &crate::provider_attachments::attachments_dir(),
+    ) {
+        eprintln!("codex_runner: late assistant settle failed: {}", error.0);
+    }
     let assistant_delivery_mode = turn_start_delivery_mode(&conn, thread_id, message_id);
     let assistant_text = Arc::new(AssistantTextTracker::new(
         assistant_delivery_mode == "buffered",
@@ -2627,6 +2905,8 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 },
             );
         }
+        let _active_assistant_guard =
+            crate::acp_runner::register_active_assistant_tracker(thread_id, assistant_text.clone());
         set_session(
             &conn,
             thread_id,
@@ -2653,6 +2933,17 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             };
             let method = v.get("method").and_then(Value::as_str).unwrap_or("");
             let params = v.get("params").unwrap_or(&v);
+            if !provider_turn_id.is_empty()
+                && codex_event_turn_id(params)
+                    .is_some_and(|event_turn| event_turn != provider_turn_id)
+            {
+                // A late notification for the previous finalized turn must not
+                // be folded into this turn's message.
+                if !method.is_empty() {
+                    let _ = route_late_codex_notification(thread_id, &v);
+                }
+                continue;
+            }
             let runtime_sequence = if method.is_empty() {
                 None
             } else {
@@ -2833,15 +3124,54 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 buf.clear();
             }
         }
+        let attachments_dir = crate::provider_attachments::attachments_dir();
         if let Err(error) = finish_codex_assistant_message(
             &conn,
             &assistant_text,
             completion_text.as_deref(),
             thread_id,
             &assistant_msg_id,
-            &crate::provider_attachments::attachments_dir(),
+            &attachments_dir,
         ) {
             eprintln!("codex_runner: final assistant settle failed: {}", error.0);
+        }
+        // Keep the finalized tracker available for late provider events; the
+        // next turn boundary or exit settles any held late buffered text.
+        register_late_codex_assistant(
+            thread_id,
+            &provider_turn_id,
+            assistant_text.clone(),
+            completion_text.clone(),
+        );
+        for late in rpc.take_buffered_notifications() {
+            let method = late
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if method.is_empty() {
+                continue;
+            }
+            let params = late.get("params").unwrap_or(&late);
+            let belongs_to_turn = codex_event_turn_id(params)
+                .is_none_or(|tid| provider_turn_id.is_empty() || tid == provider_turn_id);
+            if !belongs_to_turn {
+                continue;
+            }
+            let sequence = next_provider_runtime_sequence();
+            match try_apply_codex_late_runtime_event(
+                &conn, thread_id, method, params, sequence,
+            ) {
+                Ok(true) => crate::orchestration_engine::persist_runtime_event(
+                    thread_id,
+                    Some(&turn_id),
+                    method,
+                    params,
+                ),
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("codex_runner: late assistant event failed: {}", error.0)
+                }
+            }
         }
         let terminal = terminal?;
         Ok(terminal.to_string())
@@ -2854,6 +3184,15 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let parkable = matches!(result, Ok(ref reason) if reason == "completed")
         && !cancelled_flag
         && child.try_wait().ok().flatten().is_none();
+    if !parkable {
+        // An exiting or errored session has no later lifecycle boundary:
+        // settle held late buffered text before dropping the process.
+        if let Ok(conn) = open_state_rw() {
+            let attachments_dir = crate::provider_attachments::attachments_dir();
+            let _ = settle_late_codex_assistants_for_thread(&conn, thread_id, &attachments_dir);
+        }
+        clear_late_codex_assistants_for_thread(thread_id);
+    }
     if parkable {
         let registered = if let (Some(provider_thread_id), Ok(mut parked_map)) =
             (active_provider_thread_id.clone(), PARKED.lock())
@@ -4192,5 +4531,261 @@ exec python3 '{}' \"$@\"
             assistant_delivery_test_row(&oversized_conn, "spilled").unwrap(),
             (format!("{emoji}x"), 0)
         );
+    }
+
+    #[test]
+    fn codex_buffered_late_text_finalizes_after_terminal_without_duplicates() {
+        let conn = assistant_delivery_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let tracker =
+            crate::acp_runner::AssistantTextTracker::new(true, "thread", "late-buffered", "turn");
+        let mut completion_text = None;
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/agentMessage/delta",
+            &json!({"delta": "Answer."}),
+            601,
+            false,
+        );
+        tracker.flush_pending_with_conn(&conn);
+        assert!(
+            super::finish_codex_assistant_message(
+                &conn,
+                &tracker,
+                completion_text.as_deref(),
+                "thread",
+                "late-buffered",
+                &attachments_dir,
+            )
+            .unwrap()
+        );
+        assert_eq!(assistant_delivery_test_payloads(&conn).len(), 2);
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "late-buffered").unwrap(),
+            ("Answer.".to_string(), 0)
+        );
+
+        // A late delta after the terminal event stays held for buffered delivery.
+        completion_text = None;
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/agentMessage/delta",
+            &json!({"delta": " Tail."}),
+            602,
+            false,
+        );
+        tracker.flush_pending_with_conn(&conn);
+        assert_eq!(assistant_delivery_test_payloads(&conn).len(), 2);
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "late-buffered").unwrap(),
+            ("Answer.".to_string(), 0)
+        );
+
+        // A late item completion claims and settles the held text.
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/completed",
+            &json!({"item": {"type": "agentMessage", "text": "Ignored fallback"}}),
+            603,
+            false,
+        );
+        assert!(
+            super::finish_codex_assistant_message(
+                &conn,
+                &tracker,
+                completion_text.as_deref(),
+                "thread",
+                "late-buffered",
+                &attachments_dir,
+            )
+            .unwrap()
+        );
+        let payloads = assistant_delivery_test_payloads(&conn);
+        assert_eq!(payloads.len(), 4);
+        assert_eq!(payloads[2]["text"], " Tail.");
+        assert_eq!(payloads[2]["streaming"], true);
+        assert!(payloads[2]["segmentStartedAt"].is_string());
+        assert_eq!(payloads[3]["text"], "Answer. Tail.");
+        assert_eq!(payloads[3]["streaming"], false);
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "late-buffered").unwrap(),
+            ("Answer. Tail.".to_string(), 0)
+        );
+
+        // Repeating finalization emits nothing further.
+        assert!(
+            !super::finish_codex_assistant_message(
+                &conn,
+                &tracker,
+                completion_text.as_deref(),
+                "thread",
+                "late-buffered",
+                &attachments_dir,
+            )
+            .unwrap()
+        );
+        assert_eq!(assistant_delivery_test_payloads(&conn).len(), 4);
+    }
+
+    #[test]
+    fn codex_late_streaming_delta_keeps_settled_row() {
+        let conn = assistant_delivery_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let tracker =
+            crate::acp_runner::AssistantTextTracker::new(false, "thread", "late-streamed", "turn");
+        let mut completion_text = None;
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/agentMessage/delta",
+            &json!({"delta": "Answer."}),
+            611,
+            false,
+        );
+        tracker.flush_pending_with_conn(&conn);
+        assert!(
+            super::finish_codex_assistant_message(
+                &conn,
+                &tracker,
+                completion_text.as_deref(),
+                "thread",
+                "late-streamed",
+                &attachments_dir,
+            )
+            .unwrap()
+        );
+        assert_eq!(assistant_delivery_test_payloads(&conn).len(), 2);
+
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/agentMessage/delta",
+            &json!({"delta": " Tail."}),
+            612,
+            false,
+        );
+        tracker.flush_pending_with_conn(&conn);
+        let payloads = assistant_delivery_test_payloads(&conn);
+        assert_eq!(payloads.len(), 3);
+        assert_eq!(payloads[2]["text"], "Answer. Tail.");
+        assert_eq!(payloads[2]["streaming"], false);
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "late-streamed").unwrap(),
+            ("Answer. Tail.".to_string(), 0)
+        );
+    }
+
+    #[test]
+    fn codex_late_registry_routes_matching_turn_and_settles_on_boundary() {
+        let conn = assistant_delivery_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let key = "codex-late-registry-test";
+        let tracker = std::sync::Arc::new(crate::acp_runner::AssistantTextTracker::new(
+            true, "thread", "late-registry", "turn",
+        ));
+        let mut completion_text = None;
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/agentMessage/delta",
+            &json!({"delta": "Answer."}),
+            621,
+            false,
+        );
+        tracker.flush_pending_with_conn(&conn);
+        assert!(
+            super::finish_codex_assistant_message(
+                &conn,
+                &tracker,
+                completion_text.as_deref(),
+                "thread",
+                "late-registry",
+                &attachments_dir,
+            )
+            .unwrap()
+        );
+        super::register_late_codex_assistant(key, "provider-turn-1", tracker.clone(), None);
+
+        // A foreign turn id is rejected and leaves the row untouched.
+        assert!(
+            !super::try_apply_codex_late_runtime_event(
+                &conn,
+                key,
+                "item/agentMessage/delta",
+                &json!({"turnId": "provider-turn-other", "delta": "Wrong."}),
+                622,
+            )
+            .unwrap()
+        );
+        assert_eq!(assistant_delivery_test_payloads(&conn).len(), 2);
+
+        // The matching turn buffers late text; a late item completion claims it.
+        assert!(
+            super::try_apply_codex_late_runtime_event(
+                &conn,
+                key,
+                "item/agentMessage/delta",
+                &json!({"turnId": "provider-turn-1", "delta": " Tail."}),
+                623,
+            )
+            .unwrap()
+        );
+        assert_eq!(assistant_delivery_test_payloads(&conn).len(), 2);
+        assert!(
+            super::try_apply_codex_late_runtime_event(
+                &conn,
+                key,
+                "item/completed",
+                &json!({"turnId": "provider-turn-1", "item": {"type": "agentMessage"}}),
+                624,
+            )
+            .unwrap()
+        );
+        let payloads = assistant_delivery_test_payloads(&conn);
+        assert_eq!(payloads.len(), 4);
+        assert_eq!(payloads[3]["text"], "Answer. Tail.");
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "late-registry").unwrap(),
+            ("Answer. Tail.".to_string(), 0)
+        );
+
+        // Later late text is held until the next lifecycle boundary settles it.
+        assert!(
+            super::try_apply_codex_late_runtime_event(
+                &conn,
+                key,
+                "item/agentMessage/delta",
+                &json!({"turnId": "provider-turn-1", "delta": " More."}),
+                625,
+            )
+            .unwrap()
+        );
+        assert_eq!(assistant_delivery_test_payloads(&conn).len(), 4);
+        assert!(
+            super::settle_late_codex_assistants_for_thread(&conn, key, &attachments_dir).unwrap()
+        );
+        let payloads = assistant_delivery_test_payloads(&conn);
+        assert_eq!(payloads.len(), 6);
+        assert_eq!(payloads[5]["text"], "Answer. Tail. More.");
+        assert_eq!(payloads[5]["streaming"], false);
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "late-registry").unwrap(),
+            ("Answer. Tail. More.".to_string(), 0)
+        );
+        // Settling again is a no-op.
+        assert!(
+            !super::settle_late_codex_assistants_for_thread(&conn, key, &attachments_dir).unwrap()
+        );
+        assert_eq!(assistant_delivery_test_payloads(&conn).len(), 6);
+        super::clear_late_codex_assistants_for_thread(key);
     }
 }

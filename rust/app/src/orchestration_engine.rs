@@ -5104,6 +5104,23 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         cancel_any_provider_turn(&thread_id);
     }
     if native_steer {
+        // A native steer rides the live turn, so bind its delivery mode to the
+        // active tracker immediately: switching to streaming flushes any text
+        // the buffered turn is still holding (upstream processDomainEvent).
+        let steer_delivery_mode = command
+            .get("assistantDeliveryMode")
+            .and_then(Value::as_str)
+            .unwrap_or("streaming");
+        if let Err(error) = crate::acp_runner::apply_assistant_delivery_mode_for_steer(
+            &conn,
+            &thread_id,
+            steer_delivery_mode,
+        ) {
+            eprintln!(
+                "orchestration: steering delivery mode flush failed for {thread_id}: {}",
+                error.0
+            );
+        }
         let delivered = match active_provider.as_deref() {
             Some("codex") => crate::codex_runner::steer_turn(&thread_id, &text),
             Some("pi") => crate::pi_runner::steer_turn(&thread_id, &text),
