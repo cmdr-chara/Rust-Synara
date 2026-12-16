@@ -394,12 +394,23 @@ pub fn revoke_device(
     scope: &TrustScope,
     device_jkt: &str,
 ) -> Result<(), String> {
+    // A revoke bumps the trust generation too, so credentials and live
+    // sessions minted before it cannot outlive the revocation.
     conn.execute(
-        "UPDATE remote_device_trust SET revoked_at = ?1 WHERE environment_id = ?2 AND root_fingerprint = ?3 AND device_jkt = ?4 AND revoked_at IS NULL",
-        params![now_iso(), scope.environment_id, scope.root_fingerprint, device_jkt],
+        "UPDATE remote_device_trust SET revoked_at = ?1, generation = generation + 1 WHERE environment_id = ?2 AND root_fingerprint = ?3 AND account_authority = ?4 AND owner_user_id = ?5 AND organization_id = ?6 AND device_jkt = ?7 AND revoked_at IS NULL",
+        params![
+            now_iso(),
+            scope.environment_id,
+            scope.root_fingerprint,
+            scope.account_authority,
+            scope.user_id,
+            scope.organization_id,
+            device_jkt,
+        ],
     ).map_err(|e| e.to_string())?;
     // A revoke reaches live sessions immediately rather than at credential
-    // expiry — the registry signals every socket this device holds.
+    // expiry — the registry signals every socket this device holds, including
+    // registered resource streams.
     crate::remote_sessions::close_for_device(device_jkt);
     Ok(())
 }
@@ -425,14 +436,23 @@ pub fn device_trust_generation(
 /// Explicit owner reset of one environment's remote trust chain. Device rows
 /// remain auditable but are revoked before the TLS root is replaced.
 pub fn reset_environment(conn: &Connection, environment_id: &str, now: &str) -> Result<(), String> {
-    conn.execute(
-        "UPDATE remote_device_trust SET revoked_at = ?1 WHERE environment_id = ?2 AND revoked_at IS NULL",
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE remote_access_state SET enabled = 0 WHERE environment_id = ?1",
+        params![environment_id],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE remote_device_trust SET revoked_at = ?1, generation = generation + 1 WHERE environment_id = ?2 AND revoked_at IS NULL",
         params![now, environment_id],
     ).map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE auth_pairing_links SET revoked_at = ?1 WHERE purpose = 'remote-device' AND consumed_at IS NULL AND revoked_at IS NULL AND json_extract(remote_metadata, '$.environmentId') = ?2",
+    tx.execute(
+        "UPDATE auth_pairing_links SET revoked_at = ?1 WHERE purpose = 'remote-device' AND revoked_at IS NULL AND json_extract(remote_metadata, '$.environmentId') = ?2",
         params![now, environment_id],
     ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    // Retiring the environment closes every live remote socket and resource
+    // stream in this process, matching upstream's closeAll revocation path.
+    crate::remote_sessions::close_all();
     Ok(())
 }
 
@@ -499,6 +519,33 @@ pub fn set_allow_connections(
          ON CONFLICT(environment_id, root_fingerprint) DO UPDATE SET allow_connections = ?3",
         params![scope.environment_id, scope.root_fingerprint, enabled as i64],
     ).map_err(|e| e.to_string())?;
+    if !enabled {
+        // Upstream reuses the revocation listener to close every currently
+        // trusted device's live sessions without revoking the approvals.
+        let mut stmt = conn
+            .prepare(
+                "SELECT device_jkt FROM remote_device_trust WHERE environment_id = ?1 AND root_fingerprint = ?2 AND account_authority = ?3 AND owner_user_id = ?4 AND organization_id = ?5 AND revoked_at IS NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let devices: Vec<String> = stmt
+            .query_map(
+                params![
+                    scope.environment_id,
+                    scope.root_fingerprint,
+                    scope.account_authority,
+                    scope.user_id,
+                    scope.organization_id,
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+        for device_jkt in devices {
+            crate::remote_sessions::close_for_device(&device_jkt);
+        }
+    }
     Ok(())
 }
 
@@ -585,6 +632,25 @@ mod tests {
         )
         .unwrap();
         (conn, dir)
+    }
+
+    fn enroll_device(conn: &Connection, scope: &TrustScope, device_jkt: &str) -> String {
+        let invite = create_invite(conn, scope).unwrap();
+        let mut dev = device();
+        dev.device_jkt = device_jkt.to_string();
+        assert!(enroll(conn, scope, &invite.invite_id, &dev).unwrap());
+        invite.invite_id
+    }
+
+    fn session_for(
+        device_jkt: &str,
+        via: &str,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<u16>) {
+        crate::remote_sessions::add(device_jkt, "user-1", via)
+    }
+
+    fn remove_session(id: &str) {
+        crate::remote_sessions::remove(id);
     }
 
     #[test]
@@ -699,6 +765,248 @@ mod tests {
         set_allow_connections(&conn, &scope, true).unwrap();
         revoke_device(&conn, &scope, "jkt-1").unwrap();
         assert!(authorize_trusted_device(&conn, &scope, "user-1", "jkt-1", Some(1)).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn revoke_device_bumps_generation_and_closes_only_matching_sessions() {
+        let _guard = crate::remote_sessions::test_lock();
+        let (conn, dir) = test_db();
+        let scope = scope();
+        let device_a = format!("jkt-a-{}", uuid_v4());
+        let device_b = format!("jkt-b-{}", uuid_v4());
+        enroll_device(&conn, &scope, &device_a);
+        enroll_device(&conn, &scope, &device_b);
+        let (a_id, mut a_rx) = session_for(&device_a, "direct");
+        let (_a_resource_id, mut a_resource_rx) = session_for(&device_a, "resource");
+        let (b_id, mut b_rx) = session_for(&device_b, "direct");
+
+        revoke_device(&conn, &scope, &device_a).unwrap();
+        assert_eq!(
+            a_rx.try_recv().ok(),
+            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+        );
+        assert_eq!(
+            a_resource_rx.try_recv().ok(),
+            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+        );
+        assert!(b_rx.try_recv().is_err());
+        assert!(!crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == a_id));
+        assert!(crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == b_id));
+
+        let (generation, revoked): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT generation, revoked_at FROM remote_device_trust WHERE device_jkt = ?1",
+                params![device_a],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(generation, 2);
+        assert!(revoked.is_some());
+        let (other_generation, other_revoked): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT generation, revoked_at FROM remote_device_trust WHERE device_jkt = ?1",
+                params![device_b],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(other_generation, 1);
+        assert!(other_revoked.is_none());
+        assert!(authorize_trusted_device(&conn, &scope, "user-1", &device_a, Some(1)).is_err());
+        assert!(authorize_trusted_device(&conn, &scope, "user-1", &device_b, Some(1)).is_ok());
+
+        // A repeated revoke is idempotent: no generation bump, no collateral close.
+        revoke_device(&conn, &scope, &device_a).unwrap();
+        let generation_again: i64 = conn
+            .query_row(
+                "SELECT generation FROM remote_device_trust WHERE device_jkt = ?1",
+                params![device_a],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(generation_again, 2);
+        assert!(b_rx.try_recv().is_err());
+
+        // Cancelling an invitation is not a device revocation: live sessions stay open.
+        let invite = create_invite(&conn, &scope).unwrap();
+        revoke(&conn, &scope, &invite.invite_id).unwrap();
+        assert!(b_rx.try_recv().is_err());
+        remove_session(&b_id);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn set_allow_connections_false_closes_scoped_sessions_without_revoking() {
+        let _guard = crate::remote_sessions::test_lock();
+        let (conn, dir) = test_db();
+        let scope = scope();
+        let device_a = format!("jkt-allow-a-{}", uuid_v4());
+        let device_b = format!("jkt-allow-b-{}", uuid_v4());
+        let mut other_scope = scope.clone();
+        other_scope.root_fingerprint = "b".repeat(64);
+        let device_other = format!("jkt-allow-other-{}", uuid_v4());
+        enroll_device(&conn, &scope, &device_a);
+        enroll_device(&conn, &scope, &device_b);
+        enroll_device(&conn, &other_scope, &device_other);
+        let (a_id, mut a_rx) = session_for(&device_a, "direct");
+        let (b_id, mut b_rx) = session_for(&device_b, "direct");
+        let (other_id, mut other_rx) = session_for(&device_other, "direct");
+
+        set_allow_connections(&conn, &scope, false).unwrap();
+        assert_eq!(
+            a_rx.try_recv().ok(),
+            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+        );
+        assert_eq!(
+            b_rx.try_recv().ok(),
+            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+        );
+        assert!(other_rx.try_recv().is_err());
+        assert!(!crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == a_id || session["id"] == b_id));
+        assert!(crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == other_id));
+        assert!(!allows_connections(&conn, &scope).unwrap());
+        assert!(allows_connections(&conn, &other_scope).unwrap());
+        assert!(authorize_trusted_device(&conn, &scope, "user-1", &device_a, Some(1)).is_err());
+        assert!(authorize_trusted_device(&conn, &other_scope, "user-1", &device_other, Some(1)).is_ok());
+        let trusted: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM remote_device_trust WHERE environment_id = 'env-1' AND root_fingerprint = ?1 AND revoked_at IS NULL AND generation = 1",
+                params![scope.root_fingerprint],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(trusted, 2);
+
+        // Repeated disable still closes a newly registered stream idempotently.
+        let (fresh_a_id, mut fresh_a_rx) = session_for(&device_a, "resource");
+        set_allow_connections(&conn, &scope, false).unwrap();
+        assert_eq!(
+            fresh_a_rx.try_recv().ok(),
+            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+        );
+        assert!(!crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == fresh_a_id));
+
+        // Re-enabling allows new sessions without closing live ones.
+        set_allow_connections(&conn, &scope, true).unwrap();
+        let (reenabled_id, mut reenabled_rx) = session_for(&device_b, "direct");
+        assert!(reenabled_rx.try_recv().is_err());
+        assert!(crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == reenabled_id));
+        assert!(authorize_trusted_device(&conn, &scope, "user-1", &device_b, Some(1)).is_ok());
+
+        remove_session(&other_id);
+        remove_session(&reenabled_id);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reset_environment_revokes_trust_and_closes_all_sessions_idempotently() {
+        let _guard = crate::remote_sessions::test_lock();
+        let (conn, dir) = test_db();
+        let scope = scope();
+        let device_a = format!("jkt-reset-a-{}", uuid_v4());
+        let device_b = format!("jkt-reset-b-{}", uuid_v4());
+        let mut other_env = scope.clone();
+        other_env.environment_id = "env-2".to_string();
+        let device_other = format!("jkt-reset-other-{}", uuid_v4());
+        enroll_device(&conn, &scope, &device_a);
+        enroll_device(&conn, &scope, &device_b);
+        enroll_device(&conn, &other_env, &device_other);
+        let open_invite = create_invite(&conn, &scope).unwrap();
+        let other_invite = create_invite(&conn, &other_env).unwrap();
+        conn.execute(
+            "INSERT INTO auth_pairing_links (id, credential, method, role, subject, created_at, expires_at, purpose, remote_metadata) VALUES ('local-1', 'x', 'one-time-token', 'client', 'local', '2026-01-01T00:00:00.000Z', '2026-01-01T00:01:00.000Z', 'local-session', NULL)",
+            [],
+        )
+        .unwrap();
+        let (a_id, mut a_rx) = session_for(&device_a, "direct");
+        let (_resource_id, mut resource_rx) = session_for(&device_a, "resource");
+        let (b_id, mut b_rx) = session_for(&device_b, "direct");
+        let now = "2026-01-02T00:00:00.000Z";
+
+        reset_environment(&conn, "env-1", now).unwrap();
+        for rx in [&mut a_rx, &mut resource_rx, &mut b_rx] {
+            assert_eq!(
+                rx.try_recv().ok(),
+                Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+            );
+        }
+        assert!(!crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == a_id || session["id"] == b_id));
+        let revoked_devices: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM remote_device_trust WHERE environment_id = 'env-1' AND revoked_at = ?1 AND generation = 2",
+                params![now],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revoked_devices, 2);
+        assert!(!authorize_device(&conn, &scope, &device_a).unwrap());
+        let other_unrevoked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM remote_device_trust WHERE environment_id = 'env-2' AND revoked_at IS NULL AND generation = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_unrevoked, 1);
+        let enabled: i64 = conn
+            .query_row(
+                "SELECT enabled FROM remote_access_state WHERE environment_id = 'env-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(enabled, 0);
+        let env_links_revoked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM auth_pairing_links WHERE purpose = 'remote-device' AND revoked_at = ?1 AND json_extract(remote_metadata, '$.environmentId') = 'env-1'",
+                params![now],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(env_links_revoked, 3);
+        let other_invite_revoked: Option<String> = conn
+            .query_row(
+                "SELECT revoked_at FROM auth_pairing_links WHERE id = ?1",
+                params![other_invite.invite_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(other_invite_revoked.is_none());
+        let local_revoked: Option<String> = conn
+            .query_row(
+                "SELECT revoked_at FROM auth_pairing_links WHERE id = 'local-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(local_revoked.is_none());
+        assert!(verify_invitation(&conn, &scope, &open_invite.invite_id, &open_invite.secret).is_err());
+
+        // A second reset is idempotent: generations and tombstones do not advance.
+        reset_environment(&conn, "env-1", "2026-01-03T00:00:00.000Z").unwrap();
+        let (generation, revoked_at): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT generation, revoked_at FROM remote_device_trust WHERE device_jkt = ?1",
+                params![device_a],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(generation, 2);
+        assert_eq!(revoked_at.as_deref(), Some(now));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

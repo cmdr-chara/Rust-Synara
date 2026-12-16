@@ -66,13 +66,28 @@ pub fn remove(id: &str) {
 
 /// Closes every live session a device holds — the revoke path calls this so a
 /// trust change reaches open sockets immediately instead of at credential
-/// expiry, exactly upstream's closeForDevice.
+/// expiry, exactly upstream's closeDevice.
 pub fn close_for_device(device_jkt: &str) {
-    let sessions = registry().lock().unwrap_or_else(|e| e.into_inner());
-    for session in sessions.values() {
-        if session.device_jkt == device_jkt {
+    let mut sessions = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let ids: Vec<String> = sessions
+        .iter()
+        .filter(|(_, session)| session.device_jkt == device_jkt)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        if let Some(session) = sessions.remove(&id) {
             let _ = session.close_signal.send(HOST_SESSION_CLOSE_REVOKED);
         }
+    }
+}
+
+/// Closes every live session, matching upstream's closeAll. Repeated calls
+/// are harmless.
+pub fn close_all() {
+    let mut sessions = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let drained: Vec<RemoteSession> = sessions.drain().map(|(_, session)| session).collect();
+    for session in drained {
+        let _ = session.close_signal.send(HOST_SESSION_CLOSE_REVOKED);
     }
 }
 
@@ -94,25 +109,64 @@ pub fn list() -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Serializes tests that touch the process-wide registry so a test that calls
+/// close_all cannot race another test's live session assertions.
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn add_list_remove_cycle() {
+        let _guard = test_lock();
         let (id, _rx) = add("jkt-1", "user-1", "direct");
         let sessions = list();
         assert!(sessions.iter().any(|s| s["id"] == id));
         remove(&id);
         assert!(!list().iter().any(|s| s["id"] == id));
+        remove(&id);
     }
 
     #[test]
     fn close_for_device_signals_only_matching() {
+        let _guard = test_lock();
         let (_id_a, mut rx_a) = add("jkt-match", "", "direct");
         let (_id_b, mut rx_b) = add("jkt-other", "", "direct");
         close_for_device("jkt-match");
         assert_eq!(rx_a.try_recv().ok(), Some(HOST_SESSION_CLOSE_REVOKED));
         assert!(rx_b.try_recv().is_err());
+        assert!(!list().iter().any(|s| s["deviceJkt"] == "jkt-match"));
+        assert!(list().iter().any(|s| s["deviceJkt"] == "jkt-other"));
+        close_for_device("jkt-match");
+        assert_eq!(rx_b.try_recv().ok(), None);
+        let remaining = list()
+            .into_iter()
+            .find(|s| s["deviceJkt"] == "jkt-other")
+            .and_then(|s| s["id"].as_str().map(str::to_string))
+            .unwrap();
+        remove(&remaining);
+    }
+
+    #[test]
+    fn close_all_signals_every_session_and_is_idempotent() {
+        let _guard = test_lock();
+        let (_id_a, mut rx_a) = add("jkt-all-a", "", "direct");
+        let (_id_b, mut rx_b) = add("jkt-all-b", "", "relay");
+        close_all();
+        assert_eq!(rx_a.try_recv().ok(), Some(HOST_SESSION_CLOSE_REVOKED));
+        assert_eq!(rx_b.try_recv().ok(), Some(HOST_SESSION_CLOSE_REVOKED));
+        assert!(!list()
+            .iter()
+            .any(|s| matches!(s["deviceJkt"].as_str(), Some("jkt-all-a" | "jkt-all-b"))));
+        close_all();
+        assert!(rx_a.try_recv().is_err());
     }
 }

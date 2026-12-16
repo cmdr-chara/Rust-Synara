@@ -886,6 +886,7 @@ mod tests {
 
     #[test]
     fn resource_session_lifecycle_removes_session_on_cleanup() {
+        let _guard = crate::remote_sessions::test_lock();
         let device_jkt = format!(
             "resource-jkt-{}",
             crate::orchestration_engine::uuid_v4()
@@ -908,6 +909,30 @@ mod tests {
                 .iter()
                 .any(|session| session["id"] == id)
         );
+        lifecycle.cleanup();
+    }
+
+    #[test]
+    fn resource_session_lifecycle_follows_environment_close_or_close_all() {
+        let _guard = crate::remote_sessions::test_lock();
+        let device_jkt = format!(
+            "resource-reset-{}",
+            crate::orchestration_engine::uuid_v4()
+        );
+        let (id, mut close_rx) = crate::remote_sessions::add(&device_jkt, "user-1", "resource");
+        let mut lifecycle = ResourceStreamLifecycle::new(id.clone());
+        assert!(crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == id));
+        crate::remote_sessions::close_all();
+        assert_eq!(
+            close_rx.try_recv().ok(),
+            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+        );
+        assert!(!crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == id));
+        lifecycle.cleanup();
         lifecycle.cleanup();
     }
 
