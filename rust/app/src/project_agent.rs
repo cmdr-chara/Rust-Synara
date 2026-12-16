@@ -1525,15 +1525,15 @@ fn sanitize_digest_summary(summary: Option<String>) -> Option<String> {
     }
 }
 
-fn get_overview(payload: &Value) -> Result<Value, WsErr> {
-    let project_id = payload["projectId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    with_state_copy("Failed to load project overview.", move |conn| {
-        let cfg = config_wire(conn, &project_id)
-            .map_err(|_| err("Failed to load project coordinator."))?;
-        let links = linked_ids(conn, &project_id);
+fn build_overview(
+    conn: &Connection,
+    project_id: &str,
+    principal_kind: Option<&str>,
+) -> Result<Value, WsErr> {
+    let project_id = project_id.to_string();
+    let cfg = config_wire(conn, &project_id)
+        .map_err(|_| err("Failed to load project coordinator."))?;
+    let links = linked_ids(conn, &project_id);
         let Some(config) = cfg else {
             return Ok(json!({
                 "projectId": project_id,
@@ -1687,6 +1687,7 @@ fn get_overview(payload: &Value) -> Result<Value, WsErr> {
             .as_ref()
             .and_then(|g| g["status"].as_str().map(str::to_string));
         let ts = coord_thread.as_deref().and_then(|t| thread_state(conn, t));
+        let config = mask_overview_config(config, principal_kind);
         Ok(json!({
             "projectId": project_id,
             "configured": true,
@@ -1700,7 +1701,50 @@ fn get_overview(payload: &Value) -> Result<Value, WsErr> {
             "hubWorkItems": [],
             "coordinatorStatus": coordinator_status(goal_status.as_deref(), ts),
         }))
+}
+
+fn mask_overview_config(mut config: Value, principal_kind: Option<&str>) -> Value {
+    if principal_kind.is_some_and(|kind| kind != "user") {
+        if let Some(object) = config.as_object_mut() {
+            object.remove("libraryPath");
+            object.remove("libraryRemoteUrl");
+            object.remove("libraryPushOnChange");
+        }
+    }
+    config
+}
+
+fn require_project_access(
+    conn: &Connection,
+    principal: &ProjectAgentThreadPrincipal,
+    project_id: &str,
+) -> Result<(), WsErr> {
+    if principal.kind != "user" && principal.project_id != project_id {
+        return Err(err(
+            "This thread cannot access another project's coordinator.",
+        ));
+    }
+    require_hub_project(conn, project_id)
+}
+
+fn get_overview(payload: &Value) -> Result<Value, WsErr> {
+    let project_id = payload["projectId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    with_state_copy("Failed to load project overview.", move |conn| {
+        build_overview(conn, &project_id, None)
     })
+}
+
+pub(crate) fn get_overview_for_thread(args: &Value, caller_thread: &str) -> Result<Value, WsErr> {
+    let copy = open_state_copy().ok_or_else(|| err("Failed to load project overview."))?;
+    let conn = &copy.conn;
+    let principal = resolve_project_agent_thread_principal(conn, caller_thread)?;
+    let project_id = trimmed_tool_input(args, "projectId", usize::MAX, true)?
+        .unwrap_or_default();
+    require_project_access(conn, &principal, &project_id)?;
+    build_overview(conn, &project_id, Some(principal.kind.as_str()))
 }
 
 // ---- write methods (state writes gated on SYNARA_NO_UPSTREAM via open_state_rw) ----
@@ -7882,5 +7926,200 @@ mod seed_document_tests {
         let root = std::env::temp_dir().join("synara-library-lock-same-root");
         let permits = acquire_library_queue_locks(&[&root, &root]);
         assert_eq!(permits.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+
+    fn overview_test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_agent_configs (
+                project_id TEXT PRIMARY KEY, coordinator_thread_id TEXT NOT NULL,
+                coordinator_name TEXT NOT NULL, coordinator_model_selection_json TEXT,
+                coordinator_provider_options_json TEXT, worker_routing_json TEXT,
+                limits_json TEXT, capture_enabled INTEGER NOT NULL, enabled INTEGER NOT NULL,
+                automation_id TEXT, revision INTEGER NOT NULL, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL, disabled_at TEXT, goal TEXT, icon TEXT,
+                coordinator_icon TEXT, coordinator_color TEXT,
+                auto_memory_enabled INTEGER NOT NULL, library_path TEXT,
+                library_remote_url TEXT, library_push_on_change INTEGER NOT NULL,
+                paused_at TEXT, archived_at TEXT, paused_automation_ids TEXT
+            );
+            CREATE TABLE project_agent_linked_projects (
+                project_id TEXT NOT NULL, linked_project_id TEXT NOT NULL, created_at TEXT,
+                PRIMARY KEY (project_id, linked_project_id)
+            );
+            CREATE TABLE project_agent_goals (
+                goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
+                authorization_source TEXT NOT NULL, scope_version INTEGER NOT NULL,
+                acceptance_criteria TEXT, limits_json TEXT, status TEXT NOT NULL,
+                continuation_count INTEGER NOT NULL, worker_creation_count INTEGER NOT NULL,
+                authorized_at TEXT NOT NULL, revision INTEGER NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_digests (
+                project_id TEXT PRIMARY KEY, summary TEXT NOT NULL, focus_items_json TEXT NOT NULL,
+                coverage_from_sequence INTEGER NOT NULL, coverage_to_sequence INTEGER NOT NULL,
+                historical_coverage TEXT NOT NULL, summarized_thread_count INTEGER NOT NULL,
+                pending_thread_count INTEGER NOT NULL, generation_state TEXT NOT NULL,
+                generated_at TEXT, last_good_at TEXT, last_error TEXT
+            );
+            CREATE TABLE project_agent_tasks (
+                task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, goal_id TEXT NOT NULL,
+                title TEXT NOT NULL, description TEXT, acceptance_criteria TEXT,
+                status TEXT NOT NULL, assigned_thread_id TEXT, repair_count INTEGER NOT NULL,
+                archived_at TEXT, revision INTEGER NOT NULL, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_task_dependencies (
+                task_id TEXT NOT NULL, depends_on_task_id TEXT NOT NULL, project_id TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_activity (
+                activity_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+                kind TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_thread_id TEXT,
+                goal_id TEXT, task_id TEXT, source_json TEXT, summary TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_managed_workers (
+                project_id TEXT NOT NULL, thread_id TEXT PRIMARY KEY, batch_id TEXT,
+                request_id TEXT, title TEXT, task_id TEXT, settled_at TEXT,
+                settle_outcome TEXT, waiting_since TEXT, stuck_kind TEXT, stuck_since TEXT,
+                task_prompt TEXT, recovery_episode TEXT, recovery_step INTEGER NOT NULL,
+                nudge_at TEXT, recoveries_used INTEGER NOT NULL, needs_you INTEGER NOT NULL,
+                needs_you_at TEXT, active_turn_origin TEXT, active_turn_command_id TEXT,
+                result_summary TEXT, result_at TEXT, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY, project_id TEXT, archived_at TEXT,
+                pending_approval_count INTEGER, pending_user_input_count INTEGER,
+                latest_turn_id TEXT
+            );
+            CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT);
+            CREATE TABLE projection_turns (
+                turn_id TEXT PRIMARY KEY, thread_id TEXT, state TEXT, started_at TEXT,
+                completed_at TEXT, requested_at TEXT
+            );
+            INSERT INTO project_agent_configs
+                (project_id, coordinator_thread_id, coordinator_name,
+                 coordinator_model_selection_json, limits_json, capture_enabled, enabled,
+                 revision, created_at, updated_at, auto_memory_enabled, library_path,
+                 library_remote_url, library_push_on_change, paused_automation_ids)
+                VALUES ('hub-1','coord-1','Coordinator',
+                        '{\"provider\":\"codex\",\"model\":\"m\"}',
+                        '{\"maxConcurrentWorkers\":8}',1,1,1,
+                        '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',0,
+                        '/custom/library','https://example.invalid/lib.git',1,'[]');
+            INSERT INTO project_agent_linked_projects VALUES
+                ('hub-1','repo-1','2026-01-01T00:00:00.000Z');
+            INSERT INTO project_agent_goals
+                (goal_id, project_id, objective, authorization_source, scope_version,
+                 status, continuation_count, worker_creation_count, authorized_at,
+                 revision, created_at, updated_at)
+                VALUES ('goal-1','hub-1','Ship parity','user',1,'active',0,0,
+                        '2026-01-01T00:00:00.000Z',1,
+                        '2026-01-01T00:00:00.000Z','2026-01-02T00:00:00.000Z');
+            INSERT INTO project_agent_digests
+                (project_id, summary, focus_items_json, coverage_from_sequence,
+                 coverage_to_sequence, historical_coverage, summarized_thread_count,
+                 pending_thread_count, generation_state, generated_at, last_good_at,
+                 last_error)
+                VALUES ('hub-1','Coordinator is ready.','[]',0,0,'none',1,0,'idle',
+                        '2026-01-02T00:00:00.000Z','2026-01-02T00:00:00.000Z',NULL);
+            INSERT INTO project_agent_tasks
+                (task_id, project_id, goal_id, title, status, repair_count, revision,
+                 created_at, updated_at)
+                VALUES ('task-1','hub-1','goal-1','Blocked task','blocked',0,1,
+                        '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z');
+            INSERT INTO project_agent_activity
+                (activity_id, project_id, sequence, kind, actor_kind, goal_id, task_id,
+                 summary, created_at)
+                VALUES ('act-1','hub-1',1,'task-created','user','goal-1','task-1',
+                        'Created task: Blocked task','2026-01-01T00:00:00.000Z');
+            INSERT INTO project_agent_managed_workers
+                (project_id, thread_id, batch_id, request_id, title, recovery_step,
+                 recoveries_used, needs_you, created_at, updated_at)
+                VALUES ('hub-1','worker-1','batch-1','req-1','Worker',0,0,1,
+                        '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z');
+            INSERT INTO projection_threads
+                (thread_id, project_id, archived_at, pending_approval_count,
+                 pending_user_input_count, latest_turn_id)
+                VALUES ('coord-1','hub-1',NULL,0,0,NULL);
+            INSERT INTO projection_thread_sessions VALUES ('coord-1','idle');",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn overview_masks_library_fields_for_non_user_principals() {
+        let config = json!({
+            "projectId": "hub-1",
+            "libraryPath": "/custom/library",
+            "libraryRemoteUrl": "https://example.invalid/lib.git",
+            "libraryPushOnChange": true,
+            "coordinatorName": "Coordinator",
+        });
+        let for_user = mask_overview_config(config.clone(), Some("user"));
+        assert_eq!(for_user["libraryPath"], json!("/custom/library"));
+        assert_eq!(for_user["libraryPushOnChange"], json!(true));
+        let internal = mask_overview_config(config.clone(), None);
+        assert_eq!(
+            internal["libraryRemoteUrl"],
+            json!("https://example.invalid/lib.git")
+        );
+        for kind in ["coordinator", "worker", "group-member", "unmanaged"] {
+            let masked = mask_overview_config(config.clone(), Some(kind));
+            assert!(masked.get("libraryPath").is_none(), "{kind} sees libraryPath");
+            assert!(
+                masked.get("libraryRemoteUrl").is_none(),
+                "{kind} sees libraryRemoteUrl"
+            );
+            assert!(
+                masked.get("libraryPushOnChange").is_none(),
+                "{kind} sees libraryPushOnChange"
+            );
+            assert_eq!(masked["coordinatorName"], json!("Coordinator"));
+        }
+    }
+
+    #[test]
+    fn build_overview_matches_upstream_shape_and_masking() {
+        let conn = overview_test_conn();
+        let coordinator = build_overview(&conn, "hub-1", Some("coordinator")).unwrap();
+        assert_eq!(coordinator["projectId"], json!("hub-1"));
+        assert_eq!(coordinator["configured"], json!(true));
+        assert_eq!(coordinator["linkedProjectIds"], json!(["repo-1"]));
+        assert_eq!(coordinator["goal"]["id"], json!("goal-1"));
+        assert_eq!(coordinator["goal"]["objective"], json!("Ship parity"));
+        assert_eq!(coordinator["digest"]["summary"], json!("Coordinator is ready."));
+        assert_eq!(coordinator["blockers"][0]["taskId"], json!("task-1"));
+        assert_eq!(coordinator["blockers"][0]["reason"], json!("Blocked"));
+        assert_eq!(coordinator["recentOutcomes"][0]["id"], json!("act-1"));
+        assert_eq!(coordinator["workers"][0]["threadId"], json!("worker-1"));
+        assert_eq!(coordinator["workers"][0]["needsYou"], json!(true));
+        assert_eq!(coordinator["hubWorkItems"], json!([]));
+        assert_eq!(coordinator["coordinatorStatus"], json!("running"));
+        let masked = coordinator["config"].as_object().unwrap();
+        assert!(!masked.contains_key("libraryPath"));
+        assert!(!masked.contains_key("libraryRemoteUrl"));
+        assert!(!masked.contains_key("libraryPushOnChange"));
+        assert_eq!(masked["coordinatorName"], json!("Coordinator"));
+
+        let user = build_overview(&conn, "hub-1", Some("user")).unwrap();
+        assert_eq!(user["config"]["libraryPath"], json!("/custom/library"));
+        assert_eq!(
+            user["config"]["libraryRemoteUrl"],
+            json!("https://example.invalid/lib.git")
+        );
+        assert_eq!(user["config"]["libraryPushOnChange"], json!(true));
+
+        let unconfigured = build_overview(&conn, "hub-missing", Some("coordinator")).unwrap();
+        assert_eq!(unconfigured["configured"], json!(false));
+        assert_eq!(unconfigured["config"], Value::Null);
+        assert_eq!(unconfigured["coordinatorStatus"], json!("unconfigured"));
     }
 }

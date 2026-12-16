@@ -648,7 +648,7 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
         ),
         def(
             "synara_project_get_overview",
-            "Read the current hub's coordinator overview: goal, focus, blockers, last summary, and linked repositories. Does not include document bodies.",
+            "Read the current hub's coordinator overview: goal, focus, blockers, last summary, and linked repositories. The coordinator may create threads in this hub or any linked repository listed here and in the context packet. Does not include document bodies.",
             schema(
                 json!({
                     "projectId": {"type": "string"},
@@ -2877,78 +2877,9 @@ fn library_add(args: &Value, caller_thread: Option<&str>) -> Result<Value, Strin
     crate::project_agent::library_add_for_thread(args, caller).map_err(|error| error.0)
 }
 
-fn project_get_overview(args: &Value) -> Result<Value, String> {
-    let project_id = arg_str(args, "projectId").ok_or("Missing required argument: projectId")?;
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
-    let goal: Option<Value> = conn
-        .query_row(
-            "SELECT goal_id, objective, status, revision FROM project_agent_goals \
-             WHERE project_id = ?1 ORDER BY created_at DESC LIMIT 1",
-            [&project_id],
-            |r| {
-                Ok(json!({
-                    "goalId": r.get::<_, String>(0)?,
-                    "objective": r.get::<_, String>(1)?,
-                    "status": r.get::<_, String>(2)?,
-                    "revision": r.get::<_, i64>(3)?,
-                }))
-            },
-        )
-        .ok();
-    let focus: Option<String> = conn
-        .query_row(
-            "SELECT content FROM project_agent_documents \
-             WHERE project_id = ?1 AND logical_path = 'focus.md' ORDER BY revision DESC LIMIT 1",
-            [&project_id],
-            |r| r.get(0),
-        )
-        .ok();
-    let mut blockers_stmt = conn
-        .prepare(
-            "SELECT task_id, title, status FROM project_agent_tasks \
-             WHERE project_id = ?1 AND archived_at IS NULL AND status IN ('blocked','failed','review') \
-             ORDER BY task_id LIMIT 50",
-        )
-        .map_err(|e| e.to_string())?;
-    let blockers: Vec<Value> = blockers_stmt
-        .query_map([&project_id], |r| {
-            Ok(json!({
-                "taskId": r.get::<_, String>(0)?,
-                "title": r.get::<_, Option<String>>(1)?,
-                "status": r.get::<_, Option<String>>(2)?,
-            }))
-        })
-        .map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect();
-    let last_summary: Option<String> = conn
-        .query_row(
-            "SELECT summary FROM project_agent_activity \
-             WHERE project_id = ?1 ORDER BY created_at DESC LIMIT 1",
-            [&project_id],
-            |r| r.get(0),
-        )
-        .ok();
-    let mut repos_stmt = conn
-        .prepare(
-            "SELECT linked_project_id FROM project_agent_linked_projects WHERE project_id = ?1",
-        )
-        .map_err(|e| e.to_string())?;
-    let linked: Vec<String> = repos_stmt
-        .query_map([&project_id], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect();
-    Ok(json!({
-        "projectId": project_id,
-        "goal": goal,
-        "focus": focus,
-        "blockers": blockers,
-        "lastSummary": last_summary,
-        "linkedRepositories": linked,
-    }))
+fn project_get_overview(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let caller = caller_thread.ok_or("This tool requires a calling thread.")?;
+    crate::project_agent::get_overview_for_thread(args, caller).map_err(|error| error.0)
 }
 
 fn project_context(args: &Value) -> Result<Value, String> {
@@ -4589,6 +4520,7 @@ pub(crate) fn call_synara_tool(
             | "synara_project_write_document"
             | "synara_project_remember"
             | "synara_project_forget"
+            | "synara_project_get_overview"
     ) {
         // Linked-repository workers may use hub resources despite living in a
         // different project; the service resolves hub membership itself.
@@ -4639,7 +4571,7 @@ pub(crate) fn call_synara_tool(
         "synara_list_connections" => list_connections(),
         "synara_project_library_list" => library_list(args, caller_thread),
         "synara_project_library_add" => library_add(args, caller_thread),
-        "synara_project_get_overview" => project_get_overview(args),
+        "synara_project_get_overview" => project_get_overview(args, caller_thread),
         "synara_project_context" => project_context(args),
         "synara_project_report_result" => project_report_result(args, caller_thread),
         "synara_update_automation_memory" => update_automation_memory(args, caller_thread),
