@@ -20,6 +20,8 @@ const GITHUB_INBOX_FAILURE_BACKOFF_MAX_MS: u64 = 10 * 60_000;
 const GITHUB_INBOX_RATE_LIMIT_FALLBACK_PAUSE_MS: u64 = 60_000;
 const GITHUB_INBOX_RATE_LIMIT_FLOOR: i64 = 200;
 const GITHUB_INBOX_MAX_PROBE_EXTENSION_MS: u64 = 30 * 60_000;
+const GITHUB_ITEM_DETAIL_CACHE_TTL_MS: u64 = 60_000;
+const ISSUE_DETAIL_CACHE_MAX_ENTRIES: usize = 64;
 
 fn err(msg: impl Into<String>) -> WsErr {
     WsErr(msg.into(), Some("GITHUB_INBOX"))
@@ -1166,6 +1168,13 @@ static PIN_RECOVERY_CACHE: std::sync::LazyLock<crate::pull_requests::KeyedSingle
             64,
         )
     });
+static ISSUE_DETAIL_CACHE: std::sync::LazyLock<crate::pull_requests::KeyedSingleFlightCache> =
+    std::sync::LazyLock::new(|| {
+        crate::pull_requests::KeyedSingleFlightCache::new(
+            std::time::Duration::from_millis(GITHUB_ITEM_DETAIL_CACHE_TTL_MS),
+            ISSUE_DETAIL_CACHE_MAX_ENTRIES,
+        )
+    });
 
 fn unix_time_ms() -> u64 {
     std::time::SystemTime::now()
@@ -1822,11 +1831,13 @@ pub(crate) fn invalidate_inbox_repository(repository: &str) {
             INBOX_SNAPSHOT_IN_FLIGHT.invalidate(&key);
         }
     }
-    PIN_RECOVERY_CACHE.invalidate_where(|key| {
+    let repository_matches = |key: &str| {
         key.split('\u{0}')
             .next()
             .is_some_and(|repository| repository == repository_key)
-    });
+    };
+    PIN_RECOVERY_CACHE.invalidate_where(&repository_matches);
+    ISSUE_DETAIL_CACHE.invalidate_where(&repository_matches);
 }
 
 fn list_error(
@@ -2591,6 +2602,10 @@ fn detail_error(msg: impl Into<String>) -> WsErr {
     err(msg)
 }
 
+fn issue_detail_cache_key(repository: &str, number: i64) -> String {
+    format!("{}\u{0}{number}", repository.trim().to_lowercase())
+}
+
 fn issue_detail_query() -> &'static str {
     "query($owner: String!, $name: String!, $number: Int!) {\n  repository(owner: $owner, name: $name) {\n    issue(number: $number) {\n      number title url body state stateReason createdAt updatedAt closedAt\n      author { login avatarUrl url ... on User { name } }\n      assignees(first: 100) { nodes { login avatarUrl url name } }\n      labels(first: 100) { nodes { name color } }\n      comments(first: 100) {\n        totalCount pageInfo { hasNextPage }\n        nodes { id body url createdAt author { login avatarUrl url ... on User { name } } }\n      }\n    }\n  }\n}"
 }
@@ -2607,9 +2622,15 @@ fn issue_detail(payload: &Value) -> Result<Value, WsErr> {
         )));
     };
     let repo = validate_project_repository(&project, str_at(payload, "repository"))?;
+    let detail_key = issue_detail_cache_key(&repo, number);
+    if get(payload, "forceRefresh").as_bool().unwrap_or(false) {
+        ISSUE_DETAIL_CACHE.invalidate(&detail_key);
+    }
     if crate::gitlab_mrs::is_gitlab_repo(&repo) {
-        let raw = crate::gitlab_mrs::issue_view(&repo, number, &project.workspace_root)
-            .map_err(|e| detail_error(e.0))?;
+        let raw = ISSUE_DETAIL_CACHE.get(&detail_key, || {
+            crate::gitlab_mrs::issue_view(&repo, number, &project.workspace_root)
+                .map_err(|e| detail_error(e.0))
+        })?;
         let issue = gitlab_issue_node(&raw, &repo);
         if non_negative(get(&issue, "number")) != number {
             return Err(detail_error(format!(
@@ -2642,28 +2663,34 @@ fn issue_detail(payload: &Value) -> Result<Value, WsErr> {
         }));
     }
     let (owner, name) = repo.split_once('/').unwrap_or(("", ""));
-    let response = with_github_read(|| {
-        graphql(
-            issue_detail_query(),
-            &[
-                "-F".into(),
-                format!("owner={owner}"),
-                "-F".into(),
-                format!("name={name}"),
-                "-F".into(),
-                format!("number={number}"),
-            ],
-            &project.workspace_root,
-        )
-    })
-    .map_err(detail_error)?;
+    let response = ISSUE_DETAIL_CACHE.get(&detail_key, || {
+        with_github_read(|| {
+            graphql(
+                issue_detail_query(),
+                &[
+                    "-F".into(),
+                    format!("owner={owner}"),
+                    "-F".into(),
+                    format!("name={name}"),
+                    "-F".into(),
+                    format!("number={number}"),
+                ],
+                &project.workspace_root,
+            )
+        })
+        .map_err(detail_error)
+        .and_then(|response| {
+            if response.pointer("/data/repository/issue").is_none_or(Value::is_null) {
+                Err(detail_error("GitHub issue lookup failed."))
+            } else {
+                Ok(response)
+            }
+        })
+    })?;
     let issue = response
         .pointer("/data/repository/issue")
         .cloned()
         .unwrap_or(Value::Null);
-    if issue.is_null() {
-        return Err(detail_error("GitHub issue lookup failed."));
-    }
 
     let state = issue_state(&issue);
     let comments_connection = get(&issue, "comments");
