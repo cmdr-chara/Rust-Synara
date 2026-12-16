@@ -219,6 +219,48 @@ fn opencode_auth_present(agent_dir: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Match upstream's `runtime.getModels("opencode")` guard: a configured
+/// protocol route outside the pinned allowlist owns the user's endpoint and
+/// must not be replaced by the public catalog. Provider-level `api` and
+/// `baseUrl` act as defaults for model entries that omit them.
+fn model_route_outside_allowlist(
+    model: &Value,
+    provider_api: Option<&str>,
+    provider_base_url: Option<&str>,
+) -> bool {
+    let Some(api) = model
+        .get("api")
+        .and_then(Value::as_str)
+        .or(provider_api)
+    else {
+        return false;
+    };
+    let Some(allowed) = base_urls(api) else {
+        return true;
+    };
+    match model
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .or(provider_base_url)
+    {
+        Some(base_url) => !allowed.contains(&base_url),
+        None => false,
+    }
+}
+
+fn provider_route_outside_allowlist(
+    provider_api: Option<&str>,
+    provider_base_url: Option<&str>,
+) -> bool {
+    let Some(api) = provider_api else {
+        return false;
+    };
+    let Some(allowed) = base_urls(api) else {
+        return true;
+    };
+    provider_base_url.is_some_and(|base_url| !allowed.contains(&base_url))
+}
+
 fn write_atomic(path: &std::path::Path, content: &str) -> Result<(), WsErr> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, content).map_err(|e| err(format!("models.json write: {e}")))?;
@@ -354,26 +396,32 @@ fn refresh_pi_opencode_catalog_with_auth(agent_dir: &std::path::Path, auth_prese
         return;
     }
     let models_path = agent_dir.join("models.json");
-    // If the user's models.json already carries opencode entries whose
-    // baseUrl leaves the pinned allowlist, their customization wins outright.
+    // If the user's models.json already configures an opencode route outside
+    // the pinned allowlist (including provider-level defaults), their
+    // customization wins outright.
     let existing: Value = std::fs::read_to_string(&models_path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or(json!({}));
-    if let Some(models) = existing
-        .pointer("/providers/opencode/models")
+    let provider = existing.pointer("/providers/opencode");
+    let provider_api = provider
+        .and_then(|p| p.get("api"))
+        .and_then(Value::as_str);
+    let provider_base_url = provider
+        .and_then(|p| p.get("baseUrl"))
+        .and_then(Value::as_str);
+    let foreign_provider =
+        provider_route_outside_allowlist(provider_api, provider_base_url);
+    let foreign_models = provider
+        .and_then(|p| p.get("models"))
         .and_then(Value::as_array)
-    {
-        let foreign = models.iter().any(|m| {
-            let api = m.get("api").and_then(Value::as_str).unwrap_or("");
-            let base = m.get("baseUrl").and_then(Value::as_str).unwrap_or("");
-            base_urls(api)
-                .map(|allowed| !allowed.contains(&base))
-                .unwrap_or(false)
+        .is_some_and(|models| {
+            models
+                .iter()
+                .any(|m| model_route_outside_allowlist(m, provider_api, provider_base_url))
         });
-        if foreign {
-            return;
-        }
+    if foreign_provider || foreign_models {
+        return;
     }
 
     let cached = PUBLIC_CATALOG.lock().ok().and_then(|c| {
@@ -604,6 +652,67 @@ mod tests {
         refresh_pi_opencode_catalog(&dir);
         let after = std::fs::read_to_string(dir.join("models.json")).unwrap();
         assert_eq!(after, original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_or_provider_scoped_foreign_routes_skip_refresh() {
+        let cases = [
+            r#"{"providers": {"opencode": {"models": [{"id": "custom", "api": "unsupported-protocol", "baseUrl": "https://opencode.ai/zen/v1"}]}}}"#,
+            r#"{"providers": {"opencode": {"api": "openai-completions", "baseUrl": "https://custom.example/v1", "models": [{"id": "custom", "name": "Custom", "reasoning": false, "input": ["text"], "contextWindow": 8000, "maxTokens": 1000}]}}}"#,
+        ];
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-effective-foreign-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        for original in cases {
+            std::fs::write(dir.join("models.json"), original).unwrap();
+            refresh_pi_opencode_catalog(&dir);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("models.json")).unwrap(),
+                original
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowed_provider_default_route_still_merges_catalog() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-effective-allowed-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        let original = r#"{"providers": {"opencode": {"api": "openai-responses", "baseUrl": "https://opencode.ai/inference/openai/v1", "models": [{"id": "user-model", "name": "Custom", "reasoning": false, "input": ["text"], "contextWindow": 8000, "maxTokens": 1000}]}}}"#;
+        std::fs::write(dir.join("models.json"), original).unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("user-model"), valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        refresh_pi_opencode_catalog(&dir);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                .unwrap();
+        let ids: Vec<&str> = written
+            .pointer("/providers/opencode/models")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids.iter().filter(|id| **id == "user-model").count(), 1);
+        assert!(ids.contains(&"catalog-model"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
