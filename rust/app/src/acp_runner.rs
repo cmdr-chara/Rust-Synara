@@ -433,6 +433,193 @@ pub(crate) fn set_turn_state(
     Ok(())
 }
 
+/// One assistant text segment recorded between row-making provider events.
+/// Mirrors upstream `dispatchFinalAssistantTextSegments` segment metadata:
+/// the final flush either fans these out as individual deltas (preserving
+/// timeline interleaving) or collapses to one delta when the buffer spilled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AssistantTextSegment {
+    pub(crate) text: String,
+    pub(crate) started_at: Option<String>,
+    pub(crate) sequence: Option<i64>,
+}
+
+/// Inputs for `finalize_assistant_message`, mirroring upstream
+/// `finalizeAssistantMessage` (buffered text, fallback text, async questions,
+/// and the buffered segment list).
+pub(crate) struct FinalizeAssistantMessageInput<'a> {
+    pub(crate) thread_id: &'a str,
+    pub(crate) message_id: &'a str,
+    pub(crate) turn_id: &'a str,
+    pub(crate) buffered_text: &'a str,
+    pub(crate) fallback_text: Option<&'a str>,
+    pub(crate) async_questions: Option<&'a Value>,
+    pub(crate) segments: &'a [AssistantTextSegment],
+    pub(crate) segments_spilled: bool,
+    pub(crate) attachments_dir: &'a std::path::Path,
+}
+
+fn has_renderable_assistant_text(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
+fn assistant_message_exists(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: &str,
+) -> Result<bool, WsErr> {
+    conn.query_row(
+        "SELECT 1 FROM projection_thread_messages \
+         WHERE thread_id = ?1 AND message_id = ?2",
+        params![thread_id, message_id],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|row| row.is_some())
+    .map_err(|e| err(format!("assistant message lookup: {e}")))
+}
+
+fn next_thread_stream_sequence(conn: &Connection, thread_id: &str) -> i64 {
+    conn.query_row(
+        "SELECT COALESCE(MAX(stream_version), 0) + 1 \
+         FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ?1",
+        params![thread_id],
+        |row| row.get(0),
+    )
+    .unwrap_or(1)
+}
+
+/// Append one streaming assistant delta with optional segment boundaries. The
+/// event payload mirrors upstream `thread.message.assistant.delta`.
+fn append_assistant_streaming_delta(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: &str,
+    turn_id: &str,
+    delta: &str,
+    segment_started_at: Option<&str>,
+    segment_sequence: Option<i64>,
+    created_at: &str,
+) -> Result<(), WsErr> {
+    conn.execute(
+        "INSERT INTO projection_thread_messages \
+         (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+          attachments_json, source, starts_new_turn) \
+         VALUES (?1, ?2, ?3, 'assistant', ?4, 1, ?5, ?5, '[]', 'native', 0) \
+         ON CONFLICT(thread_id, message_id) DO UPDATE SET \
+          text = projection_thread_messages.text || excluded.text, \
+          is_streaming = 1, \
+          updated_at = excluded.updated_at",
+        params![message_id, thread_id, turn_id, delta, created_at],
+    )
+    .map_err(|e| err(format!("assistant message: {e}")))?;
+    let mut payload = json!({
+        "threadId": thread_id,
+        "messageId": message_id,
+        "role": "assistant",
+        "text": delta,
+        "turnId": turn_id,
+        "streaming": true,
+        "source": "native",
+        "createdAt": created_at,
+        "updatedAt": created_at,
+    });
+    if let Some(started_at) = segment_started_at {
+        payload["segmentStartedAt"] = json!(started_at);
+    }
+    if let Some(sequence) = segment_sequence {
+        payload["segmentSequence"] = json!(sequence);
+    }
+    append_event(conn, thread_id, "thread.message-sent", created_at, payload)?;
+    Ok(())
+}
+
+/// Port of upstream `dispatchFinalAssistantTextSegments`. Multiple buffered
+/// segments fan out as their own streaming deltas (carrying their boundary
+/// timestamps/sequences) only when the buffer did not spill; otherwise a
+/// single delta carries the full text.
+fn dispatch_final_assistant_text_segments(
+    conn: &Connection,
+    input: &FinalizeAssistantMessageInput<'_>,
+    text: &str,
+    created_at: &str,
+) -> Result<(), WsErr> {
+    if input.segments.len() > 1 && !input.segments_spilled {
+        for segment in input.segments {
+            append_assistant_streaming_delta(
+                conn,
+                input.thread_id,
+                input.message_id,
+                input.turn_id,
+                &segment.text,
+                segment.started_at.as_deref(),
+                segment.sequence,
+                created_at,
+            )?;
+        }
+        return Ok(());
+    }
+    let first = if input.segments_spilled {
+        None
+    } else {
+        input.segments.first()
+    };
+    append_assistant_streaming_delta(
+        conn,
+        input.thread_id,
+        input.message_id,
+        input.turn_id,
+        text,
+        first.and_then(|segment| segment.started_at.as_deref()),
+        first.and_then(|segment| segment.sequence),
+        created_at,
+    )
+}
+
+/// Port of upstream `finalizeAssistantMessage`: choose buffered text, then a
+/// trimmed-non-empty fallback, then empty; dispatch the final delta segments
+/// when renderable; skip creating an empty row when there is no existing
+/// message and no async user-input payload; otherwise complete the message.
+/// Returns `true` when the message completed and `false` when an empty
+/// completion was skipped.
+pub(crate) fn finalize_assistant_message(
+    conn: &Connection,
+    input: &FinalizeAssistantMessageInput<'_>,
+) -> Result<bool, WsErr> {
+    let text = if !input.buffered_text.is_empty() {
+        input.buffered_text
+    } else if input
+        .fallback_text
+        .is_some_and(|fallback| !fallback.trim().is_empty())
+    {
+        input.fallback_text.unwrap_or("")
+    } else {
+        ""
+    };
+    let async_questions = input.async_questions.filter(|value| !value.is_null());
+    let now = iso_now_ms();
+    if has_renderable_assistant_text(text) {
+        dispatch_final_assistant_text_segments(conn, input, text, &now)?;
+    } else if async_questions.is_none()
+        && !assistant_message_exists(conn, input.thread_id, input.message_id)?
+    {
+        // Nothing streamed and nothing to say: completing would create an
+        // empty "(empty response)" row for a message that never existed.
+        return Ok(false);
+    }
+    complete_assistant_message_with_options(
+        conn,
+        input.thread_id,
+        input.message_id,
+        input.turn_id,
+        "",
+        async_questions,
+        Some(&now),
+        input.attachments_dir,
+    )?;
+    Ok(true)
+}
+
 /// Port of upstream `completeAssistantMessage`: snapshot inline assistant
 /// images before settling the projection, claim them with the completion
 /// command identity, and write the message event + accepted receipt atomically.
@@ -444,7 +631,29 @@ pub(crate) fn complete_assistant_message(
     delta: &str,
     attachments_dir: &std::path::Path,
 ) -> Result<(), WsErr> {
-    let now = iso_now_ms();
+    complete_assistant_message_with_options(
+        conn,
+        thread_id,
+        message_id,
+        turn_id,
+        delta,
+        None,
+        None,
+        attachments_dir,
+    )
+}
+
+fn complete_assistant_message_with_options(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: &str,
+    turn_id: &str,
+    delta: &str,
+    async_questions: Option<&Value>,
+    created_at: Option<&str>,
+    attachments_dir: &std::path::Path,
+) -> Result<(), WsErr> {
+    let now = created_at.map(str::to_string).unwrap_or_else(iso_now_ms);
     let command_id = crate::provider_attachments::assistant_completion_command_id(
         thread_id, turn_id, message_id,
     );
@@ -453,22 +662,23 @@ pub(crate) fn complete_assistant_message(
     )? {
         return Ok(());
     }
-    let existing: Option<(String, i64, Option<String>)> = conn
+    let existing: Option<(String, i64, Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT text, is_streaming, attachments_json FROM projection_thread_messages \
+            "SELECT text, is_streaming, attachments_json, async_user_input_json \
+             FROM projection_thread_messages \
              WHERE thread_id = ?1 AND message_id = ?2",
             params![thread_id, message_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(|e| err(format!("assistant message lookup: {e}")))?;
     let finalized_before = existing
         .as_ref()
-        .is_some_and(|(_, streaming, _)| *streaming == 0);
+        .is_some_and(|(_, streaming, _, _)| *streaming == 0);
     let staged_attachments = if finalized_before {
         existing
             .as_ref()
-            .and_then(|(_, _, raw)| raw.as_deref())
+            .and_then(|(_, _, raw, _)| raw.as_deref())
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .and_then(|value| {
                 value.as_array().map(|items| {
@@ -492,6 +702,16 @@ pub(crate) fn complete_assistant_message(
             attachments_dir,
         )?
     };
+    let async_questions = async_questions.filter(|value| !value.is_null());
+    let async_user_input = async_questions.map(|questions| {
+        existing
+            .as_ref()
+            .and_then(|(_, _, _, raw)| raw.as_deref())
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(|value| !value.is_null())
+            .unwrap_or_else(|| json!({"questions": questions.clone()}))
+    });
+    let async_json_sql = async_user_input.as_ref().map(Value::to_string);
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| err(format!("assistant completion transaction: {e}")))?;
@@ -507,12 +727,16 @@ pub(crate) fn complete_assistant_message(
     tx.execute(
         "INSERT INTO projection_thread_messages \
          (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
-          attachments_json, source, starts_new_turn) \
-         VALUES (?1, ?2, ?3, 'assistant', ?4, 0, ?5, ?5, '[]', 'native', 0) \
+          attachments_json, source, starts_new_turn, async_user_input_json) \
+         VALUES (?1, ?2, ?3, 'assistant', ?4, 0, ?5, ?5, '[]', 'native', 0, ?6) \
          ON CONFLICT(thread_id, message_id) DO UPDATE SET \
           is_streaming = 0, \
-          updated_at = excluded.updated_at",
-        params![message_id, thread_id, turn_id, delta, now],
+          updated_at = excluded.updated_at, \
+          async_user_input_json = COALESCE( \
+            excluded.async_user_input_json, \
+            projection_thread_messages.async_user_input_json \
+          )",
+        params![message_id, thread_id, turn_id, delta, now, async_json_sql],
     )
     .map_err(|e| err(format!("assistant message: {e}")))?;
     if let Some(attachments) = staged_attachments.as_ref() {
@@ -524,11 +748,19 @@ pub(crate) fn complete_assistant_message(
         )
         .map_err(|e| err(format!("assistant message attachments: {e}")))?;
     }
+    let final_text: String = tx
+        .query_row(
+            "SELECT text FROM projection_thread_messages \
+             WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| err(format!("assistant message text: {e}")))?;
     let mut payload = json!({
         "threadId": thread_id,
         "messageId": message_id,
         "role": "assistant",
-        "text": delta,
+        "text": final_text,
         "turnId": turn_id,
         "streaming": false,
         "source": "native",
@@ -537,6 +769,9 @@ pub(crate) fn complete_assistant_message(
     });
     if let Some(attachments) = staged_attachments.as_ref() {
         payload["attachments"] = json!(attachments);
+    }
+    if let Some(async_user_input) = async_user_input.as_ref() {
+        payload["asyncUserInput"] = async_user_input.clone();
     }
     let sequence = append_event_with_command(
         &tx,
@@ -555,6 +790,9 @@ pub(crate) fn complete_assistant_message(
     command.insert("createdAt".into(), json!(now));
     if let Some(attachments) = staged_attachments.as_ref() {
         command.insert("attachments".into(), json!(attachments));
+    }
+    if let Some(async_questions) = async_questions {
+        command.insert("asyncQuestions".into(), async_questions.clone());
     }
     let (fingerprint_version, command_fingerprint) =
         crate::orchestration_engine::fingerprint_orchestration_command(&command);
@@ -578,8 +816,193 @@ pub(crate) fn complete_assistant_message(
     Ok(())
 }
 
-/// Append one assistant delta (or the final empty-delta settle) to the
-/// projection exactly like `project_message_sent`.
+/// Tracks assistant text for one ACP turn. In streaming delivery each flush
+/// emits deltas immediately (with boundary metadata); in buffered delivery
+/// text is retained and finalized upstream-style: segments fan out on
+/// completion, oversized buffers spill as a single delta, and empty answers
+/// skip row creation.
+struct AcpAssistantTextState {
+    buffered_delivery: bool,
+    pending: String,
+    pending_started_at: Option<String>,
+    buffered_text: String,
+    segments: Vec<AssistantTextSegment>,
+    segments_spilled: bool,
+    has_text: bool,
+    split_pending: bool,
+    next_segment_sequence: i64,
+}
+
+impl AcpAssistantTextState {
+    fn new(buffered_delivery: bool) -> Self {
+        Self {
+            buffered_delivery,
+            pending: String::new(),
+            pending_started_at: None,
+            buffered_text: String::new(),
+            segments: Vec::new(),
+            segments_spilled: false,
+            has_text: false,
+            split_pending: false,
+            next_segment_sequence: 0,
+        }
+    }
+
+    fn push_chunk(&mut self, delta: &str, now: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        if self.pending.is_empty() {
+            self.pending_started_at = Some(now.to_string());
+        }
+        self.pending.push_str(delta);
+    }
+
+    fn mark_row_boundary(&mut self) {
+        if self.has_text {
+            self.split_pending = true;
+        }
+    }
+
+    fn flush_pending(
+        &mut self,
+        conn: &Connection,
+        thread_id: &str,
+        message_id: &str,
+        turn_id: &str,
+    ) -> Result<(), WsErr> {
+        if self.pending.is_empty() {
+            self.pending_started_at = None;
+            return Ok(());
+        }
+        let delta = std::mem::take(&mut self.pending);
+        let started_at = self.pending_started_at.take().unwrap_or_else(iso_now_ms);
+        let now = iso_now_ms();
+        let starts_new_segment = !self.has_text || self.split_pending;
+        if self.buffered_delivery {
+            let next_text = format!("{}{}", self.buffered_text, delta);
+            if next_text.encode_utf16().count() > 24_000 {
+                // Safety valve: flush the whole buffered text to cap memory and
+                // fall back to a single-delta completion.
+                append_assistant_streaming_delta(
+                    conn,
+                    thread_id,
+                    message_id,
+                    turn_id,
+                    &next_text,
+                    None,
+                    None,
+                    &now,
+                )?;
+                self.buffered_text.clear();
+                self.segments.clear();
+                self.segments_spilled = true;
+            } else {
+                self.buffered_text = next_text;
+                if !self.segments_spilled {
+                    if starts_new_segment || self.segments.is_empty() {
+                        self.next_segment_sequence += 1;
+                        self.segments.push(AssistantTextSegment {
+                            text: delta,
+                            started_at: Some(started_at),
+                            sequence: Some(self.next_segment_sequence),
+                        });
+                    } else if let Some(tail) = self.segments.last_mut() {
+                        tail.text.push_str(&delta);
+                    }
+                }
+            }
+        } else {
+            let segment_started_at = starts_new_segment.then_some(started_at.as_str());
+            let segment_sequence = if starts_new_segment {
+                self.next_segment_sequence += 1;
+                Some(self.next_segment_sequence)
+            } else {
+                None
+            };
+            append_assistant_streaming_delta(
+                conn,
+                thread_id,
+                message_id,
+                turn_id,
+                &delta,
+                segment_started_at,
+                segment_sequence,
+                &now,
+            )?;
+        }
+        self.has_text = true;
+        self.split_pending = false;
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        conn: &Connection,
+        thread_id: &str,
+        message_id: &str,
+        turn_id: &str,
+        attachments_dir: &std::path::Path,
+    ) -> Result<bool, WsErr> {
+        self.flush_pending(conn, thread_id, message_id, turn_id)?;
+        if self.buffered_delivery {
+            finalize_assistant_message(
+                conn,
+                &FinalizeAssistantMessageInput {
+                    thread_id,
+                    message_id,
+                    turn_id,
+                    buffered_text: &self.buffered_text,
+                    fallback_text: None,
+                    async_questions: None,
+                    segments: &self.segments,
+                    segments_spilled: self.segments_spilled,
+                    attachments_dir,
+                },
+            )
+        } else {
+            finalize_assistant_message(
+                conn,
+                &FinalizeAssistantMessageInput {
+                    thread_id,
+                    message_id,
+                    turn_id,
+                    buffered_text: "",
+                    fallback_text: None,
+                    async_questions: None,
+                    segments: &[],
+                    segments_spilled: false,
+                    attachments_dir,
+                },
+            )
+        }
+    }
+}
+
+fn turn_start_delivery_mode(conn: &Connection, thread_id: &str, message_id: &str) -> String {
+    conn.query_row(
+        "SELECT payload_json FROM orchestration_events \
+         WHERE stream_id = ?1 AND event_type = 'thread.turn-start-requested' \
+           AND json_extract(payload_json, '$.messageId') = ?2 \
+         ORDER BY rowid DESC LIMIT 1",
+        params![thread_id, message_id],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    .and_then(|payload| {
+        payload
+            .get("assistantDeliveryMode")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    })
+    .unwrap_or_else(|| "streaming".to_string())
+}
+
+/// Append one assistant delta (or finalize the assistant message when
+/// `streaming` is false). The non-streaming path mirrors upstream
+/// `finalizeAssistantMessage` so empty messages are skipped and buffered text
+/// is dispatched as final segment deltas before completion.
 pub(crate) fn append_assistant_text(
     conn: &Connection,
     thread_id: &str,
@@ -588,47 +1011,45 @@ pub(crate) fn append_assistant_text(
     delta: &str,
     streaming: bool,
 ) -> Result<(), WsErr> {
+    let attachments_dir = crate::provider_attachments::attachments_dir();
     if !streaming {
-        return complete_assistant_message(
+        finalize_assistant_message(
             conn,
-            thread_id,
-            message_id,
-            turn_id,
-            delta,
-            &crate::provider_attachments::attachments_dir(),
-        );
+            &FinalizeAssistantMessageInput {
+                thread_id,
+                message_id,
+                turn_id,
+                buffered_text: delta,
+                fallback_text: None,
+                async_questions: None,
+                segments: &[],
+                segments_spilled: false,
+                attachments_dir: &attachments_dir,
+            },
+        )?;
+        return Ok(());
     }
     let now = iso_now_ms();
-    conn.execute(
-        "INSERT INTO projection_thread_messages \
-         (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
-          attachments_json, source, starts_new_turn) \
-         VALUES (?1, ?2, ?3, 'assistant', ?4, 1, ?5, ?5, '[]', 'native', 0) \
-         ON CONFLICT(thread_id, message_id) DO UPDATE SET \
-          text = projection_thread_messages.text || excluded.text, \
-          is_streaming = 1, \
-          updated_at = excluded.updated_at",
-        params![message_id, thread_id, turn_id, delta, now],
-    )
-    .map_err(|e| err(format!("assistant message: {e}")))?;
-    append_event(
+    let segment_metadata = if delta.is_empty()
+        || assistant_message_exists(conn, thread_id, message_id)?
+    {
+        None
+    } else {
+        Some((
+            now.clone(),
+            next_thread_stream_sequence(conn, thread_id),
+        ))
+    };
+    append_assistant_streaming_delta(
         conn,
         thread_id,
-        "thread.message-sent",
+        message_id,
+        turn_id,
+        delta,
+        segment_metadata.as_ref().map(|(started_at, _)| started_at.as_str()),
+        segment_metadata.as_ref().map(|(_, sequence)| *sequence),
         &now,
-        json!({
-            "threadId": thread_id,
-            "messageId": message_id,
-            "role": "assistant",
-            "text": delta,
-            "turnId": turn_id,
-            "streaming": true,
-            "source": "native",
-            "createdAt": now,
-            "updatedAt": now,
-        }),
-    )?;
-    Ok(())
+    )
 }
 
 pub(crate) fn upsert_activity(
@@ -5385,6 +5806,7 @@ fn run_turn(
         &assistant_msg_id,
         &now,
     )?;
+    let assistant_delivery_mode = turn_start_delivery_mode(&conn, thread_id, message_id);
     // The turn-start event already persisted the command's runtimeMode on
     // the session row; reuse it for every session-set event this turn
     // emits so replay_session_projection keeps the value (an event
@@ -5956,7 +6378,8 @@ fn run_turn(
             Some(&session_id),
         )?;
 
-        let mut text_buf = String::new();
+        let mut text_state =
+            AcpAssistantTextState::new(assistant_delivery_mode == "buffered");
         let mut reasoning_buf = String::new();
         let mut reasoning_segment = 0usize;
         let mut reasoning_open = false;
@@ -5996,6 +6419,15 @@ fn run_turn(
                     .get("sessionUpdate")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                let row_making_update = matches!(kind, "tool_call" | "tool_call_update");
+                if row_making_update {
+                    if let Ok(c) = open_state_rw() {
+                        if let Err(e) = text_state.flush_pending(&c, &tid, &amsg, &t_id) {
+                            eprintln!("acp_runner: assistant flush failed: {}", e.0);
+                        }
+                    }
+                    text_state.mark_row_boundary();
+                }
                 match kind {
                     "agent_message_chunk" => {
                         if reasoning_open && !reasoning_buf.is_empty() {
@@ -6013,7 +6445,7 @@ fn run_turn(
                             reasoning_open = false;
                         }
                         if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
-                            text_buf.push_str(t);
+                            text_state.push_chunk(t, &iso_now_ms());
                             if interaction_mode == "plan" && plan_response_text.len() < 512 * 1024 {
                                 plan_response_text.push_str(t);
                             }
@@ -6212,15 +6644,12 @@ fn run_turn(
                     }
                     _ => {}
                 }
-                if !text_buf.is_empty() && last_flush.elapsed().as_millis() >= 200 {
+                if !text_state.pending.is_empty() && last_flush.elapsed().as_millis() >= 200 {
                     if let Ok(c) = open_state_rw() {
-                        if let Err(e) =
-                            append_assistant_text(&c, &tid, &amsg, &t_id, &text_buf, true)
-                        {
+                        if let Err(e) = text_state.flush_pending(&c, &tid, &amsg, &t_id) {
                             eprintln!("acp_runner: assistant flush failed: {}", e.0);
                         }
                     }
-                    text_buf.clear();
                     last_flush = std::time::Instant::now();
                 }
             },
@@ -6282,12 +6711,13 @@ fn run_turn(
             }
         }
         if let Ok(c) = open_state_rw() {
-            if !text_buf.is_empty() {
-                if let Err(e) = append_assistant_text(&c, &tid, &amsg, &t_id, &text_buf, true) {
-                    eprintln!("acp_runner: assistant flush failed: {}", e.0);
-                }
-            }
-            if let Err(e) = append_assistant_text(&c, &tid, &amsg, &t_id, "", false) {
+            if let Err(e) = text_state.finish(
+                &c,
+                &tid,
+                &amsg,
+                &t_id,
+                &crate::provider_attachments::attachments_dir(),
+            ) {
                 eprintln!("acp_runner: final settle failed: {}", e.0);
             }
         }
@@ -7413,6 +7843,7 @@ mod tests {
                 attachments_json TEXT,
                 source TEXT NOT NULL DEFAULT 'native',
                 starts_new_turn INTEGER NOT NULL DEFAULT 0,
+                async_user_input_json TEXT,
                 PRIMARY KEY (thread_id, message_id)
             );",
         )
@@ -7631,6 +8062,411 @@ mod tests {
         let payload: Value = serde_json::from_str(&payload_json).unwrap();
         assert!(payload.get("attachments").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn message_sent_payloads(conn: &Connection) -> Vec<Value> {
+        let mut statement = conn
+            .prepare(
+                "SELECT payload_json FROM orchestration_events \
+                 WHERE event_type = 'thread.message-sent' ORDER BY sequence",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|raw| serde_json::from_str::<Value>(&raw.unwrap()).unwrap())
+            .collect()
+    }
+
+    fn message_row(conn: &Connection, message_id: &str) -> Option<(String, i64, Option<String>)> {
+        conn.query_row(
+            "SELECT text, is_streaming, async_user_input_json \
+             FROM projection_thread_messages \
+             WHERE thread_id = 'thread' AND message_id = ?1",
+            params![message_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn finalize_assistant_message_skips_empty_and_whitespace_without_async_questions() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let empty = FinalizeAssistantMessageInput {
+            thread_id: "thread",
+            message_id: "msg",
+            turn_id: "turn",
+            buffered_text: "",
+            fallback_text: None,
+            async_questions: None,
+            segments: &[],
+            segments_spilled: false,
+            attachments_dir: &attachments_dir,
+        };
+        assert!(!finalize_assistant_message(&conn, &empty).unwrap());
+        assert!(message_row(&conn, "msg").is_none());
+        assert!(message_sent_payloads(&conn).is_empty());
+
+        // A whitespace-only buffer still wins over fallback text, and is not
+        // renderable, so the message is skipped without creating an empty row.
+        let whitespace = FinalizeAssistantMessageInput {
+            buffered_text: "   \n",
+            fallback_text: Some("should not be used"),
+            ..empty
+        };
+        assert!(!finalize_assistant_message(&conn, &whitespace).unwrap());
+        assert!(message_row(&conn, "msg").is_none());
+        assert!(message_sent_payloads(&conn).is_empty());
+
+        let whitespace_fallback = FinalizeAssistantMessageInput {
+            buffered_text: "",
+            fallback_text: Some(" \t"),
+            ..empty
+        };
+        assert!(!finalize_assistant_message(&conn, &whitespace_fallback).unwrap());
+        assert!(message_row(&conn, "msg").is_none());
+        assert!(message_sent_payloads(&conn).is_empty());
+    }
+
+    #[test]
+    fn finalize_assistant_message_prefers_buffer_then_fallback_text() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+
+        let fallback = FinalizeAssistantMessageInput {
+            thread_id: "thread",
+            message_id: "fallback-msg",
+            turn_id: "turn",
+            buffered_text: "",
+            fallback_text: Some("Fallback answer"),
+            async_questions: None,
+            segments: &[],
+            segments_spilled: false,
+            attachments_dir: &attachments_dir,
+        };
+        assert!(finalize_assistant_message(&conn, &fallback).unwrap());
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["text"], "Fallback answer");
+        assert_eq!(payloads[0]["streaming"], true);
+        assert!(payloads[0].get("segmentStartedAt").is_none());
+        assert_eq!(payloads[1]["text"], "Fallback answer");
+        assert_eq!(payloads[1]["streaming"], false);
+        assert_eq!(
+            message_row(&conn, "fallback-msg").unwrap(),
+            ("Fallback answer".to_string(), 0, None)
+        );
+
+        let buffered_conn = assistant_completion_test_conn();
+        let buffered = FinalizeAssistantMessageInput {
+            message_id: "buffered-msg",
+            buffered_text: "Buffered answer",
+            fallback_text: Some("Ignored fallback"),
+            ..fallback
+        };
+        assert!(finalize_assistant_message(&buffered_conn, &buffered).unwrap());
+        let payloads = message_sent_payloads(&buffered_conn);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["text"], "Buffered answer");
+        assert_eq!(payloads[1]["text"], "Buffered answer");
+    }
+
+    #[test]
+    fn finalize_assistant_message_fans_out_segments_and_collapses_spilled_buffers() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let segments = vec![
+            AssistantTextSegment {
+                text: "Plan: ".into(),
+                started_at: Some("2026-01-01T00:00:00.000Z".into()),
+                sequence: Some(11),
+            },
+            AssistantTextSegment {
+                text: "scan files.".into(),
+                started_at: Some("2026-01-01T00:00:01.000Z".into()),
+                sequence: Some(12),
+            },
+            AssistantTextSegment {
+                text: "Done.".into(),
+                started_at: Some("2026-01-01T00:00:02.000Z".into()),
+                sequence: Some(13),
+            },
+        ];
+        let input = FinalizeAssistantMessageInput {
+            thread_id: "thread",
+            message_id: "segmented",
+            turn_id: "turn",
+            buffered_text: "Plan: scan files.Done.",
+            fallback_text: None,
+            async_questions: None,
+            segments: &segments,
+            segments_spilled: false,
+            attachments_dir: &attachments_dir,
+        };
+        assert!(finalize_assistant_message(&conn, &input).unwrap());
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 4);
+        for (index, expected) in segments.iter().enumerate() {
+            assert_eq!(payloads[index]["text"], expected.text);
+            assert_eq!(payloads[index]["streaming"], true);
+            assert_eq!(
+                payloads[index]["segmentStartedAt"],
+                expected.started_at.clone().unwrap()
+            );
+            assert_eq!(payloads[index]["segmentSequence"], expected.sequence.unwrap());
+        }
+        assert_eq!(payloads[3]["text"], "Plan: scan files.Done.");
+        assert_eq!(payloads[3]["streaming"], false);
+        assert_eq!(
+            message_row(&conn, "segmented").unwrap(),
+            ("Plan: scan files.Done.".to_string(), 0, None)
+        );
+
+        // A spilled buffer cannot reproduce per-segment boundaries, so the
+        // final flush is one delta with the full text and no segment metadata.
+        let spilled_conn = assistant_completion_test_conn();
+        let spilled = FinalizeAssistantMessageInput {
+            message_id: "spilled",
+            segments_spilled: true,
+            ..input
+        };
+        assert!(finalize_assistant_message(&spilled_conn, &spilled).unwrap());
+        let payloads = message_sent_payloads(&spilled_conn);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["text"], "Plan: scan files.Done.");
+        assert!(payloads[0].get("segmentStartedAt").is_none());
+        assert!(payloads[0].get("segmentSequence").is_none());
+        assert_eq!(payloads[1]["text"], "Plan: scan files.Done.");
+
+        // A single buffered segment still carries its own boundary metadata.
+        let single_conn = assistant_completion_test_conn();
+        let single_segment = vec![AssistantTextSegment {
+            text: "Only answer".into(),
+            started_at: Some("2026-01-01T00:00:05.000Z".into()),
+            sequence: Some(21),
+        }];
+        let single = FinalizeAssistantMessageInput {
+            message_id: "single",
+            buffered_text: "Only answer",
+            segments: &single_segment,
+            ..input
+        };
+        assert!(finalize_assistant_message(&single_conn, &single).unwrap());
+        let payloads = message_sent_payloads(&single_conn);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(
+            payloads[0]["segmentStartedAt"],
+            "2026-01-01T00:00:05.000Z"
+        );
+        assert_eq!(payloads[0]["segmentSequence"], 21);
+        assert_eq!(payloads[1]["text"], "Only answer");
+    }
+
+    #[test]
+    fn finalize_assistant_message_projects_async_questions_payload_and_history() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let questions = json!([{"title": "When does it happen?", "options": ["On launch", "On reconnect"]}]);
+        let input = FinalizeAssistantMessageInput {
+            thread_id: "thread",
+            message_id: "question",
+            turn_id: "turn",
+            buffered_text: "",
+            fallback_text: None,
+            async_questions: Some(&questions),
+            segments: &[],
+            segments_spilled: false,
+            attachments_dir: &attachments_dir,
+        };
+        assert!(finalize_assistant_message(&conn, &input).unwrap());
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["text"], "");
+        assert_eq!(payloads[0]["streaming"], false);
+        assert_eq!(payloads[0]["asyncUserInput"]["questions"], questions);
+        let stored = message_row(&conn, "question").unwrap();
+        assert_eq!(stored.0, "");
+        assert_eq!(stored.1, 0);
+        let stored_async: Value = serde_json::from_str(stored.2.as_deref().unwrap()).unwrap();
+        assert_eq!(stored_async["questions"], questions);
+
+        // An existing async user-input payload wins over a new command's
+        // questions while the completion text still comes from the row.
+        let existing_conn = assistant_completion_test_conn();
+        existing_conn
+            .execute(
+                "INSERT INTO projection_thread_messages \
+                 (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+                  attachments_json, source, starts_new_turn, async_user_input_json) \
+                 VALUES ('question', 'thread', 'turn', 'assistant', 'Which option?', 1, \
+                         'now', 'now', '[]', 'native', 0, ?1)",
+                params![json!({"questions": [{"title": "Old question"}]}).to_string()],
+            )
+            .unwrap();
+        let existing = FinalizeAssistantMessageInput {
+            buffered_text: "",
+            ..input
+        };
+        assert!(finalize_assistant_message(&existing_conn, &existing).unwrap());
+        let payloads = message_sent_payloads(&existing_conn);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["text"], "Which option?");
+        assert_eq!(
+            payloads[0]["asyncUserInput"]["questions"][0]["title"],
+            "Old question"
+        );
+    }
+
+    #[test]
+    fn append_assistant_text_non_streaming_finalizes_and_skips_empty() {
+        let conn = assistant_completion_test_conn();
+        // No text and no existing row: no empty row and no events.
+        append_assistant_text(&conn, "thread", "empty", "turn", "", false).unwrap();
+        assert!(message_row(&conn, "empty").is_none());
+        assert!(message_sent_payloads(&conn).is_empty());
+
+        // Buffered final text is dispatched as a final delta before completion.
+        append_assistant_text(&conn, "thread", "final", "turn", "Final answer", false).unwrap();
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["text"], "Final answer");
+        assert_eq!(payloads[0]["streaming"], true);
+        assert_eq!(payloads[1]["text"], "Final answer");
+        assert_eq!(payloads[1]["streaming"], false);
+        assert_eq!(
+            message_row(&conn, "final").unwrap(),
+            ("Final answer".to_string(), 0, None)
+        );
+
+        // Streaming deltas carry boundary metadata only when a segment starts,
+        // and completion reports the accumulated row text.
+        append_assistant_text(&conn, "thread", "streamed", "turn", "Hello ", true).unwrap();
+        append_assistant_text(&conn, "thread", "streamed", "turn", "world", true).unwrap();
+        append_assistant_text(&conn, "thread", "streamed", "turn", "", false).unwrap();
+        let streamed_payloads: Vec<Value> = message_sent_payloads(&conn)
+            .into_iter()
+            .filter(|payload| payload["messageId"] == "streamed")
+            .collect();
+        assert_eq!(streamed_payloads.len(), 3);
+        assert!(streamed_payloads[0].get("segmentStartedAt").is_some());
+        assert!(streamed_payloads[0].get("segmentSequence").is_some());
+        assert!(streamed_payloads[1].get("segmentStartedAt").is_none());
+        assert_eq!(streamed_payloads[2]["streaming"], false);
+        assert_eq!(streamed_payloads[2]["text"], "Hello world");
+        assert_eq!(
+            message_row(&conn, "streamed").unwrap(),
+            ("Hello world".to_string(), 0, None)
+        );
+    }
+
+    #[test]
+    fn acp_buffered_text_state_splits_segments_at_row_boundaries() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let mut state = AcpAssistantTextState::new(true);
+        state.push_chunk("Plan: ", "2026-01-01T00:00:00.000Z");
+        state.push_chunk("scan files.", "2026-01-01T00:00:00.500Z");
+        state
+            .flush_pending(&conn, "thread", "msg", "turn")
+            .unwrap();
+        assert!(message_row(&conn, "msg").is_none(), "buffered delivery holds text");
+        assert!(message_sent_payloads(&conn).is_empty());
+        state.mark_row_boundary();
+        state.push_chunk("Done.", "2026-01-01T00:00:10.000Z");
+        state
+            .flush_pending(&conn, "thread", "msg", "turn")
+            .unwrap();
+        assert!(message_sent_payloads(&conn).is_empty());
+
+        assert!(
+            state
+                .finish(&conn, "thread", "msg", "turn", &attachments_dir)
+                .unwrap()
+        );
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 3);
+        assert_eq!(payloads[0]["text"], "Plan: scan files.");
+        assert_eq!(payloads[0]["segmentStartedAt"], "2026-01-01T00:00:00.000Z");
+        assert_eq!(payloads[0]["segmentSequence"], 1);
+        assert_eq!(payloads[1]["text"], "Done.");
+        assert_eq!(payloads[1]["segmentStartedAt"], "2026-01-01T00:00:10.000Z");
+        assert_eq!(payloads[1]["segmentSequence"], 2);
+        assert_eq!(payloads[2]["text"], "Plan: scan files.Done.");
+        assert_eq!(payloads[2]["streaming"], false);
+        assert_eq!(
+            message_row(&conn, "msg").unwrap(),
+            ("Plan: scan files.Done.".to_string(), 0, None)
+        );
+
+        // Buffered empty turn skips completion entirely.
+        let mut empty = AcpAssistantTextState::new(true);
+        assert!(
+            !empty
+                .finish(&conn, "thread", "empty-msg", "turn", &attachments_dir)
+                .unwrap()
+        );
+        assert!(message_row(&conn, "empty-msg").is_none());
+    }
+
+    #[test]
+    fn acp_buffered_text_state_spills_oversized_buffer() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let mut state = AcpAssistantTextState::new(true);
+        let oversized = "x".repeat(24_001);
+        state.push_chunk(&oversized, "2026-01-01T00:00:00.000Z");
+        state
+            .flush_pending(&conn, "thread", "spilled", "turn")
+            .unwrap();
+        assert!(state.segments_spilled);
+        assert!(state.buffered_text.is_empty());
+        assert!(
+            state
+                .finish(&conn, "thread", "spilled", "turn", &attachments_dir)
+                .unwrap()
+        );
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["text"].as_str().unwrap().len(), 24_001);
+        assert!(payloads[0].get("segmentStartedAt").is_none());
+        assert_eq!(payloads[1]["streaming"], false);
+        assert_eq!(payloads[1]["text"].as_str().unwrap().len(), 24_001);
+    }
+
+    #[test]
+    fn acp_streaming_text_state_marks_segment_boundaries() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let mut state = AcpAssistantTextState::new(false);
+        state.push_chunk("A", "2026-01-01T00:00:00.000Z");
+        state
+            .flush_pending(&conn, "thread", "msg", "turn")
+            .unwrap();
+        state.push_chunk("B", "2026-01-01T00:00:01.000Z");
+        state
+            .flush_pending(&conn, "thread", "msg", "turn")
+            .unwrap();
+        state.mark_row_boundary();
+        state.push_chunk("C", "2026-01-01T00:00:02.000Z");
+        assert!(
+            state
+                .finish(&conn, "thread", "msg", "turn", &attachments_dir)
+                .unwrap()
+        );
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 4);
+        assert_eq!(payloads[0]["text"], "A");
+        assert_eq!(payloads[0]["segmentStartedAt"], "2026-01-01T00:00:00.000Z");
+        assert_eq!(payloads[0]["segmentSequence"], 1);
+        assert_eq!(payloads[1]["text"], "B");
+        assert!(payloads[1].get("segmentStartedAt").is_none());
+        assert_eq!(payloads[2]["text"], "C");
+        assert_eq!(payloads[2]["segmentStartedAt"], "2026-01-01T00:00:02.000Z");
+        assert_eq!(payloads[2]["segmentSequence"], 2);
+        assert_eq!(payloads[3]["streaming"], false);
+        assert_eq!(payloads[3]["text"], "ABC");
     }
 
 }
