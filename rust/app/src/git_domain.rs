@@ -3006,40 +3006,380 @@ fn create_worktree(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
     }))
 }
 
-fn remove_worktree(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
-    require_repo(cwd)?;
-    let path = str_arg(payload, "path")?;
-    // Read the worktree's branch before removal for reclaimTemporaryBranch.
-    let wt_branch = stdout(path, &["branch", "--show-current"], "git")
-        .map(|s| s.trim().to_string())
-        .ok()
-        .filter(|s| !s.is_empty());
-    crate::git_pr::detach_worktree_links(path)?;
-    let mut args = vec!["worktree", "remove"];
-    if payload.get("force").and_then(Value::as_bool) == Some(true) {
-        args.push("--force");
+fn optional_bool_arg(payload: &Value, key: &str) -> Result<bool, WsErr> {
+    match payload.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(err(format!("`{key}` must be a boolean"))),
     }
-    args.push(path);
-    let out = crate::git_pr::git_mutation_output(cwd, &args)
-        .map_err(|e| err(format!("git worktree remove failed: {}", e.0)))?;
-    if !out.succeeded() {
-        return Err(err(format!(
-            "git worktree remove failed: {}",
-            out.stderr.trim().lines().next().unwrap_or("git failed")
-        )));
+}
+
+fn archive_cleanup_arg(payload: &Value) -> Result<Option<(String, i64)>, WsErr> {
+    match payload.get("archiveCleanup") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => {
+            let thread_id = map
+                .get("threadId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| err("`archiveCleanup.threadId` must be a non-empty string"))?
+                .to_string();
+            let archive_sequence = map
+                .get("archiveSequence")
+                .and_then(Value::as_i64)
+                .filter(|value| *value >= 0)
+                .ok_or_else(|| {
+                    err("`archiveCleanup.archiveSequence` must be a non-negative integer")
+                })?;
+            Ok(Some((thread_id, archive_sequence)))
+        }
+        Some(_) => Err(err("`archiveCleanup` must be an object")),
     }
-    if payload
-        .get("reclaimTemporaryBranch")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        if let Some(b) = wt_branch {
-            // Only managed `synara/*` branches are reclaimed.
-            if b.starts_with("synara/") {
-                let _ = crate::git_pr::git_mutation_output(cwd, &["branch", "-D", &b]);
-            }
+}
+
+const TEMP_WORKTREE_BRANCH_PATTERN_TOKEN_LEN: usize = 8;
+const PRE_CUTOVER_WORKTREE_NAMESPACE_HASHES: [u64; 2] = [
+    0x8559131d2c062cf0,
+    0xd53b4ab95395e345,
+];
+
+fn worktree_namespace_hash(value: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for unit in value.encode_utf16() {
+        hash ^= unit as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn is_temporary_worktree_branch(branch: &str) -> bool {
+    let normalized = branch.trim().to_lowercase();
+    let Some((namespace, token)) = normalized.split_once('/') else {
+        return false;
+    };
+    let mut chars = namespace.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return false;
+    }
+    let token_ok = token.len() == TEMP_WORKTREE_BRANCH_PATTERN_TOKEN_LEN
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !token_ok {
+        return false;
+    }
+    namespace == "synara"
+        || PRE_CUTOVER_WORKTREE_NAMESPACE_HASHES.contains(&worktree_namespace_hash(namespace))
+}
+
+fn absolute_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn canonicalize_removed_path(path: &std::path::Path) -> std::path::PathBuf {
+    let resolved = absolute_lexical_path(path);
+    if let Ok(real) = std::fs::canonicalize(&resolved) {
+        return real;
+    }
+    if let (Some(parent), Some(name)) = (resolved.parent(), resolved.file_name()) {
+        if let Ok(real_parent) = std::fs::canonicalize(parent) {
+            return real_parent.join(name);
         }
     }
+    resolved
+}
+
+fn is_managed_worktree_path_canonical(worktrees_dir: &str, worktree_path: &str) -> bool {
+    let Ok(real_dir) = std::fs::canonicalize(worktrees_dir) else {
+        return false;
+    };
+    let canonical = canonicalize_removed_path(std::path::Path::new(worktree_path));
+    match canonical.strip_prefix(&real_dir) {
+        Ok(relative) => !relative.as_os_str().is_empty(),
+        Err(_) => false,
+    }
+}
+
+fn discard_empty_managed_worktree_parent(worktrees_dir: &str, worktree_path: &str) {
+    let resolved = absolute_lexical_path(std::path::Path::new(worktree_path));
+    let Some(parent) = resolved.parent() else {
+        return;
+    };
+    let Some(grandparent) = parent.parent() else {
+        return;
+    };
+    if canonicalize_removed_path(grandparent) != canonicalize_removed_path(std::path::Path::new(worktrees_dir))
+    {
+        return;
+    }
+    let Ok(mut entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    if entries.next().is_some() {
+        return;
+    }
+    let _ = std::fs::remove_dir(parent);
+}
+
+/// Upstream wsRpc `validateArchiveWorktreeRemoval`: automatic archive cleanup
+/// must revalidate the exact archived event, session stop, managed location,
+/// branch presence, and ownership before touching any filesystem state.
+fn validate_archive_worktree_removal(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    archive_sequence: i64,
+    worktree_path: &str,
+    worktrees_dir: &str,
+) -> Result<(), WsErr> {
+    let event_payload: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_events \
+             WHERE aggregate_kind = 'thread' AND stream_id = ?1 AND sequence = ?2 \
+               AND event_type = 'thread.archived'",
+            rusqlite::params![thread_id, archive_sequence],
+            |row| row.get(0),
+        )
+        .ok();
+    let archived_at = event_payload
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| value.get("archivedAt").and_then(Value::as_str).map(str::to_string))
+        .filter(|value| !value.is_empty());
+    let Some(archived_at) = archived_at else {
+        return Err(err("Archive cleanup is no longer safe for this task."));
+    };
+
+    let shell: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT t.archived_at, s.status FROM projection_threads t \
+             LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id \
+             WHERE t.thread_id = ?1",
+            rusqlite::params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok();
+    let Some((shell_archived_at, session_status)) = shell else {
+        return Err(err("Archive cleanup is no longer safe for this task."));
+    };
+    if shell_archived_at.as_deref() != Some(archived_at.as_str())
+        || matches!(session_status.as_deref(), Some(status) if status != "stopped")
+    {
+        return Err(err("Archive cleanup is no longer safe for this task."));
+    }
+
+    if !is_managed_worktree_path_canonical(worktrees_dir, worktree_path) {
+        return Err(err("Archive cleanup only removes managed worktrees."));
+    }
+
+    let branch_output = crate::git_pr::git_timed_output(
+        "GitCore.readBranchContext.branch",
+        worktree_path,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        std::time::Duration::from_secs(5),
+    );
+    let has_branch = matches!(
+        &branch_output,
+        Ok(output) if output.code == 0 && !output.stdout.trim().is_empty()
+    );
+    if !has_branch {
+        return Err(err("Archive cleanup kept a worktree without a branch."));
+    }
+
+    let target = std::fs::canonicalize(worktree_path)
+        .map_err(|_| err("Archive cleanup is no longer safe for this task."))?;
+    let owners_error = || err("Another task still refers to this worktree.");
+    let mut stmt = conn
+        .prepare(
+            "SELECT thread_id, worktree_path, associated_worktree_path FROM projection_threads",
+        )
+        .map_err(|_| owners_error())?;
+    let mut rows = stmt.query([]).map_err(|_| owners_error())?;
+    let mut target_owns_path = false;
+    while let Some(row) = rows.next().map_err(|_| owners_error())? {
+        let owner_thread_id: String = row.get(0).map_err(|_| owners_error())?;
+        let recorded_worktree: Option<String> = row.get(1).ok();
+        let recorded_associated: Option<String> = row.get(2).ok();
+        for recorded in [recorded_worktree, recorded_associated] {
+            let Some(recorded) = recorded else {
+                continue;
+            };
+            if recorded.is_empty() {
+                continue;
+            }
+            if canonicalize_removed_path(std::path::Path::new(&recorded)) != target {
+                continue;
+            }
+            if owner_thread_id != thread_id {
+                return Err(owners_error());
+            }
+            target_owns_path = true;
+        }
+    }
+    if !target_owns_path {
+        return Err(owners_error());
+    }
+
+    let current_archived: Option<Option<String>> = conn
+        .query_row(
+            "SELECT archived_at FROM projection_threads WHERE thread_id = ?1",
+            rusqlite::params![thread_id],
+            |row| row.get(0),
+        )
+        .ok();
+    match current_archived {
+        Some(value) if value.as_deref() == Some(archived_at.as_str()) => Ok(()),
+        _ => Err(err("The task was restored during archive cleanup.")),
+    }
+}
+
+fn remove_worktree_error(cwd: &str, args: &[&str], inner_message: &str) -> WsErr {
+    crate::git_pr::git_command_error(
+        "GitCore.removeWorktree",
+        cwd,
+        args,
+        &format!(
+            "git {} failed (cwd: {cwd}): {inner_message}",
+            args.join(" ")
+        ),
+    )
+}
+
+fn read_temporary_worktree_branch(path: &str) -> Option<(String, String)> {
+    let branch_output = crate::git_pr::git_timed_output(
+        "GitCore.removeWorktree.readBranch",
+        path,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        std::time::Duration::from_secs(5),
+    )
+    .ok()?;
+    if branch_output.code != 0 {
+        return None;
+    }
+    let branch = branch_output.stdout.trim();
+    if branch.is_empty() || !is_temporary_worktree_branch(branch) {
+        return None;
+    }
+    let head_ref = format!("refs/heads/{branch}");
+    let head_output = crate::git_pr::git_timed_output(
+        "GitCore.removeWorktree.readBranchHead",
+        path,
+        &["rev-parse", "--verify", head_ref.as_str()],
+        std::time::Duration::from_secs(5),
+    )
+    .ok()?;
+    if head_output.code != 0 {
+        return None;
+    }
+    Some((branch.to_string(), head_output.stdout.trim().to_string()))
+}
+
+fn remove_worktree(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
+    let _mutation_permit = acquire_repository_mutation(cwd)?;
+    let path = str_arg(payload, "path")?.to_string();
+    let requested_force = optional_bool_arg(payload, "force")?;
+    let requested_reclaim = optional_bool_arg(payload, "reclaimTemporaryBranch")?;
+    let archive_cleanup = archive_cleanup_arg(payload)?;
+
+    if let Some((thread_id, archive_sequence)) = archive_cleanup.as_ref() {
+        let conn = crate::orchestration_engine::open_state_rw()?;
+        validate_archive_worktree_removal(
+            &conn,
+            thread_id,
+            *archive_sequence,
+            &path,
+            &worktrees_dir(),
+        )?;
+    }
+
+    // Automatic archive cleanup preserves recovery data and is never forced.
+    let force = if archive_cleanup.is_some() {
+        false
+    } else {
+        requested_force
+    };
+    let reclaim = if archive_cleanup.is_some() {
+        false
+    } else {
+        requested_reclaim
+    };
+
+    // Resolve the branch and its HEAD before removal: afterwards the worktree
+    // checkout is gone and can no longer answer. Only temporary synara/*
+    // branches qualify; detached HEADs and user-named branches resolve to none.
+    let temporary_branch = if reclaim {
+        read_temporary_worktree_branch(&path)
+    } else {
+        None
+    };
+
+    crate::git_pr::detach_worktree_links(&path)?;
+
+    let mut args: Vec<&str> = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(path.as_str());
+    match crate::git_pr::git_timed_output(
+        "GitCore.removeWorktree",
+        cwd,
+        &args,
+        std::time::Duration::from_secs(15),
+    ) {
+        Ok(output) if output.code == 0 => {}
+        Ok(output) => {
+            let stderr = output.stderr.trim();
+            let detail = if stderr.is_empty() {
+                "git worktree remove failed".to_string()
+            } else {
+                stderr.to_string()
+            };
+            let inner =
+                crate::git_pr::git_command_error("GitCore.removeWorktree", cwd, &args, &detail);
+            return Err(remove_worktree_error(cwd, &args, &inner.0));
+        }
+        Err(inner) => return Err(remove_worktree_error(cwd, &args, &inner.0)),
+    }
+
+    // Drop administrative entries for worktrees whose directories vanished out
+    // of band. Removal already succeeded; prune failures are never surfaced.
+    let _ = crate::git_pr::git_timed_output(
+        "GitCore.removeWorktree.prune",
+        cwd,
+        &["worktree", "prune"],
+        std::time::Duration::from_secs(10),
+    );
+
+    if let Some((branch, head)) = temporary_branch {
+        // Compare-and-delete against the HEAD observed before removal so a
+        // concurrent repoint keeps its commits; cleanup failures never fail
+        // the removal.
+        let ref_name = format!("refs/heads/{branch}");
+        let _ = crate::git_pr::git_timed_output(
+            "GitCore.removeWorktree.reclaimBranch",
+            cwd,
+            &["update-ref", "-d", ref_name.as_str(), head.as_str()],
+            std::time::Duration::from_secs(10),
+        );
+    }
+
+    let worktree_root = worktrees_dir();
+    if is_managed_worktree_path_canonical(&worktree_root, &path) {
+        discard_empty_managed_worktree_parent(&worktree_root, &path);
+    }
+
     Ok(None)
 }
 
@@ -4504,5 +4844,504 @@ mod create_detached_worktree_tests {
         remove_worktree(&repo, &wt);
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&parent);
+    }
+}
+
+#[cfg(test)]
+mod remove_worktree_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "synara-rwt-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    fn init_repo(tag: &str) -> PathBuf {
+        let dir = temp_path(tag);
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.name", "Remove Worktree Test"]);
+        git(&dir, &["config", "user.email", "rwt@example.test"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "seed"]);
+        dir
+    }
+
+    fn add_worktree(repo: &Path, wt: &Path, branch: &str) {
+        if let Some(parent) = wt.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                wt.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+    }
+
+    fn add_detached_worktree(repo: &Path, wt: &Path) {
+        if let Some(parent) = wt.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                wt.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+    }
+
+    #[test]
+    fn remove_worktree_validates_input() {
+        let repo = init_repo("validate");
+        let cwd = repo.to_str().unwrap();
+        let parent = temp_path("validate-wt");
+        let wt = parent.join("wt");
+        let wt_string = wt.to_string_lossy().to_string();
+
+        assert_eq!(
+            handle("git.removeWorktree", &json!({"cwd": cwd})).unwrap_err().0,
+            "`path` is required"
+        );
+        assert_eq!(
+            handle("git.removeWorktree", &json!({"cwd": cwd, "path": "   "}))
+                .unwrap_err()
+                .0,
+            "`path` is required"
+        );
+        assert_eq!(
+            handle(
+                "git.removeWorktree",
+                &json!({"cwd": cwd, "path": wt_string, "force": "yes"}),
+            )
+            .unwrap_err()
+            .0,
+            "`force` must be a boolean"
+        );
+        assert_eq!(
+            handle(
+                "git.removeWorktree",
+                &json!({"cwd": cwd, "path": wt_string, "reclaimTemporaryBranch": 1}),
+            )
+            .unwrap_err()
+            .0,
+            "`reclaimTemporaryBranch` must be a boolean"
+        );
+        assert_eq!(
+            handle(
+                "git.removeWorktree",
+                &json!({"cwd": cwd, "path": wt_string, "archiveCleanup": true}),
+            )
+            .unwrap_err()
+            .0,
+            "`archiveCleanup` must be an object"
+        );
+        assert_eq!(
+            handle(
+                "git.removeWorktree",
+                &json!({
+                    "cwd": cwd,
+                    "path": wt_string,
+                    "archiveCleanup": {"archiveSequence": 1},
+                }),
+            )
+            .unwrap_err()
+            .0,
+            "`archiveCleanup.threadId` must be a non-empty string"
+        );
+        assert_eq!(
+            handle(
+                "git.removeWorktree",
+                &json!({
+                    "cwd": cwd,
+                    "path": wt_string,
+                    "archiveCleanup": {"threadId": "t1", "archiveSequence": -1},
+                }),
+            )
+            .unwrap_err()
+            .0,
+            "`archiveCleanup.archiveSequence` must be a non-negative integer"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn remove_worktree_reports_dirty_locked_missing_and_registered_cases() {
+        let repo = init_repo("lifecycle");
+        let cwd = repo.to_str().unwrap();
+        let parent = temp_path("lifecycle-wt");
+
+        let dirty = parent.join("dirty");
+        add_worktree(&repo, &dirty, "topic-dirty");
+        std::fs::write(dirty.join("a.txt"), "dirty\n").unwrap();
+        let dirty_string = dirty.to_string_lossy().to_string();
+        let error = handle(
+            "git.removeWorktree",
+            &json!({"cwd": cwd, "path": dirty_string}),
+        )
+        .unwrap_err();
+        let prefix = format!(
+            "Git command failed in GitCore.removeWorktree: git worktree remove {dirty_string} ({cwd}) - git worktree remove {dirty_string} failed (cwd: {cwd}): Git command failed in GitCore.removeWorktree: git worktree remove {dirty_string} ({cwd}) - "
+        );
+        assert!(error.0.starts_with(&prefix), "{}", error.0);
+        assert!(
+            error.0.contains("contains modified or untracked files"),
+            "{}",
+            error.0
+        );
+        assert!(dirty.exists());
+        assert!(handle(
+            "git.removeWorktree",
+            &json!({"cwd": cwd, "path": dirty_string, "force": true}),
+        )
+        .unwrap()
+        .is_none());
+        assert!(!dirty.exists());
+
+        let locked = parent.join("locked");
+        add_worktree(&repo, &locked, "topic-locked");
+        let locked_string = locked.to_string_lossy().to_string();
+        git(&repo, &["worktree", "lock", &locked_string]);
+        let error = handle(
+            "git.removeWorktree",
+            &json!({"cwd": cwd, "path": locked_string, "force": true}),
+        )
+        .unwrap_err();
+        assert!(
+            error.0.contains("cannot remove a locked working tree"),
+            "{}",
+            error.0
+        );
+        assert!(locked.exists());
+        git(&repo, &["worktree", "unlock", &locked_string]);
+        assert!(handle(
+            "git.removeWorktree",
+            &json!({"cwd": cwd, "path": locked_string, "force": true}),
+        )
+        .unwrap()
+        .is_none());
+        assert!(!locked.exists());
+
+        let unregistered = parent.join("not-registered");
+        let error = handle(
+            "git.removeWorktree",
+            &json!({
+                "cwd": cwd,
+                "path": unregistered.to_string_lossy(),
+                "force": true,
+            }),
+        )
+        .unwrap_err();
+        assert!(error.0.contains("is not a working tree"), "{}", error.0);
+
+        let vanished = parent.join("vanished");
+        add_worktree(&repo, &vanished, "topic-vanished");
+        std::fs::remove_dir_all(&vanished).unwrap();
+        let final_wt = parent.join("final");
+        add_worktree(&repo, &final_wt, "topic-final");
+        assert!(handle(
+            "git.removeWorktree",
+            &json!({"cwd": cwd, "path": final_wt.to_string_lossy()}),
+        )
+        .unwrap()
+        .is_none());
+        assert!(!final_wt.exists());
+        let listed = git(&repo, &["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            listed.lines().filter(|line| line.starts_with("worktree ")).count(),
+            1,
+            "stale worktree metadata was not pruned: {listed}"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn remove_worktree_reclaims_only_exact_temporary_branches() {
+        assert!(is_temporary_worktree_branch("synara/deadbeef"));
+        assert!(is_temporary_worktree_branch("  SYNARA/DEADBEEF  "));
+        assert!(is_temporary_worktree_branch("dpcode/0123abcd"));
+        assert!(is_temporary_worktree_branch("t3code/deadbeef"));
+        assert!(!is_temporary_worktree_branch("synara/feature"));
+        assert!(!is_temporary_worktree_branch("synara/feature/demo"));
+        assert!(!is_temporary_worktree_branch("synara/semantic-branch"));
+        assert!(!is_temporary_worktree_branch("feature/deadbeef"));
+        assert!(!is_temporary_worktree_branch("dpcode/semantic-branch"));
+        assert!(!is_temporary_worktree_branch("synara/deadbee"));
+        assert!(!is_temporary_worktree_branch("main"));
+
+        let repo = init_repo("reclaim");
+        let cwd = repo.to_str().unwrap();
+        let parent = temp_path("reclaim-wt");
+        for (index, (branch, should_reclaim)) in [
+            ("synara/deadbeef", true),
+            ("synara/feature", false),
+            ("feature/deadbeef", false),
+            ("t3code/0123abcd", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let wt = parent.join(format!("wt-{index}"));
+            add_worktree(&repo, &wt, branch);
+            assert!(handle(
+                "git.removeWorktree",
+                &json!({
+                    "cwd": cwd,
+                    "path": wt.to_string_lossy(),
+                    "force": true,
+                    "reclaimTemporaryBranch": true,
+                }),
+            )
+            .unwrap()
+            .is_none());
+            assert!(!wt.exists());
+            let remaining = git(&repo, &["branch", "--list", branch]);
+            assert_eq!(
+                remaining.trim().is_empty(),
+                should_reclaim,
+                "branch {branch} reclamation mismatch: {remaining}"
+            );
+        }
+
+        let detached = parent.join("wt-detached");
+        add_detached_worktree(&repo, &detached);
+        assert!(handle(
+            "git.removeWorktree",
+            &json!({
+                "cwd": cwd,
+                "path": detached.to_string_lossy(),
+                "force": true,
+                "reclaimTemporaryBranch": true,
+            }),
+        )
+        .unwrap()
+        .is_none());
+        assert!(!detached.exists());
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn remove_worktree_waits_for_repository_mutation_permit() {
+        let repo = init_repo("mutation");
+        let cwd = repo.to_str().unwrap().to_string();
+        let parent = temp_path("mutation-wt");
+        let wt = parent.join("wt");
+        add_worktree(&repo, &wt, "topic-mutation");
+        let key = resolve_repository_mutation_key(&cwd);
+        let permit = acquire_repository_mutation(&cwd).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread_cwd = cwd.clone();
+        let thread_wt = wt.to_string_lossy().to_string();
+        let worker = std::thread::spawn(move || {
+            let result = handle(
+                "git.removeWorktree",
+                &json!({
+                    "cwd": thread_cwd,
+                    "path": thread_wt,
+                    "force": true,
+                }),
+            );
+            tx.send(result.map(|value| value.is_some())).unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while repository_mutation_count_for_test(&key) != Some(2) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "removeWorktree never queued behind the held permit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "removeWorktree bypassed the held mutation permit"
+        );
+        drop(permit);
+        assert!(!rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap());
+        worker.join().unwrap();
+        assert_eq!(repository_mutation_count_for_test(&key), None);
+        assert!(!wt.exists());
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn archive_cleanup_validation_checks_event_session_location_branch_and_owners() {
+        let root = temp_path("archive");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Archive Test"]);
+        git(&repo, &["config", "user.email", "archive@example.test"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "seed"]);
+
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(&worktrees).unwrap();
+        let wt = worktrees.join("wt");
+        add_worktree(&repo, &wt, "topic");
+        let wt_string = wt.to_string_lossy().to_string();
+        let worktrees_string = worktrees.to_string_lossy().to_string();
+        let archived_at = "2026-01-01T00:00:00.000Z";
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_events (
+                aggregate_kind TEXT, stream_id TEXT, sequence INTEGER,
+                event_type TEXT, payload_json TEXT
+            );
+            CREATE TABLE projection_threads (
+                thread_id TEXT, worktree_path TEXT,
+                associated_worktree_path TEXT, archived_at TEXT
+            );
+            CREATE TABLE projection_thread_sessions (
+                thread_id TEXT PRIMARY KEY, status TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (aggregate_kind, stream_id, sequence, event_type, payload_json) \
+             VALUES ('thread', 't1', 7, 'thread.archived', ?1)",
+            rusqlite::params![json!({"threadId": "t1", "archivedAt": archived_at}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, worktree_path, associated_worktree_path, archived_at) \
+             VALUES ('t1', ?1, NULL, ?2)",
+            rusqlite::params![wt_string, archived_at],
+        )
+        .unwrap();
+
+        fn validate(
+            conn: &rusqlite::Connection,
+            sequence: i64,
+            path: &str,
+            worktrees: &str,
+        ) -> Result<(), WsErr> {
+            validate_archive_worktree_removal(conn, "t1", sequence, path, worktrees)
+        }
+
+        assert!(validate(&conn, 7, &wt_string, &worktrees_string).is_ok());
+        assert_eq!(
+            validate(&conn, 8, &wt_string, &worktrees_string).unwrap_err().0,
+            "Archive cleanup is no longer safe for this task."
+        );
+
+        conn.execute(
+            "INSERT INTO projection_thread_sessions (thread_id, status) VALUES ('t1', 'running')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            validate(&conn, 7, &wt_string, &worktrees_string).unwrap_err().0,
+            "Archive cleanup is no longer safe for this task."
+        );
+        conn.execute(
+            "UPDATE projection_thread_sessions SET status = 'stopped' WHERE thread_id = 't1'",
+            [],
+        )
+        .unwrap();
+        assert!(validate(&conn, 7, &wt_string, &worktrees_string).is_ok());
+
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, worktree_path, associated_worktree_path, archived_at) \
+             VALUES ('t2', ?1, NULL, ?2)",
+            rusqlite::params![wt_string, archived_at],
+        )
+        .unwrap();
+        assert_eq!(
+            validate(&conn, 7, &wt_string, &worktrees_string).unwrap_err().0,
+            "Another task still refers to this worktree."
+        );
+        conn.execute("DELETE FROM projection_threads WHERE thread_id = 't2'", [])
+            .unwrap();
+
+        let outside = root.join("outside");
+        add_worktree(&repo, &outside, "outside-topic");
+        assert_eq!(
+            validate(
+                &conn,
+                7,
+                &outside.to_string_lossy(),
+                &worktrees_string,
+            )
+            .unwrap_err()
+            .0,
+            "Archive cleanup only removes managed worktrees."
+        );
+
+        let detached = worktrees.join("detached");
+        add_detached_worktree(&repo, &detached);
+        let detached_string = detached.to_string_lossy().to_string();
+        conn.execute(
+            "UPDATE projection_threads SET worktree_path = ?1 WHERE thread_id = 't1'",
+            rusqlite::params![detached_string],
+        )
+        .unwrap();
+        assert_eq!(
+            validate(&conn, 7, &detached_string, &worktrees_string)
+                .unwrap_err()
+                .0,
+            "Archive cleanup kept a worktree without a branch."
+        );
+
+        conn.execute(
+            "UPDATE projection_threads SET worktree_path = ?1, archived_at = 'other' WHERE thread_id = 't1'",
+            rusqlite::params![wt_string],
+        )
+        .unwrap();
+        assert_eq!(
+            validate(&conn, 7, &wt_string, &worktrees_string).unwrap_err().0,
+            "Archive cleanup is no longer safe for this task."
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

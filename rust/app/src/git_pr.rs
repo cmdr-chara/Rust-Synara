@@ -6387,14 +6387,14 @@ mod worktree_link_tests {
             &json!({
                 "cwd": cwd,
                 "branch": "HEAD",
-                "newBranch": "synara/domain-wt",
+                "newBranch": "synara/deadbeef",
                 "path": wt.to_string_lossy(),
             }),
         )
         .unwrap()
         .unwrap();
         assert_eq!(created["worktree"]["path"], wt.to_string_lossy().as_ref());
-        assert_eq!(created["worktree"]["branch"], "synara/domain-wt");
+        assert_eq!(created["worktree"]["branch"], "synara/deadbeef");
         assert!(wt.join("a.txt").is_file());
 
         let removed = crate::git_domain::handle(
@@ -6409,7 +6409,7 @@ mod worktree_link_tests {
         .unwrap();
         assert!(removed.is_none());
         assert!(!wt.exists());
-        let branches = stdout(cwd, &["branch", "--list", "synara/domain-wt"], "git").unwrap();
+        let branches = stdout(cwd, &["branch", "--list", "synara/deadbeef"], "git").unwrap();
         assert!(branches.trim().is_empty(), "branch was not reclaimed: {branches}");
 
         let blocked = dir.join("blocked");
