@@ -1053,6 +1053,17 @@ fn update(payload: &Value) -> Result<Value, WsErr> {
         )
         .map_err(|e| err(e.to_string()))?;
     }
+    if let Some(misfire_policy) = payload.get("misfirePolicy").filter(|v| !v.is_null()) {
+        conn.execute(
+            "UPDATE automation_definitions SET misfire_policy = ?2 \
+             WHERE automation_id = ?1",
+            rusqlite::params![
+                id,
+                misfire_policy.as_str().unwrap_or("coalesce")
+            ],
+        )
+        .map_err(|e| err(e.to_string()))?;
+    }
     if let Some(en) = payload.get("enabled") {
         let on = en.as_bool().unwrap_or(false);
         conn.execute(
@@ -1179,6 +1190,7 @@ pub(crate) struct AutomationDefinitionData {
     pub completion_policy_updated_at: String,
     pub minimum_interval_seconds: i64,
     pub max_runtime_seconds: Option<i64>,
+    pub misfire_policy: String,
     pub acknowledged_risks: Vec<String>,
     pub iteration_count: i64,
     pub managed_by_project: bool,
@@ -1196,8 +1208,8 @@ pub(crate) const DEF_LOAD_COLS: &str =
      COALESCE(completion_policy_version,0), \
      COALESCE(completion_policy_updated_at, updated_at, created_at, '1970-01-01T00:00:00.000Z'), \
      COALESCE(minimum_interval_seconds,60), max_runtime_seconds, \
-     COALESCE(acknowledged_risks_json,'[]'), COALESCE(iteration_count,0), \
-     COALESCE(managed_by_project,0), created_at, updated_at, archived_at";
+     COALESCE(misfire_policy,'coalesce'), COALESCE(acknowledged_risks_json,'[]'), \
+     COALESCE(iteration_count,0), COALESCE(managed_by_project,0), created_at, updated_at, archived_at";
 
 pub(crate) fn definition_from_load_row(
     row: &rusqlite::Row,
@@ -1205,7 +1217,8 @@ pub(crate) fn definition_from_load_row(
     let schedule_json: String = row.get(4)?;
     let model_selection_json: Option<String> = row.get(7)?;
     let completion_policy_json: String = row.get(20)?;
-    let acknowledged_risks_json: Option<String> = row.get(25)?;
+    let misfire_policy: Option<String> = row.get(25)?;
+    let acknowledged_risks_json: Option<String> = row.get(26)?;
     let acknowledged_risks = acknowledged_risks_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -1246,12 +1259,13 @@ pub(crate) fn definition_from_load_row(
         completion_policy_updated_at: row.get(22)?,
         minimum_interval_seconds: row.get(23)?,
         max_runtime_seconds: row.get(24)?,
+        misfire_policy: misfire_policy.unwrap_or_else(|| "coalesce".to_string()),
         acknowledged_risks,
-        iteration_count: row.get(26)?,
-        managed_by_project: row.get::<_, i64>(27)? != 0,
-        created_at: row.get(28)?,
-        updated_at: row.get(29)?,
-        archived_at: row.get(30)?,
+        iteration_count: row.get(27)?,
+        managed_by_project: row.get::<_, i64>(28)? != 0,
+        created_at: row.get(29)?,
+        updated_at: row.get(30)?,
+        archived_at: row.get(31)?,
     })
 }
 

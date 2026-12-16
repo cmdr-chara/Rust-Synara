@@ -693,6 +693,136 @@ fn claim_scheduled_run_on(
     Ok(inserted.then_some(run_id))
 }
 
+fn is_before_iso(value: &str, comparison: &str) -> bool {
+    match (parse_iso_ms_opt(value), parse_iso_ms_opt(comparison)) {
+        (Some(value_ms), Some(comparison_ms)) => value_ms < comparison_ms,
+        _ => false,
+    }
+}
+
+struct ScheduledOccurrence {
+    scheduled_for: String,
+    next_run_at: Option<String>,
+    skip: bool,
+}
+
+/// Upstream `scheduledOccurrenceForDefinition`: apply the misfire policy to
+/// the planned occurrence and advance the schedule from the chosen slot.
+fn scheduled_occurrence_for_definition(
+    automation: &DueAutomation,
+    now: &str,
+) -> ScheduledOccurrence {
+    let planned_scheduled_for = automation
+        .next_run_at
+        .clone()
+        .unwrap_or_else(|| now.to_string());
+    let missed = is_before_iso(&planned_scheduled_for, now);
+    let scheduled_for = if missed && automation.misfire_policy == "run-latest" {
+        now.to_string()
+    } else {
+        planned_scheduled_for
+    };
+    let next_run_at = crate::automation_schedule::compute_next_run_at_after(
+        &automation.schedule,
+        &scheduled_for,
+        now,
+        None,
+    )
+    .ok()
+    .flatten();
+    let skip = missed && automation.misfire_policy == "skip";
+    ScheduledOccurrence {
+        scheduled_for,
+        next_run_at,
+        skip,
+    }
+}
+
+/// Upstream `runDueDefinition`'s skip branch: durably record the missed
+/// occurrence as a skipped run without consuming an iteration, then advance
+/// (or complete a one-shot) in the same transaction.
+fn record_skipped_occurrence_on(
+    conn: &rusqlite::Connection,
+    automation: &DueAutomation,
+    scheduled_for: &str,
+    next_run_at: Option<&str>,
+    now: &str,
+) -> Result<(), WsErr> {
+    const SKIP_REASON: &str = "Scheduled occurrence was missed.";
+    let run_id = uuid_v4();
+    let continuation = continuation_thread_id(automation);
+    let thread_create_command_id = if continuation.is_none() {
+        Some(format!("{run_id}-thread-create"))
+    } else {
+        None
+    };
+    let permission_snapshot = make_permission_snapshot(automation, now).to_string();
+    let result_json = skipped_result(SKIP_REASON, now).to_string();
+    let schedule_type = automation
+        .schedule
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| err(format!("automation tx: {e}")))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO automation_runs
+         (run_id, automation_id, project_id, thread_id, turn_id, trigger_type, status,
+          scheduled_for, deferred_until, claimed_by, claimed_at, lease_expires_at,
+          started_at, finished_at, thread_create_command_id, turn_start_command_id,
+          message_id, error, result_json, permission_snapshot_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, NULL, NULL, 'scheduled', 'skipped', ?4, NULL, NULL, NULL, NULL,
+                 NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+        params![
+            run_id,
+            automation.id,
+            automation.project_id,
+            scheduled_for,
+            now,
+            thread_create_command_id,
+            format!("{run_id}-turn-start"),
+            format!("{run_id}-message"),
+            SKIP_REASON,
+            result_json,
+            permission_snapshot,
+            now,
+        ],
+    )
+    .map_err(|e| err(format!("automation run insert: {e}")))?;
+    let changed = if schedule_type == "once" && next_run_at.is_none() {
+        tx.execute(
+            "UPDATE automation_definitions
+             SET enabled = 0, next_run_at = NULL, disabled_reason = 'schedule',
+                 disabled_at = ?2, updated_at = ?2
+             WHERE automation_id = ?1
+               AND archived_at IS NULL
+               AND enabled = 1
+               AND updated_at = ?3",
+            params![automation.id, now, automation.updated_at],
+        )
+        .map_err(|e| err(format!("automation schedule advance: {e}")))?
+    } else {
+        tx.execute(
+            "UPDATE automation_definitions
+             SET next_run_at = ?2, updated_at = ?3
+             WHERE automation_id = ?1
+               AND archived_at IS NULL
+               AND enabled = 1
+               AND updated_at = ?4",
+            params![automation.id, next_run_at, now, automation.updated_at],
+        )
+        .map_err(|e| err(format!("automation schedule advance: {e}")))?
+    };
+    if changed != 1 {
+        tx.rollback().ok();
+        return Ok(());
+    }
+    tx.commit()
+        .map_err(|e| err(format!("automation tx commit: {e}")))?;
+    Ok(())
+}
+
 fn fire_occurrence_on(
     conn: &rusqlite::Connection,
     automation: &DueAutomation,
@@ -702,21 +832,18 @@ fn fire_occurrence_on(
     if automation.proposal_state.as_deref() == Some("pending") {
         return Ok(None);
     }
-    let scheduled_for = automation.next_run_at.clone().unwrap_or_else(|| now.to_string());
-    // Advance the schedule past NOW (coalescing downtime), never replaying
-    // missed occurrences — upstream computeNextAutomationRunAtAfter.
-    let next = crate::automation_schedule::compute_next_run_at_after(
-        &automation.schedule,
-        &scheduled_for,
-        now,
-        None,
-    )
-    .unwrap_or(None);
+    let occurrence = scheduled_occurrence_for_definition(automation, now);
+    let scheduled_for = occurrence.scheduled_for;
+    let next = occurrence.next_run_at;
     let schedule_type = automation
         .schedule
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if occurrence.skip {
+        record_skipped_occurrence_on(conn, automation, &scheduled_for, next.as_deref(), now)?;
+        return Ok(None);
+    }
     if let Some(disabled_reason) = provider_disabled_reason_with_settings(automation, settings) {
         if schedule_type == "once" {
             let deferred_until = retry_after_now(now);
@@ -3469,6 +3596,143 @@ mod tests {
             )
             .unwrap();
         assert_eq!(scheduled_runs, 1);
+    }
+
+    #[test]
+    fn misfire_policy_skip_records_and_advances_missed_occurrence() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:11:00.000Z";
+        insert_definition(&conn, "auto-misfire-skip", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"interval\",\"everySeconds\":300}', \
+                 misfire_policy = 'skip', next_run_at = '2026-06-16T10:05:00.000Z' \
+             WHERE automation_id = 'auto-misfire-skip'",
+            [],
+        )
+        .unwrap();
+
+        let settings = provider_enabled_settings();
+        let mut dispatched = Vec::new();
+        let ran = run_due_once_with_settings(&conn, now, "owner", 3, &settings, &mut |job| {
+            dispatched.push(job.run_id.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        assert!(dispatched.is_empty());
+
+        let (next_run, iterations, enabled): (Option<String>, i64, i64) = conn
+            .query_row(
+                "SELECT next_run_at, iteration_count, enabled FROM automation_definitions \
+                 WHERE automation_id = 'auto-misfire-skip'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(next_run.as_deref(), Some("2026-06-16T10:15:00.000Z"));
+        assert_eq!(iterations, 0);
+        assert_eq!(enabled, 1);
+
+        let (status, error, scheduled_for, trigger_type, thread_id, finished_at, result_json): (
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT status, error, scheduled_for, trigger_type, thread_id, finished_at, \
+                        result_json FROM automation_runs WHERE automation_id = 'auto-misfire-skip'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(status, "skipped");
+        assert_eq!(error.as_deref(), Some("Scheduled occurrence was missed."));
+        assert_eq!(scheduled_for, "2026-06-16T10:05:00.000Z");
+        assert_eq!(trigger_type, "scheduled");
+        assert_eq!(thread_id, None);
+        assert_eq!(finished_at.as_deref(), Some(now));
+        let result: Value = serde_json::from_str(&result_json.unwrap()).unwrap();
+        assert_eq!(result["outcome"], json!("no-findings"));
+        assert_eq!(
+            result["summary"],
+            json!("Scheduled occurrence was missed.")
+        );
+        assert_eq!(result["severity"], json!("info"));
+        assert_eq!(result["unread"], json!(false));
+        assert_eq!(result["archivedAt"], json!(now));
+
+        let runs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automation_runs \
+                 WHERE automation_id = 'auto-misfire-skip'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn misfire_policy_run_latest_runs_current_slot_and_advances() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:11:00.000Z";
+        insert_definition(&conn, "auto-misfire-latest", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"interval\",\"everySeconds\":300}', \
+                 misfire_policy = 'run-latest', next_run_at = '2026-06-16T10:05:00.000Z' \
+             WHERE automation_id = 'auto-misfire-latest'",
+            [],
+        )
+        .unwrap();
+
+        let settings = provider_enabled_settings();
+        let mut dispatched = Vec::new();
+        let ran = run_due_once_with_settings(&conn, now, "owner", 3, &settings, &mut |job| {
+            dispatched.push((job.automation.id.clone(), job.scheduled_for.clone()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        assert_eq!(dispatched, vec![("auto-misfire-latest".to_string(), now.to_string())]);
+
+        let (next_run, iterations): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT next_run_at, iteration_count FROM automation_definitions \
+                 WHERE automation_id = 'auto-misfire-latest'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(next_run.as_deref(), Some("2026-06-16T10:16:00.000Z"));
+        assert_eq!(iterations, 1);
+
+        let (status, scheduled_for, trigger_type): (String, String, String) = conn
+            .query_row(
+                "SELECT status, scheduled_for, trigger_type FROM automation_runs \
+                 WHERE automation_id = 'auto-misfire-latest'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(scheduled_for, now);
+        assert_eq!(trigger_type, "scheduled");
     }
 
     #[test]
