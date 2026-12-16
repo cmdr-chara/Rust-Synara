@@ -2663,7 +2663,7 @@ fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value,
         None
     };
     let text = if source_present {
-        crate::hub_work::render_hub_work_prompt(&message, &source_messages)
+        crate::hub_work::render_hub_work_prompt(None, &message, &source_messages)
     } else {
         message
     };
