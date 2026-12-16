@@ -844,10 +844,44 @@ fn pi_trust_key(path: &Path) -> String {
     }
 }
 
-fn pi_file_url_to_path(value: &str) -> Option<String> {
-    let url = reqwest::Url::parse(value).ok()?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PiPathError {
+    InvalidUrl,
+    InvalidFilePath(&'static str),
+    InvalidHost,
+    MalformedUri,
+}
+
+impl std::fmt::Display for PiPathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidUrl => f.write_str("Invalid URL"),
+            Self::InvalidFilePath(message) => f.write_str(message),
+            Self::InvalidHost => {
+                let platform = if cfg!(target_os = "macos") {
+                    "darwin"
+                } else {
+                    std::env::consts::OS
+                };
+                write!(f, "File URL host must be \"localhost\" or empty on {platform}")
+            }
+            Self::MalformedUri => f.write_str("URI malformed"),
+        }
+    }
+}
+
+impl std::error::Error for PiPathError {}
+
+impl From<PiPathError> for String {
+    fn from(error: PiPathError) -> Self {
+        error.to_string()
+    }
+}
+
+fn pi_file_url_to_path(value: &str) -> Result<String, PiPathError> {
+    let url = reqwest::Url::parse(value).map_err(|_| PiPathError::InvalidUrl)?;
     if url.scheme() != "file" {
-        return None;
+        return Err(PiPathError::InvalidUrl);
     }
     let host = url.host_str().unwrap_or("");
     let pathname = url.path();
@@ -872,7 +906,9 @@ fn pi_file_url_to_path(value: &str) -> Option<String> {
                 let second = bytes[index + 1];
                 let third = bytes[index + 2] | 0x20;
                 if (second == b'2' && third == b'f') || (second == b'5' && third == b'c') {
-                    return None;
+                    return Err(PiPathError::InvalidFilePath(
+                        "File URL path must not include encoded \\ or / characters",
+                    ));
                 }
             }
         }
@@ -882,7 +918,9 @@ fn pi_file_url_to_path(value: &str) -> Option<String> {
                 let second = bytes[index + 1];
                 let third = bytes[index + 2] | 0x20;
                 if second == b'2' && third == b'f' {
-                    return None;
+                    return Err(PiPathError::InvalidFilePath(
+                        "File URL path must not include encoded / characters",
+                    ));
                 }
             }
         }
@@ -890,10 +928,11 @@ fn pi_file_url_to_path(value: &str) -> Option<String> {
     if cfg!(windows) {
         let mut converted = pathname.replace('/', "\\");
         if converted.contains('%') {
-            converted = pi_percent_decode(&converted)?;
+            converted =
+                pi_percent_decode(&converted).ok_or(PiPathError::MalformedUri)?;
         }
         if !host.is_empty() {
-            return Some(format!(r"\\{host}{converted}"));
+            return Ok(format!(r"\\{host}{converted}"));
         }
         let converted_bytes = converted.as_bytes();
         if converted_bytes.len() < 3
@@ -901,22 +940,28 @@ fn pi_file_url_to_path(value: &str) -> Option<String> {
             || !converted_bytes[1].is_ascii_alphabetic()
             || converted_bytes[2] != b':'
         {
-            return None;
+            return Err(PiPathError::InvalidFilePath(
+                "File URL path must be absolute",
+            ));
         }
-        Some(converted[1..].to_string())
+        Ok(converted[1..].to_string())
     } else {
         if !host.is_empty() {
-            return None;
+            return Err(PiPathError::InvalidHost);
         }
         if pathname.contains('%') {
-            pi_percent_decode(pathname)
+            pi_percent_decode(pathname).ok_or(PiPathError::MalformedUri)
         } else {
-            Some(pathname.to_string())
+            Ok(pathname.to_string())
         }
     }
 }
 
-fn pi_normalize_path_text(input: &str, home_dir: &Path, trim: bool) -> Option<String> {
+fn pi_normalize_path_text(
+    input: &str,
+    home_dir: &Path,
+    trim: bool,
+) -> Result<String, PiPathError> {
     let mut value = if trim {
         input.trim().to_string()
     } else {
@@ -959,17 +1004,22 @@ fn pi_normalize_path_text(input: &str, home_dir: &Path, trim: bool) -> Option<St
     };
     if let Some(rest) = tilde_rest {
         if rest.is_empty() {
-            return Some(home_dir.to_string_lossy().into_owned());
+            return Ok(home_dir.to_string_lossy().into_owned());
         }
-        return Some(home_dir.join(rest).to_string_lossy().into_owned());
+        return Ok(home_dir.join(rest).to_string_lossy().into_owned());
     }
     if value.starts_with("file://") {
         return pi_file_url_to_path(&value);
     }
-    Some(value)
+    Ok(value)
 }
 
-fn pi_resolve_path(input: &str, base_dir: &Path, home_dir: &Path, trim: bool) -> Option<PathBuf> {
+fn pi_resolve_path(
+    input: &str,
+    base_dir: &Path,
+    home_dir: &Path,
+    trim: bool,
+) -> Result<PathBuf, PiPathError> {
     let normalized = pi_normalize_path_text(input, home_dir, trim)?;
     let candidate = PathBuf::from(&normalized);
     let joined = if candidate.is_absolute() {
@@ -977,16 +1027,15 @@ fn pi_resolve_path(input: &str, base_dir: &Path, home_dir: &Path, trim: bool) ->
     } else {
         base_dir.join(candidate)
     };
-    Some(pi_lexical_normalize(&joined))
+    Ok(pi_lexical_normalize(&joined))
 }
 
-fn pi_pattern_posix(pattern: &str, home_dir: &Path) -> String {
-    let normalized =
-        pi_normalize_path_text(pattern, home_dir, false).unwrap_or_else(|| pattern.to_string());
+fn pi_pattern_posix(pattern: &str, home_dir: &Path) -> Result<String, PiPathError> {
+    let normalized = pi_normalize_path_text(pattern, home_dir, false)?;
     if cfg!(windows) {
-        normalized.replace('\\', "/")
+        Ok(normalized.replace('\\', "/"))
     } else {
-        normalized
+        Ok(normalized)
     }
 }
 
@@ -1127,9 +1176,9 @@ fn pi_matches_any_pattern(
     patterns: &[String],
     base_dir: &Path,
     home_dir: &Path,
-) -> bool {
+) -> Result<bool, PiPathError> {
     if patterns.is_empty() {
-        return false;
+        return Ok(false);
     }
     let file_posix = pi_to_posix(file_path);
     let rel = pi_relative_posix(base_dir, file_path);
@@ -1147,19 +1196,23 @@ fn pi_matches_any_pattern(
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_default();
     let parent_posix = parent.map(pi_to_posix).unwrap_or_default();
-    patterns.iter().any(|pattern| {
-        let normalized = pi_pattern_posix(pattern, home_dir);
-        pi_minimatch(&rel, &normalized)
+    for pattern in patterns {
+        let normalized = pi_pattern_posix(pattern, home_dir)?;
+        if pi_minimatch(&rel, &normalized)
             || pi_minimatch(&name, &normalized)
             || pi_minimatch(&file_posix, &normalized)
             || (is_skill_file
                 && (pi_minimatch(&parent_rel, &normalized)
                     || pi_minimatch(&parent_name, &normalized)
                     || pi_minimatch(&parent_posix, &normalized)))
-    })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-fn pi_normalize_exact_pattern(pattern: &str, home_dir: &Path) -> String {
+fn pi_normalize_exact_pattern(pattern: &str, home_dir: &Path) -> Result<String, PiPathError> {
     let stripped = pattern
         .strip_prefix("./")
         .or_else(|| pattern.strip_prefix(".\\"))
@@ -1172,9 +1225,9 @@ fn pi_matches_any_exact_pattern(
     patterns: &[String],
     base_dir: &Path,
     home_dir: &Path,
-) -> bool {
+) -> Result<bool, PiPathError> {
     if patterns.is_empty() {
-        return false;
+        return Ok(false);
     }
     let file_posix = pi_to_posix(file_path);
     let rel = pi_relative_posix(base_dir, file_path);
@@ -1188,13 +1241,16 @@ fn pi_matches_any_exact_pattern(
         .map(|path| pi_relative_posix(base_dir, path))
         .unwrap_or_default();
     let parent_posix = parent.map(pi_to_posix).unwrap_or_default();
-    patterns.iter().any(|pattern| {
-        let normalized = pi_normalize_exact_pattern(pattern, home_dir);
-        normalized == rel
+    for pattern in patterns {
+        let normalized = pi_normalize_exact_pattern(pattern, home_dir)?;
+        if normalized == rel
             || normalized == file_posix
-            || (is_skill_file
-                && (normalized == parent_rel || normalized == parent_posix))
-    })
+            || (is_skill_file && (normalized == parent_rel || normalized == parent_posix))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn pi_is_pattern_entry(entry: &str) -> bool {
@@ -1226,7 +1282,7 @@ fn pi_apply_patterns(
     patterns: &[String],
     base_dir: &Path,
     home_dir: &Path,
-) -> HashSet<PathBuf> {
+) -> Result<HashSet<PathBuf>, PiPathError> {
     let mut includes = Vec::new();
     let mut excludes = Vec::new();
     let mut force_includes = Vec::new();
@@ -1245,30 +1301,42 @@ fn pi_apply_patterns(
     let mut result: Vec<PathBuf> = if includes.is_empty() {
         all_files.to_vec()
     } else {
-        all_files
-            .iter()
-            .filter(|file| pi_matches_any_pattern(file, &includes, base_dir, home_dir))
-            .cloned()
-            .collect()
+        let mut matched = Vec::new();
+        for file in all_files {
+            if pi_matches_any_pattern(file, &includes, base_dir, home_dir)? {
+                matched.push(file.clone());
+            }
+        }
+        matched
     };
     if !excludes.is_empty() {
-        result.retain(|file| !pi_matches_any_pattern(file, &excludes, base_dir, home_dir));
+        let mut retained = Vec::new();
+        for file in result {
+            if !pi_matches_any_pattern(&file, &excludes, base_dir, home_dir)? {
+                retained.push(file);
+            }
+        }
+        result = retained;
     }
     if !force_includes.is_empty() {
         for file in all_files {
             if !result.contains(file)
-                && pi_matches_any_exact_pattern(file, &force_includes, base_dir, home_dir)
+                && pi_matches_any_exact_pattern(file, &force_includes, base_dir, home_dir)?
             {
                 result.push(file.clone());
             }
         }
     }
     if !force_excludes.is_empty() {
-        result.retain(|file| {
-            !pi_matches_any_exact_pattern(file, &force_excludes, base_dir, home_dir)
-        });
+        let mut retained = Vec::new();
+        for file in result {
+            if !pi_matches_any_exact_pattern(&file, &force_excludes, base_dir, home_dir)? {
+                retained.push(file);
+            }
+        }
+        result = retained;
     }
-    result.into_iter().collect()
+    Ok(result.into_iter().collect())
 }
 
 fn pi_is_enabled_by_overrides(
@@ -1276,23 +1344,25 @@ fn pi_is_enabled_by_overrides(
     entries: &[String],
     base_dir: &Path,
     home_dir: &Path,
-) -> bool {
+) -> Result<bool, PiPathError> {
     let (excludes, force_includes, force_excludes) = pi_overrides(entries);
     let mut enabled = true;
-    if !excludes.is_empty() && pi_matches_any_pattern(file_path, &excludes, base_dir, home_dir) {
+    if !excludes.is_empty()
+        && pi_matches_any_pattern(file_path, &excludes, base_dir, home_dir)?
+    {
         enabled = false;
     }
     if !force_includes.is_empty()
-        && pi_matches_any_exact_pattern(file_path, &force_includes, base_dir, home_dir)
+        && pi_matches_any_exact_pattern(file_path, &force_includes, base_dir, home_dir)?
     {
         enabled = true;
     }
     if !force_excludes.is_empty()
-        && pi_matches_any_exact_pattern(file_path, &force_excludes, base_dir, home_dir)
+        && pi_matches_any_exact_pattern(file_path, &force_excludes, base_dir, home_dir)?
     {
         enabled = false;
     }
-    enabled
+    Ok(enabled)
 }
 
 fn pi_migrate_settings(value: &mut Value) {
@@ -1706,7 +1776,7 @@ fn pi_add_local_skill_resources(
     base_dir: &Path,
     home_dir: &Path,
     rank: i32,
-) {
+) -> Result<(), PiPathError> {
     let mut plain: Vec<&str> = Vec::new();
     let mut patterns: Vec<String> = Vec::new();
     for entry in entries {
@@ -1718,9 +1788,7 @@ fn pi_add_local_skill_resources(
     }
     let mut all_files: Vec<PathBuf> = Vec::new();
     for entry in plain {
-        let Some(resolved) = pi_resolve_path(entry, base_dir, home_dir, true) else {
-            continue;
-        };
+        let resolved = pi_resolve_path(entry, base_dir, home_dir, true)?;
         let Ok(metadata) = fs::metadata(&resolved) else {
             continue;
         };
@@ -1730,11 +1798,12 @@ fn pi_add_local_skill_resources(
             all_files.extend(collect_pi_skill_files(&resolved, PiSkillMode::Pi));
         }
     }
-    let enabled = pi_apply_patterns(&all_files, &patterns, base_dir, home_dir);
+    let enabled = pi_apply_patterns(&all_files, &patterns, base_dir, home_dir)?;
     for file in all_files {
         let is_enabled = enabled.contains(&file);
         accumulator.add(file, "local", rank, is_enabled);
     }
+    Ok(())
 }
 
 fn pi_skill_resources(
@@ -1776,7 +1845,7 @@ fn pi_skill_resources(
             &project_base,
             &home_path,
             0,
-        );
+        )?;
     }
     pi_add_local_skill_resources(
         &mut accumulator,
@@ -1784,7 +1853,7 @@ fn pi_skill_resources(
         &global_base,
         &home_path,
         2,
-    );
+    )?;
     for root in pi_auto_skill_roots(&cwd_path, &home_path, &agent_path, project_trusted) {
         let overrides = if root.scope == "project" {
             &project_entries
@@ -1793,7 +1862,7 @@ fn pi_skill_resources(
         };
         for file in collect_pi_skill_files(&root.path, root.mode) {
             let enabled =
-                pi_is_enabled_by_overrides(&file, overrides, &root.base_dir, &home_path);
+                pi_is_enabled_by_overrides(&file, overrides, &root.base_dir, &home_path)?;
             accumulator.add(file, "auto", root.rank, enabled);
         }
     }
@@ -2704,17 +2773,19 @@ fn pi_package_identity(
     agent_dir: &Path,
     home_dir: &Path,
     project_trusted: bool,
-) -> Option<String> {
+) -> Result<Option<String>, PiPathError> {
     match pi_parse_package_source(source) {
-        PiPackageSource::Npm(npm) => Some(format!("npm:{}", npm.name)),
-        PiPackageSource::Git(git) => Some(format!("git:{}/{}", git.host, git.path)),
+        PiPackageSource::Npm(npm) => Ok(Some(format!("npm:{}", npm.name))),
+        PiPackageSource::Git(git) => Ok(Some(format!("git:{}/{}", git.host, git.path))),
         PiPackageSource::Local { path } => {
-            let base = pi_scoped_base_dir(scope, cwd, agent_dir, project_trusted).ok()?;
+            let Ok(base) = pi_scoped_base_dir(scope, cwd, agent_dir, project_trusted) else {
+                return Ok(None);
+            };
             let resolved = pi_resolve_path(&path, &base, home_dir, true)?;
-            Some(format!(
+            Ok(Some(format!(
                 "local:{}",
                 pi_lexical_normalize(&absolute_skill_path(&resolved)).to_string_lossy()
-            ))
+            )))
         }
     }
 }
@@ -2726,12 +2797,12 @@ fn pi_collect_configured_scope(
     agent_dir: &Path,
     home_dir: &Path,
     project_trusted: bool,
-) -> Vec<PiConfiguredPackage> {
+) -> Result<Vec<PiConfiguredPackage>, PiPathError> {
     let Some(packages) = settings
         .and_then(|record| record.get("packages"))
         .and_then(Value::as_array)
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for entry in packages {
@@ -2758,7 +2829,8 @@ fn pi_collect_configured_scope(
             agent_dir,
             home_dir,
             project_trusted,
-        ) else {
+        )?
+        else {
             continue;
         };
         out.push(PiConfiguredPackage {
@@ -2769,7 +2841,7 @@ fn pi_collect_configured_scope(
             autoload_false,
         });
     }
-    out
+    Ok(out)
 }
 
 fn pi_configured_packages(
@@ -2779,7 +2851,7 @@ fn pi_configured_packages(
     agent_dir: &Path,
     home_dir: &Path,
     project_trusted: bool,
-) -> Vec<PiConfiguredPackage> {
+) -> Result<Vec<PiConfiguredPackage>, PiPathError> {
     let mut all = Vec::new();
     if project_trusted {
         all.extend(pi_collect_configured_scope(
@@ -2789,7 +2861,7 @@ fn pi_configured_packages(
             agent_dir,
             home_dir,
             project_trusted,
-        ));
+        )?);
     }
     all.extend(pi_collect_configured_scope(
         global_settings,
@@ -2798,7 +2870,7 @@ fn pi_configured_packages(
         agent_dir,
         home_dir,
         project_trusted,
-    ));
+    )?);
     let mut result: Vec<PiConfiguredPackage> = Vec::new();
     for entry in all {
         if let Some(index) = result
@@ -2817,7 +2889,7 @@ fn pi_configured_packages(
         }
         result.push(entry);
     }
-    result
+    Ok(result)
 }
 
 fn pi_resolve_npm_command(
@@ -3520,47 +3592,47 @@ fn pi_manifest_enabled_files(
     entries: &[String],
     root: &Path,
     home_dir: &Path,
-) -> Vec<(PathBuf, bool)> {
+) -> Result<Vec<(PathBuf, bool)>, PiPathError> {
     let all_files = pi_collect_files_from_manifest_entries(entries, root);
     let patterns: Vec<String> = entries
         .iter()
         .filter(|entry| pi_package_is_override_pattern(entry))
         .cloned()
         .collect();
-    let enabled = pi_apply_patterns(&all_files, &patterns, root, home_dir);
-    all_files
+    let enabled = pi_apply_patterns(&all_files, &patterns, root, home_dir)?;
+    Ok(all_files
         .into_iter()
         .filter(|file| enabled.contains(file))
         .map(|file| (file, true))
-        .collect()
+        .collect())
 }
 
 fn pi_collect_manifest_skill_files(
     package_root: &Path,
     home_dir: &Path,
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, PiPathError> {
     let manifest = pi_read_pi_manifest(package_root);
     let entries = manifest
         .as_ref()
         .and_then(|manifest| manifest.get("skills"))
         .and_then(pi_manifest_entries);
     if let Some(entries) = entries.filter(|entries| !entries.is_empty()) {
-        return pi_manifest_enabled_files(&entries, package_root, home_dir)
+        return Ok(pi_manifest_enabled_files(&entries, package_root, home_dir)?
             .into_iter()
             .map(|(file, _)| file)
-            .collect();
+            .collect());
     }
     let dir = package_root.join("skills");
     if !dir.exists() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    collect_pi_skill_files(&dir, PiSkillMode::Pi)
+    Ok(collect_pi_skill_files(&dir, PiSkillMode::Pi))
 }
 
 fn pi_package_default_skill_files(
     package_root: &Path,
     home_dir: &Path,
-) -> Vec<(PathBuf, bool)> {
+) -> Result<Vec<(PathBuf, bool)>, PiPathError> {
     let manifest = pi_read_pi_manifest(package_root);
     if let Some(entries) = manifest
         .as_ref()
@@ -3571,34 +3643,34 @@ fn pi_package_default_skill_files(
     }
     let dir = package_root.join("skills");
     if !dir.exists() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    collect_pi_skill_files(&dir, PiSkillMode::Pi)
+    Ok(collect_pi_skill_files(&dir, PiSkillMode::Pi)
         .into_iter()
         .map(|file| (file, true))
-        .collect()
+        .collect())
 }
 
 fn pi_package_filter_skill_files(
     package_root: &Path,
     user_patterns: &[String],
     home_dir: &Path,
-) -> Vec<(PathBuf, bool)> {
-    let all_files = pi_collect_manifest_skill_files(package_root, home_dir);
+) -> Result<Vec<(PathBuf, bool)>, PiPathError> {
+    let all_files = pi_collect_manifest_skill_files(package_root, home_dir)?;
     if user_patterns.is_empty() {
-        return all_files
+        return Ok(all_files
             .into_iter()
             .map(|file| (file, false))
-            .collect();
+            .collect());
     }
-    let enabled = pi_apply_patterns(&all_files, user_patterns, package_root, home_dir);
-    all_files
+    let enabled = pi_apply_patterns(&all_files, user_patterns, package_root, home_dir)?;
+    Ok(all_files
         .into_iter()
         .map(|file| {
             let is_enabled = enabled.contains(&file);
             (file, is_enabled)
         })
-        .collect()
+        .collect())
 }
 
 fn pi_apply_autoload_disabled_patterns(
@@ -3606,7 +3678,7 @@ fn pi_apply_autoload_disabled_patterns(
     patterns: &[String],
     base_dir: &Path,
     home_dir: &Path,
-) -> Vec<(PathBuf, bool)> {
+) -> Result<Vec<(PathBuf, bool)>, PiPathError> {
     let mut result: Vec<(PathBuf, bool)> = Vec::new();
     for pattern in patterns {
         let (target, enabled, exact) = if let Some(rest) = pattern.strip_prefix('+') {
@@ -3625,9 +3697,9 @@ fn pi_apply_autoload_disabled_patterns(
                     &[target.to_string()],
                     base_dir,
                     home_dir,
-                )
+                )?
             } else {
-                pi_matches_any_pattern(file, &[target.to_string()], base_dir, home_dir)
+                pi_matches_any_pattern(file, &[target.to_string()], base_dir, home_dir)?
             };
             if !matched {
                 continue;
@@ -3639,18 +3711,18 @@ fn pi_apply_autoload_disabled_patterns(
             }
         }
     }
-    result
+    Ok(result)
 }
 
 fn pi_package_delta_skill_files(
     package_root: &Path,
     user_patterns: &[String],
     home_dir: &Path,
-) -> Vec<(PathBuf, bool)> {
+) -> Result<Vec<(PathBuf, bool)>, PiPathError> {
     if user_patterns.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let all_files = pi_collect_manifest_skill_files(package_root, home_dir);
+    let all_files = pi_collect_manifest_skill_files(package_root, home_dir)?;
     pi_apply_autoload_disabled_patterns(&all_files, user_patterns, package_root, home_dir)
 }
 
@@ -3660,7 +3732,7 @@ fn pi_collect_package_skill_resources(
     source_label: &str,
     home_dir: &Path,
     accumulator: &mut PiSkillAccumulator,
-) {
+) -> Result<(), PiPathError> {
     let entries: Vec<(PathBuf, bool)> = if let Some(filter) = filter {
         let autoload_false = filter.get("autoload").and_then(Value::as_bool) == Some(false);
         let patterns = filter
@@ -3677,20 +3749,21 @@ fn pi_collect_package_skill_resources(
                 package_root,
                 patterns.as_deref().unwrap_or(&[]),
                 home_dir,
-            )
+            )?
         } else if let Some(patterns) = patterns {
-            pi_package_filter_skill_files(package_root, &patterns, home_dir)
+            pi_package_filter_skill_files(package_root, &patterns, home_dir)?
         } else {
-            pi_package_default_skill_files(package_root, home_dir)
+            pi_package_default_skill_files(package_root, home_dir)?
         }
     } else {
         let manifest = pi_read_pi_manifest(package_root);
         if let Some(manifest) = manifest {
-            manifest
-                .get("skills")
-                .and_then(pi_manifest_entries)
-                .map(|entries| pi_manifest_enabled_files(&entries, package_root, home_dir))
-                .unwrap_or_default()
+            match manifest.get("skills").and_then(pi_manifest_entries) {
+                Some(entries) => {
+                    pi_manifest_enabled_files(&entries, package_root, home_dir)?
+                }
+                None => Vec::new(),
+            }
         } else {
             let dir = package_root.join("skills");
             if dir.exists() {
@@ -3711,6 +3784,7 @@ fn pi_collect_package_skill_resources(
             enabled,
         );
     }
+    Ok(())
 }
 
 fn pi_package_skill_resources(
@@ -3730,7 +3804,7 @@ fn pi_package_skill_resources(
         agent_dir,
         home_dir,
         project_trusted,
-    );
+    )?;
     if packages.is_empty() {
         return Ok(());
     }
@@ -3757,9 +3831,7 @@ fn pi_package_skill_resources(
                     agent_dir,
                     project_trusted,
                 )?;
-                let Some(resolved) = pi_resolve_path(&path, &base, home_dir, true) else {
-                    continue;
-                };
+                let resolved = pi_resolve_path(&path, &base, home_dir, true)?;
                 let Ok(metadata) = fs::metadata(&resolved) else {
                     continue;
                 };
@@ -3772,7 +3844,7 @@ fn pi_package_skill_resources(
                     &entry.source,
                     home_dir,
                     accumulator,
-                );
+                )?;
             }
             PiPackageSource::Npm(source) => {
                 let install_root = pi_npm_install_root(
@@ -3824,7 +3896,7 @@ fn pi_package_skill_resources(
                     &entry.source,
                     home_dir,
                     accumulator,
-                );
+                )?;
             }
             PiPackageSource::Git(source) => {
                 let Some(install_path) = pi_git_install_path(
@@ -3861,7 +3933,7 @@ fn pi_package_skill_resources(
                     &entry.source,
                     home_dir,
                     accumulator,
-                );
+                )?;
             }
         }
     }
@@ -7066,118 +7138,127 @@ exit 0
     fn pi_file_url_normalization_matches_pi_1_4_0_paths() {
         let home = Path::new("/home/tester");
         let normalized = |value: &str| pi_normalize_path_text(value, home, true);
+        let path = |value: &str| normalized(value).expect("valid file URL");
 
         #[cfg(windows)]
         {
             assert_eq!(
-                normalized("  file:///C:/Work/pkg%20one  "),
-                Some(r"C:\Work\pkg one".to_string())
+                path("  file:///C:/Work/pkg%20one  "),
+                r"C:\Work\pkg one".to_string()
+            );
+            assert_eq!(path("file:///c:/Work/pkg"), r"c:\Work\pkg".to_string());
+            assert_eq!(path("file:///C|/Work/pkg"), r"C:\Work\pkg".to_string());
+            assert_eq!(path("file:///C|/../Work/pkg"), r"C:\Work\pkg".to_string());
+            assert_eq!(path("file:///C|"), "C:".to_string());
+            assert_eq!(path("file:///w|/Work/pkg"), r"w:\Work\pkg".to_string());
+            assert_eq!(
+                normalized("file:///C|Work/pkg"),
+                Err(PiPathError::InvalidFilePath(
+                    "File URL path must be absolute"
+                ))
             );
             assert_eq!(
-                normalized("file:///c:/Work/pkg"),
-                Some(r"c:\Work\pkg".to_string())
+                path("file:///C:/Work/%2e%2e/pkg"),
+                r"C:\pkg".to_string()
             );
             assert_eq!(
-                normalized("file:///C|/Work/pkg"),
-                Some(r"C:\Work\pkg".to_string())
+                path("file:///C:/Work/pkg%2520one"),
+                r"C:\Work\pkg%20one".to_string()
             );
             assert_eq!(
-                normalized("file:///C|/../Work/pkg"),
-                Some(r"C:\Work\pkg".to_string())
+                path("file:///C:/W%C3%B6rk%20%E2%9C%93"),
+                r"C:\Wörk ✓".to_string()
             );
-            assert_eq!(normalized("file:///C|"), Some("C:".to_string()));
+            assert_eq!(path("file://localhost/C:/Work/pkg"), r"C:\Work\pkg".to_string());
+            assert_eq!(path("file://LOCALHOST/C:/Work/pkg"), r"C:\Work\pkg".to_string());
+            assert_eq!(path("file://%6cocalhost/C:/Work/pkg"), r"C:\Work\pkg".to_string());
+            assert_eq!(path("file://server/share/pkg"), r"\\server\share\pkg".to_string());
+            assert_eq!(path("file://./C:/Work/pkg"), r"\\.\C:\Work\pkg".to_string());
             assert_eq!(
-                normalized("file:///w|/Work/pkg"),
-                Some(r"w:\Work\pkg".to_string())
+                path("file://127.0.0.1/C:/Work/pkg"),
+                r"\\127.0.0.1\C:\Work\pkg".to_string()
             );
-            assert_eq!(normalized("file:///C|Work/pkg"), None);
+            let encoded_slash = Err(PiPathError::InvalidFilePath(
+                "File URL path must not include encoded \\ or / characters",
+            ));
+            assert_eq!(normalized("file:///C:/bad%2Fpath"), encoded_slash);
+            assert_eq!(normalized("file:///C:/bad%2fpath"), encoded_slash);
+            assert_eq!(normalized("file:///C:/bad%5Cpath"), encoded_slash);
+            assert_eq!(normalized("file:///C:/bad%5cpath"), encoded_slash);
             assert_eq!(
-                normalized("file:///C:/Work/%2e%2e/pkg"),
-                Some(r"C:\pkg".to_string())
+                normalized("file:///C:/bad%ZZ"),
+                Err(PiPathError::MalformedUri)
             );
+            let absolute = Err(PiPathError::InvalidFilePath(
+                "File URL path must be absolute",
+            ));
+            assert_eq!(normalized("file://"), absolute);
+            assert_eq!(normalized("file:///"), absolute);
+            assert_eq!(normalized("file:///relative/path"), absolute);
             assert_eq!(
-                normalized("file:///C:/Work/pkg%2520one"),
-                Some(r"C:\Work\pkg%20one".to_string())
-            );
-            assert_eq!(
-                normalized("file:///C:/W%C3%B6rk%20%E2%9C%93"),
-                Some(r"C:\Wörk ✓".to_string())
-            );
-            assert_eq!(
-                normalized("file://localhost/C:/Work/pkg"),
-                Some(r"C:\Work\pkg".to_string())
-            );
-            assert_eq!(
-                normalized("file://LOCALHOST/C:/Work/pkg"),
-                Some(r"C:\Work\pkg".to_string())
-            );
-            assert_eq!(
-                normalized("file://%6cocalhost/C:/Work/pkg"),
-                Some(r"C:\Work\pkg".to_string())
-            );
-            assert_eq!(
-                normalized("file://server/share/pkg"),
-                Some(r"\\server\share\pkg".to_string())
+                path("FILE:///C:/Work/pkg"),
+                "FILE:///C:/Work/pkg".to_string()
             );
             assert_eq!(
-                normalized("file://./C:/Work/pkg"),
-                Some(r"\\.\C:\Work\pkg".to_string())
+                normalized("file://user@localhost/C:/Work/pkg"),
+                Err(PiPathError::InvalidUrl)
             );
             assert_eq!(
-                normalized("file://127.0.0.1/C:/Work/pkg"),
-                Some(r"\\127.0.0.1\C:\Work\pkg".to_string())
+                normalized("file://localhost:80/C:/Work/pkg"),
+                Err(PiPathError::InvalidUrl)
             );
-            assert_eq!(normalized("file:///C:/bad%2Fpath"), None);
-            assert_eq!(normalized("file:///C:/bad%2fpath"), None);
-            assert_eq!(normalized("file:///C:/bad%5Cpath"), None);
-            assert_eq!(normalized("file:///C:/bad%5cpath"), None);
-            assert_eq!(normalized("file:///C:/bad%ZZ"), None);
-            assert_eq!(normalized("file://"), None);
-            assert_eq!(normalized("file:///"), None);
-            assert_eq!(normalized("file:///relative/path"), None);
-            assert_eq!(
-                normalized("FILE:///C:/Work/pkg"),
-                Some("FILE:///C:/Work/pkg".to_string())
-            );
-            assert_eq!(normalized("file://user@localhost/C:/Work/pkg"), None);
-            assert_eq!(normalized("file://localhost:80/C:/Work/pkg"), None);
         }
         #[cfg(not(windows))]
         {
             assert_eq!(
-                normalized("  file:///tmp/pkg%20one  "),
-                Some("/tmp/pkg one".to_string())
+                path("  file:///tmp/pkg%20one  "),
+                "/tmp/pkg one".to_string()
             );
             assert_eq!(
-                normalized("file://localhost/tmp/pkg"),
-                Some("/tmp/pkg".to_string())
+                path("file://localhost/tmp/pkg"),
+                "/tmp/pkg".to_string()
             );
             assert_eq!(
-                normalized("file://%6cocalhost/tmp/pkg"),
-                Some("/tmp/pkg".to_string())
+                path("file://%6cocalhost/tmp/pkg"),
+                "/tmp/pkg".to_string()
             );
             assert_eq!(
-                normalized("file:///tmp/%2e%2e/pkg"),
-                Some("/pkg".to_string())
+                path("file:///tmp/%2e%2e/pkg"),
+                "/pkg".to_string()
             );
             assert_eq!(
-                normalized("file:///tmp/a%5Cb"),
-                Some("/tmp/a\\b".to_string())
+                path("file:///tmp/a%5Cb"),
+                "/tmp/a\\b".to_string()
             );
             assert_eq!(
-                normalized("file:///tmp/W%C3%B6rk%20%E2%9C%93"),
-                Some("/tmp/Wörk ✓".to_string())
+                path("file:///tmp/W%C3%B6rk%20%E2%9C%93"),
+                "/tmp/Wörk ✓".to_string()
             );
-            assert_eq!(normalized("file:///tmp/bad%2Fpath"), None);
-            assert_eq!(normalized("file:///tmp/bad%2fpath"), None);
-            assert_eq!(normalized("file://server/share/pkg"), None);
-            assert_eq!(normalized("file:///tmp/bad%ZZ"), None);
+            let encoded_slash = Err(PiPathError::InvalidFilePath(
+                "File URL path must not include encoded / characters",
+            ));
+            assert_eq!(normalized("file:///tmp/bad%2Fpath"), encoded_slash);
+            assert_eq!(normalized("file:///tmp/bad%2fpath"), encoded_slash);
             assert_eq!(
-                normalized("FILE:///tmp/pkg"),
-                Some("FILE:///tmp/pkg".to_string())
+                normalized("file://server/share/pkg"),
+                Err(PiPathError::InvalidHost)
             );
-            assert_eq!(normalized("file://user@localhost/tmp/pkg"), None);
-            assert_eq!(normalized("file://localhost:80/tmp/pkg"), None);
+            assert_eq!(
+                normalized("file:///tmp/bad%ZZ"),
+                Err(PiPathError::MalformedUri)
+            );
+            assert_eq!(
+                path("FILE:///tmp/pkg"),
+                "FILE:///tmp/pkg".to_string()
+            );
+            assert_eq!(
+                normalized("file://user@localhost/tmp/pkg"),
+                Err(PiPathError::InvalidUrl)
+            );
+            assert_eq!(
+                normalized("file://localhost:80/tmp/pkg"),
+                Err(PiPathError::InvalidUrl)
+            );
         }
     }
 
@@ -7220,43 +7301,188 @@ exit 0
             &agent_dir,
             &home,
             true,
-        );
-        let url_identity = pi_package_identity(&file_url, "user", &cwd, &agent_dir, &home, true);
+        )
+        .expect("resolve raw identity");
+        let url_identity = pi_package_identity(&file_url, "user", &cwd, &agent_dir, &home, true)
+            .expect("resolve url identity");
         assert_eq!(raw_identity, url_identity);
         assert!(url_identity.is_some());
 
-        let invalid_source = if cfg!(windows) {
-            "file:///C:/bad%2Fpath".to_string()
-        } else {
-            "file:///tmp/bad%2Fpath".to_string()
-        };
+        let environment = pi_test_environment(&fake_bin);
         fs::write(
             agent_dir.join("settings.json"),
             json!({
                 "packages": [
                     format!("  {file_url}  "),
-                    invalid_source,
-                    "file:///bad%ZZ".to_string()
+                    "missing-local-package"
                 ],
                 "defaultProjectTrust": "always"
             })
             .to_string(),
         )
-        .expect("write agent settings");
+        .expect("write valid agent settings");
 
-        let environment = pi_test_environment(&fake_bin);
         let skills = native_pi_skills_with_environment(
             &cwd.to_string_lossy(),
             &home,
             &agent_dir,
             &environment,
         )
-        .expect("load local package through file URL");
+        .expect("load local package through file URL while skipping missing paths");
         assert_eq!(pi_skill_names(&skills), vec!["url-skill"]);
         assert_eq!(
             pi_skill_by_name(&skills, "url-skill")["path"],
             json!(skill_file.to_string_lossy())
         );
+
+        let invalid_source = if cfg!(windows) {
+            "file:///C:/bad%2Fpath".to_string()
+        } else {
+            "file:///tmp/bad%2Fpath".to_string()
+        };
+        let invalid_error = if cfg!(windows) {
+            "File URL path must not include encoded \\ or / characters"
+        } else {
+            "File URL path must not include encoded / characters"
+        };
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "packages": [invalid_source],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write invalid agent settings");
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect_err("malformed file URL must fail package discovery");
+        assert_eq!(error, invalid_error);
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "packages": ["file:///bad%ZZ"],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write malformed percent-encoding settings");
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect_err("malformed file URL percent encoding must fail package discovery");
+        assert_eq!(error, "URI malformed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_file_url_errors_propagate_from_skill_entries_and_patterns() {
+        let root = test_root("pi-file-url-skill-entries");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&fake_bin).expect("create bin");
+        write_test_skill(
+            &agent_dir.join("local-extra").join("keep-skill"),
+            "SKILL.md",
+            "name: keep-skill\ndescription: Local skill",
+        );
+
+        let environment = pi_test_environment(&fake_bin);
+        let invalid_source = if cfg!(windows) {
+            "file:///C:/bad%2Fpath".to_string()
+        } else {
+            "file:///tmp/bad%2Fpath".to_string()
+        };
+        let invalid_error = if cfg!(windows) {
+            "File URL path must not include encoded \\ or / characters"
+        } else {
+            "File URL path must not include encoded / characters"
+        };
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "skills": ["missing-local-skill", "local-extra"],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write missing-path settings");
+        let skills = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("ordinary missing skill entries still skip");
+        assert_eq!(pi_skill_names(&skills), vec!["keep-skill"]);
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "skills": ["local-extra", invalid_source],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write invalid skill settings");
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect_err("malformed file URL skill entry must fail discovery");
+        assert_eq!(error, invalid_error);
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "skills": ["local-extra", format!("!{invalid_source}")],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write invalid pattern settings");
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect_err("malformed file URL pattern must fail discovery");
+        assert_eq!(error, invalid_error);
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "skills": ["file:///bad%ZZ"],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write malformed percent settings");
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect_err("malformed file URL percent encoding must fail discovery");
+        assert_eq!(error, "URI malformed");
         let _ = fs::remove_dir_all(&root);
     }
 }
