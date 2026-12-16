@@ -2064,6 +2064,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.26.2",
+ "unicode-segmentation",
  "usageanalyticsstats-rs",
  "vt100",
  "wasmi",

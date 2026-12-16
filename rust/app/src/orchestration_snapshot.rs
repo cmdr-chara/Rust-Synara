@@ -4,17 +4,31 @@
 //! snake_case; `*_json` columns embed JSON sub-objects, INTEGER 0/1 columns
 //! are booleans on the wire.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value, json};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::todo::{WsErr, state_dir};
 
 /// Maximum persisted messages hydrated per thread, matching the upstream
 /// projection window (`MAX_THREAD_MESSAGES` in ProjectionSnapshotQuery).
 const MAX_THREAD_MESSAGES: usize = 2_000;
+
+/// Upper bound, in UTF-16 code units and including the trailing ellipsis, of
+/// `latestReplyPreview`.
+const THREAD_LATEST_REPLY_PREVIEW_MAX_LENGTH: usize = 240;
+/// Characters of a reply read to build its preview: three times the preview so
+/// Markdown markup rarely leaves it short.
+const THREAD_LATEST_REPLY_PREVIEW_SOURCE_LENGTH: usize =
+    3 * THREAD_LATEST_REPLY_PREVIEW_MAX_LENGTH;
+/// Six JSON characters per UTF-16 code unit, plus one lookahead unit and quotes.
+const THREAD_LATEST_REPLY_PREVIEW_ENCODED_SOURCE_LENGTH: usize =
+    6 * (THREAD_LATEST_REPLY_PREVIEW_SOURCE_LENGTH + 1) + 2;
 
 fn err(msg: impl Into<String>) -> WsErr {
     WsErr(msg.into(), Some("ORCHESTRATION"))
@@ -927,26 +941,72 @@ fn load_threads(conn: &Connection, link_turn_requests: bool) -> Vec<Value> {
             AND project_import_origins.status = 'completed' \
         ) AS is_project_import";
     let sql = format!("SELECT {cols} FROM projection_threads ORDER BY created_at, thread_id");
-    // Latest finished assistant text per thread for sidebar previews: the list
-    // snapshot strips heavy message rows, so the preview must be computed here.
-    let mut preview_by_thread: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT messages.thread_id, messages.text FROM projection_thread_messages AS messages \
-         JOIN projection_threads AS threads ON threads.thread_id = messages.thread_id \
-         WHERE threads.deleted_at IS NULL AND threads.archived_at IS NULL \
-           AND messages.role = 'assistant' \
-           AND (messages.is_streaming IS NULL OR messages.is_streaming = 0) \
-         ORDER BY messages.created_at, messages.message_id",
-    ) && let Ok(mut rows) = stmt.query([])
+    // Newest settled assistant reply per live, unarchived thread: one indexed
+    // seek for the message, then only the bounded head needed for the preview.
+    // A streaming reply is skipped so the preview moves at message boundaries,
+    // and a thread with no readable assistant text carries no preview.
+    let mut preview_by_thread: HashMap<String, String> = HashMap::new();
+    let preview_sql = format!(
+        "SELECT latest.thread_id, \
+                substr(messages.text, 1, {source}) AS text, \
+                coalesce(substr(messages.text, {source_after}, 1) <> '', 0) AS text_truncated, \
+                substr(messages.text_json, 1, {encoded}) AS encoded_text, \
+                coalesce(substr(messages.text_json, {encoded_after}, 1) <> '', 0) \
+                  AS encoded_text_truncated \
+         FROM ( \
+           SELECT threads.thread_id, ( \
+             SELECT candidate.message_id \
+             FROM projection_thread_messages AS candidate \
+             WHERE candidate.thread_id = threads.thread_id \
+               AND candidate.role = 'assistant' \
+               AND candidate.is_streaming = 0 \
+               AND (candidate.text <> '' OR candidate.text_json IS NOT NULL) \
+             ORDER BY candidate.created_at DESC, candidate.message_id DESC \
+             LIMIT 1 \
+           ) AS message_id \
+           FROM projection_threads AS threads \
+           WHERE threads.deleted_at IS NULL AND threads.archived_at IS NULL \
+         ) AS latest \
+         CROSS JOIN projection_thread_messages AS messages \
+         WHERE messages.thread_id = latest.thread_id \
+           AND messages.message_id = latest.message_id",
+        source = THREAD_LATEST_REPLY_PREVIEW_SOURCE_LENGTH,
+        source_after = THREAD_LATEST_REPLY_PREVIEW_SOURCE_LENGTH + 1,
+        encoded = THREAD_LATEST_REPLY_PREVIEW_ENCODED_SOURCE_LENGTH,
+        encoded_after = THREAD_LATEST_REPLY_PREVIEW_ENCODED_SOURCE_LENGTH + 1,
+    );
+    if let Ok(mut stmt) = conn.prepare(&preview_sql)
+        && let Ok(mut rows) = stmt.query([])
     {
         while let Ok(Some(row)) = rows.next() {
-            if let (Ok(tid), Ok(text)) =
-                (row.get::<_, String>(0), row.get::<_, String>(1))
-            {
-                if !text.trim().is_empty() {
-                    preview_by_thread.insert(tid, text);
-                }
+            let Ok(thread_id) = row.get::<_, String>(0) else {
+                continue;
+            };
+            let text = row
+                .get::<_, Option<String>>(1)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let text_truncated = row
+                .get::<_, Option<i64>>(2)
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+                > 0;
+            let encoded_text = row.get::<_, Option<String>>(3).ok().flatten();
+            let encoded_text_truncated = row
+                .get::<_, Option<i64>>(4)
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+                > 0;
+            if let Some(preview) = format_thread_latest_reply_preview(
+                &text,
+                text_truncated,
+                encoded_text.as_deref(),
+                encoded_text_truncated,
+            ) {
+                preview_by_thread.insert(thread_id, preview);
             }
         }
     }
@@ -995,8 +1055,8 @@ fn load_threads(conn: &Connection, link_turn_requests: bool) -> Vec<Value> {
             .unwrap_or(0);
         tobj.insert("hasPendingApprovals".into(), Value::Bool(approvals > 0));
         tobj.insert("hasPendingUserInput".into(), Value::Bool(user_inputs > 0));
-        if let Some(raw) = preview_by_thread.get(&tid) {
-            tobj.insert("latestReplyPreview".into(), preview_text_from_raw(raw));
+        if let Some(preview) = preview_by_thread.get(&tid) {
+            tobj.insert("latestReplyPreview".into(), json!(preview));
         }
 
         let session = {
@@ -1501,45 +1561,1049 @@ pub fn get_snapshot() -> Result<Value, WsErr> {
     Ok(model)
 }
 
-fn preview_text_from_raw(raw: &str) -> Value {
-    let mut cleaned = String::with_capacity(raw.len().min(320));
-    let mut in_fence = false;
-    let mut last_ws = true;
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.starts_with("```") {
-            in_fence = !in_fence;
+/// Turns the stored head of a thread's newest assistant reply into the shell's
+/// `latestReplyPreview`: one plain-text line capped on a grapheme boundary.
+fn format_thread_latest_reply_preview(
+    text: &str,
+    text_truncated: bool,
+    encoded_text: Option<&str>,
+    encoded_text_truncated: bool,
+) -> Option<String> {
+    let mut source_text = text.to_string();
+    let mut truncated = text_truncated;
+    if let Some(encoded) = encoded_text
+        && let Some(decoded) = decode_stored_preview_text(encoded, encoded_text_truncated)
+    {
+        truncated = encoded_text_truncated
+            || utf16_len(&decoded) > THREAD_LATEST_REPLY_PREVIEW_SOURCE_LENGTH;
+        source_text = utf16_prefix(&decoded, THREAD_LATEST_REPLY_PREVIEW_SOURCE_LENGTH);
+    }
+    let plain_text = markdown_to_plain_text(&source_text);
+    if plain_text.is_empty() {
+        return None;
+    }
+    // A reply that runs past what was read always ends in an ellipsis, even
+    // when its markup left the readable part short.
+    let capped_source = if truncated {
+        format!("{plain_text}\u{2026}")
+    } else {
+        plain_text
+    };
+    Some(truncate_plain_text(
+        &capped_source,
+        THREAD_LATEST_REPLY_PREVIEW_MAX_LENGTH,
+    ))
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+fn unicode_safe_end_offset(text: &str, requested: usize) -> usize {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if requested == 0 || requested >= units.len() {
+        return requested;
+    }
+    let previous = units[requested - 1];
+    let next = units[requested];
+    if is_high_surrogate(previous) && is_low_surrogate(next) {
+        requested - 1
+    } else {
+        requested
+    }
+}
+
+fn utf16_prefix(text: &str, max_units: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() <= max_units {
+        return text.to_string();
+    }
+    let end = unicode_safe_end_offset(text, max_units).min(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+fn is_high_surrogate(unit: u16) -> bool {
+    (0xD800..=0xDBFF).contains(&unit)
+}
+
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xDC00..=0xDFFF).contains(&unit)
+}
+
+// Drop an escape cut by the SQL read limit. The retained prefix still has to
+// parse as a JSON string.
+fn truncated_json_string_prefix(encoded: &str) -> Option<&str> {
+    let bytes = encoded.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut index = 1usize;
+    loop {
+        if index >= bytes.len() {
+            return Some(encoded);
+        }
+        match bytes[index] {
+            b'"' => return None,
+            b'\\' => {
+                if index + 1 >= bytes.len() {
+                    return Some(&encoded[..index]);
+                }
+                match bytes[index + 1] {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                        index += 2;
+                    }
+                    b'u' => {
+                        let hex_start = index + 2;
+                        let remaining = bytes.len().saturating_sub(hex_start);
+                        if remaining < 4 {
+                            if bytes[hex_start..].iter().all(|b| b.is_ascii_hexdigit()) {
+                                return Some(&encoded[..index]);
+                            }
+                            return None;
+                        }
+                        if !bytes[hex_start..hex_start + 4]
+                            .iter()
+                            .all(|b| b.is_ascii_hexdigit())
+                        {
+                            return None;
+                        }
+                        index = hex_start + 4;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => index += 1,
+        }
+    }
+}
+
+fn parse_json_string(raw: &str) -> Option<String> {
+    let decoded: Value = serde_json::from_str(raw).ok()?;
+    decoded.as_str().map(str::to_string)
+}
+
+fn decode_stored_preview_text(encoded: &str, truncated: bool) -> Option<String> {
+    if truncated {
+        let prefix = truncated_json_string_prefix(encoded)?;
+        parse_json_string(&format!("{prefix}\""))
+    } else {
+        parse_json_string(encoded)
+    }
+}
+
+fn truncate_plain_text(text: &str, max_length: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() <= max_length {
+        return text.to_string();
+    }
+    let budget = max_length.saturating_sub(1);
+    let window_start = budget.saturating_sub(64);
+    let window_end = (budget + 2).min(units.len());
+    let window = String::from_utf16_lossy(&units[window_start..window_end]);
+    let mut end = window_start;
+    let mut offset = 0usize;
+    for grapheme in window.as_str().graphemes(true) {
+        let boundary = window_start + offset;
+        if boundary > budget {
+            break;
+        }
+        end = boundary;
+        offset += grapheme.encode_utf16().count();
+    }
+    if end > units.len() {
+        end = units.len();
+    }
+    if end > 0
+        && end < units.len()
+        && is_high_surrogate(units[end - 1])
+        && is_low_surrogate(units[end])
+    {
+        end -= 1;
+    }
+    let prefix = String::from_utf16_lossy(&units[..end]);
+    format!("{}\u{2026}", prefix.trim_end())
+}
+
+const PROTECTED_CODE_START: char = '\u{E000}';
+const PROTECTED_CODE_END: char = '\u{E001}';
+const PROTECTED_CODE_START_STR: &str = "\u{E000}";
+const PROTECTED_CODE_END_STR: &str = "\u{E001}";
+
+struct CodeProtection {
+    segments: Vec<String>,
+}
+
+impl CodeProtection {
+    fn protect(&mut self, content: &str) -> String {
+        let token = format!(
+            "{PROTECTED_CODE_START}{}{PROTECTED_CODE_END}",
+            self.segments.len()
+        );
+        self.segments.push(content.to_string());
+        token
+    }
+
+    fn restore(&self, value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        let mut rest = value;
+        while let Some(position) = rest.find(PROTECTED_CODE_START_STR) {
+            out.push_str(&rest[..position]);
+            let after = &rest[position + PROTECTED_CODE_START_STR.len()..];
+            if let Some(end_position) = after.find(PROTECTED_CODE_END_STR) {
+                let digits = &after[..end_position];
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(index) = digits.parse::<usize>() {
+                        if let Some(segment) = self.segments.get(index) {
+                            out.push_str(segment);
+                            rest = &after[end_position + PROTECTED_CODE_END_STR.len()..];
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push_str(PROTECTED_CODE_START_STR);
+            rest = after;
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// Rich assistant output as one line of readable text: code and escapes stay
+/// literal while their markup goes, links keep their label, images drop out,
+/// list items become separators, and whitespace runs collapse to one space.
+fn markdown_to_plain_text(markdown: &str) -> String {
+    let mut protection = CodeProtection {
+        segments: Vec::new(),
+    };
+    let protected_blocks = protect_markdown_fenced_blocks(markdown, &mut protection);
+    let protected_escapes = protect_markdown_escapes(&protected_blocks, &mut protection);
+    let protected_text = protect_markdown_inline_code(&protected_escapes, &mut protection);
+    let reference_labels = collect_markdown_reference_labels(&protected_text);
+    let without_reference_definitions = remove_markdown_reference_definitions(&protected_text);
+    let mut cleaned = strip_markdown_links(&without_reference_definitions, &reference_labels);
+    cleaned = cleaned.replace('`', "");
+    cleaned = heading_quote_regex()
+        .replace_all(&cleaned, "")
+        .into_owned();
+    cleaned = list_marker_regex()
+        .replace_all(&cleaned, " \u{00B7} ")
+        .into_owned();
+    cleaned = replace_styled_spans(&cleaned, '*', true, false);
+    cleaned = replace_styled_spans(&cleaned, '_', true, true);
+    cleaned = replace_styled_spans(&cleaned, '~', true, false);
+    cleaned = replace_styled_spans(&cleaned, '*', false, true);
+    cleaned = replace_styled_spans(&cleaned, '_', false, true);
+    let restored = protection.restore(&cleaned);
+    restored
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn heading_quote_regex() -> &'static Regex {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]{0,3}(?:#{1,6}[ \t]+|>[ \t]?)").unwrap()
+    });
+    &RE
+}
+
+fn list_marker_regex() -> &'static Regex {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]{0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?")
+            .unwrap()
+    });
+    &RE
+}
+
+fn list_marker_test_regex() -> &'static Regex {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:[-+*]|[0-9]{1,9}[.)])[ \t]+").unwrap());
+    &RE
+}
+
+fn reference_definition_regex() -> &'static Regex {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?m)^[ \t]{0,3}\[([^\]\n]+)\]:[ \t]*(?:<[^<>\r\n]*>|[^\s<>]+)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*$"#,
+        )
+        .unwrap()
+    });
+    &RE
+}
+
+fn markdown_word_char_regex() -> &'static Regex {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[\p{L}\p{N}\p{M}_]$").unwrap());
+    &RE
+}
+
+fn is_markdown_word_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        return ch.is_ascii_alphanumeric() || ch == '_';
+    }
+    let mut buffer = [0u8; 4];
+    markdown_word_char_regex().is_match(ch.encode_utf8(&mut buffer))
+}
+
+struct OpeningFenceLine {
+    container_end: usize,
+    fence_char: u8,
+    fence_len: usize,
+    info_has_backtick: bool,
+}
+
+fn parse_opening_fence_line(line: &str) -> Option<OpeningFenceLine> {
+    let bytes = line.as_bytes();
+    let mut position = 0usize;
+    loop {
+        let saved = position;
+        let mut spaces = 0usize;
+        while position < bytes.len()
+            && spaces < 3
+            && matches!(bytes[position], b' ' | b'\t')
+        {
+            position += 1;
+            spaces += 1;
+        }
+        if position < bytes.len() && bytes[position] == b'>' {
+            position += 1;
+            if position < bytes.len() && matches!(bytes[position], b' ' | b'\t') {
+                position += 1;
+            }
             continue;
         }
-        for ch in t.chars() {
-            if !in_fence && matches!(ch, '#' | '*' | '_' | '`' | '[' | ']' | '(' | ')' | '~') {
+        let marker_end = if position < bytes.len() && matches!(bytes[position], b'-' | b'+' | b'*')
+        {
+            Some(position + 1)
+        } else if position < bytes.len() && bytes[position].is_ascii_digit() {
+            let mut end = position;
+            while end < bytes.len()
+                && end - position < 9
+                && bytes[end].is_ascii_digit()
+            {
+                end += 1;
+            }
+            if end < bytes.len() && matches!(bytes[end], b'.' | b')') {
+                Some(end + 1)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(marker_end) = marker_end {
+            let mut after_spaces = marker_end;
+            while after_spaces < bytes.len() && matches!(bytes[after_spaces], b' ' | b'\t') {
+                after_spaces += 1;
+            }
+            if after_spaces > marker_end {
+                position = after_spaces;
                 continue;
             }
-            if ch.is_whitespace() {
-                if !last_ws {
-                    cleaned.push(' ');
-                    last_ws = true;
-                }
-            } else {
-                cleaned.push(ch);
-                last_ws = false;
+        }
+        position = saved;
+        break;
+    }
+    let mut trailing_spaces = 0usize;
+    while position < bytes.len()
+        && trailing_spaces < 3
+        && matches!(bytes[position], b' ' | b'\t')
+    {
+        position += 1;
+        trailing_spaces += 1;
+    }
+    let container_end = position;
+    let rest = &line[container_end..];
+    let fence_bytes = rest.as_bytes();
+    let Some(&fence_char) = fence_bytes.first() else {
+        return None;
+    };
+    if fence_char != b'`' && fence_char != b'~' {
+        return None;
+    }
+    let mut fence_len = 0usize;
+    while fence_len < fence_bytes.len() && fence_bytes[fence_len] == fence_char {
+        fence_len += 1;
+    }
+    if fence_len < 3 {
+        return None;
+    }
+    let info = &rest[fence_len..];
+    Some(OpeningFenceLine {
+        container_end,
+        fence_char,
+        fence_len,
+        info_has_backtick: fence_char == b'`' && info.contains('`'),
+    })
+}
+
+struct OpeningFence {
+    line_start: usize,
+    content_start: usize,
+    quote_depth: usize,
+    list_continuation_indent: usize,
+    fence_char: u8,
+    fence_len: usize,
+    info_has_backtick: bool,
+}
+
+fn find_opening_fence(text: &str, search_from: usize) -> Option<OpeningFence> {
+    let bytes = text.as_bytes();
+    let mut line_start = 0usize;
+    while line_start < bytes.len() {
+        let line_end = text[line_start..]
+            .find('\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or(bytes.len());
+        let has_newline = line_end < bytes.len();
+        let preceding_newline_ok = (line_start == 0 && search_from == 0)
+            || (line_start > 0 && line_start - 1 >= search_from);
+        if has_newline && preceding_newline_ok {
+            let raw_line = &text[line_start..line_end];
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if let Some(parsed) = parse_opening_fence_line(line) {
+                let container_prefix = &line[..parsed.container_end];
+                let quote_depth = container_prefix.bytes().filter(|b| *b == b'>').count();
+                let prefix_without_blockquotes = strip_blockquote_markers(container_prefix);
+                let list_continuation_indent =
+                    if list_marker_test_regex().is_match(&prefix_without_blockquotes) {
+                        markdown_column_width(&prefix_without_blockquotes)
+                    } else {
+                        0
+                    };
+                return Some(OpeningFence {
+                    line_start,
+                    content_start: line_end + 1,
+                    quote_depth,
+                    list_continuation_indent,
+                    fence_char: parsed.fence_char,
+                    fence_len: parsed.fence_len,
+                    info_has_backtick: parsed.info_has_backtick,
+                });
             }
         }
-        if !last_ws {
-            cleaned.push(' ');
-            last_ws = true;
+        if !has_newline {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    None
+}
+
+struct ClosingFence {
+    match_index: usize,
+    cursor_after_line: usize,
+}
+
+fn find_closing_fence(
+    text: &str,
+    from: usize,
+    quote_depth: usize,
+    list_continuation_indent: usize,
+    fence_char: u8,
+    fence_len: usize,
+) -> Option<ClosingFence> {
+    let bytes = text.as_bytes();
+    let first_line_end = text
+        .get(from..)
+        .and_then(|rest| rest.find('\n'))
+        .map(|offset| from + offset)
+        .unwrap_or(bytes.len());
+    if first_line_end >= bytes.len() {
+        return None;
+    }
+    let mut line_start = first_line_end + 1;
+    while line_start < bytes.len() {
+        let line_end = text[line_start..]
+            .find('\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or(bytes.len());
+        let raw_line = &text[line_start..line_end];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if is_closing_fence_line(
+            line,
+            quote_depth,
+            list_continuation_indent,
+            fence_char,
+            fence_len,
+        ) {
+            return Some(ClosingFence {
+                match_index: line_start - 1,
+                cursor_after_line: line_end,
+            });
+        }
+        if line_end >= bytes.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    None
+}
+
+fn is_closing_fence_line(
+    line: &str,
+    quote_depth: usize,
+    list_continuation_indent: usize,
+    fence_char: u8,
+    fence_len: usize,
+) -> bool {
+    let Some(remaining) = strip_quote_prefix(line, quote_depth) else {
+        return false;
+    };
+    let bytes = remaining.as_bytes();
+    let mut position = 0usize;
+    while position < bytes.len() && matches!(bytes[position], b' ' | b'\t') {
+        position += 1;
+    }
+    let indent = markdown_column_width(&remaining[..position]);
+    if indent < list_continuation_indent || indent > list_continuation_indent + 3 {
+        return false;
+    }
+    let run_start = position;
+    while position < bytes.len() && bytes[position] == fence_char {
+        position += 1;
+    }
+    if position - run_start < fence_len {
+        return false;
+    }
+    while position < bytes.len() && matches!(bytes[position], b' ' | b'\t') {
+        position += 1;
+    }
+    position == bytes.len()
+}
+
+fn strip_quote_prefix(line: &str, depth: usize) -> Option<&str> {
+    if depth == 0 {
+        return Some(line);
+    }
+    let bytes = line.as_bytes();
+    let mut position = 0usize;
+    for _ in 0..depth {
+        let mut spaces = 0usize;
+        while position < bytes.len()
+            && spaces < 3
+            && matches!(bytes[position], b' ' | b'\t')
+        {
+            position += 1;
+            spaces += 1;
+        }
+        if position >= bytes.len() || bytes[position] != b'>' {
+            return None;
+        }
+        position += 1;
+        if position < bytes.len() && matches!(bytes[position], b' ' | b'\t') {
+            position += 1;
         }
     }
-    let cleaned = cleaned.trim_end().to_string();
-    if cleaned.is_empty() {
-        return Value::Null;
+    Some(&line[position..])
+}
+
+fn strip_blockquote_markers(prefix: &str) -> String {
+    let bytes = prefix.as_bytes();
+    let mut out = String::new();
+    let mut position = 0usize;
+    while position < bytes.len() {
+        let mut candidate = position;
+        let mut spaces = 0usize;
+        while candidate < bytes.len()
+            && spaces < 3
+            && matches!(bytes[candidate], b' ' | b'\t')
+        {
+            candidate += 1;
+            spaces += 1;
+        }
+        if candidate < bytes.len() && bytes[candidate] == b'>' {
+            candidate += 1;
+            if candidate < bytes.len() && matches!(bytes[candidate], b' ' | b'\t') {
+                candidate += 1;
+            }
+            position = candidate;
+            continue;
+        }
+        let ch = prefix[position..].chars().next().unwrap();
+        out.push(ch);
+        position += ch.len_utf8();
     }
-    if cleaned.chars().count() > 240 {
-        let cut: String = cleaned.chars().take(240).collect();
-        Value::String(format!("{cut}â€¦"))
-    } else {
-        Value::String(cleaned)
+    out
+}
+
+fn markdown_column_width(value: &str) -> usize {
+    let mut columns = 0usize;
+    for character in value.chars() {
+        columns = if character == '\t' {
+            columns + (4 - (columns % 4))
+        } else {
+            columns + 1
+        };
     }
+    columns
+}
+
+fn find_markdown_container_boundary(
+    text: &str,
+    content_start: usize,
+    quote_depth: usize,
+    list_continuation_indent: usize,
+) -> Option<usize> {
+    if quote_depth == 0 && list_continuation_indent == 0 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut line_start = content_start;
+    while line_start < bytes.len() {
+        let line_end = text[line_start..]
+            .find('\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or(bytes.len());
+        let raw_line = &text[line_start..line_end];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let content = if quote_depth > 0 {
+            match strip_quote_prefix(line, quote_depth) {
+                Some(rest) => rest,
+                None => return Some(line_start),
+            }
+        } else {
+            line
+        };
+        if list_continuation_indent > 0 && !content.trim().is_empty() {
+            let whitespace_end = content
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count();
+            if markdown_column_width(&content[..whitespace_end]) < list_continuation_indent {
+                return Some(line_start);
+            }
+        }
+        if line_end >= bytes.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    None
+}
+
+fn strip_quote_prefix_lines(content: &str, quote_depth: usize) -> String {
+    if quote_depth == 0 {
+        return content.to_string();
+    }
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut line_start = 0usize;
+    loop {
+        let line_end = content[line_start..]
+            .find('\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or(bytes.len());
+        let raw_line = &content[line_start..line_end];
+        out.push_str(strip_quote_prefix(raw_line, quote_depth).unwrap_or(raw_line));
+        if line_end < bytes.len() {
+            out.push('\n');
+            line_start = line_end + 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn protect_markdown_fenced_blocks(text: &str, protection: &mut CodeProtection) -> String {
+    let mut result = String::new();
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+    loop {
+        let Some(opening) = find_opening_fence(text, search_from) else {
+            break;
+        };
+        if opening.info_has_backtick {
+            search_from = opening.content_start;
+            continue;
+        }
+        let boundary = find_markdown_container_boundary(
+            text,
+            opening.content_start,
+            opening.quote_depth,
+            opening.list_continuation_indent,
+        );
+        let closing = find_closing_fence(
+            text,
+            opening.content_start,
+            opening.quote_depth,
+            opening.list_continuation_indent,
+            opening.fence_char,
+            opening.fence_len,
+        );
+        let boundary_precedes_closing = boundary.is_some()
+            && (closing.is_none() || boundary.unwrap() < closing.as_ref().unwrap().match_index);
+        let effective_closing = if boundary_precedes_closing {
+            None
+        } else {
+            closing
+        };
+        let content_end = if boundary_precedes_closing {
+            boundary.unwrap()
+        } else if let Some(closing) = &effective_closing {
+            closing.match_index
+        } else {
+            text.len()
+        };
+        let content = strip_quote_prefix_lines(
+            &text[opening.content_start..content_end],
+            opening.quote_depth,
+        );
+        result.push_str(&text[cursor..opening.line_start]);
+        result.push_str(&protection.protect(&content));
+        if let Some(closing) = effective_closing {
+            cursor = closing.cursor_after_line;
+            search_from = cursor;
+        } else {
+            cursor = content_end;
+            if boundary.is_none() {
+                break;
+            }
+            search_from = cursor;
+        }
+    }
+    result.push_str(&text[cursor..]);
+    result
+}
+
+fn is_markdown_ascii_punctuation(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'"'
+            | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'('
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b'-'
+            | b'.'
+            | b'/'
+            | b':'
+            | b';'
+            | b'<'
+            | b'='
+            | b'>'
+            | b'?'
+            | b'@'
+            | b'['
+            | b'\\'
+            | b']'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'{'
+            | b'|'
+            | b'}'
+            | b'~'
+    )
+}
+
+fn protect_markdown_escapes(text: &str, protection: &mut CodeProtection) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut position = 0usize;
+    while position < bytes.len() {
+        if bytes[position] == b'\\'
+            && position + 1 < bytes.len()
+            && is_markdown_ascii_punctuation(bytes[position + 1])
+        {
+            out.push_str(&protection.protect(&text[position + 1..position + 2]));
+            position += 2;
+            continue;
+        }
+        let ch = text[position..].chars().next().unwrap();
+        out.push(ch);
+        position += ch.len_utf8();
+    }
+    out
+}
+
+struct BacktickRun {
+    start: usize,
+    end: usize,
+    length: usize,
+}
+
+fn protect_markdown_inline_code(text: &str, protection: &mut CodeProtection) -> String {
+    let bytes = text.as_bytes();
+    let mut runs: Vec<BacktickRun> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'`' {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && bytes[index] == b'`' {
+            index += 1;
+        }
+        runs.push(BacktickRun {
+            start,
+            end: index,
+            length: index - start,
+        });
+    }
+    let mut next_matching: Vec<Option<usize>> = vec![None; runs.len()];
+    let mut next_by_length: HashMap<usize, usize> = HashMap::new();
+    for run_index in (0..runs.len()).rev() {
+        let length = runs[run_index].length;
+        next_matching[run_index] = next_by_length.get(&length).copied();
+        next_by_length.insert(length, run_index);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut run_index = 0usize;
+    while run_index < runs.len() {
+        let opening = &runs[run_index];
+        let Some(closing_index) = next_matching[run_index] else {
+            run_index += 1;
+            continue;
+        };
+        let closing = &runs[closing_index];
+        out.push_str(&text[cursor..opening.start]);
+        out.push_str(&protection.protect(&text[opening.end..closing.start]));
+        cursor = closing.end;
+        run_index = closing_index + 1;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn normalize_markdown_reference_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn collect_markdown_reference_labels(text: &str) -> HashSet<String> {
+    let mut labels = HashSet::new();
+    for captures in reference_definition_regex().captures_iter(text) {
+        if let Some(label) = captures.get(1) {
+            labels.insert(normalize_markdown_reference_label(label.as_str()));
+        }
+    }
+    labels
+}
+
+fn remove_markdown_reference_definitions(text: &str) -> String {
+    reference_definition_regex()
+        .replace_all(text, "")
+        .into_owned()
+}
+
+fn build_matching_delimiters(
+    text: &str,
+    open: u8,
+    close: u8,
+) -> HashMap<usize, usize> {
+    let bytes = text.as_bytes();
+    let mut openings: Vec<usize> = Vec::new();
+    let mut matches = HashMap::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 1;
+            if index < bytes.len() {
+                let ch = text[index..].chars().next().unwrap();
+                index += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[index] == open {
+            openings.push(index);
+            index += 1;
+            continue;
+        }
+        if bytes[index] == close {
+            if let Some(opening) = openings.pop() {
+                matches.insert(opening, index);
+            }
+            index += 1;
+            continue;
+        }
+        let ch = text[index..].chars().next().unwrap();
+        index += ch.len_utf8();
+    }
+    matches
+}
+
+fn copy_markdown_char(text: &str, index: usize, out: &mut String) -> usize {
+    match text[index..].chars().next() {
+        Some(ch) => {
+            out.push(ch);
+            index + ch.len_utf8()
+        }
+        None => index,
+    }
+}
+
+fn strip_markdown_links(text: &str, reference_labels: &HashSet<String>) -> String {
+    let label_matches = build_matching_delimiters(text, b'[', b']');
+    let destination_matches = build_matching_delimiters(text, b'(', b')');
+    let bytes = text.as_bytes();
+    let mut result = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let is_image =
+            bytes[index] == b'!' && bytes.get(index + 1) == Some(&b'[');
+        let label_open_index = if is_image { index + 1 } else { index };
+        if bytes.get(label_open_index) != Some(&b'[') {
+            index = copy_markdown_char(text, index, &mut result);
+            continue;
+        }
+        let Some(&label_close_index) = label_matches.get(&label_open_index) else {
+            index = copy_markdown_char(text, index, &mut result);
+            continue;
+        };
+        let destination_open_index = label_close_index + 1;
+        if bytes.get(destination_open_index) == Some(&b'(') {
+            let Some(&destination_close_index) = destination_matches.get(&destination_open_index)
+            else {
+                index = copy_markdown_char(text, index, &mut result);
+                continue;
+            };
+            if is_image {
+                result.push(' ');
+            } else {
+                result.push_str(&text[label_open_index + 1..label_close_index]);
+            }
+            index = destination_close_index + 1;
+            continue;
+        }
+        let label = &text[label_open_index + 1..label_close_index];
+        if bytes.get(destination_open_index) == Some(&b'[') {
+            let Some(&reference_close_index) = label_matches.get(&destination_open_index) else {
+                index = copy_markdown_char(text, index, &mut result);
+                continue;
+            };
+            let explicit_reference =
+                &text[destination_open_index + 1..reference_close_index];
+            let reference = if explicit_reference.is_empty() {
+                label
+            } else {
+                explicit_reference
+            };
+            if !reference_labels.contains(&normalize_markdown_reference_label(reference)) {
+                index = copy_markdown_char(text, index, &mut result);
+                continue;
+            }
+            if is_image {
+                result.push(' ');
+            } else {
+                result.push_str(label);
+            }
+            index = reference_close_index + 1;
+            continue;
+        }
+        if !reference_labels.contains(&normalize_markdown_reference_label(label)) {
+            index = copy_markdown_char(text, index, &mut result);
+            continue;
+        }
+        if is_image {
+            result.push(' ');
+        } else {
+            result.push_str(label);
+        }
+        index = label_close_index + 1;
+    }
+    result
+}
+
+fn find_styled_span_end(
+    text: &str,
+    bytes: &[u8],
+    inner_start: usize,
+    marker: char,
+    marker_len: usize,
+    require_boundary: bool,
+) -> Option<(usize, usize)> {
+    let first = text.get(inner_start..)?.chars().next()?;
+    if first == '\n' || first == marker || first.is_whitespace() {
+        return None;
+    }
+    let marker_byte = marker as u8;
+    let mut position = inner_start + first.len_utf8();
+    let mut last_char = first;
+    loop {
+        if position >= bytes.len() {
+            return None;
+        }
+        let byte = bytes[position];
+        if byte == b'\n' {
+            return None;
+        }
+        if byte == marker_byte {
+            if marker_len == 2 && bytes.get(position + 1) != Some(&marker_byte) {
+                return None;
+            }
+            if last_char.is_whitespace() || last_char == marker {
+                return None;
+            }
+            let close_end = position + marker_len;
+            if require_boundary
+                && let Some(next) = text.get(close_end..).and_then(|r| r.chars().next())
+                && is_markdown_word_char(next)
+            {
+                return None;
+            }
+            return Some((position, close_end));
+        }
+        let ch = text[position..].chars().next().unwrap();
+        last_char = ch;
+        position += ch.len_utf8();
+    }
+}
+
+fn replace_styled_spans(
+    text: &str,
+    marker: char,
+    double: bool,
+    require_boundary: bool,
+) -> String {
+    let marker_byte = marker as u8;
+    let marker_len = if double { 2 } else { 1 };
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    let mut previous: Option<char> = None;
+    while index < bytes.len() {
+        if bytes[index] == marker_byte {
+            let boundary_ok = !require_boundary
+                || previous.map_or(true, |ch| !is_markdown_word_char(ch));
+            let opener_ok =
+                !double || bytes.get(index + 1) == Some(&marker_byte);
+            if boundary_ok && opener_ok {
+                let inner_start = index + marker_len;
+                if let Some((inner_end, close_end)) = find_styled_span_end(
+                    text,
+                    bytes,
+                    inner_start,
+                    marker,
+                    marker_len,
+                    require_boundary,
+                ) {
+                    out.push_str(&text[inner_start..inner_end]);
+                    previous = Some(marker);
+                    index = close_end;
+                    continue;
+                }
+            }
+        }
+        let ch = text[index..].chars().next().unwrap();
+        out.push(ch);
+        previous = Some(ch);
+        index += ch.len_utf8();
+    }
+    out
 }
 
 /// Provider notice ("Moved to background") that lists newly backgrounded tasks.
@@ -3043,6 +4107,418 @@ mod tests {
                 .unwrap()
                 .contains_key("latestReplyPreview")
         );
+    }
+
+    #[test]
+    fn thread_latest_reply_preview_formats_like_upstream() {
+        let stored = |text: &str,
+                      text_truncated: bool,
+                      encoded: Option<&str>,
+                      encoded_truncated: bool| {
+            format_thread_latest_reply_preview(text, text_truncated, encoded, encoded_truncated)
+        };
+
+        assert_eq!(
+            stored(
+                "I'd like to run `gh workflow run release.yml`\n\nto **time** the [cached build](https://ci.example/run/1).\n```sh\nbun run build\n```",
+                false,
+                None,
+                false,
+            ),
+            Some(
+                "I'd like to run gh workflow run release.yml to time the cached build. bun run build"
+                    .to_string()
+            )
+        );
+        for empty in ["", " \n\n ", "![diagram](./diagram.png)"] {
+            assert_eq!(stored(empty, false, None, false), None);
+        }
+
+        let long = format!(
+            "{}\u{1F1EE}\u{1F1F9} tail",
+            "a".repeat(THREAD_LATEST_REPLY_PREVIEW_MAX_LENGTH - 2)
+        );
+        assert_eq!(
+            stored(&long, false, None, false),
+            Some(format!(
+                "{}\u{2026}",
+                "a".repeat(THREAD_LATEST_REPLY_PREVIEW_MAX_LENGTH - 2)
+            ))
+        );
+        assert_eq!(
+            stored(
+                "Short head of a [much](https://example.com) longer",
+                true,
+                None,
+                false,
+            ),
+            Some("Short head of a much longer\u{2026}".to_string())
+        );
+
+        let encoded_valid = serde_json::to_string("Kept\0 **intact**").unwrap();
+        assert_eq!(
+            stored("lossy", false, Some(&encoded_valid), false),
+            Some("Kept\0 intact".to_string())
+        );
+        assert_eq!(
+            stored("Plain column", false, Some("{not json"), false),
+            Some("Plain column".to_string())
+        );
+        let long_encoded = serde_json::to_string(&format!(
+            "{}end",
+            "word ".repeat(THREAD_LATEST_REPLY_PREVIEW_SOURCE_LENGTH)
+        ))
+        .unwrap();
+        let long_preview = stored("lossy", false, Some(&long_encoded), false).unwrap();
+        assert_eq!(
+            long_preview.encode_utf16().count(),
+            THREAD_LATEST_REPLY_PREVIEW_MAX_LENGTH
+        );
+
+        let encoded_raw = serde_json::to_string("Kept \"intact\"").unwrap();
+        let encoded_prefix = format!("{}\\u00", &encoded_raw[..encoded_raw.len() - 1]);
+        assert_eq!(
+            stored("lossy", false, Some(&encoded_prefix), true),
+            Some("Kept \"intact\"\u{2026}".to_string())
+        );
+        assert_eq!(
+            stored("Fallback **text**", false, Some("{not json"), true),
+            Some("Fallback text".to_string())
+        );
+    }
+
+    #[test]
+    fn markdown_plain_text_matches_upstream_reductions() {
+        assert_eq!(
+            markdown_to_plain_text(
+                "## Summary\n\nFixed **6** off-scale paddings across the _settings_ screens:\n- [x] `SettingsView`\n- See [the PR](https://github.com/acme/app/pull/2186)"
+            ),
+            "Summary Fixed 6 off-scale paddings across the settings screens: \u{00B7} SettingsView \u{00B7} See the PR"
+        );
+        assert_eq!(
+            markdown_to_plain_text("Run this:\n```bash\nbun run test\n```\nThen ship."),
+            "Run this: bun run test Then ship."
+        );
+        assert_eq!(
+            markdown_to_plain_text("  first line\r\n\r\n\tsecond   line \n"),
+            "first line second line"
+        );
+        assert_eq!(markdown_to_plain_text("![screenshot](./shot.png)"), "");
+        assert_eq!(
+            markdown_to_plain_text("![before](./a.png)\n\n![after](./b.png)"),
+            ""
+        );
+        assert_eq!(markdown_to_plain_text(" \n\t "), "");
+        assert_eq!(
+            markdown_to_plain_text("A [link][ref] and \\*literal\\*\n\n[ref]: https://example.com"),
+            "A link and *literal*"
+        );
+    }
+
+    #[test]
+    fn truncate_plain_text_keeps_graphemes_whole() {
+        assert_eq!(
+            truncate_plain_text("All four PRs are merged.", 24),
+            "All four PRs are merged."
+        );
+        assert_eq!(
+            truncate_plain_text("All four PRs are merged into main.", 18),
+            "All four PRs are\u{2026}"
+        );
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        assert_eq!(
+            truncate_plain_text(&format!("ab{family}cd"), 6),
+            "ab\u{2026}"
+        );
+        assert_eq!(
+            truncate_plain_text(&format!("ab{family}cd"), 11),
+            format!("ab{family}\u{2026}")
+        );
+        let flags = "\u{1F1EE}\u{1F1F9}\u{1F1EE}\u{1F1F9}";
+        assert_eq!(
+            truncate_plain_text(&format!("ok {flags}"), 6),
+            "ok\u{2026}"
+        );
+        assert_eq!(
+            truncate_plain_text(&format!("ok {flags}"), 8),
+            "ok \u{1F1EE}\u{1F1F9}\u{2026}"
+        );
+        assert_eq!(
+            truncate_plain_text("cafe\u{0301} au lait", 6),
+            "cafe\u{0301}\u{2026}"
+        );
+    }
+
+    fn insert_preview_thread(
+        conn: &Connection,
+        thread_id: &str,
+        archived_at: Option<&str>,
+        deleted_at: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, model_selection_json, created_at, updated_at, \
+              archived_at, deleted_at) \
+             VALUES (?1, 'project-1', ?2, \
+               '{\"provider\":\"codex\",\"model\":\"gpt-5\"}', \
+               '2026-11-16T10:00:00.000Z', '2026-11-16T10:00:00.000Z', ?3, ?4)",
+            rusqlite::params![thread_id, format!("Thread {thread_id}"), archived_at, deleted_at],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn latest_reply_preview_selects_newest_settled_assistant_with_text() {
+        let conn = state_fixture();
+        insert_preview_thread(&conn, "thread-tie", None, None);
+        insert_preview_thread(&conn, "thread-encoded", None, None);
+        insert_preview_thread(&conn, "thread-malformed", None, None);
+        insert_preview_thread(&conn, "thread-empty-json", None, None);
+        let at = "2026-11-16T10:01:00.000Z";
+        let insert = |id: &str, thread: &str, role: &str, text: &str, streaming: i64, created: &str, text_json: Option<&str>| {
+            conn.execute(
+                "INSERT INTO projection_thread_messages \
+                 (message_id, thread_id, role, text, text_json, is_streaming, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                rusqlite::params![id, thread, role, text, text_json, streaming, created],
+            )
+            .unwrap();
+        };
+        // Same timestamp: the higher message id wins.
+        insert("m-a", "thread-tie", "assistant", "Alpha", 0, at, None);
+        insert("m-b", "thread-tie", "assistant", "Beta", 0, at, None);
+        insert("m-user", "thread-tie", "user", "User later", 0, "2026-11-16T10:05:00.000Z", None);
+        insert(
+            "m-empty",
+            "thread-tie",
+            "assistant",
+            "",
+            0,
+            "2026-11-16T10:06:00.000Z",
+            None,
+        );
+        insert(
+            "m-stream",
+            "thread-tie",
+            "assistant",
+            "Still streaming",
+            1,
+            "2026-11-16T10:07:00.000Z",
+            None,
+        );
+
+        // A JSON-only row with empty TEXT column is still a candidate.
+        let encoded = serde_json::to_string("Encoded **only**").unwrap();
+        insert(
+            "m-1",
+            "thread-encoded",
+            "assistant",
+            "",
+            0,
+            at,
+            Some(&encoded),
+        );
+        // Malformed JSON falls back to the TEXT column.
+        insert(
+            "m-1",
+            "thread-malformed",
+            "assistant",
+            "Raw **fallback**",
+            0,
+            at,
+            Some("{not json"),
+        );
+        // A valid JSON string that decodes to empty suppresses the preview
+        // instead of falling back to the TEXT column; TEXT must be nonempty to
+        // make the row a candidate.
+        let empty_json = serde_json::to_string("").unwrap();
+        insert(
+            "m-1",
+            "thread-empty-json",
+            "assistant",
+            "ignored column",
+            0,
+            at,
+            Some(&empty_json),
+        );
+
+        let threads = load_threads(&conn, false);
+        let find = |id: &str| {
+            threads
+                .iter()
+                .find(|thread| get(thread, "id").as_str() == Some(id))
+                .unwrap_or_else(|| panic!("missing thread {id}"))
+        };
+        assert_eq!(find("thread-tie")["latestReplyPreview"], json!("Beta"));
+        assert_eq!(
+            find("thread-encoded")["latestReplyPreview"],
+            json!("Encoded only")
+        );
+        assert_eq!(
+            find("thread-malformed")["latestReplyPreview"],
+            json!("Raw fallback")
+        );
+        assert!(find("thread-empty-json")["latestReplyPreview"].is_null());
+        assert!(
+            !find("thread-empty-json")
+                .as_object()
+                .unwrap()
+                .contains_key("latestReplyPreview")
+        );
+    }
+
+    #[test]
+    fn shell_thread_rows_carry_latest_reply_preview_but_detail_does_not() {
+        let conn = state_fixture();
+        let thread_ids = [
+            "replied",
+            "streaming",
+            "tool-only",
+            "user-only",
+            "archived",
+            "deleted",
+            "encoded",
+            "long-encoded",
+            "long",
+        ];
+        for id in thread_ids {
+            let archived = (id == "archived").then_some("2026-11-16T11:00:00.000Z");
+            let deleted = (id == "deleted").then_some("2026-11-16T11:00:00.000Z");
+            insert_preview_thread(&conn, id, archived, deleted);
+        }
+        let mut sequence = 0i64;
+        let mut message = |thread: &str, role: &str, text: &str, minute: i64, streaming: bool, text_json: Option<&str>| {
+            sequence += 1;
+            let at = format!("2026-11-16T10:{minute:02}:00.000Z");
+            conn.execute(
+                "INSERT INTO projection_thread_messages \
+                 (message_id, thread_id, turn_id, role, text, text_json, is_streaming, source, \
+                  sequence, created_at, updated_at) \
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, 'native', ?7, ?8, ?8)",
+                rusqlite::params![
+                    format!("{thread}-{sequence}"),
+                    thread,
+                    role,
+                    text,
+                    text_json,
+                    if streaming { 1 } else { 0 },
+                    sequence,
+                    at
+                ],
+            )
+            .unwrap();
+        };
+        message("replied", "assistant", "An earlier reply.", 1, false, None);
+        message("replied", "user", "Merge them all", 2, false, None);
+        message(
+            "replied",
+            "assistant",
+            "## Done\n\nAll four PRs are **merged** into `main`.\n- Rerun the snapshot test",
+            3,
+            false,
+            None,
+        );
+        // A reply still streaming never moves the preview; the last finished one stays.
+        message("streaming", "assistant", "Finished answer.", 1, false, None);
+        message("streaming", "assistant", "Still typ", 2, true, None);
+        // A tools-only failed turn's empty assistant row and system notice are
+        // skipped for the newest reply that said something.
+        message("tool-only", "assistant", "Here is the plan.", 1, false, None);
+        message("tool-only", "user", "Go ahead", 2, false, None);
+        message("tool-only", "assistant", "", 3, false, None);
+        message(
+            "tool-only",
+            "system",
+            "Turn failed: provider error",
+            4,
+            false,
+            None,
+        );
+        message("user-only", "user", "Anyone there?", 1, false, None);
+        message("archived", "assistant", "Archived reply.", 1, false, None);
+        message("deleted", "assistant", "Deleted reply.", 1, false, None);
+        let encoded = serde_json::to_string("Encoded **reply** text").unwrap();
+        message(
+            "encoded",
+            "assistant",
+            "lossy copy",
+            1,
+            false,
+            Some(&encoded),
+        );
+        let long_encoded = serde_json::to_string(&format!(
+            "Encoded **reply** text{}\0tail",
+            " ".repeat(8_000)
+        ))
+        .unwrap();
+        message(
+            "long-encoded",
+            "assistant",
+            "lossy copy",
+            1,
+            false,
+            Some(&long_encoded),
+        );
+        message(
+            "long",
+            "assistant",
+            &"word ".repeat(400),
+            1,
+            false,
+            None,
+        );
+
+        let threads = load_threads(&conn, false);
+        let find = |id: &str| {
+            threads
+                .iter()
+                .find(|thread| get(thread, "id").as_str() == Some(id))
+                .unwrap_or_else(|| panic!("missing thread {id}"))
+        };
+        let expected = [
+            (
+                "replied",
+                "Done All four PRs are merged into main. \u{00B7} Rerun the snapshot test",
+            ),
+            ("streaming", "Finished answer."),
+            ("tool-only", "Here is the plan."),
+            ("encoded", "Encoded reply text"),
+            ("long-encoded", "Encoded reply text\u{2026}"),
+        ];
+        for (id, preview) in expected {
+            let raw = find(id);
+            assert_eq!(raw["latestReplyPreview"], json!(preview), "raw {id}");
+            let shell = to_thread_shell(raw);
+            assert_eq!(shell["latestReplyPreview"], json!(preview), "shell {id}");
+            let mut derived = raw.clone();
+            apply_derived_thread_summary(&mut derived);
+            let detail = to_projected_thread(&derived, true);
+            assert!(
+                !detail
+                    .as_object()
+                    .unwrap()
+                    .contains_key("latestReplyPreview"),
+                "detail unexpectedly has latestReplyPreview for {id}"
+            );
+        }
+        for id in ["user-only", "archived", "deleted"] {
+            let raw = find(id);
+            assert!(
+                !raw.as_object().unwrap().contains_key("latestReplyPreview"),
+                "raw unexpectedly has latestReplyPreview for {id}"
+            );
+            let shell = to_thread_shell(raw);
+            assert!(
+                !shell.as_object().unwrap().contains_key("latestReplyPreview"),
+                "shell unexpectedly has latestReplyPreview for {id}"
+            );
+        }
+        let long_preview = find("long")["latestReplyPreview"].as_str().unwrap();
+        assert_eq!(
+            long_preview.encode_utf16().count(),
+            THREAD_LATEST_REPLY_PREVIEW_MAX_LENGTH
+        );
+        assert!(long_preview.ends_with("word\u{2026}"));
     }
 
     #[test]
