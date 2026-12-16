@@ -1725,7 +1725,7 @@ impl Rpc {
             if let Some(ctx) = self.approval_ctx.clone() {
                 self.handle_user_input_request(v, &params, &ctx)?;
             } else if let Some(rid) = v.get("id").cloned() {
-                let _ = self.write_raw(&json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32603,"message":"user input is unavailable before turn start"}}));
+                self.write_raw(&json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32603,"message":"user input is unavailable before turn start"}}))?;
             }
             return Ok(());
         }
@@ -1757,23 +1757,28 @@ impl Rpc {
                 if let Some(error) = error {
                     response["error"] = error;
                 }
-                let _ = self.write_raw(&response);
+                self.write_raw(&response)?;
             }
             return Ok(());
         };
         let Some(ctx) = self.approval_ctx.clone() else {
-            self.auto_accept(v, method, request_kind);
+            self.auto_accept(v, method, request_kind)?;
             return Ok(());
         };
         if ctx.runtime_mode == "full-access" {
-            self.auto_accept(v, method, request_kind);
+            self.auto_accept(v, method, request_kind)?;
         } else {
             self.handle_interactive_approval(v, method, request_kind, &ctx)?;
         }
         Ok(())
     }
 
-    fn auto_accept(&mut self, v: &Value, method: &str, _request_kind: &str) {
+    fn auto_accept(
+        &mut self,
+        v: &Value,
+        method: &str,
+        _request_kind: &str,
+    ) -> Result<(), WsErr> {
         if let Some(rid) = v.get("id").cloned() {
             let params = v.get("params").cloned().unwrap_or(Value::Null);
             let result = if is_mcp_tool_approval(method, &params) {
@@ -1783,8 +1788,9 @@ impl Rpc {
             } else {
                 json!({"decision":"accept"})
             };
-            let _ = self.write_raw(&json!({"jsonrpc":"2.0","id":rid,"result":result}));
+            self.write_raw(&json!({"jsonrpc":"2.0","id":rid,"result":result}))?;
         }
+        Ok(())
     }
 
     fn handle_user_input_request(
@@ -1798,11 +1804,11 @@ impl Rpc {
             return Ok(());
         };
         if questions.is_empty() {
-            let _ = self.write_raw(&json!({
+            self.write_raw(&json!({
                 "jsonrpc":"2.0",
                 "id":rid,
                 "error":{"code":-32602,"message":"item/tool/requestUserInput did not include a renderable question."},
-            }));
+            }))?;
             return Ok(());
         }
         if let Some(assistant_text) = ctx.assistant_text.as_deref() {

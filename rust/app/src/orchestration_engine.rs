@@ -10657,6 +10657,60 @@ pub(crate) fn journal_claimed_interaction_response_failure(
     )
 }
 
+#[cfg(test)]
+pub(crate) fn write_claimed_interaction_response_with_conn<F>(
+    conn: &Connection,
+    thread_id: &str,
+    interaction_kind: &str,
+    request_id: &str,
+    settlement_status: &str,
+    write: F,
+) -> Result<(), WsErr>
+where
+    F: FnOnce() -> Result<(), WsErr>,
+{
+    match write() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = journal_claimed_interaction_response_failure_with_conn(
+                conn,
+                thread_id,
+                interaction_kind,
+                request_id,
+                &error.0,
+                settlement_status,
+                &iso_now_ms(),
+            );
+            Err(error)
+        }
+    }
+}
+
+pub(crate) fn write_claimed_interaction_response<F>(
+    thread_id: &str,
+    interaction_kind: &str,
+    request_id: &str,
+    settlement_status: &str,
+    write: F,
+) -> Result<(), WsErr>
+where
+    F: FnOnce() -> Result<(), WsErr>,
+{
+    match write() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = journal_claimed_interaction_response_failure(
+                thread_id,
+                interaction_kind,
+                request_id,
+                &error.0,
+                settlement_status,
+            );
+            Err(error)
+        }
+    }
+}
+
 fn revert_succeeded_activity(
     command_id: &str,
     thread_id: &str,
@@ -21976,6 +22030,101 @@ mod pending_interaction_settlement_tests {
         assert_eq!(kind, "provider.user-input.respond.failed");
         assert_eq!(cmd, "cmd-2");
         assert_eq!(settlement, "retryable");
+    }
+
+    #[test]
+    fn claimed_response_write_helper_propagates_and_journals_only_claimed_rows() {
+        let conn = interaction_fixture();
+        let writes = std::cell::Cell::new(0);
+        write_claimed_interaction_response_with_conn(
+            &conn,
+            "t",
+            "approval",
+            "req-missing",
+            "uncertain",
+            || {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(writes.get(), 1);
+
+        seed_row(&conn, "approval", "req-early", "pending", Some("gen-a"));
+        let error = write_claimed_interaction_response_with_conn(
+            &conn,
+            "t",
+            "approval",
+            "req-early",
+            "uncertain",
+            || Err(WsErr("early write: broken pipe".into(), None)),
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "early write: broken pipe");
+        assert_eq!(row(&conn, "approval", "req-early").status, "pending");
+        let failure_activities: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_activities \
+                 WHERE kind IN ('provider.approval.respond.failed', \
+                                'provider.user-input.respond.failed')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failure_activities, 0);
+
+        claim_pending_interaction_response(
+            &conn,
+            "t",
+            "approval",
+            "req-early",
+            Some("gen-a"),
+            "cmd-early",
+            Some("accept"),
+            "2026-07-14T12:00:01.000Z",
+            "2026-07-14T12:00:01.500Z",
+        )
+        .unwrap();
+        let error = write_claimed_interaction_response_with_conn(
+            &conn,
+            "t",
+            "approval",
+            "req-early",
+            "uncertain",
+            || Err(WsErr("early write: broken pipe".into(), None)),
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "early write: broken pipe");
+        let failed = row(&conn, "approval", "req-early");
+        assert_eq!(failed.status, "uncertain");
+        assert_eq!(failed.response_command_id.as_deref(), Some("cmd-early"));
+        let failure_activities: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_activities \
+                 WHERE kind = 'provider.approval.respond.failed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failure_activities, 1);
+
+        let _ = write_claimed_interaction_response_with_conn(
+            &conn,
+            "t",
+            "approval",
+            "req-early",
+            "uncertain",
+            || Err(WsErr("late retry write: broken pipe".into(), None)),
+        );
+        let failure_activities: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_activities \
+                 WHERE kind = 'provider.approval.respond.failed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failure_activities, 1);
     }
 }
 

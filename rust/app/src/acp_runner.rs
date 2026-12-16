@@ -5852,23 +5852,23 @@ impl Rpc {
                 // (replay) fall back to auto-approving.
                 if let Some(ctx) = self.approval_ctx.clone() {
                     if ctx.runtime_mode == "full-access" {
-                        self.reply_auto(v);
+                        self.reply_auto(v)?;
                     } else {
                         self.handle_permission(v, &ctx)?;
                     }
                 } else {
-                    self.reply_auto(v);
+                    self.reply_auto(v)?;
                 }
             }
             "cursor/ask_question" => {
                 if let Some(ctx) = self.approval_ctx.clone() {
                     self.handle_cursor_ask_question(v, &ctx)?;
                 } else if let Some(rid) = v.get("id").cloned() {
-                    let _ = self.write_raw(&json!({
+                    self.write_raw(&json!({
                         "jsonrpc": "2.0",
                         "id": rid,
                         "result": {"answers": {}},
-                    }));
+                    }))?;
                 }
             }
             "cursor/create_plan" => {
@@ -5991,17 +5991,18 @@ impl Rpc {
 
     /// Reply to a request_permission picking the most permissive option —
     /// upstream's full-access auto-approval and the replay fallback.
-    fn reply_auto(&mut self, v: &Value) {
+    fn reply_auto(&mut self, v: &Value) -> Result<(), WsErr> {
         if let Some(rid) = v.get("id").cloned() {
             let option_id = auto_pick_option(v)
                 .map(|o| o.get("optionId").cloned().unwrap_or(Value::Null))
                 .unwrap_or(Value::Null);
-            let _ = self.write_raw(&json!({
+            self.write_raw(&json!({
                 "jsonrpc": "2.0",
                 "id": rid,
                 "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
-            }));
+            }))?;
         }
+        Ok(())
     }
 
     /// cursor/ask_question: the interactive extension upstream routes through
@@ -6053,11 +6054,11 @@ impl Rpc {
             })
             .unwrap_or_default();
         if questions.is_empty() {
-            let _ = self.write_raw(&json!({
+            self.write_raw(&json!({
                 "jsonrpc": "2.0",
                 "id": rid,
                 "error": {"code": -32602, "message": "cursor/ask_question did not include a renderable question."},
-            }));
+            }))?;
             return Ok(());
         }
         // The question card is a timeline row (upstream user-input.requested
@@ -6179,11 +6180,19 @@ impl Rpc {
             .unwrap_or_default();
         if ctx.cancelled.load(Ordering::SeqCst) {
             if let Some(rid) = v.get("id").cloned() {
-                let _ = self.write_raw(&json!({
-                    "jsonrpc": "2.0",
-                    "id": rid,
-                    "result": {"outcome": {"outcome": "cancelled"}},
-                }));
+                crate::orchestration_engine::write_claimed_interaction_response(
+                    &ctx.thread_id,
+                    "approval",
+                    &request_id,
+                    "uncertain",
+                    || {
+                        self.write_raw(&json!({
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {"outcome": {"outcome": "cancelled"}},
+                        }))
+                    },
+                )?;
             }
             return Ok(());
         }
@@ -6236,11 +6245,19 @@ impl Rpc {
                 } else {
                     outcome
                 };
-                let _ = self.write_raw(&json!({
-                    "jsonrpc": "2.0",
-                    "id": rid,
-                    "result": {"outcome": outcome},
-                }));
+                crate::orchestration_engine::write_claimed_interaction_response(
+                    &ctx.thread_id,
+                    "approval",
+                    &request_id,
+                    "uncertain",
+                    || {
+                        self.write_raw(&json!({
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {"outcome": outcome},
+                        }))
+                    },
+                )?;
             }
             return Ok(());
         }

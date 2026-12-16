@@ -4389,6 +4389,20 @@ fn handle_can_use_tool(
     }
 
     if tool_name == "AskUserQuestion" {
+        if cancelled.load(Ordering::SeqCst) {
+            let result = json!({
+                "behavior": "deny",
+                "message": "User cancelled tool execution.",
+            });
+            crate::orchestration_engine::write_claimed_interaction_response(
+                thread_id,
+                "userInput",
+                request_id,
+                "uncertain",
+                || respond(result),
+            )?;
+            return Ok(());
+        }
         let questions = normalize_ask_questions(&input);
         if let Ok(c) = open_state_rw() {
             let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");

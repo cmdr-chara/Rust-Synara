@@ -789,18 +789,27 @@ fn handle_permission_request(
 
     if runtime_mode == "full-access" {
         let path = format!("/api/session/{session_id}/permission/{request_id}/reply");
-        let (status, body) = http_request(
-            port,
-            "POST",
-            &path,
-            auth,
-            Some(&json!({"decision": "once"})),
+        crate::orchestration_engine::write_claimed_interaction_response(
+            thread_id,
+            "approval",
+            &request_id,
+            "uncertain",
+            || {
+                let (status, body) = http_request(
+                    port,
+                    "POST",
+                    &path,
+                    auth,
+                    Some(&json!({"decision": "once"})),
+                )?;
+                if status >= 400 {
+                    return Err(err(format!(
+                        "opencode permission reply HTTP {status}: {body}"
+                    )));
+                }
+                Ok(())
+            },
         )?;
-        if status >= 400 {
-            return Err(err(format!(
-                "opencode permission reply HTTP {status}: {body}"
-            )));
-        }
         return Ok(());
     }
 
