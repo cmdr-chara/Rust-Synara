@@ -15,10 +15,11 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
 use crate::automation::{
-    AutomationDefinitionData, DEF_LOAD_COLS, HEARTBEAT_DEFER_RETRY_MS, automation_continues_thread,
-    continuation_eligibility, continuation_thread_id, definition_from_load_row,
-    heartbeat_defer_state, heartbeat_thread_run_state, load_definition_data,
-    make_permission_snapshot, parse_iso_ms_opt, provider_disabled_reason,
+    AutomationDefinitionData, DEF_LOAD_COLS, HEARTBEAT_DEFER_RETRY_MS,
+    automation_continues_thread, automation_requires_target_thread, continuation_eligibility,
+    continuation_thread_id, definition_from_load_row, heartbeat_defer_state,
+    heartbeat_thread_run_state, load_definition_data, make_permission_snapshot, parse_iso_ms_opt,
+    provider_disabled_reason,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
@@ -35,6 +36,46 @@ fn retry_after_now(now: &str) -> String {
     let now_ms =
         parse_iso_ms_opt(now).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
     crate::todo::iso_from_ms(now_ms + HEARTBEAT_DEFER_RETRY_MS)
+}
+
+const SCHEDULER_LEASE_KEY: &str = "automation-scheduler";
+const SCHEDULER_LEASE_TTL_MS: i64 = 120_000;
+const SCHEDULER_PASS_LIMIT: usize = 3;
+
+fn scheduler_owner_id() -> String {
+    format!("automation-scheduler:{}", std::process::id())
+}
+
+fn scheduler_lease_expires_at(now: &str) -> String {
+    let now_ms = parse_iso_ms_opt(now).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    crate::todo::iso_from_ms(now_ms + SCHEDULER_LEASE_TTL_MS)
+}
+
+/// Upstream `tryAcquireSchedulerLease`: acquire the lease, refresh it when
+/// this owner still holds it, or reclaim it only after the previous owner's
+/// lease has expired.
+fn try_acquire_scheduler_lease(
+    conn: &rusqlite::Connection,
+    owner_id: &str,
+    now: &str,
+) -> Result<bool, WsErr> {
+    let lease_expires_at = scheduler_lease_expires_at(now);
+    let changed = conn
+        .execute(
+            "INSERT INTO automation_scheduler_leases \
+               (lease_key, owner_id, acquired_at, heartbeat_at, lease_expires_at) \
+             VALUES (?1, ?2, ?3, ?3, ?4) \
+             ON CONFLICT (lease_key) DO UPDATE SET \
+               owner_id = excluded.owner_id, \
+               acquired_at = excluded.acquired_at, \
+               heartbeat_at = excluded.heartbeat_at, \
+               lease_expires_at = excluded.lease_expires_at \
+             WHERE automation_scheduler_leases.owner_id = ?2 \
+                OR automation_scheduler_leases.lease_expires_at <= ?3",
+            params![SCHEDULER_LEASE_KEY, owner_id, now, lease_expires_at],
+        )
+        .map_err(|e| err(format!("Failed to acquire automation scheduler lease. {e}")))?;
+    Ok(changed == 1)
 }
 
 pub fn start() {
@@ -90,11 +131,25 @@ pub fn start() {
     });
 }
 
+/// Upstream scheduler pass: reconcile active runs first, then run the
+/// lease-gated due pass (deferred runs before due definitions). The pass runs
+/// synchronously in this single loop, so consecutive passes never overlap.
 fn tick(completion_queue: &Arc<CompletionEvaluationQueue>) -> Result<(), WsErr> {
-    due_pass()?;
-    manual_pass()?;
-    deferred_pass()?;
     reconcile_pass()?;
+    manual_pass()?;
+    let now = iso_now();
+    let conn = open_state_rw()?;
+    let owner_id = scheduler_owner_id();
+    let mut dispatch_job =
+        |job: &PendingDispatch| dispatch_run(&job.run_id, &job.automation, &job.scheduled_for, &now);
+    run_due_once_on(
+        &conn,
+        &now,
+        &owner_id,
+        SCHEDULER_PASS_LIMIT,
+        &mut dispatch_job,
+    )?;
+    drop(conn);
     enqueue_pending_completion_evaluations_pass(completion_queue);
     Ok(())
 }
@@ -110,7 +165,7 @@ fn load_automation_any(
 
 /// automation.runNow inserts runs in `pending` state without dispatching;
 /// the scheduler owns execution for every trigger type, so pick them up here.
-/// Deferred runs carry `deferred_until` and are owned by `deferred_pass`.
+/// Deferred runs carry `deferred_until` and are owned by the due pass.
 /// Manual runs are allowed on user-disabled automations (the runNow command
 /// only refuses failure-disabled ones), so the definition lookup must not
 /// require enabled = 1.
@@ -287,34 +342,52 @@ fn reserve_deferred_run(
     Ok(changed == 1)
 }
 
-/// Upstream `retryDeferredRun` for a due pending+deferred_until row.
-fn retry_deferred_run(
+struct PendingDispatch {
+    run_id: String,
+    automation: AutomationDefinitionData,
+    scheduled_for: String,
+}
+
+fn pending_dispatch(
+    run_id: &str,
+    definition: AutomationDefinitionData,
+    scheduled_for: String,
+) -> PendingDispatch {
+    PendingDispatch {
+        run_id: run_id.to_string(),
+        automation: definition,
+        scheduled_for,
+    }
+}
+
+/// Upstream `retryDeferredRun` up to the dispatch step. Returns a pending
+/// dispatch only when the run is eligible to start now.
+fn prepare_deferred_retry(
     conn: &rusqlite::Connection,
     run_id: &str,
     now: &str,
-) -> Result<(), WsErr> {
+) -> Result<Option<PendingDispatch>, WsErr> {
     let Some((automation_id, scheduled_for, stored_thread_id)) = load_deferred_run(conn, run_id)?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(definition) = load_automation_any(conn, &automation_id) else {
-        return Ok(());
+        return Ok(None);
     };
     if definition.archived_at.is_some() || !definition.enabled {
-        return Ok(());
+        return Ok(None);
     }
     if provider_disabled_reason(&definition).is_some() {
         set_run_deferred(conn, run_id, &retry_after_now(now), now)?;
-        return Ok(());
+        return Ok(None);
     }
     if !automation_continues_thread(&definition.mode) {
         let planned_thread_id = stored_thread_id.unwrap_or_else(|| format!("{run_id}-thread"));
         if !reserve_deferred_run(conn, run_id, &planned_thread_id, now)? {
-            return Ok(());
+            return Ok(None);
         }
         complete_deferred_one_shot(conn, &definition, now)?;
-        dispatch_run(run_id, &definition, &scheduled_for, now)?;
-        return Ok(());
+        return Ok(Some(pending_dispatch(run_id, definition, scheduled_for)));
     }
     let (expired, deferred_until) = heartbeat_defer_state(&scheduled_for, now);
     let continuation = continuation_thread_id(&definition);
@@ -336,7 +409,7 @@ fn retry_deferred_run(
         } else {
             set_run_deferred(conn, run_id, &deferred_until, now)?;
         }
-        return Ok(());
+        return Ok(None);
     }
     let Some(thread_id) = continuation else {
         mark_run_skipped(
@@ -346,110 +419,183 @@ fn retry_deferred_run(
             now,
         )?;
         complete_deferred_one_shot(conn, &definition, now)?;
-        return Ok(());
+        return Ok(None);
     };
     if !reserve_deferred_run(conn, run_id, &thread_id, now)? {
         set_run_deferred(conn, run_id, &deferred_until, now)?;
-        return Ok(());
+        return Ok(None);
     }
     complete_deferred_one_shot(conn, &definition, now)?;
-    dispatch_run(run_id, &definition, &scheduled_for, now)?;
-    Ok(())
+    Ok(Some(pending_dispatch(run_id, definition, scheduled_for)))
 }
 
-/// Retry deferred continuation runs whose cooldown elapsed. The dispatch path
-/// re-defers them when the target thread is still busy, so a permanently busy
-/// heartbeat neither fires nor dies — same destination upstream reaches.
-fn deferred_pass() -> Result<(), WsErr> {
-    let now = iso_now();
-    let due: Vec<(String, String)> = {
-        let conn = open_state_rw()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT runs.run_id, runs.automation_id FROM automation_runs runs \
-                 INNER JOIN automation_definitions definitions \
-                   ON definitions.automation_id = runs.automation_id \
-                 WHERE runs.status = 'pending' \
-                   AND runs.deferred_until IS NOT NULL \
-                   AND runs.deferred_until <= ?1 \
-                   AND definitions.enabled = 1 \
-                   AND definitions.archived_at IS NULL \
-                 ORDER BY runs.deferred_until ASC, runs.created_at ASC, runs.run_id ASC \
-                 LIMIT 50",
-            )
-            .map_err(|e| err(format!("automation deferred scan: {e}")))?;
-        stmt.query_map(params![now], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(|e| err(format!("automation deferred scan: {e}")))?
-        .filter_map(|r| r.ok())
-        .collect()
-    };
-    for (run_id, _automation_id) in due {
-        let conn = open_state_rw()?;
-        if let Err(e) = retry_deferred_run(&conn, &run_id, &now) {
-            eprintln!(
-                "automation deferred dispatch failed for {}: {}",
-                run_id, e.0
-            );
+/// Upstream `listDueDeferredRuns`: due deferred rows ordered by retry time,
+/// creation time, and id, bounded by the shared pass limit.
+fn list_due_deferred_runs(
+    conn: &rusqlite::Connection,
+    now: &str,
+    limit: usize,
+) -> Result<Vec<String>, WsErr> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT runs.run_id FROM automation_runs runs \
+             INNER JOIN automation_definitions definitions \
+               ON definitions.automation_id = runs.automation_id \
+             WHERE runs.status = 'pending' \
+               AND runs.deferred_until IS NOT NULL \
+               AND runs.deferred_until <= ?1 \
+               AND definitions.enabled = 1 \
+               AND definitions.archived_at IS NULL \
+             ORDER BY runs.deferred_until ASC, runs.created_at ASC, runs.run_id ASC \
+             LIMIT ?2",
+        )
+        .map_err(|e| err(format!("automation deferred scan: {e}")))?;
+    let rows = stmt
+        .query_map(params![now, limit as i64], |row| row.get::<_, String>(0))
+        .map_err(|e| err(format!("automation deferred scan: {e}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| err(format!("automation deferred scan: {e}")))?);
+    }
+    Ok(out)
+}
+
+/// Upstream `listDueDefinitions`: enabled, non-archived, non-pending-proposal
+/// definitions due at `now`, excluding heartbeats with a pending deferred run,
+/// ordered by next run time then id and bounded by the remaining pass limit.
+fn list_due_definitions(
+    conn: &rusqlite::Connection,
+    now: &str,
+    limit: usize,
+) -> Result<Vec<DueAutomation>, WsErr> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {DEF_LOAD_COLS} FROM automation_definitions \
+             WHERE enabled = 1 AND archived_at IS NULL \
+               AND proposal_state IS NOT 'pending' \
+               AND next_run_at IS NOT NULL AND next_run_at <= ?1 \
+               AND NOT ( \
+                 mode = 'heartbeat' AND EXISTS ( \
+                   SELECT 1 FROM automation_runs deferred_runs \
+                   WHERE deferred_runs.automation_id = automation_definitions.automation_id \
+                     AND deferred_runs.status = 'pending' \
+                     AND deferred_runs.deferred_until IS NOT NULL \
+                 ) \
+               ) \
+             ORDER BY next_run_at ASC, automation_id ASC \
+             LIMIT ?2"
+        ))
+        .map_err(|e| err(format!("automation due scan: {e}")))?;
+    let rows = stmt
+        .query_map(params![now, limit as i64], definition_from_load_row)
+        .map_err(|e| err(format!("automation due scan: {e}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| err(format!("automation due scan: {e}")))?);
+    }
+    Ok(out)
+}
+
+/// Upstream `runDueOnce`: acquire/refresh the scheduler lease, process due
+/// deferred runs first, then due definitions with the remaining pass budget.
+/// Returns `false` when another owner holds an unexpired lease.
+fn run_due_once_on<F>(
+    conn: &rusqlite::Connection,
+    now: &str,
+    owner_id: &str,
+    pass_limit: usize,
+    dispatch: &mut F,
+) -> Result<bool, WsErr>
+where
+    F: FnMut(&PendingDispatch) -> Result<(), WsErr>,
+{
+    if !try_acquire_scheduler_lease(conn, owner_id, now)? {
+        return Ok(false);
+    }
+    let deferred_runs = list_due_deferred_runs(conn, now, pass_limit)?;
+    let mut dispatched_deferred = 0usize;
+    for run_id in deferred_runs {
+        match prepare_deferred_retry(conn, &run_id, now) {
+            Ok(Some(job)) => {
+                dispatched_deferred += 1;
+                if let Err(e) = dispatch(&job) {
+                    eprintln!(
+                        "automation deferred run failed for {}: {}",
+                        job.run_id, e.0
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("automation deferred run failed for {}: {}", run_id, e.0);
+            }
         }
     }
-    Ok(())
-}
-
-/// Fire every due occurrence: transactional run-insert + schedule advance,
-/// then dispatch the thread/turn for fresh runs only.
-fn due_pass() -> Result<(), WsErr> {
-    let now = iso_now();
-    let due: Vec<DueAutomation> = {
-        let conn = open_state_rw()?;
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT {DEF_LOAD_COLS} FROM automation_definitions \
-                 WHERE enabled = 1 AND archived_at IS NULL \
-                   AND next_run_at IS NOT NULL AND next_run_at <= ?1 \
-                   AND NOT ( \
-                     mode = 'heartbeat' AND EXISTS ( \
-                       SELECT 1 FROM automation_runs deferred_runs \
-                       WHERE deferred_runs.automation_id = automation_definitions.automation_id \
-                         AND deferred_runs.status = 'pending' \
-                         AND deferred_runs.deferred_until IS NOT NULL \
-                     ) \
-                   )"
-            ))
-            .map_err(|e| err(format!("automation due scan: {e}")))?;
-        let rows = stmt
-            .query_map(params![now], definition_from_load_row)
-            .map_err(|e| err(format!("automation due scan: {e}")))?;
-        rows.filter_map(|r| r.ok()).collect()
-    };
-
-    for automation in due {
+    let remaining = pass_limit.saturating_sub(dispatched_deferred);
+    if remaining == 0 {
+        return Ok(true);
+    }
+    let definitions = list_due_definitions(conn, now, remaining)?;
+    for automation in definitions {
         if let Some(max_iterations) = automation.max_iterations
             && automation.iteration_count >= max_iterations
         {
-            if let Ok(conn) = open_state_rw() {
-                let _ = conn.execute(
-                    "UPDATE automation_definitions \
-                     SET enabled = 0, next_run_at = NULL, disabled_reason = 'max-iterations', \
-                         disabled_at = ?2, updated_at = ?2 \
-                     WHERE automation_id = ?1 AND enabled = 1 AND archived_at IS NULL",
-                    params![automation.id, now],
+            if let Err(e) = conn.execute(
+                "UPDATE automation_definitions \
+                 SET enabled = 0, next_run_at = NULL, disabled_reason = 'max-iterations', \
+                     disabled_at = ?2, updated_at = ?2 \
+                 WHERE automation_id = ?1 AND enabled = 1 AND archived_at IS NULL",
+                params![automation.id, now],
+            ) {
+                eprintln!(
+                    "automation occurrence failed for {}: {e}",
+                    automation.id
                 );
             }
             continue;
         }
-        if let Err(e) = fire_occurrence(&automation, &now) {
-            eprintln!(
-                "automation occurrence failed for {}: {}",
-                automation.id, e.0
-            );
+        match fire_occurrence_on(conn, &automation, now) {
+            Ok(Some(job)) => {
+                if let Err(e) = dispatch(&job) {
+                    eprintln!(
+                        "automation scheduled run failed for {}: {}",
+                        automation.id, e.0
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!(
+                    "automation scheduled run failed for {}: {}",
+                    automation.id, e.0
+                );
+            }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
-fn fire_occurrence(automation: &DueAutomation, now: &str) -> Result<(), WsErr> {
+fn fire_occurrence_on(
+    conn: &rusqlite::Connection,
+    automation: &DueAutomation,
+    now: &str,
+) -> Result<Option<PendingDispatch>, WsErr> {
+    if automation.proposal_state.as_deref() == Some("pending") {
+        return Ok(None);
+    }
+    if automation_requires_target_thread(&automation.mode)
+        && continuation_thread_id(automation).is_none()
+    {
+        return Err(err(
+            "Heartbeat automation has no target thread to continue.",
+        ));
+    }
     let scheduled_for = automation.next_run_at.clone().unwrap_or_else(|| now.to_string());
     // Advance the schedule past NOW (coalescing downtime), never replaying
     // missed occurrences — upstream computeNextAutomationRunAtAfter.
@@ -462,17 +608,16 @@ fn fire_occurrence(automation: &DueAutomation, now: &str) -> Result<(), WsErr> {
     .unwrap_or(None);
 
     let run_id = uuid_v4();
-    let conn = open_state_rw()?;
     let continuation = continuation_thread_id(automation);
     let (eligibility_reason, expired) = if let Some(thread_id) = &continuation {
         let (active_runs, pending_completion_evaluations) =
-            heartbeat_thread_run_state(&conn, thread_id)?;
+            heartbeat_thread_run_state(conn, thread_id)?;
         let reason = if active_runs > 0 {
             Some("Target thread has an active automation run.".to_string())
         } else if pending_completion_evaluations > 0 {
             Some("Target thread has a pending automation stop evaluation.".to_string())
         } else {
-            continuation_eligibility(&conn, automation, now)?
+            continuation_eligibility(conn, automation, now)?
         };
         let expired = reason
             .as_ref()
@@ -553,7 +698,7 @@ fn fire_occurrence(automation: &DueAutomation, now: &str) -> Result<(), WsErr> {
         // double-fire. The schedule was advanced transactionally with the
         // original insert, so nothing to do.
         tx.rollback().ok();
-        return Ok(());
+        return Ok(None);
     }
     let updated = tx
         .execute(
@@ -569,14 +714,16 @@ fn fire_occurrence(automation: &DueAutomation, now: &str) -> Result<(), WsErr> {
         .map_err(|e| err(format!("automation claim: {e}")))?;
     if updated != 1 {
         tx.rollback().ok();
-        return Ok(());
+        return Ok(None);
     }
     let schedule_type = automation
         .schedule
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if schedule_type == "once" && (skipped_reason.is_some() || (eligibility_reason.is_none() && next.is_none())) {
+    if schedule_type == "once"
+        && (skipped_reason.is_some() || (eligibility_reason.is_none() && next.is_none()))
+    {
         tx.execute(
             "UPDATE automation_definitions \
              SET enabled = 0, next_run_at = NULL, disabled_reason = 'schedule', \
@@ -594,11 +741,265 @@ fn fire_occurrence(automation: &DueAutomation, now: &str) -> Result<(), WsErr> {
     }
     tx.commit()
         .map_err(|e| err(format!("automation tx commit: {e}")))?;
-    drop(conn);
 
     // Dispatch outside the transaction: thread/turn creation is engine work.
     if eligibility_reason.is_none() {
-        dispatch_run(&run_id, automation, &scheduled_for, now)?;
+        Ok(Some(pending_dispatch(
+            &run_id,
+            automation.clone(),
+            scheduled_for,
+        )))
+    } else {
+        Ok(None)
+    }
+}
+
+fn result_summary(value: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    let candidate = value.or(fallback).unwrap_or("");
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(2_000).collect())
+    }
+}
+
+fn dispatch_failed_result(summary: &str) -> Value {
+    let summary_value = result_summary(Some(summary), Some("Automation run needs attention."));
+    json!({
+        "outcome": "needs-attention",
+        "summary": summary_value.map(Value::String).unwrap_or(Value::Null),
+        "severity": "error",
+        "unread": true,
+        "archivedAt": null,
+    })
+}
+
+fn summary_with_notice(base_summary: &str, notice: &str) -> Option<String> {
+    let normalized = base_summary.trim();
+    if normalized.is_empty() {
+        return result_summary(Some(notice), None);
+    }
+    let notice_chars = notice.chars().count();
+    let available = 2_000usize.saturating_sub(notice_chars + 2);
+    let truncated: String = normalized.chars().take(available).collect();
+    result_summary(
+        Some(&format!("{}\n\n{}", truncated.trim_end(), notice)),
+        None,
+    )
+}
+
+/// Upstream `markRunStarted`: claim the run durably before any thread/turn
+/// side effects and re-check that it is still dispatching.
+fn mark_run_started(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    thread_id: &str,
+    message_id: &str,
+    thread_create_command_id: Option<&str>,
+    turn_start_command_id: &str,
+    now: &str,
+) -> Result<(), WsErr> {
+    conn.execute(
+        "UPDATE automation_runs \
+         SET status = 'running', \
+             thread_id = ?2, \
+             message_id = ?3, \
+             thread_create_command_id = ?4, \
+             turn_start_command_id = ?5, \
+             deferred_until = NULL, \
+             started_at = ?6, \
+             updated_at = ?6 \
+         WHERE run_id = ?1 \
+           AND status IN ('pending', 'claimed', 'waiting-for-approval')",
+        params![
+            run_id,
+            thread_id,
+            message_id,
+            thread_create_command_id,
+            turn_start_command_id,
+            now
+        ],
+    )
+    .map_err(|e| err(format!("Failed to update automation run. {e}")))?;
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM automation_runs WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| err(format!("Failed to load automation run. {e}")))?;
+    match status.as_deref() {
+        Some("running") => Ok(()),
+        Some(_) => Err(err("Automation run was cancelled before dispatch started.")),
+        None => Err(err("Automation run no longer exists.")),
+    }
+}
+
+fn require_run_still_dispatching(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    detail: &str,
+) -> Result<(), WsErr> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM automation_runs WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| err(format!("Failed to load automation run. {e}")))?;
+    match status.as_deref() {
+        Some("running") => Ok(()),
+        Some(_) => Err(err(detail)),
+        None => Err(err("Automation run no longer exists.")),
+    }
+}
+
+/// Upstream `markRunFailed` plus failure accounting: terminalize the run
+/// atomically, increment consecutive failures, auto-disable at the configured
+/// threshold, otherwise stop at max iterations, and record the failed result.
+fn mark_run_dispatch_failed(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    error: &str,
+    now: &str,
+) -> Result<(), WsErr> {
+    let summary: String = error.trim().chars().take(4_000).collect();
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| err(format!("Failed to update automation run. {e}")))?;
+    let changed = tx
+        .execute(
+            "UPDATE automation_runs \
+             SET status = 'failed', \
+                 error = ?2, \
+                 finished_at = ?3, \
+                 updated_at = ?3, \
+                 deferred_until = NULL, \
+                 lease_expires_at = NULL, \
+                 claimed_by = NULL \
+             WHERE run_id = ?1 \
+               AND status NOT IN ('succeeded', 'failed', 'cancelled', 'interrupted', 'skipped')",
+            params![run_id, summary, now],
+        )
+        .map_err(|e| err(format!("Failed to update automation run. {e}")))?;
+    if changed == 0 {
+        tx.rollback().ok();
+        return Ok(());
+    }
+    let automation_id: Option<String> = tx
+        .query_row(
+            "SELECT automation_id FROM automation_runs WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| err(format!("Failed to update automation run. {e}")))?;
+    let mut accounting: Option<(i64, bool)> = None;
+    if let Some(automation_id) = automation_id.as_deref() {
+        let failure_condition = "stop_after_consecutive_failures IS NOT NULL \
+                                 AND COALESCE(consecutive_failure_count, 0) + 1 >= stop_after_consecutive_failures";
+        accounting = tx
+            .query_row(
+                &format!(
+                    "UPDATE automation_definitions \
+                     SET consecutive_failure_count = COALESCE(consecutive_failure_count, 0) + 1, \
+                         enabled = CASE WHEN {failure_condition} THEN 0 ELSE enabled END, \
+                         next_run_at = CASE WHEN {failure_condition} THEN NULL ELSE next_run_at END, \
+                         disabled_reason = CASE WHEN {failure_condition} THEN 'failures' ELSE disabled_reason END, \
+                         disabled_at = CASE WHEN {failure_condition} THEN ?2 ELSE disabled_at END, \
+                         updated_at = ?2 \
+                     WHERE automation_id = ?1 AND enabled = 1 AND archived_at IS NULL \
+                     RETURNING COALESCE(consecutive_failure_count, 0), \
+                               CASE WHEN enabled = 0 THEN 1 ELSE 0 END"
+                ),
+                params![automation_id, now],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+            )
+            .optional()
+            .map_err(|e| err(format!("Failed to update automation failure accounting. {e}")))?;
+    }
+    tx.commit()
+        .map_err(|e| err(format!("Failed to update automation run. {e}")))?;
+
+    let failed_result = dispatch_failed_result(&summary);
+    conn.execute(
+        "UPDATE automation_runs SET result_json = ?2, updated_at = ?3 WHERE run_id = ?1",
+        params![run_id, failed_result.to_string(), now],
+    )
+    .map_err(|e| err(format!("Failed to update automation run result. {e}")))?;
+
+    if let Some((consecutive_failure_count, auto_disabled)) = accounting {
+        if auto_disabled {
+            let notice = format!(
+                "Automation was stopped after {consecutive_failure_count} consecutive failed runs."
+            );
+            let existing_raw: Option<String> = conn
+                .query_row(
+                    "SELECT result_json FROM automation_runs WHERE run_id = ?1",
+                    params![run_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| err(format!("Failed to update automation run result. {e}")))?;
+            let existing = existing_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|value| value.as_object().cloned());
+            let mut result = existing
+                .clone()
+                .unwrap_or_else(|| failed_result.as_object().cloned().unwrap_or_default());
+            let base_summary = result
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            result.insert(
+                "summary".into(),
+                summary_with_notice(&base_summary, &notice)
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            if let Some(existing) = existing {
+                if let Some(unread) = existing.get("unread") {
+                    result.insert("unread".into(), unread.clone());
+                }
+                if let Some(archived_at) = existing.get("archivedAt") {
+                    result.insert("archivedAt".into(), archived_at.clone());
+                }
+            }
+            conn.execute(
+                "UPDATE automation_runs SET result_json = ?2, updated_at = ?3 WHERE run_id = ?1",
+                params![run_id, Value::Object(result).to_string(), now],
+            )
+            .map_err(|e| err(format!("Failed to update automation run result. {e}")))?;
+        } else if let Some(automation_id) = automation_id.as_deref() {
+            let definition: Option<(i64, Option<String>, Option<i64>, i64)> = conn
+                .query_row(
+                    "SELECT enabled, archived_at, max_iterations, COALESCE(iteration_count, 0) \
+                     FROM automation_definitions WHERE automation_id = ?1",
+                    params![automation_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| err(format!("Failed to update automation failure accounting. {e}")))?;
+            if let Some((enabled, archived_at, max_iterations, iterations)) = definition
+                && enabled != 0
+                && archived_at.is_none()
+                && max_iterations.is_some_and(|max| iterations >= max)
+            {
+                conn.execute(
+                    "UPDATE automation_definitions \
+                     SET enabled = 0, next_run_at = NULL, disabled_reason = 'max-iterations', \
+                         disabled_at = ?2, updated_at = ?2 \
+                     WHERE automation_id = ?1",
+                    params![automation_id, now],
+                )
+                .map_err(|e| err(format!("Failed to update automation failure accounting. {e}")))?;
+            }
+        }
     }
     Ok(())
 }
@@ -609,56 +1010,158 @@ fn dispatch_run(
     scheduled_for: &str,
     now: &str,
 ) -> Result<(), WsErr> {
+    match dispatch_run_inner(run_id, automation, scheduled_for, now) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let failed_at = iso_now();
+            if let Ok(conn) = open_state_rw() {
+                if let Err(mark_error) =
+                    mark_run_dispatch_failed(&conn, run_id, &error.0, &failed_at)
+                {
+                    eprintln!(
+                        "automation dispatch failure could not be recorded for {}: {}",
+                        run_id, mark_error.0
+                    );
+                }
+            } else {
+                eprintln!(
+                    "automation dispatch failure could not be recorded for {}: state db unavailable",
+                    run_id
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+fn dispatch_run_inner(
+    run_id: &str,
+    automation: &DueAutomation,
+    scheduled_for: &str,
+    now: &str,
+) -> Result<(), WsErr> {
     // Dedicated and heartbeat automations continue their target thread;
     // standalone (and the first run of a dedicated one) create a fresh thread.
     let continuation = continuation_thread_id(automation);
+    if automation_requires_target_thread(&automation.mode) && continuation.is_none() {
+        return Err(err(
+            "Heartbeat automation has no target thread to continue.",
+        ));
+    }
     let thread_id = continuation
         .clone()
         .unwrap_or_else(|| format!("{run_id}-thread"));
+    let message_id = format!("{run_id}-message");
+    let turn_start_command_id = format!("{run_id}-turn-start");
+    let thread_create_command_id = if continuation.is_none() {
+        Some(format!("{run_id}-thread-create"))
+    } else {
+        None
+    };
 
-    if continuation.is_none() {
-        // upstream: dedicated/heartbeat threads are titled for the automation itself;
-        // per-run standalone threads get "name - <iso>", plain hyphen, raw ISO.
-        let owns_thread = automation.mode != "standalone";
-        let title = if owns_thread {
-            automation.name.clone()
+    {
+        let conn = open_state_rw()?;
+        mark_run_started(
+            &conn,
+            run_id,
+            &thread_id,
+            &message_id,
+            thread_create_command_id.as_deref(),
+            &turn_start_command_id,
+            now,
+        )?;
+        if continuation.is_some() {
+            require_run_still_dispatching(
+                &conn,
+                run_id,
+                "Automation run was cancelled before continuing the thread.",
+            )?;
         } else {
-            format!("{} - {}", automation.name, scheduled_for)
-        };
-        let mut create = json!({
-            "type": "thread.create",
-            "commandId": format!("{run_id}-thread-create"),
+            require_run_still_dispatching(
+                &conn,
+                run_id,
+                "Automation run was cancelled before creating the automation thread.",
+            )?;
+        }
+    }
+
+    if continuation.is_some() {
+        let turn = json!({
+            "type": "thread.turn.start",
+            "commandId": turn_start_command_id,
             "threadId": thread_id,
-            "projectId": automation.project_id,
-            "title": title,
             "createdAt": now,
-            "modelSelection": automation.model_selection,
+            "dispatchMode": "queue",
+            "dispatchOrigin": "automation",
             "runtimeMode": automation.runtime_mode,
             "interactionMode": automation.interaction_mode,
+            "modelSelection": automation.model_selection,
+            "message": {
+                "messageId": message_id,
+                "text": automation.prompt,
+                "attachments": [],
+            },
         });
-        if !owns_thread {
-            create["creationSource"] = json!("automation_run");
-        }
-        let obj = create.as_object().expect("object");
+        let obj = turn.as_object().expect("object");
         crate::orchestration_engine::handle(
             "orchestration.dispatchCommand",
             &Value::Object(obj.clone()),
         )
-        .map_err(|e| err(format!("automation thread create: {}", e.0)))?;
-        // A dedicated automation adopts its first thread as the continuation target.
-        if automation.mode != "standalone" {
-            if let Ok(conn) = open_state_rw() {
-                let _ = conn.execute(
-                    "UPDATE automation_definitions SET target_thread_id = ?2, updated_at = ?3 WHERE automation_id = ?1 AND target_thread_id IS NULL",
-                    params![automation.id, thread_id, now],
-                );
-            }
+        .map_err(|_| err("Failed to continue automation thread."))?;
+        return Ok(());
+    }
+
+    // upstream: dedicated threads are titled for the automation itself;
+    // per-run standalone threads get "name - <iso>", plain hyphen, raw ISO.
+    let owns_thread = automation.mode == "dedicated";
+    let title = if owns_thread {
+        automation.name.clone()
+    } else {
+        format!("{} - {}", automation.name, scheduled_for)
+    };
+    let mut create = json!({
+        "type": "thread.create",
+        "commandId": thread_create_command_id,
+        "threadId": thread_id,
+        "projectId": automation.project_id,
+        "title": title,
+        "createdAt": now,
+        "modelSelection": automation.model_selection,
+        "runtimeMode": automation.runtime_mode,
+        "interactionMode": automation.interaction_mode,
+    });
+    if !owns_thread {
+        create["creationSource"] = json!("automation_run");
+    }
+    let obj = create.as_object().expect("object");
+    crate::orchestration_engine::handle(
+        "orchestration.dispatchCommand",
+        &Value::Object(obj.clone()),
+    )
+    .map_err(|_| err("Failed to create automation thread."))?;
+    // A dedicated automation adopts its first thread as the continuation target.
+    if owns_thread {
+        if let Ok(conn) = open_state_rw() {
+            let _ = conn.execute(
+                "UPDATE automation_definitions SET target_thread_id = ?2, updated_at = ?3 \
+                 WHERE automation_id = ?1 AND target_thread_id IS NULL",
+                params![automation.id, thread_id, now],
+            );
         }
+    }
+
+    {
+        let conn = open_state_rw()?;
+        require_run_still_dispatching(
+            &conn,
+            run_id,
+            "Automation run was cancelled before starting the automation turn.",
+        )?;
     }
 
     let turn = json!({
         "type": "thread.turn.start",
-        "commandId": format!("{run_id}-turn-start"),
+        "commandId": turn_start_command_id,
         "threadId": thread_id,
         "createdAt": now,
         "dispatchMode": "queue",
@@ -667,7 +1170,7 @@ fn dispatch_run(
         "interactionMode": automation.interaction_mode,
         "modelSelection": automation.model_selection,
         "message": {
-            "messageId": format!("{run_id}-message"),
+            "messageId": message_id,
             "text": automation.prompt,
             "attachments": [],
         },
@@ -677,20 +1180,11 @@ fn dispatch_run(
         "orchestration.dispatchCommand",
         &Value::Object(obj.clone()),
     )
-    .map_err(|e| err(format!("automation turn start: {}", e.0)))?;
+    .map_err(|_| err("Failed to start automation turn."))?;
 
-    // The turn id is the active turn of the thread just started; the engine
-    // derives it, so read it back rather than inventing it.
-    let conn = open_state_rw()?;
     // The turn row does not exist yet: the engine consumes the queued message
     // asynchronously and only then inserts projection_turns. Reconcile adopts
-    // the turn through pending_message_id = message_id once it appears — the
-    // same derivation chain upstream uses (deriveAutomationRunIds).
-    conn.execute(
-        "UPDATE automation_runs SET thread_id = ?2, status = 'running', deferred_until = NULL, started_at = ?3, updated_at = ?3 WHERE run_id = ?1",
-        params![run_id, thread_id, now],
-    )
-    .map_err(|e| err(format!("automation run dispatch mark: {e}")))?;
+    // the turn through pending_message_id = message_id once it appears.
     Ok(())
 }
 
@@ -2265,7 +2759,14 @@ mod tests {
             );
             CREATE TABLE automation_pending_completion_evaluations (
                 run_id TEXT PRIMARY KEY, automation_id TEXT, thread_id TEXT, finished_at TEXT
-            );",
+            );
+            CREATE TABLE automation_scheduler_leases (
+                lease_key TEXT PRIMARY KEY, owner_id TEXT NOT NULL, acquired_at TEXT NOT NULL,
+                heartbeat_at TEXT NOT NULL, lease_expires_at TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX idx_automation_runs_unique_occurrence
+                ON automation_runs (automation_id, scheduled_for)
+                WHERE trigger_type = 'scheduled';",
         )
         .unwrap();
         conn
@@ -2307,6 +2808,549 @@ mod tests {
         .unwrap();
     }
 
+    fn set_definition_due(conn: &rusqlite::Connection, automation_id: &str, due_at: &str) {
+        conn.execute(
+            "UPDATE automation_definitions SET next_run_at = ?2 WHERE automation_id = ?1",
+            params![automation_id, due_at],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn scheduler_lease_is_exclusive_refreshes_and_reclaims_after_expiry() {
+        let conn = test_conn();
+        let t0 = "2026-06-16T10:00:00.000Z";
+        assert!(try_acquire_scheduler_lease(&conn, "server-1", t0).unwrap());
+        let (owner, expires): (String, String) = conn
+            .query_row(
+                "SELECT owner_id, lease_expires_at FROM automation_scheduler_leases \
+                 WHERE lease_key = 'automation-scheduler'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(owner, "server-1");
+        assert_eq!(expires, "2026-06-16T10:02:00.000Z");
+
+        assert!(!try_acquire_scheduler_lease(
+            &conn,
+            "server-2",
+            "2026-06-16T10:00:30.000Z"
+        )
+        .unwrap());
+
+        // Same owner refreshes the lease.
+        assert!(try_acquire_scheduler_lease(
+            &conn,
+            "server-1",
+            "2026-06-16T10:00:30.000Z"
+        )
+        .unwrap());
+        let expires: String = conn
+            .query_row(
+                "SELECT lease_expires_at FROM automation_scheduler_leases \
+                 WHERE lease_key = 'automation-scheduler'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(expires, "2026-06-16T10:02:30.000Z");
+
+        // Another owner is blocked until the refreshed lease expires, then reclaims.
+        assert!(!try_acquire_scheduler_lease(
+            &conn,
+            "server-2",
+            "2026-06-16T10:02:29.000Z"
+        )
+        .unwrap());
+        assert!(try_acquire_scheduler_lease(
+            &conn,
+            "server-2",
+            "2026-06-16T10:02:30.000Z"
+        )
+        .unwrap());
+        let owner: String = conn
+            .query_row(
+                "SELECT owner_id FROM automation_scheduler_leases WHERE lease_key = 'automation-scheduler'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, "server-2");
+    }
+
+    #[test]
+    fn scheduler_pass_is_gated_by_lease_until_the_holder_runs() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-gate", "standalone", None);
+        set_definition_due(&conn, "auto-gate", "2026-06-16T09:30:00.000Z");
+        assert!(try_acquire_scheduler_lease(&conn, "holder", now).unwrap());
+
+        let mut dispatched = Vec::new();
+        let ran = run_due_once_on(&conn, now, "other", 3, &mut |job| {
+            dispatched.push(job.automation.id.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert!(!ran);
+        assert!(dispatched.is_empty());
+        let (iterations, next_run): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT iteration_count, next_run_at FROM automation_definitions \
+                 WHERE automation_id = 'auto-gate'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(iterations, 0);
+        assert_eq!(next_run.as_deref(), Some("2026-06-16T09:30:00.000Z"));
+
+        let ran = run_due_once_on(&conn, now, "holder", 3, &mut |job| {
+            dispatched.push(job.automation.id.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        assert_eq!(dispatched, vec!["auto-gate".to_string()]);
+        let (iterations, next_run): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT iteration_count, next_run_at FROM automation_definitions \
+                 WHERE automation_id = 'auto-gate'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(iterations, 1);
+        assert_ne!(next_run.as_deref(), Some("2026-06-16T09:30:00.000Z"));
+    }
+
+    #[test]
+    fn scheduler_pass_runs_deferred_first_with_shared_limit_and_due_ordering() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-deferred", "standalone", None);
+        insert_deferred_run(
+            &conn,
+            "run-deferred",
+            "auto-deferred",
+            "pending",
+            "2026-06-16T09:50:00.000Z",
+            Some("2026-06-16T09:59:59.000Z"),
+            "2026-06-16T09:50:00.000Z",
+        );
+        insert_definition(&conn, "auto-proposal", "standalone", None);
+        set_definition_due(&conn, "auto-proposal", "2026-06-16T07:00:00.000Z");
+        conn.execute(
+            "UPDATE automation_definitions SET proposal_state = 'pending' \
+             WHERE automation_id = 'auto-proposal'",
+            [],
+        )
+        .unwrap();
+        insert_definition(&conn, "auto-hb", "heartbeat", Some("hb-target"));
+        set_definition_due(&conn, "auto-hb", "2026-06-16T08:00:00.000Z");
+        insert_deferred_run(
+            &conn,
+            "run-hb-deferred",
+            "auto-hb",
+            "pending",
+            "2026-06-16T08:00:00.000Z",
+            Some("2026-06-16T12:00:00.000Z"),
+            "2026-06-16T08:00:00.000Z",
+        );
+        insert_definition(&conn, "auto-b", "standalone", None);
+        insert_definition(&conn, "auto-a", "standalone", None);
+        insert_definition(&conn, "auto-c", "standalone", None);
+        set_definition_due(&conn, "auto-b", "2026-06-16T09:00:00.000Z");
+        set_definition_due(&conn, "auto-a", "2026-06-16T09:00:00.000Z");
+        set_definition_due(&conn, "auto-c", "2026-06-16T08:30:00.000Z");
+
+        let mut dispatched = Vec::new();
+        let ran = run_due_once_on(&conn, now, "owner-1", 3, &mut |job| {
+            dispatched.push((job.automation.id.clone(), job.run_id.clone()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        assert_eq!(dispatched.len(), 3);
+        assert_eq!(dispatched[0], ("auto-deferred".to_string(), "run-deferred".to_string()));
+        assert_eq!(dispatched[1].0, "auto-c");
+        assert_eq!(dispatched[2].0, "auto-a");
+
+        let (deferred_until, thread_id): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT deferred_until, thread_id FROM automation_runs WHERE run_id = 'run-deferred'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(deferred_until, None);
+        assert_eq!(thread_id.as_deref(), Some("run-deferred-thread"));
+
+        let (auto_b_iters, auto_b_next, auto_b_runs): (i64, Option<String>, i64) = conn
+            .query_row(
+                "SELECT d.iteration_count, d.next_run_at, \
+                        (SELECT COUNT(*) FROM automation_runs r \
+                         WHERE r.automation_id = d.automation_id AND r.trigger_type = 'scheduled') \
+                 FROM automation_definitions d WHERE d.automation_id = 'auto-b'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(auto_b_iters, 0);
+        assert_eq!(auto_b_next.as_deref(), Some("2026-06-16T09:00:00.000Z"));
+        assert_eq!(auto_b_runs, 0);
+
+        let (proposal_iters, proposal_runs): (i64, i64) = conn
+            .query_row(
+                "SELECT d.iteration_count, \
+                        (SELECT COUNT(*) FROM automation_runs r \
+                         WHERE r.automation_id = d.automation_id) \
+                 FROM automation_definitions d WHERE d.automation_id = 'auto-proposal'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(proposal_iters, 0);
+        assert_eq!(proposal_runs, 0);
+
+        let hb_scheduled_runs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automation_runs \
+                 WHERE automation_id = 'auto-hb' AND trigger_type = 'scheduled'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hb_scheduled_runs, 0);
+    }
+
+    #[test]
+    fn mark_run_started_claims_pending_run_and_rejects_cancelled_run() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-start", "standalone", None);
+        insert_deferred_run(
+            &conn,
+            "run-start",
+            "auto-start",
+            "pending",
+            now,
+            Some("2026-06-16T10:00:10.000Z"),
+            now,
+        );
+        mark_run_started(
+            &conn,
+            "run-start",
+            "run-start-thread",
+            "run-start-message",
+            Some("run-start-thread-create"),
+            "run-start-turn",
+            now,
+        )
+        .unwrap();
+        let (status, thread_id, started_at, message_id, create_id, turn_id, deferred_until): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT status, thread_id, started_at, message_id, thread_create_command_id, \
+                        turn_start_command_id, deferred_until \
+                 FROM automation_runs WHERE run_id = 'run-start'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(status, "running");
+        assert_eq!(thread_id.as_deref(), Some("run-start-thread"));
+        assert_eq!(started_at.as_deref(), Some(now));
+        assert_eq!(message_id.as_deref(), Some("run-start-message"));
+        assert_eq!(create_id.as_deref(), Some("run-start-thread-create"));
+        assert_eq!(turn_id.as_deref(), Some("run-start-turn"));
+        assert_eq!(deferred_until, None);
+
+        conn.execute(
+            "UPDATE automation_runs SET status = 'cancelled' WHERE run_id = 'run-start'",
+            [],
+        )
+        .unwrap();
+        let error = require_run_still_dispatching(
+            &conn,
+            "run-start",
+            "Automation run was cancelled before starting the automation turn.",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.0,
+            "Automation run was cancelled before starting the automation turn."
+        );
+
+        insert_deferred_run(
+            &conn,
+            "run-cancelled",
+            "auto-start",
+            "cancelled",
+            now,
+            None,
+            now,
+        );
+        let error = mark_run_started(
+            &conn,
+            "run-cancelled",
+            "run-cancelled-thread",
+            "run-cancelled-message",
+            Some("run-cancelled-create"),
+            "run-cancelled-turn",
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "Automation run was cancelled before dispatch started.");
+        let (status, started_at): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, started_at FROM automation_runs WHERE run_id = 'run-cancelled'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "cancelled");
+        assert_eq!(started_at, None);
+    }
+
+    #[test]
+    fn dispatch_failure_accounts_consecutive_failures_and_auto_disables() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-fail", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET stop_after_consecutive_failures = 2, next_run_at = '2026-06-16T09:00:00.000Z' \
+             WHERE automation_id = 'auto-fail'",
+            [],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-fail-1",
+            "auto-fail",
+            "pending",
+            now,
+            None,
+            now,
+        );
+        mark_run_dispatch_failed(&conn, "run-fail-1", "automation turn start: boom", now)
+            .unwrap();
+        let (status, error, finished_at, result_json): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT status, error, finished_at, result_json \
+                 FROM automation_runs WHERE run_id = 'run-fail-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(error.as_deref(), Some("automation turn start: boom"));
+        assert_eq!(finished_at.as_deref(), Some(now));
+        let result: Value = serde_json::from_str(&result_json.unwrap()).unwrap();
+        assert_eq!(result["outcome"], json!("needs-attention"));
+        assert_eq!(result["summary"], json!("automation turn start: boom"));
+        assert_eq!(result["severity"], json!("error"));
+        assert_eq!(result["unread"], json!(true));
+        assert_eq!(result["archivedAt"], Value::Null);
+        let (failures, enabled, disabled_reason, next_run): (
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT consecutive_failure_count, enabled, disabled_reason, next_run_at \
+                 FROM automation_definitions WHERE automation_id = 'auto-fail'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(failures, 1);
+        assert_eq!(enabled, 1);
+        assert_eq!(disabled_reason, None);
+        assert_eq!(next_run.as_deref(), Some("2026-06-16T09:00:00.000Z"));
+
+        insert_deferred_run(
+            &conn,
+            "run-fail-2",
+            "auto-fail",
+            "pending",
+            now,
+            None,
+            now,
+        );
+        mark_run_dispatch_failed(&conn, "run-fail-2", "second boom", now).unwrap();
+        let (failures, enabled, disabled_reason, disabled_at, next_run_at): (
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT consecutive_failure_count, enabled, disabled_reason, disabled_at, \
+                        next_run_at FROM automation_definitions WHERE automation_id = 'auto-fail'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(failures, 2);
+        assert_eq!(enabled, 0);
+        assert_eq!(disabled_reason.as_deref(), Some("failures"));
+        assert_eq!(disabled_at.as_deref(), Some(now));
+        assert_eq!(next_run_at, None);
+        let second_result: Value = conn
+            .query_row(
+                "SELECT result_json FROM automation_runs WHERE run_id = 'run-fail-2'",
+                [],
+                |row| {
+                    let raw: Option<String> = row.get(0)?;
+                    Ok(serde_json::from_str(&raw.unwrap()).unwrap())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            second_result["summary"],
+            json!("second boom\n\nAutomation was stopped after 2 consecutive failed runs.")
+        );
+
+        insert_deferred_run(
+            &conn,
+            "run-fail-3",
+            "auto-fail",
+            "pending",
+            now,
+            None,
+            now,
+        );
+        conn.execute(
+            "UPDATE automation_runs SET status = 'succeeded' WHERE run_id = 'run-fail-3'",
+            [],
+        )
+        .unwrap();
+        mark_run_dispatch_failed(&conn, "run-fail-3", "late", now).unwrap();
+        let (status, error): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, error FROM automation_runs WHERE run_id = 'run-fail-3'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "succeeded");
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn dispatch_failure_stops_at_max_iterations_and_truncates_notice() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-max", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET stop_after_consecutive_failures = 3, max_iterations = 1, iteration_count = 1, \
+                 next_run_at = '2026-06-16T09:00:00.000Z' \
+             WHERE automation_id = 'auto-max'",
+            [],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-max",
+            "auto-max",
+            "pending",
+            now,
+            None,
+            now,
+        );
+        mark_run_dispatch_failed(&conn, "run-max", "boom", now).unwrap();
+        let (enabled, disabled_reason, failures): (i64, Option<String>, i64) = conn
+            .query_row(
+                "SELECT enabled, disabled_reason, consecutive_failure_count \
+                 FROM automation_definitions WHERE automation_id = 'auto-max'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(enabled, 0);
+        assert_eq!(disabled_reason.as_deref(), Some("max-iterations"));
+        assert_eq!(failures, 1);
+        let max_result: Value = conn
+            .query_row(
+                "SELECT result_json FROM automation_runs WHERE run_id = 'run-max'",
+                [],
+                |row| {
+                    let raw: Option<String> = row.get(0)?;
+                    Ok(serde_json::from_str(&raw.unwrap()).unwrap())
+                },
+            )
+            .unwrap();
+        assert_eq!(max_result["summary"], json!("boom"));
+
+        insert_definition(&conn, "auto-long", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions SET stop_after_consecutive_failures = 1 \
+             WHERE automation_id = 'auto-long'",
+            [],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-long",
+            "auto-long",
+            "pending",
+            now,
+            None,
+            now,
+        );
+        let long_error = "x".repeat(3_000);
+        mark_run_dispatch_failed(&conn, "run-long", &long_error, now).unwrap();
+        let long_result: Value = conn
+            .query_row(
+                "SELECT result_json FROM automation_runs WHERE run_id = 'run-long'",
+                [],
+                |row| {
+                    let raw: Option<String> = row.get(0)?;
+                    Ok(serde_json::from_str(&raw.unwrap()).unwrap())
+                },
+            )
+            .unwrap();
+        let summary = long_result["summary"].as_str().unwrap();
+        assert!(summary.chars().count() <= 2_000);
+        assert!(summary.ends_with("Automation was stopped after 1 consecutive failed runs."));
+    }
+
     #[test]
     fn module_compiles() {
         assert!(iso_now().len() > 10);
@@ -2340,7 +3384,9 @@ mod tests {
             scheduled_for,
         );
 
-        retry_deferred_run(&conn, "run-deferred", now).unwrap();
+        assert!(prepare_deferred_retry(&conn, "run-deferred", now)
+            .unwrap()
+            .is_none());
         let (status, deferred_until): (String, Option<String>) = conn
             .query_row(
                 "SELECT status, deferred_until FROM automation_runs WHERE run_id = 'run-deferred'",
@@ -2355,7 +3401,9 @@ mod tests {
         );
 
         let expired = "2026-06-16T10:10:00.000Z";
-        retry_deferred_run(&conn, "run-deferred", expired).unwrap();
+        assert!(prepare_deferred_retry(&conn, "run-deferred", expired)
+            .unwrap()
+            .is_none());
         let (status, deferred_until, error, result_json): (
             String,
             Option<String>,
@@ -2400,7 +3448,9 @@ mod tests {
             Some("2026-06-16T10:01:59.000Z"),
             scheduled_for,
         );
-        retry_deferred_run(&conn, "run-paused", now).unwrap();
+        assert!(prepare_deferred_retry(&conn, "run-paused", now)
+            .unwrap()
+            .is_none());
         let (status, deferred_until): (String, Option<String>) = conn
             .query_row(
                 "SELECT status, deferred_until FROM automation_runs WHERE run_id = 'run-paused'",
