@@ -888,6 +888,302 @@ fn claude_assistant_error_from_frame(
     ))
 }
 
+fn claude_truncate_activity_detail(value: &str, limit: usize) -> String {
+    if value.encode_utf16().count() <= limit {
+        return value.to_string();
+    }
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let mut end = limit.saturating_sub(3);
+    if end > 0 && (0xD800..=0xDBFF).contains(&units[end - 1]) {
+        end -= 1;
+    }
+    format!("{}...", String::from_utf16_lossy(&units[..end]))
+}
+
+fn sanitize_user_facing_error_message(message: &str, fallback: &str) -> String {
+    static FILE_URL_STACK: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\s+at file://.*$").expect("valid file url stack regex")
+    });
+    static CALL_STACK: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\s+at (?:async )?\S+ \((?:file://|/|[A-Za-z]:\\).*:\d+(?::\d+)?\)$")
+            .expect("valid call stack regex")
+    });
+    let first_line = message.trim().split('\n').next().unwrap_or("").trim();
+    let without_file_url = FILE_URL_STACK.replace(first_line, "");
+    let sanitized = CALL_STACK
+        .replace(&without_file_url, "")
+        .trim()
+        .to_string();
+    if sanitized.is_empty() {
+        fallback.to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn claude_error_message_is_punctuation_only(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|ch| {
+            matches!(
+                ch,
+                ']' | '}' | ')' | '"' | '\'' | '`' | '.' | ',' | ';' | ':' | '!' | '?' | '_' | '-'
+            )
+        })
+}
+
+fn normalize_claude_user_visible_error_message(
+    text: Option<&str>,
+    status: &str,
+) -> Option<String> {
+    let text = text?;
+    let sanitized = sanitize_claude_display_text(text).trim().to_string();
+    if sanitized.is_empty() {
+        return None;
+    }
+    if sanitized == "User interrupted response." {
+        return if status == "interrupted" {
+            Some("Claude runtime interrupted.".to_string())
+        } else {
+            None
+        };
+    }
+    if claude_error_message_is_punctuation_only(&sanitized) {
+        return Some(
+            if status == "interrupted" {
+                "Claude runtime interrupted."
+            } else {
+                "Claude turn failed."
+            }
+            .to_string(),
+        );
+    }
+    Some(sanitized)
+}
+
+fn claude_result_errors_text(frame: &Value) -> String {
+    let Some(errors) = frame.get("errors").and_then(Value::as_array) else {
+        return String::new();
+    };
+    errors
+        .iter()
+        .map(|entry| match entry {
+            Value::String(text) => text.clone(),
+            Value::Null => String::new(),
+            Value::Bool(value) => value.to_string(),
+            Value::Number(value) => value.to_string(),
+            other => other.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn is_interrupted_claude_result(frame: &Value) -> bool {
+    let errors = claude_result_errors_text(frame);
+    if errors.contains("interrupt") {
+        return true;
+    }
+    frame.get("subtype").and_then(Value::as_str) == Some("error_during_execution")
+        && frame.get("is_error").and_then(Value::as_bool) == Some(false)
+        && (errors.contains("request was aborted")
+            || errors.contains("interrupted by user")
+            || errors.contains("aborted"))
+}
+
+fn claude_result_turn_status(frame: &Value) -> &'static str {
+    let subtype = frame.get("subtype").and_then(Value::as_str).unwrap_or("");
+    if subtype == "success" {
+        return if frame.get("is_error").and_then(Value::as_bool) == Some(true) {
+            "failed"
+        } else {
+            "completed"
+        };
+    }
+    if is_interrupted_claude_result(frame) {
+        return "interrupted";
+    }
+    if claude_result_errors_text(frame).contains("cancel") {
+        return "cancelled";
+    }
+    "failed"
+}
+
+fn claude_terminal_result_status(
+    frame: &Value,
+    assistant_error: Option<&ClaudeAssistantError>,
+    has_pending_interrupt: bool,
+) -> &'static str {
+    if has_pending_interrupt
+        && frame.get("subtype").and_then(Value::as_str) == Some("error_during_execution")
+    {
+        return "interrupted";
+    }
+    if assistant_error.is_some() {
+        return "failed";
+    }
+    claude_result_turn_status(frame)
+}
+
+fn claude_terminal_error_message(
+    assistant_error: Option<&ClaudeAssistantError>,
+    result_frame: &Value,
+) -> String {
+    if let Some(error) = assistant_error {
+        return error.message.clone();
+    }
+    let first_error = result_frame
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|errors| errors.first())
+        .and_then(Value::as_str);
+    normalize_claude_user_visible_error_message(first_error, "failed")
+        .unwrap_or_else(|| "Claude turn failed.".to_string())
+}
+
+fn claude_api_retry_warning(frame: &Value) -> Option<(String, Value)> {
+    let error = frame.get("error").and_then(Value::as_str).unwrap_or("");
+    let attempt = frame.get("attempt").and_then(Value::as_f64);
+    let max_retries = frame.get("max_retries").and_then(Value::as_f64);
+    let suppressed = attempt
+        .zip(max_retries)
+        .is_some_and(|(attempt, max_retries)| attempt < 3.0f64.min(max_retries))
+        && error != "rate_limit";
+    if suppressed {
+        return None;
+    }
+    let reason = if error == "rate_limit" {
+        "rate limited".to_string()
+    } else {
+        match frame.get("error_status") {
+            Some(Value::Null) => "connection error".to_string(),
+            Some(Value::Number(value)) => format!("HTTP {value}"),
+            Some(Value::String(value)) => format!("HTTP {value}"),
+            Some(value) => format!("HTTP {value}"),
+            None => "HTTP undefined".to_string(),
+        }
+    };
+    let message = format!("Claude API error ({reason}), retrying.");
+    let mut detail = frame.clone();
+    if let Some(object) = detail.as_object_mut() {
+        object.insert("willRetry".to_string(), json!(true));
+    }
+    Some((message, detail))
+}
+
+fn claude_runtime_warning_activity(message: &str, detail: Option<&Value>) -> (String, Value) {
+    let truncated = claude_truncate_activity_detail(message, 2_000);
+    let detail_subtype = detail
+        .and_then(|value| value.get("subtype"))
+        .and_then(Value::as_str);
+    let is_claude_retry = detail_subtype == Some("api_retry");
+    let will_retry = detail
+        .and_then(|value| value.get("willRetry"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let summary = if will_retry {
+        "Provider retrying".to_string()
+    } else if is_claude_retry {
+        truncated.clone()
+    } else {
+        "Runtime warning".to_string()
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("message".to_string(), json!(truncated));
+    payload.insert("detail".to_string(), json!(truncated));
+    if will_retry {
+        payload.insert("willRetry".to_string(), json!(true));
+    }
+    if detail_subtype == Some("api_retry") {
+        payload.insert("nativeEventType".to_string(), json!("api_retry"));
+    }
+    if let Some(detail) = detail {
+        payload.insert("data".to_string(), detail.clone());
+    }
+    (summary, Value::Object(payload))
+}
+
+fn claude_runtime_error_activity(message: &str, error_code: Option<&str>) -> Value {
+    let sanitized = sanitize_user_facing_error_message(message, "Provider runtime error");
+    let truncated = claude_truncate_activity_detail(&sanitized, 500);
+    let mut payload = serde_json::Map::new();
+    payload.insert("message".to_string(), json!(truncated));
+    payload.insert("class".to_string(), json!("provider_error"));
+    if let Some(code) = error_code.filter(|code| !code.is_empty()) {
+        payload.insert("errorCode".to_string(), json!(code));
+    }
+    Value::Object(payload)
+}
+
+fn append_claude_runtime_warning(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    turn_id: &str,
+    message: &str,
+    detail: Option<&Value>,
+) {
+    let (summary, payload) = claude_runtime_warning_activity(message, detail);
+    let _ = append_activity(
+        conn,
+        thread_id,
+        turn_id,
+        "info",
+        "runtime.warning",
+        &summary,
+        &payload,
+    );
+}
+
+fn append_claude_runtime_error(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    turn_id: &str,
+    message: &str,
+    error_code: Option<&str>,
+) {
+    let payload = claude_runtime_error_activity(message, error_code);
+    let _ = append_activity(
+        conn,
+        thread_id,
+        turn_id,
+        "error",
+        "runtime.error",
+        "Provider runtime error",
+        &payload,
+    );
+}
+
+fn emit_claude_terminal_failure_activity(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    turn_id: &str,
+    frame: &Value,
+    assistant_error: Option<&ClaudeAssistantError>,
+    has_pending_interrupt: bool,
+) {
+    if claude_terminal_result_status(frame, assistant_error, has_pending_interrupt) != "failed" {
+        return;
+    }
+    let message = claude_terminal_error_message(assistant_error, frame);
+    if let Some(error) = assistant_error.filter(|error| error.code == "rate_limit") {
+        let detail = json!({ "errorCode": error.code });
+        append_claude_runtime_warning(
+            conn,
+            thread_id,
+            turn_id,
+            &message,
+            Some(&detail),
+        );
+    } else {
+        append_claude_runtime_error(
+            conn,
+            thread_id,
+            turn_id,
+            &message,
+            assistant_error.map(|error| error.code.as_str()),
+        );
+    }
+}
+
 struct ClaudeTurnCompletionDiagnostics<'a> {
     assistant_error: Option<&'a ClaudeAssistantError>,
     failed: bool,
@@ -5592,6 +5888,16 @@ fn run_turn(
                                 Some(sid),
                             );
                         }
+                    } else if subtype == "api_retry" {
+                        if let Some((message, detail)) = claude_api_retry_warning(&v) {
+                            append_claude_runtime_warning(
+                                &conn,
+                                thread_id,
+                                &turn_id,
+                                &message,
+                                Some(&detail),
+                            );
+                        }
                     } else if subtype == "commands_changed" {
                         if let Some(commands) = v.get("commands").and_then(Value::as_array) {
                             if let Ok(mut discovery) = session_discovery.lock() {
@@ -6299,6 +6605,23 @@ fn run_turn(
                             turn_error_message = None;
                             let delay = delays[edge_attempt];
                             edge_attempt += 1;
+                            let attempt = edge_attempt;
+                            let delay_seconds = (delay as f64 / 1000.0).ceil() as u64;
+                            let warning = format!(
+                                "Request retry {attempt}/{max_retries} in {delay_seconds}s (HTTP 403 Cloudflare block).",
+                                max_retries = delays.len(),
+                            );
+                            let detail = json!({
+                                "errorCode": "edge_blocked",
+                                "attempt": attempt,
+                            });
+                            append_claude_runtime_warning(
+                                &conn,
+                                thread_id,
+                                &turn_id,
+                                &warning,
+                                Some(&detail),
+                            );
                             let mut waited = 0u64;
                             while waited < delay && !cancelled.load(Ordering::SeqCst) {
                                 let step = (delay - waited).min(100);
@@ -6317,6 +6640,14 @@ fn run_turn(
                             .map(|error| error.message.clone())
                             .unwrap_or_else(|| claude_edge_blocked_message(edge_attempt));
                         turn_error_message = Some(edge_message.clone());
+                        emit_claude_terminal_failure_activity(
+                            &conn,
+                            thread_id,
+                            &turn_id,
+                            &v,
+                            assistant_error.as_ref(),
+                            cancelled.load(Ordering::SeqCst),
+                        );
                         break Err(err(edge_message));
                     }
                     // Expired login: refresh the stored token through the
@@ -6365,6 +6696,14 @@ fn run_turn(
                         }
                         turn_error_message = Some(msg.clone());
                     }
+                    emit_claude_terminal_failure_activity(
+                        &conn,
+                        thread_id,
+                        &turn_id,
+                        &v,
+                        assistant_error.as_ref(),
+                        cancelled.load(Ordering::SeqCst),
+                    );
                     break Err(err(msg));
                 }
                 _ => {}
@@ -9315,7 +9654,7 @@ for line in sys.stdin:
             let exit_lit = format!("{:?}", exit_log.to_string_lossy().as_ref());
             let refresh_lit = format!("{:?}", refresh_log.to_string_lossy().as_ref());
             let prompt_lit = format!("{:?}", prompt_log.to_string_lossy().as_ref());
-            let script = r#"import json, os, sys
+            let script = r#"import json, os, sys, time
 START_LOG = __START_LOG__
 EXIT_LOG = __EXIT_LOG__
 REFRESH_LOG = __REFRESH_LOG__
@@ -9396,6 +9735,58 @@ try:
             emit_auth_failure()
         elif ALWAYS_AUTHFAIL and "login token had expired" in text:
             emit_auth_failure()
+        elif "apiretry" in text:
+            for attempt in (1, 2, 3):
+                emit({
+                    "type": "system",
+                    "subtype": "api_retry",
+                    "attempt": attempt,
+                    "max_retries": 3,
+                    "error_status": 503,
+                    "error": "overloaded",
+                    "session_id": "fake-claude-session",
+                })
+            emit({
+                "type": "system",
+                "subtype": "api_retry",
+                "attempt": 1,
+                "max_retries": 10,
+                "error_status": 429,
+                "error": "rate_limit",
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "assistant",
+                "message": {"id": "msg-ok", "model": "claude-opus-5", "content": [
+                    {"type": "text", "text": "claude done"}]},
+            })
+            emit({
+                "type": "result",
+                "subtype": "success",
+                "result": "done",
+                "session_id": "fake-claude-session",
+            })
+        elif "ratequota" in text:
+            emit({
+                "type": "assistant",
+                "error": "rate_limit",
+                "api_error_params": {
+                    "rate_limit_info": {
+                        "status": "rejected",
+                        "rateLimitType": "five_hour",
+                        "resetsAt": int(time.time()) + 3600,
+                    },
+                },
+                "message": {"id": "msg-err", "content": [
+                    {"type": "text", "text": "API Error: 429 rate limited"}]},
+            })
+            emit({
+                "type": "result",
+                "subtype": "success",
+                "is_error": True,
+                "result": "You've hit your limit.",
+                "session_id": "fake-claude-session",
+            })
         elif "ratefail" in text:
             emit({
                 "type": "assistant",
@@ -9648,6 +10039,43 @@ finally:
         serde_json::from_str(&raw).ok()
     }
 
+    #[derive(Debug)]
+    struct ClaudeActivityRow {
+        sequence: i64,
+        tone: String,
+        kind: String,
+        summary: String,
+        payload: serde_json::Value,
+    }
+
+    fn claude_turn_activity_rows(thread_id: &str, turn_id: &str) -> Vec<ClaudeActivityRow> {
+        let Ok(conn) = crate::orchestration_engine::open_state_rw() else {
+            return Vec::new();
+        };
+        let Ok(mut statement) = conn.prepare(
+            "SELECT sequence, tone, kind, summary, payload_json FROM projection_thread_activities \
+             WHERE thread_id=?1 AND turn_id=?2 ORDER BY sequence ASC",
+        ) else {
+            return Vec::new();
+        };
+        let rows = statement
+            .query_map(rusqlite::params![thread_id, turn_id], |row| {
+                let payload_json: String = row.get(4)?;
+                let payload = serde_json::from_str(&payload_json).unwrap_or(serde_json::Value::Null);
+                Ok(ClaudeActivityRow {
+                    sequence: row.get(0)?,
+                    tone: row.get(1)?,
+                    kind: row.get(2)?,
+                    summary: row.get(3)?,
+                    payload,
+                })
+            })
+            .ok()
+            .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
+            .unwrap_or_default();
+        rows
+    }
+
     #[test]
     fn claude_expired_login_detection_and_refreshable_env_match_upstream() {
         assert!(super::is_claude_expired_login_error(
@@ -9772,6 +10200,41 @@ finally:
             serde_json::json!("authentication_failed")
         );
         assert_eq!(auth_payload["httpStatus"], serde_json::json!(401));
+        let auth_rows = claude_turn_activity_rows("thread-auth", "turn-auth-fail");
+        let auth_errors: Vec<_> = auth_rows
+            .iter()
+            .filter(|row| row.kind == "runtime.error")
+            .collect();
+        assert_eq!(auth_errors.len(), 1, "second 401 publishes one runtime.error");
+        assert_eq!(auth_errors[0].tone, "error");
+        assert_eq!(auth_errors[0].summary, "Provider runtime error");
+        assert_eq!(
+            auth_errors[0].payload["errorCode"],
+            serde_json::json!("authentication_failed")
+        );
+        assert_eq!(
+            auth_errors[0].payload["class"],
+            serde_json::json!("provider_error")
+        );
+        assert!(
+            auth_errors[0].payload["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("claude auth login")
+        );
+        assert_eq!(
+            auth_rows
+                .iter()
+                .filter(|row| row.kind == "runtime.warning")
+                .count(),
+            0,
+            "expired-login refresh retry is log-only upstream"
+        );
+        let auth_completed = auth_rows
+            .iter()
+            .find(|row| row.kind == "turn.completed")
+            .expect("auth turn.completed row");
+        assert!(auth_errors[0].sequence < auth_completed.sequence);
         assert_eq!(claude_test_log_lines(&harness.start_log), auth_start + 1);
         harness.wait_exit_log_lines(1);
         assert!(
@@ -9804,6 +10267,41 @@ finally:
         );
         let rate_payload = claude_turn_completed_activity("thread-rate", "turn-rate-fail")
             .expect("rate turn.completed");
+        let rate_rows = claude_turn_activity_rows("thread-rate", "turn-rate-fail");
+        let rate_warnings: Vec<_> = rate_rows
+            .iter()
+            .filter(|row| row.kind == "runtime.warning")
+            .collect();
+        assert_eq!(rate_warnings.len(), 1);
+        assert_eq!(rate_warnings[0].tone, "info");
+        assert_eq!(rate_warnings[0].summary, "Runtime warning");
+        assert_eq!(
+            rate_warnings[0].payload["message"],
+            serde_json::json!("Claude rate limit reached. Wait briefly, then retry.")
+        );
+        assert_eq!(rate_warnings[0].payload["detail"], rate_warnings[0].payload["message"]);
+        assert_eq!(
+            rate_warnings[0].payload["data"],
+            serde_json::json!({"errorCode": "rate_limit"})
+        );
+        assert!(rate_warnings[0].payload.get("usageLimit").is_none());
+        assert_eq!(
+            rate_rows
+                .iter()
+                .filter(|row| row.kind == "runtime.error")
+                .count(),
+            0,
+            "rate_limit terminal failures are warnings, not runtime errors"
+        );
+        let rate_completed = rate_rows
+            .iter()
+            .find(|row| row.kind == "turn.completed")
+            .expect("rate turn.completed row");
+        assert!(rate_warnings[0].sequence < rate_completed.sequence);
+        assert_eq!(
+            rate_completed.payload["usageLimit"],
+            serde_json::json!({"resetAt": null})
+        );
         assert_eq!(rate_payload["errorCode"], serde_json::json!("rate_limit"));
         harness.wait_parked("thread-rate");
         assert_eq!(claude_test_log_lines(&harness.start_log), rate_start + 1);
@@ -9839,6 +10337,39 @@ finally:
             edge_payload["errorCode"],
             serde_json::json!("edge_blocked")
         );
+        let edge_rows = claude_turn_activity_rows("thread-edge", "turn-edge-fail");
+        let edge_warnings: Vec<_> = edge_rows
+            .iter()
+            .filter(|row| row.kind == "runtime.warning")
+            .collect();
+        assert_eq!(edge_warnings.len(), 1);
+        assert_eq!(
+            edge_warnings[0].payload["message"],
+            serde_json::json!("Request retry 1/1 in 0s (HTTP 403 Cloudflare block).")
+        );
+        assert_eq!(
+            edge_warnings[0].payload["data"],
+            serde_json::json!({"errorCode": "edge_blocked", "attempt": 1})
+        );
+        let edge_errors: Vec<_> = edge_rows
+            .iter()
+            .filter(|row| row.kind == "runtime.error")
+            .collect();
+        assert_eq!(edge_errors.len(), 1);
+        assert_eq!(
+            edge_errors[0].payload["errorCode"],
+            serde_json::json!("edge_blocked")
+        );
+        assert_eq!(
+            edge_errors[0].payload["class"],
+            serde_json::json!("provider_error")
+        );
+        let edge_completed = edge_rows
+            .iter()
+            .find(|row| row.kind == "turn.completed")
+            .expect("edge turn.completed row");
+        assert!(edge_warnings[0].sequence < edge_errors[0].sequence);
+        assert!(edge_errors[0].sequence < edge_completed.sequence);
         harness.wait_parked("thread-edge");
         assert_eq!(claude_test_log_lines(&harness.start_log), edge_start + 1);
         harness.start_turn("thread-edge", "turn-edge-ok", "ok");
@@ -9883,6 +10414,15 @@ finally:
             claude_test_log_lines(&harness.start_log),
             refresh_start + 1,
             "retry re-prompts the same live Claude process"
+        );
+        let refresh_rows = claude_turn_activity_rows("thread-refresh", "turn-refresh");
+        assert_eq!(
+            refresh_rows
+                .iter()
+                .filter(|row| row.kind == "runtime.warning" || row.kind == "runtime.error")
+                .count(),
+            0,
+            "successful expired-login retry is log-only upstream"
         );
         let prompts = std::fs::read_to_string(&harness.prompt_log).unwrap_or_default();
         assert!(
@@ -9931,11 +10471,439 @@ finally:
             serde_json::json!("authentication_failed")
         );
         assert_eq!(direct_payload["httpStatus"], serde_json::json!(401));
+        let direct_rows = claude_turn_activity_rows("thread-direct", "turn-direct");
+        let direct_errors: Vec<_> = direct_rows
+            .iter()
+            .filter(|row| row.kind == "runtime.error")
+            .collect();
+        assert_eq!(direct_errors.len(), 1);
+        assert_eq!(
+            direct_errors[0].payload["errorCode"],
+            serde_json::json!("authentication_failed")
+        );
+        assert_eq!(
+            direct_rows
+                .iter()
+                .filter(|row| row.kind == "runtime.warning")
+                .count(),
+            0,
+            "non-refreshable auth failure emits only its terminal runtime.error"
+        );
         assert_eq!(claude_test_log_lines(&harness.start_log), direct_start + 1);
         harness.wait_exit_log_lines(1);
         assert!(
             !super::PARKED.lock().unwrap().contains_key("thread-direct"),
             "non-refreshable auth failure must retire the live process"
+        );
+    }
+
+    #[test]
+    fn claude_edge_block_retries_warn_each_attempt_and_emit_terminal_error() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-edge-warnings") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+        unsafe {
+            std::env::set_var("SYNARA_CLAUDE_EDGE_RETRY_DELAYS_MS", "5,5,5");
+        }
+        harness.create_thread("thread-edge-warn");
+        harness.start_turn("thread-edge-warn", "turn-edge-warn", "edgeblock");
+        assert_eq!(
+            harness.wait_turn_state("thread-edge-warn", "turn-edge-warn"),
+            "error"
+        );
+        let rows = claude_turn_activity_rows("thread-edge-warn", "turn-edge-warn");
+        let warnings: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == "runtime.warning")
+            .collect();
+        assert_eq!(warnings.len(), 3);
+        let messages: Vec<&str> = warnings
+            .iter()
+            .map(|row| row.payload["message"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            messages,
+            vec![
+                "Request retry 1/3 in 1s (HTTP 403 Cloudflare block).",
+                "Request retry 2/3 in 1s (HTTP 403 Cloudflare block).",
+                "Request retry 3/3 in 1s (HTTP 403 Cloudflare block).",
+            ]
+        );
+        for (index, warning) in warnings.iter().enumerate() {
+            assert_eq!(warning.tone, "info");
+            assert_eq!(warning.summary, "Runtime warning");
+            assert_eq!(
+                warning.payload["data"],
+                serde_json::json!({
+                    "errorCode": "edge_blocked",
+                    "attempt": index + 1,
+                })
+            );
+        }
+        let errors: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == "runtime.error")
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].tone, "error");
+        assert_eq!(errors[0].summary, "Provider runtime error");
+        assert_eq!(
+            errors[0].payload["errorCode"],
+            serde_json::json!("edge_blocked")
+        );
+        let completed = rows
+            .iter()
+            .find(|row| row.kind == "turn.completed")
+            .expect("edge turn.completed row");
+        assert_eq!(completed.payload["state"], serde_json::json!("error"));
+        assert_eq!(
+            completed.payload["errorCode"],
+            serde_json::json!("edge_blocked")
+        );
+        assert_eq!(completed.payload["httpStatus"], serde_json::json!(403));
+        assert!(
+            completed.payload["errorMessage"]
+                .as_str()
+                .unwrap_or("")
+                .contains("still blocked after 3 automatic retries")
+        );
+        assert!(warnings[2].sequence < errors[0].sequence);
+        assert!(errors[0].sequence < completed.sequence);
+        harness.wait_parked("thread-edge-warn");
+    }
+
+    #[test]
+    fn claude_api_retry_warnings_and_rate_limit_quota_evidence_ordering() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-runtime-events") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+
+        harness.create_thread("thread-retry");
+        harness.start_turn("thread-retry", "turn-retry", "apiretry");
+        assert_eq!(
+            harness.wait_turn_state("thread-retry", "turn-retry"),
+            "completed"
+        );
+        let retry_rows = claude_turn_activity_rows("thread-retry", "turn-retry");
+        let retry_warnings: Vec<_> = retry_rows
+            .iter()
+            .filter(|row| row.kind == "runtime.warning")
+            .collect();
+        assert_eq!(retry_warnings.len(), 2);
+        assert_eq!(retry_warnings[0].summary, "Provider retrying");
+        assert_eq!(
+            retry_warnings[0].payload["message"],
+            serde_json::json!("Claude API error (HTTP 503), retrying.")
+        );
+        assert_eq!(retry_warnings[0].payload["willRetry"], serde_json::json!(true));
+        assert_eq!(
+            retry_warnings[0].payload["nativeEventType"],
+            serde_json::json!("api_retry")
+        );
+        assert_eq!(retry_warnings[0].payload["data"]["attempt"], serde_json::json!(3));
+        assert_eq!(
+            retry_warnings[0].payload["data"]["error_status"],
+            serde_json::json!(503)
+        );
+        assert_eq!(retry_warnings[1].summary, "Provider retrying");
+        assert_eq!(
+            retry_warnings[1].payload["message"],
+            serde_json::json!("Claude API error (rate limited), retrying.")
+        );
+        assert_eq!(retry_warnings[1].payload["data"]["error"], serde_json::json!("rate_limit"));
+        assert_eq!(retry_warnings[1].payload["data"]["attempt"], serde_json::json!(1));
+        assert_eq!(
+            retry_rows
+                .iter()
+                .filter(|row| row.kind == "runtime.error")
+                .count(),
+            0
+        );
+        let retry_completed = retry_rows
+            .iter()
+            .find(|row| row.kind == "turn.completed")
+            .expect("retry turn.completed row");
+        assert_eq!(retry_completed.payload["state"], serde_json::json!("completed"));
+        assert!(retry_completed.payload.get("usageLimit").is_none());
+        harness.wait_parked("thread-retry");
+
+        harness.create_thread("thread-quota");
+        harness.start_turn("thread-quota", "turn-quota", "ratequota");
+        assert_eq!(
+            harness.wait_turn_state("thread-quota", "turn-quota"),
+            "error"
+        );
+        let quota_rows = claude_turn_activity_rows("thread-quota", "turn-quota");
+        let quota_warnings: Vec<_> = quota_rows
+            .iter()
+            .filter(|row| row.kind == "runtime.warning")
+            .collect();
+        assert_eq!(quota_warnings.len(), 1);
+        assert_eq!(
+            quota_warnings[0].payload["message"],
+            serde_json::json!("Claude rate limit reached. Wait briefly, then retry.")
+        );
+        assert_eq!(
+            quota_warnings[0].payload["data"],
+            serde_json::json!({"errorCode": "rate_limit"})
+        );
+        assert!(quota_warnings[0].payload.get("usageLimit").is_none());
+        assert_eq!(
+            quota_rows
+                .iter()
+                .filter(|row| row.kind == "runtime.error")
+                .count(),
+            0
+        );
+        let quota_completed = quota_rows
+            .iter()
+            .find(|row| row.kind == "turn.completed")
+            .expect("quota turn.completed row");
+        assert_eq!(
+            quota_completed.payload["errorCode"],
+            serde_json::json!("rate_limit")
+        );
+        let reset_at = quota_completed.payload["usageLimit"]["resetAt"]
+            .as_str()
+            .expect("completion retains quota reset evidence");
+        assert!(!reset_at.is_empty());
+        assert!(
+            quota_rows
+                .iter()
+                .filter(|row| row.kind != "turn.completed")
+                .all(|row| row.payload.get("usageLimit").is_none())
+        );
+        assert!(quota_warnings[0].sequence < quota_completed.sequence);
+        harness.wait_parked("thread-quota");
+    }
+
+    #[test]
+    fn claude_runtime_warning_error_activity_shapes_match_upstream_projection() {
+        let edge_detail = serde_json::json!({"errorCode": "edge_blocked", "attempt": 1});
+        let (summary, payload) = super::claude_runtime_warning_activity(
+            "Request retry 1/3 in 1s (HTTP 403 Cloudflare block).",
+            Some(&edge_detail),
+        );
+        assert_eq!(summary, "Runtime warning");
+        assert_eq!(
+            payload["message"],
+            serde_json::json!("Request retry 1/3 in 1s (HTTP 403 Cloudflare block).")
+        );
+        assert_eq!(payload["detail"], payload["message"]);
+        assert_eq!(payload["data"], edge_detail);
+        assert!(payload.get("willRetry").is_none());
+        assert!(payload.get("nativeEventType").is_none());
+        assert!(payload.get("usageLimit").is_none());
+
+        let rate_detail = serde_json::json!({"errorCode": "rate_limit"});
+        let (summary, payload) = super::claude_runtime_warning_activity(
+            "Claude rate limit reached. Wait briefly, then retry.",
+            Some(&rate_detail),
+        );
+        assert_eq!(summary, "Runtime warning");
+        assert_eq!(payload["data"], rate_detail);
+        assert!(payload.get("willRetry").is_none());
+
+        let retry_frame = serde_json::json!({
+            "type": "system",
+            "subtype": "api_retry",
+            "attempt": 3,
+            "max_retries": 3,
+            "error_status": 503,
+            "error": "overloaded",
+        });
+        let (retry_message, retry_detail) =
+            super::claude_api_retry_warning(&retry_frame).expect("third api retry warning");
+        assert_eq!(retry_message, "Claude API error (HTTP 503), retrying.");
+        assert_eq!(retry_detail["willRetry"], serde_json::json!(true));
+        let (summary, payload) =
+            super::claude_runtime_warning_activity(&retry_message, Some(&retry_detail));
+        assert_eq!(summary, "Provider retrying");
+        assert_eq!(
+            payload["message"],
+            serde_json::json!("Claude API error (HTTP 503), retrying.")
+        );
+        assert_eq!(payload["willRetry"], serde_json::json!(true));
+        assert_eq!(payload["nativeEventType"], serde_json::json!("api_retry"));
+        assert_eq!(payload["data"]["subtype"], serde_json::json!("api_retry"));
+        assert_eq!(payload["data"]["willRetry"], serde_json::json!(true));
+
+        let payload = super::claude_runtime_error_activity(
+            "Claude is not authenticated.\nsecond line",
+            Some("authentication_failed"),
+        );
+        assert_eq!(
+            payload["message"],
+            serde_json::json!("Claude is not authenticated.")
+        );
+        assert_eq!(payload["class"], serde_json::json!("provider_error"));
+        assert_eq!(
+            payload["errorCode"],
+            serde_json::json!("authentication_failed")
+        );
+
+        let payload = super::claude_runtime_error_activity("boom at file:///tmp/run.ts:12:3", None);
+        assert_eq!(payload["message"], serde_json::json!("boom"));
+        assert!(payload.get("errorCode").is_none());
+        let payload =
+            super::claude_runtime_error_activity("boom at fn (/tmp/run.ts:12:3)", None);
+        assert_eq!(payload["message"], serde_json::json!("boom"));
+
+        let long = "x".repeat(2_000);
+        let truncated = super::claude_truncate_activity_detail(&long, 500);
+        assert_eq!(truncated.len(), 500);
+        assert!(truncated.ends_with("..."));
+    }
+
+    #[test]
+    fn claude_api_retry_warning_filters_early_attempts_like_upstream() {
+        let warning = |attempt: serde_json::Value,
+                       max_retries: serde_json::Value,
+                       error: serde_json::Value,
+                       error_status: serde_json::Value| {
+            super::claude_api_retry_warning(&serde_json::json!({
+                "type": "system",
+                "subtype": "api_retry",
+                "attempt": attempt,
+                "max_retries": max_retries,
+                "error": error,
+                "error_status": error_status,
+            }))
+        };
+
+        assert!(warning(
+            serde_json::json!(1),
+            serde_json::json!(3),
+            serde_json::json!("overloaded"),
+            serde_json::json!(503)
+        )
+        .is_none());
+        assert!(warning(
+            serde_json::json!(2),
+            serde_json::json!(3),
+            serde_json::json!("overloaded"),
+            serde_json::json!(503)
+        )
+        .is_none());
+        assert_eq!(
+            warning(
+                serde_json::json!(3),
+                serde_json::json!(3),
+                serde_json::json!("overloaded"),
+                serde_json::json!(503)
+            )
+            .expect("third attempt warning")
+            .0,
+            "Claude API error (HTTP 503), retrying."
+        );
+        assert_eq!(
+            warning(
+                serde_json::json!(1),
+                serde_json::json!(3),
+                serde_json::json!("rate_limit"),
+                serde_json::json!(429)
+            )
+            .expect("rate limited retry warns immediately")
+            .0,
+            "Claude API error (rate limited), retrying."
+        );
+        assert_eq!(
+            warning(
+                serde_json::json!(1),
+                serde_json::json!(10),
+                serde_json::json!("rate_limit"),
+                serde_json::json!(429)
+            )
+            .expect("rate limit warns below attempt threshold")
+            .0,
+            "Claude API error (rate limited), retrying."
+        );
+        assert_eq!(
+            warning(
+                serde_json::json!(2),
+                serde_json::json!(2),
+                serde_json::json!("overloaded"),
+                serde_json::json!(null)
+            )
+            .expect("last allowed attempt")
+            .0,
+            "Claude API error (connection error), retrying."
+        );
+        assert_eq!(
+            warning(
+                serde_json::json!(1),
+                serde_json::json!(1),
+                serde_json::json!("overloaded"),
+                serde_json::json!(503)
+            )
+            .expect("single attempt retries visibly")
+            .0,
+            "Claude API error (HTTP 503), retrying."
+        );
+    }
+
+    #[test]
+    fn claude_terminal_result_status_matches_upstream_failure_gating() {
+        let rate_error = super::ClaudeAssistantError {
+            code: "rate_limit".to_string(),
+            message: "Claude rate limit reached. Wait briefly, then retry.".to_string(),
+            http_status: None,
+        };
+        let error_success = serde_json::json!({"subtype": "success", "is_error": true});
+        assert_eq!(
+            super::claude_terminal_result_status(&error_success, Some(&rate_error), false),
+            "failed"
+        );
+        let during_execution = serde_json::json!({
+            "subtype": "error_during_execution",
+            "is_error": true,
+        });
+        assert_eq!(
+            super::claude_terminal_result_status(
+                &during_execution,
+                Some(&rate_error),
+                true
+            ),
+            "interrupted"
+        );
+        assert_eq!(
+            super::claude_terminal_result_status(&during_execution, None, true),
+            "interrupted"
+        );
+        let cancelled = serde_json::json!({
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "errors": ["Request cancelled"],
+        });
+        assert_eq!(
+            super::claude_terminal_result_status(&cancelled, None, false),
+            "cancelled"
+        );
+        let interrupted = serde_json::json!({
+            "subtype": "error_during_execution",
+            "is_error": false,
+            "errors": ["Interrupted by user"],
+        });
+        assert_eq!(
+            super::claude_terminal_result_status(&interrupted, None, false),
+            "interrupted"
+        );
+        let failed = serde_json::json!({
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "errors": ["Server failure"],
+        });
+        assert_eq!(
+            super::claude_terminal_result_status(&failed, None, false),
+            "failed"
         );
     }
 }
