@@ -1721,6 +1721,10 @@ mod state {
         pub thread_menu: Option<(String, f32, f32)>,
         pub thread_menu_delete_confirm: Option<String>,
         pub project_menu: Option<(String, f32, f32)>,
+        pub project_menu_space_open: bool,
+        pub space_creator_project: Option<String>,
+        pub space_creator_input: TextEdit,
+        pub space_creator_error: String,
         pub archive_project_confirm: Option<ProjectBulkArchiveConfirm>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
@@ -2122,6 +2126,7 @@ mod state {
         pub root: String,
         pub kind: String,
         pub pinned: bool,
+        pub space_id: Option<String>,
         pub default_model_selection: Value,
     }
 
@@ -2499,6 +2504,10 @@ mod state {
             thread_menu: None,
             thread_menu_delete_confirm: None,
             project_menu: None,
+            project_menu_space_open: false,
+            space_creator_project: None,
+            space_creator_input: TextEdit::default(),
+            space_creator_error: String::new(),
             archive_project_confirm: None,
             rename_thread: None,
             rename_input: TextEdit::default(),
@@ -3373,6 +3382,10 @@ mod state {
                                 .get("isPinned")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
+                            space_id: r
+                                .get("spaceId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
                             default_model_selection: r
                                 .get("defaultModelSelection")
                                 .cloned()
@@ -3979,6 +3992,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     .pointer_buttons([rune::PointerButton::Secondary])
                     .on_secondary_press(move |s: &mut ShellState, press, _tx| {
                         s.project_menu = Some((pid_menu.clone(), press.x, press.y));
+                        s.project_menu_space_open = false;
                         s.thread_menu = None;
                         s.thread_menu_delete_confirm = None;
                     })
@@ -15954,6 +15968,7 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
     };
     let root = project.root.clone();
     let pinned = project.pinned;
+    let current_space_id = project.space_id.clone();
     let has_archivable_threads = !project_bulk_archive_targets(s, &project_id).is_empty();
     fn pmenu_row(key: &str, icon: &'static rune::Icon, label: &str, k: &Kit) -> El {
         row().key(format!("project-menu-{key}"))
@@ -15972,6 +15987,32 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     .font(type_::LABEL)
                     .color(k.c.text_base),
             )
+    }
+    fn pmenu_space_radio(key: &str, label: &str, selected: bool, k: &Kit) -> El {
+        let row_el = row().key(format!("project-menu-{key}"))
+            .role("button")
+            .label(label.to_string())
+            .w_full()
+            .px(8.0)
+            .py(5.0)
+            .gap(8.0)
+            .radius(6.0)
+            .items_center()
+            .hover_fill(k.c.layer_02)
+            .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0).color(k.c.text_muted))
+            .child(
+                text(label.to_string())
+                    .font(type_::LABEL)
+                    .color(k.c.text_base),
+            )
+            .child(el().key(format!("project-menu-{key}-spacer")).grow(1.0));
+        if selected {
+            row_el.child(
+                rune::icon(&rune_theme_opencode::icons::CHECK, 12.0).color(k.c.text_accent),
+            )
+        } else {
+            row_el
+        }
     }
     fn pmenu_sep(key: &str, k: &Kit) -> El {
         el().key(format!("project-menu-{key}"))
@@ -16008,6 +16049,7 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     crate::commands::push_error_toast(s, "Unable to open in Finder", &description);
                 }
                 s.project_menu = None;
+                s.project_menu_space_open = false;
             }
         }),
     );
@@ -16030,7 +16072,20 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     ..Default::default()
                 });
                 s.project_menu = None;
+                s.project_menu_space_open = false;
             }
+        }),
+    );
+    panel = panel.child(pmenu_sep("sep-space", k));
+    panel = panel.child(
+        pmenu_row(
+            "move-to-space",
+            &rune_theme_opencode::icons::FOLDER,
+            "Move to space",
+            k,
+        )
+        .on_press(|s: &mut ShellState| {
+            s.project_menu_space_open = !s.project_menu_space_open;
         }),
     );
     panel = panel.child(pmenu_sep("sep-pin", k));
@@ -16046,6 +16101,7 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     }
                     None => {
                         s.project_menu = None;
+                        s.project_menu_space_open = false;
                         return;
                     }
                 };
@@ -16054,7 +16110,53 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     next,
                 ));
                 s.project_menu = None;
+                s.project_menu_space_open = false;
             }),
+    );
+    let mut submenu = col().key("project-menu-space-submenu")
+        .w(200.0)
+        .py(4.0)
+        .px(4.0)
+        .gap(1.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .pin(Some(x + 204.0), Some(y + 62.0), None, None);
+    let pid_void = project_id.clone();
+    submenu = submenu.child(
+        pmenu_space_radio("space-void", "Void", current_space_id.is_none(), k)
+            .on_press(move |s: &mut ShellState| {
+                move_project_to_space_from_menu(s, &pid_void, None);
+            }),
+    );
+    for (space_id, space_name) in &s.spaces {
+        let selected = current_space_id.as_deref() == Some(space_id.as_str());
+        let sid = space_id.clone();
+        let pid = project_id.clone();
+        submenu = submenu.child(
+            pmenu_space_radio(
+                &format!("space-id-{space_id}"),
+                space_name,
+                selected,
+                k,
+            )
+            .on_press(move |s: &mut ShellState| {
+                move_project_to_space_from_menu(s, &pid, Some(sid.clone()));
+            }),
+        );
+    }
+    submenu = submenu.child(pmenu_sep("space-sep", k));
+    let pid_new_space = project_id.clone();
+    submenu = submenu.child(
+        pmenu_row(
+            "new-space",
+            &rune_theme_opencode::icons::PLUS,
+            "New space…",
+            k,
+        )
+        .on_press(move |s: &mut ShellState| {
+            open_space_creator_for_project(s, &pid_new_space);
+        }),
     );
     if has_archivable_threads {
         panel = panel.child(pmenu_sep("sep-threads", k));
@@ -16069,12 +16171,210 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .on_press(move |s: &mut ShellState| begin_project_bulk_archive(s, &pid)),
         );
     }
-    el().key("project-menu-layer")
+    let mut layer = el().key("project-menu-layer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .on_press(|s: &mut ShellState| {
             s.project_menu = None;
+            s.project_menu_space_open = false;
         })
-        .child(panel)
+        .child(panel);
+    if s.project_menu_space_open {
+        layer = layer.child(submenu);
+    }
+    layer.into()
+}
+
+fn move_project_to_space_from_menu(
+    s: &mut ShellState,
+    project_id: &str,
+    next_space_id: Option<String>,
+) {
+    let previous = {
+        let Some(project) = s.projects.iter_mut().find(|project| project.id == project_id) else {
+            s.project_menu = None;
+            s.project_menu_space_open = false;
+            return;
+        };
+        if project.space_id == next_space_id {
+            return;
+        }
+        let previous = project.space_id.clone();
+        project.space_id = next_space_id.clone();
+        previous
+    };
+    s.project_menu = None;
+    s.project_menu_space_open = false;
+    crate::commands::send(crate::commands::ShellCommand::MoveProjectToSpace(
+        project_id.to_string(),
+        previous,
+        next_space_id,
+    ));
+}
+
+fn open_space_creator_for_project(s: &mut ShellState, project_id: &str) {
+    s.project_menu = None;
+    s.project_menu_space_open = false;
+    s.space_creator_project = Some(project_id.to_string());
+    s.space_creator_input = TextEdit::default();
+    s.space_creator_error.clear();
+}
+
+fn close_space_creator(s: &mut ShellState) {
+    s.space_creator_project = None;
+    s.space_creator_input = TextEdit::default();
+    s.space_creator_error.clear();
+}
+
+fn space_creator_name_error(s: &ShellState, name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Some("Enter a name.");
+    }
+    let lower = trimmed.to_lowercase();
+    if lower == "void"
+        || s.spaces
+            .iter()
+            .any(|(_, space_name)| space_name.trim().to_lowercase() == lower)
+    {
+        return Some("That name is already taken.");
+    }
+    None
+}
+
+fn submit_space_creator(s: &mut ShellState) {
+    let Some(project_id) = s.space_creator_project.clone() else {
+        return;
+    };
+    let name = s.space_creator_input.text.trim().to_string();
+    if let Some(error) = space_creator_name_error(s, &name) {
+        s.space_creator_error = error.to_string();
+        return;
+    }
+    let previous_space_id = s
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .and_then(|project| project.space_id.clone());
+    let space_id = crate::commands::new_space_id();
+    s.spaces.push((space_id.clone(), name.clone()));
+    if let Some(project) = s.projects.iter_mut().find(|project| project.id == project_id) {
+        project.space_id = Some(space_id.clone());
+    }
+    s.space_creator_project = None;
+    s.space_creator_input = TextEdit::default();
+    s.space_creator_error.clear();
+    crate::commands::send(crate::commands::ShellCommand::CreateSpaceForProject {
+        project_id,
+        previous_space_id,
+        space_id,
+        name,
+        icon: "bag".to_string(),
+    });
+}
+
+fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
+    if s.space_creator_project.is_none() {
+        return el().key("space-creator-none").w(0.0).h(0.0).into();
+    }
+    let destructive = if s.ui_dark_theme() {
+        crate::theme::c("#f87171")
+    } else {
+        crate::theme::c("#dc2626")
+    };
+    let mut card = motion::dialog_pop_motion(
+        col().key("space-creator-card")
+            .w(400.0)
+            .radius(12.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .px(16.0)
+            .py(16.0)
+            .gap(12.0),
+    )
+    .child(text("New space".to_string()).font(type_::TITLE).color(k.c.text_base))
+    .child(
+        text("Group projects into a focused work context. Projects you add while a space is open land in it.".to_string())
+            .font(type_::LABEL)
+            .color(k.c.text_muted)
+            .wrap(),
+    )
+    .child(
+        col().key("space-creator-name-field")
+            .w_full()
+            .gap(4.0)
+            .child(text("Name".to_string()).font(type_::LABEL).color(k.c.text_muted))
+            .child(
+                row().key("space-creator-input-row")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(7.0)
+                    .border(1.0, k.c.border_base)
+                    .child(
+                        rune::text_input(&s.space_creator_input, rune::TextStyle::new(13.0, 400.0))
+                            .key("space-creator-input")
+                            .grow(1.0)
+                            .color(k.c.text_base)
+                            .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+                            .placeholder("Work", k.c.text_muted)
+                            .autofocus()
+                            .on_edit(|s: &mut ShellState| &mut s.space_creator_input)
+                            .on_submit(|s: &mut ShellState, _tx| submit_space_creator(s)),
+                    ),
+            ),
+    );
+    if !s.space_creator_error.is_empty() {
+        card = card.child(
+            el().key("space-creator-error").child(
+                text(s.space_creator_error.clone())
+                    .font(type_::LABEL)
+                    .color(destructive)
+                    .wrap(),
+            ),
+        );
+    }
+    card = card.child(
+        row().key("space-creator-buttons")
+            .w_full()
+            .gap(8.0)
+            .child(el().key("space-creator-spacer").grow(1.0))
+            .child(
+                el().key("space-creator-cancel")
+                    .role("button")
+                    .label("Cancel")
+                    .px(12.0)
+                    .py(6.0)
+                    .radius(7.0)
+                    .border(1.0, k.c.border_base)
+                    .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .on_press(close_space_creator),
+            )
+            .child(
+                el().key("space-creator-create")
+                    .role("button")
+                    .label("Create space")
+                    .px(12.0)
+                    .py(6.0)
+                    .radius(7.0)
+                    .fill(k.c.text_accent)
+                    .child(
+                        text("Create space".to_string())
+                            .font(type_::LABEL)
+                            .color(crate::theme::c("#ffffff")),
+                    )
+                    .on_press(|s: &mut ShellState| submit_space_creator(s)),
+            ),
+    );
+    el().key("space-creator-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(
+            el().key("space-creator-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(crate::theme::c("#000000").alpha(0.4))
+                .on_press(close_space_creator),
+        )
+        .child(card)
         .into()
 }
 
@@ -19931,6 +20231,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.rename_thread.is_some() {
         overlays.push(rename_overlay(s, &k));
     }
+    if s.space_creator_project.is_some() {
+        overlays.push(space_creator_overlay(s, &k));
+    }
     if s.sidebar_palette_open {
         overlays.push(sidebar_palette_overlay(s, &k, win_w, win_h));
     }
@@ -22401,6 +22704,137 @@ mod project_bulk_archive_entry_tests {
             rt.state.toasts[0].body,
             "An unknown error occurred opening the folder.",
         );
+    }
+
+    #[test]
+    fn apply_snapshot_reads_project_space_id() {
+        let mut s = state::ShellState::default();
+        state::apply_snapshot(
+            &mut s,
+            &serde_json::json!({
+                "projects": [
+                    {"id": "project-1", "title": "Synara", "workspaceRoot": "/repo", "spaceId": "space-1"},
+                ],
+            }),
+        );
+        assert_eq!(s.projects[0].space_id.as_deref(), Some("space-1"));
+    }
+
+    #[test]
+    fn project_menu_move_to_space_moves_project_and_closes_menu() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.spaces.push(("space-1".into(), "Work".into()));
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented("project-menu-sep-space").is_some());
+        assert!(rt.presented("project-menu-move-to-space").is_some());
+        assert!(rt.presented("project-menu-sep-pin").is_some());
+        assert!(rt.presented("project-menu-space-submenu").is_none());
+
+        let (x, y) = rt
+            .find("project-menu-move-to-space")
+            .expect("move to space item position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+        assert!(rt.state.project_menu.is_some());
+        assert!(rt.state.project_menu_space_open);
+        assert!(rt.presented("project-menu-space-submenu").is_some());
+        assert!(rt.presented("project-menu-space-void").is_some());
+        assert!(rt.presented("project-menu-space-id-space-1").is_some());
+        assert!(rt.presented("project-menu-space-sep").is_some());
+        assert!(rt.presented("project-menu-new-space").is_some());
+
+        let (x, y) = rt
+            .find("project-menu-space-id-space-1")
+            .expect("space destination position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.048);
+        assert_eq!(rt.state.projects[0].space_id.as_deref(), Some("space-1"));
+        assert!(rt.state.project_menu.is_none());
+        assert!(!rt.state.project_menu_space_open);
+    }
+
+    #[test]
+    fn project_menu_move_to_space_void_option_clears_space() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.projects[0].space_id = Some("space-1".into());
+        s.spaces.push(("space-1".into(), "Work".into()));
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        s.project_menu_space_open = true;
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        let (x, y) = rt
+            .find("project-menu-space-void")
+            .expect("void destination position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+        assert_eq!(rt.state.projects[0].space_id, None);
+        assert!(rt.state.project_menu.is_none());
+        assert!(!rt.state.project_menu_space_open);
+    }
+
+    #[test]
+    fn project_menu_new_space_opens_creator_and_renders_dialog() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        s.project_menu_space_open = true;
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let (x, y) = rt
+            .find("project-menu-new-space")
+            .expect("new space item position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+        assert!(rt.state.project_menu.is_none());
+        assert_eq!(rt.state.space_creator_project.as_deref(), Some("project-1"));
+        assert!(rt.presented("space-creator-card").is_some());
+        assert!(rt.presented("space-creator-input").is_some());
+        assert!(rt.presented("space-creator-cancel").is_some());
+        assert!(rt.presented("space-creator-create").is_some());
+    }
+
+    #[test]
+    fn space_creator_validates_name_and_moves_project() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.spaces.push(("space-1".into(), "Work".into()));
+        open_space_creator_for_project(&mut s, "project-1");
+
+        s.space_creator_input = rune::TextEdit::new("   ");
+        submit_space_creator(&mut s);
+        assert_eq!(s.space_creator_error, "Enter a name.");
+        assert_eq!(s.space_creator_project.as_deref(), Some("project-1"));
+
+        s.space_creator_input = rune::TextEdit::new("work");
+        submit_space_creator(&mut s);
+        assert_eq!(s.space_creator_error, "That name is already taken.");
+        assert_eq!(s.space_creator_project.as_deref(), Some("project-1"));
+
+        s.space_creator_input = rune::TextEdit::new("Void");
+        submit_space_creator(&mut s);
+        assert_eq!(s.space_creator_error, "That name is already taken.");
+
+        s.space_creator_input = rune::TextEdit::new("Personal");
+        submit_space_creator(&mut s);
+        assert!(s.space_creator_project.is_none());
+        assert_eq!(s.spaces.len(), 2);
+        assert_eq!(s.spaces[1].1, "Personal");
+        assert!(!s.spaces[1].0.is_empty());
+        assert_eq!(s.projects[0].space_id.as_deref(), Some(s.spaces[1].0.as_str()));
     }
 }
 
@@ -24901,9 +25335,10 @@ fn main() {
             if s.extras_menu_open { s.extras_menu_open = false; closed = true; }
             if s.account_popover_open { s.account_popover_open = false; closed = true; }
             if s.thread_menu.is_some() { s.thread_menu = None; closed = true; }
-            if s.project_menu.is_some() { s.project_menu = None; closed = true; }
+            if s.project_menu.is_some() { s.project_menu = None; s.project_menu_space_open = false; closed = true; }
             if s.archive_project_confirm.is_some() { cancel_project_bulk_archive(s); closed = true; }
             if s.rename_thread.is_some() { s.rename_thread = None; closed = true; }
+            if s.space_creator_project.is_some() { close_space_creator(s); closed = true; }
             if s.automation_dialog_open { s.automation_dialog_open = false; closed = true; }
             if s.automation_delete_confirm.is_some() { s.automation_delete_confirm = None; closed = true; }
             if s.terminal_close_confirm.is_some() { s.terminal_close_confirm = None; closed = true; }

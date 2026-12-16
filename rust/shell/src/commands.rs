@@ -86,6 +86,14 @@ pub enum ShellCommand {
     OpenProjectDialog,
     CreateProjectAtPath(String),
     PinProject(String, bool),
+    MoveProjectToSpace(String, Option<String>, Option<String>),
+    CreateSpaceForProject {
+        project_id: String,
+        previous_space_id: Option<String>,
+        space_id: String,
+        name: String,
+        icon: String,
+    },
     OpenPathInEditor(String),
     OpenKeybindingsFile(String),
     SubmitFeedback(Value),
@@ -1469,6 +1477,127 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                             revert_project_pin(s, &project_id, pinned);
                             push_error_toast(s, project_pin_error_title(pinned), &error);
                         }),
+                    }
+                }
+                ShellCommand::MoveProjectToSpace(project_id, previous_space_id, next_space_id) => {
+                    let cmd = project_meta_update_space_command(
+                        &project_id,
+                        next_space_id.as_deref(),
+                    );
+                    match client.call_result("orchestration.dispatchCommand", cmd) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => handle.update(move |s, _tx| {
+                            revert_project_space(
+                                s,
+                                &project_id,
+                                next_space_id.as_deref(),
+                                previous_space_id.as_deref(),
+                            );
+                            push_error_toast(
+                                s,
+                                "Unable to move project",
+                                "The backend returned an empty reply.",
+                            );
+                        }),
+                        Err(error) => handle.update(move |s, _tx| {
+                            revert_project_space(
+                                s,
+                                &project_id,
+                                next_space_id.as_deref(),
+                                previous_space_id.as_deref(),
+                            );
+                            push_error_toast(s, "Unable to move project", &error);
+                        }),
+                    }
+                }
+                ShellCommand::CreateSpaceForProject {
+                    project_id,
+                    previous_space_id,
+                    space_id,
+                    name,
+                    icon,
+                } => {
+                    let create = space_create_command(&space_id, &name, &icon);
+                    let create_result = client.call_result("orchestration.dispatchCommand", create);
+                    let created = match create_result {
+                        Ok(Some(_)) => true,
+                        Ok(None) => {
+                            let project_id = project_id.clone();
+                            let space_id = space_id.clone();
+                            let previous_space_id = previous_space_id.clone();
+                            handle.update(move |s, _tx| {
+                                s.spaces.retain(|(id, _)| id != &space_id);
+                                revert_project_space(
+                                    s,
+                                    &project_id,
+                                    Some(space_id.as_str()),
+                                    previous_space_id.as_deref(),
+                                );
+                                push_error_toast(
+                                    s,
+                                    "Unable to save the space",
+                                    "The backend returned an empty reply.",
+                                );
+                            });
+                            false
+                        }
+                        Err(error) => {
+                            let project_id = project_id.clone();
+                            let space_id = space_id.clone();
+                            let previous_space_id = previous_space_id.clone();
+                            handle.update(move |s, _tx| {
+                                s.spaces.retain(|(id, _)| id != &space_id);
+                                revert_project_space(
+                                    s,
+                                    &project_id,
+                                    Some(space_id.as_str()),
+                                    previous_space_id.as_deref(),
+                                );
+                                push_error_toast(s, "Unable to save the space", &error);
+                            });
+                            false
+                        }
+                    };
+                    if !created {
+                        continue;
+                    }
+                    let cmd = project_meta_update_space_command(&project_id, Some(&space_id));
+                    match client.call_result("orchestration.dispatchCommand", cmd) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            let project_id = project_id.clone();
+                            let space_id = space_id.clone();
+                            let previous_space_id = previous_space_id.clone();
+                            let title = format!("{name} was created, but the project was not moved");
+                            handle.update(move |s, _tx| {
+                                revert_project_space(
+                                    s,
+                                    &project_id,
+                                    Some(space_id.as_str()),
+                                    previous_space_id.as_deref(),
+                                );
+                                push_error_toast(
+                                    s,
+                                    &title,
+                                    "The backend returned an empty reply.",
+                                );
+                            });
+                        }
+                        Err(error) => {
+                            let project_id = project_id.clone();
+                            let space_id = space_id.clone();
+                            let previous_space_id = previous_space_id.clone();
+                            let title = format!("{name} was created, but the project was not moved");
+                            handle.update(move |s, _tx| {
+                                revert_project_space(
+                                    s,
+                                    &project_id,
+                                    Some(space_id.as_str()),
+                                    previous_space_id.as_deref(),
+                                );
+                                push_error_toast(s, &title, &error);
+                            });
+                        }
                     }
                 }
                 ShellCommand::OpenPathInEditor(target) => open_path_in_editor(&client, &handle, target),
@@ -4335,6 +4464,46 @@ pub(crate) fn project_meta_update_pin_command(project_id: &str, pinned: bool) ->
         "projectId": project_id,
         "isPinned": pinned,
     })
+}
+
+pub(crate) fn project_meta_update_space_command(
+    project_id: &str,
+    space_id: Option<&str>,
+) -> Value {
+    json!({
+        "type": "project.meta.update",
+        "commandId": uuid(),
+        "projectId": project_id,
+        "spaceId": space_id,
+    })
+}
+
+pub(crate) fn space_create_command(space_id: &str, name: &str, icon: &str) -> Value {
+    json!({
+        "type": "space.create",
+        "commandId": uuid(),
+        "spaceId": space_id,
+        "name": name,
+        "icon": icon,
+        "createdAt": now_iso(),
+    })
+}
+
+pub(crate) fn new_space_id() -> String {
+    uuid()
+}
+
+fn revert_project_space(
+    s: &mut ShellState,
+    project_id: &str,
+    expected: Option<&str>,
+    previous: Option<&str>,
+) {
+    if let Some(project) = s.projects.iter_mut().find(|project| project.id == project_id) {
+        if project.space_id.as_deref() == expected {
+            project.space_id = previous.map(str::to_string);
+        }
+    }
 }
 
 fn revert_project_pin(s: &mut ShellState, project_id: &str, pinned: bool) {
@@ -7426,5 +7595,43 @@ mod project_pin_command_tests {
         assert!(s.projects[0].pinned);
         assert_eq!(project_pin_error_title(true), "Unable to pin project");
         assert_eq!(project_pin_error_title(false), "Unable to unpin project");
+    }
+
+    #[test]
+    fn project_space_commands_match_upstream_contracts() {
+        let to_space = project_meta_update_space_command("project-1", Some("space-1"));
+        assert_eq!(to_space["type"], "project.meta.update");
+        assert_eq!(to_space["projectId"], "project-1");
+        assert_eq!(to_space["spaceId"], "space-1");
+        assert!(to_space["commandId"].as_str().is_some_and(|id| !id.is_empty()));
+
+        let to_void = project_meta_update_space_command("project-1", None);
+        assert_eq!(to_void["type"], "project.meta.update");
+        assert_eq!(to_void["spaceId"], Value::Null);
+
+        let space = space_create_command("space-1", "Work", "bag");
+        assert_eq!(space["type"], "space.create");
+        assert_eq!(space["spaceId"], "space-1");
+        assert_eq!(space["name"], "Work");
+        assert_eq!(space["icon"], "bag");
+        assert!(space["commandId"].as_str().is_some_and(|id| !id.is_empty()));
+        assert!(space["createdAt"].as_str().is_some_and(|at| !at.is_empty()));
+        assert!(!new_space_id().is_empty());
+    }
+
+    #[test]
+    fn failed_project_space_move_reverts_only_matching_optimistic_state() {
+        let mut s = crate::state::ShellState::default();
+        s.projects.push(crate::state::ProjectRow {
+            id: "project-1".into(),
+            space_id: Some("space-1".into()),
+            ..Default::default()
+        });
+        revert_project_space(&mut s, "project-1", Some("space-1"), None);
+        assert_eq!(s.projects[0].space_id, None);
+
+        s.projects[0].space_id = Some("space-2".into());
+        revert_project_space(&mut s, "project-1", Some("space-1"), None);
+        assert_eq!(s.projects[0].space_id.as_deref(), Some("space-2"));
     }
 }
