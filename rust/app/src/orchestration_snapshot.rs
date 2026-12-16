@@ -1227,6 +1227,30 @@ fn snapshot_epoch() -> String {
     "1970-01-01T00:00:00.000Z".to_string()
 }
 
+/// Mirrors upstream `historyUpdatedAt` on the latest-turn projection query:
+/// once any live thread has a bound turn, every snapshot fence includes the
+/// newest lifecycle timestamp across all bound turns, including historical
+/// turns and soft-deleted threads that are no longer the visible latest turn.
+fn turn_history_updated_at(conn: &Connection) -> Option<String> {
+    conn.query_row(
+        "SELECT ( \
+           SELECT MAX(MAX(requested_at, COALESCE(started_at, requested_at), \
+             COALESCE(completed_at, requested_at))) \
+           FROM projection_turns WHERE turn_id IS NOT NULL \
+         ) \
+         WHERE EXISTS ( \
+           SELECT 1 FROM projection_threads AS threads \
+           JOIN projection_turns AS latest ON latest.thread_id = threads.thread_id \
+           WHERE threads.deleted_at IS NULL AND latest.turn_id IS NOT NULL \
+         )",
+        [],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .filter(|value| !value.is_empty())
+}
+
 /// Full read-model fence: every projected row family contributes â€” messages
 /// and plans by `updatedAt`, activities by `createdAt`, pending interactions
 /// by their request/resolve timestamps, checkpoints by `completedAt`, latest
@@ -1236,8 +1260,10 @@ fn read_model_updated_at(
     projects: &[Value],
     threads: &[Value],
     state_updated_at: Option<&str>,
+    history_updated_at: Option<&str>,
 ) -> String {
     let mut best = base_updated_at(spaces, projects, threads, state_updated_at);
+    merge_iso(&mut best, history_updated_at);
     for thread in threads {
         for message in array_at(thread, "messages") {
             merge_iso(&mut best, iso_at(message, "updatedAt"));
@@ -1266,7 +1292,11 @@ fn read_model_updated_at(
 
 /// Shell fence: the shell loads no message, activity, plan, interaction, or
 /// checkpoint rows, so only latest turns and sessions extend the base.
-fn shell_updated_at(snap: &Value, state_updated_at: Option<&str>) -> String {
+fn shell_updated_at(
+    snap: &Value,
+    state_updated_at: Option<&str>,
+    history_updated_at: Option<&str>,
+) -> String {
     let empty = [];
     let rows = |key: &str| {
         snap.get(key)
@@ -1280,6 +1310,7 @@ fn shell_updated_at(snap: &Value, state_updated_at: Option<&str>) -> String {
         rows("threads"),
         state_updated_at,
     );
+    merge_iso(&mut best, history_updated_at);
     for thread in rows("threads") {
         if let Some(turn) = thread.get("latestTurn") {
             merge_latest_turn_updated_at(turn, &mut best);
@@ -1355,6 +1386,7 @@ fn read_model(conn: &Connection) -> Value {
     let threads = load_threads(conn, false);
     let sequence = snapshot_sequence(conn);
     let state_updated_at = projection_state_updated_at(conn);
+    let history_updated_at = turn_history_updated_at(conn);
     json!({
         "snapshotSequence": sequence,
         "spaces": spaces,
@@ -1365,6 +1397,7 @@ fn read_model(conn: &Connection) -> Value {
             &projects,
             &threads,
             state_updated_at.as_deref(),
+            history_updated_at.as_deref(),
         ),
     })
 }
@@ -2008,7 +2041,12 @@ fn build_shell_snapshot(conn: &Connection, verify_empty_threads: bool) -> Value 
         shell_flags(&snap, conn, verify_empty_threads);
     // The shell projection excludes the heavy row families, so its fence comes
     // from the base rows plus latest turns and sessions only.
-    let updated_at = shell_updated_at(&snap, projection_state_updated_at(conn).as_deref());
+    let history_updated_at = turn_history_updated_at(conn);
+    let updated_at = shell_updated_at(
+        &snap,
+        projection_state_updated_at(conn).as_deref(),
+        history_updated_at.as_deref(),
+    );
     let mut shell = shell_snapshot_from_read_model(
         &snap,
         crate::provider_cache::provider_statuses(),
@@ -3314,7 +3352,7 @@ mod tests {
         ];
         for thread in &cases {
             assert_eq!(
-                read_model_updated_at(&[], &[], std::slice::from_ref(thread), None),
+                read_model_updated_at(&[], &[], std::slice::from_ref(thread), None, None),
                 newest,
                 "case {thread}"
             );
@@ -3322,10 +3360,10 @@ mod tests {
 
         // The projection cursor rows extend the base fence.
         assert_eq!(
-            read_model_updated_at(&[], &[], &[], Some(newest)),
+            read_model_updated_at(&[], &[], &[], Some(newest), None),
             newest
         );
-        assert_eq!(read_model_updated_at(&[], &[], &[], None), snapshot_epoch());
+        assert_eq!(read_model_updated_at(&[], &[], &[], None, None), snapshot_epoch());
     }
 
     #[test]
@@ -3343,9 +3381,9 @@ mod tests {
                 "session": {"updatedAt": "2026-07-24T00:00:05.000Z"}
             }]
         });
-        assert_eq!(shell_updated_at(&snap, None), "2026-07-24T00:00:05.000Z");
+        assert_eq!(shell_updated_at(&snap, None, None), "2026-07-24T00:00:05.000Z");
         assert_eq!(
-            shell_updated_at(&snap, Some("2026-07-24T00:00:06.000Z")),
+            shell_updated_at(&snap, Some("2026-07-24T00:00:06.000Z"), None),
             "2026-07-24T00:00:06.000Z"
         );
 
@@ -3356,10 +3394,10 @@ mod tests {
             "threads": [{"updatedAt": "2026-07-24T00:00:03.000Z"}]
         });
         assert_eq!(
-            shell_updated_at(&base_only, None),
+            shell_updated_at(&base_only, None, None),
             "2026-07-24T00:00:03.000Z"
         );
-        assert_eq!(shell_updated_at(&json!({}), None), snapshot_epoch());
+        assert_eq!(shell_updated_at(&json!({}), None, None), snapshot_epoch());
     }
 
     #[test]
@@ -3392,7 +3430,7 @@ mod tests {
         let model = read_model(&conn);
         assert_eq!(model["updatedAt"], json!("2026-07-24T00:00:10.000Z"));
         assert_eq!(
-            shell_updated_at(&model, projection_state_updated_at(&conn).as_deref()),
+            shell_updated_at(&model, projection_state_updated_at(&conn).as_deref(), None),
             "2026-07-24T00:00:10.000Z"
         );
 
@@ -3402,7 +3440,7 @@ mod tests {
         let model = read_model(&conn);
         assert_eq!(model["updatedAt"], json!("2026-07-24T00:00:09.000Z"));
         assert_eq!(
-            shell_updated_at(&model, projection_state_updated_at(&conn).as_deref()),
+            shell_updated_at(&model, projection_state_updated_at(&conn).as_deref(), None),
             "2026-07-24T00:00:01.000Z"
         );
     }
@@ -3605,5 +3643,124 @@ mod tests {
         apply_derived_thread_summary(&mut derived);
         let detail = to_projected_thread(&derived, true);
         assert!(detail["latestHumanMessageAt"].is_null());
+    }
+
+    #[test]
+    fn read_model_fence_preserves_historical_turn_lifecycle_timestamps() {
+        let conn = state_fixture();
+        let base = "2026-09-10T00:00:00.000Z";
+        conn.execute(
+            "INSERT INTO projection_projects \
+             (project_id, title, workspace_root, scripts_json, created_at, updated_at) \
+             VALUES ('latest-project', 'Latest', '/tmp/latest', '[]', ?1, ?1)",
+            rusqlite::params![base],
+        )
+        .unwrap();
+        for (thread_id, latest_turn_id) in
+            [("latest-a", Some("turn-old")), ("latest-b", None)]
+        {
+            conn.execute(
+                "INSERT INTO projection_threads \
+                 (thread_id, project_id, title, model_selection_json, latest_turn_id, \
+                  created_at, updated_at) \
+                 VALUES (?1, 'latest-project', ?1, \
+                   '{\"provider\":\"pi\",\"model\":\"openai/gpt-4o\"}', ?2, ?3, ?3)",
+                rusqlite::params![thread_id, latest_turn_id, base],
+            )
+            .unwrap();
+        }
+        let insert_turn = |thread: &str,
+                           turn: &str,
+                           state: &str,
+                           requested_at: &str,
+                           completed_at: Option<&str>| {
+            conn.execute(
+                "INSERT INTO projection_turns \
+                 (thread_id, turn_id, state, requested_at, completed_at, checkpoint_files_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, '[]')",
+                rusqlite::params![thread, turn, state, requested_at, completed_at],
+            )
+            .unwrap();
+        };
+        insert_turn(
+            "latest-a",
+            "turn-old",
+            "completed",
+            "2026-09-10T00:00:01.000Z",
+            Some("2026-09-10T00:00:09.000Z"),
+        );
+        insert_turn(
+            "latest-a",
+            "turn-a",
+            "completed",
+            "2026-09-10T00:00:02.000Z",
+            None,
+        );
+        insert_turn(
+            "latest-a",
+            "turn-z",
+            "running",
+            "2026-09-10T00:00:02.000Z",
+            None,
+        );
+        insert_turn(
+            "latest-b",
+            "turn-old",
+            "completed",
+            "2026-09-10T00:00:03.000Z",
+            None,
+        );
+
+        let model = read_model(&conn);
+        let thread = |id: &str| {
+            model["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| get(row, "id").as_str() == Some(id))
+                .unwrap()
+        };
+        assert_eq!(thread("latest-a")["latestTurn"]["turnId"], json!("turn-z"));
+        assert_eq!(thread("latest-b")["latestTurn"]["turnId"], json!("turn-old"));
+        assert_eq!(model["updatedAt"], json!("2026-09-10T00:00:09.000Z"));
+
+        let history = turn_history_updated_at(&conn);
+        assert_eq!(history.as_deref(), Some("2026-09-10T00:00:09.000Z"));
+        assert_eq!(
+            shell_updated_at(&model, None, history.as_deref()),
+            "2026-09-10T00:00:09.000Z"
+        );
+
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, model_selection_json, created_at, updated_at, deleted_at) \
+             VALUES ('deleted-thread', 'latest-project', 'Deleted', \
+               '{\"provider\":\"pi\",\"model\":\"openai/gpt-4o\"}', ?1, ?1, ?1)",
+            rusqlite::params![base],
+        )
+        .unwrap();
+        insert_turn(
+            "deleted-thread",
+            "turn-deleted",
+            "completed",
+            "2026-09-10T00:00:04.000Z",
+            Some("2026-09-10T00:00:12.000Z"),
+        );
+        assert_eq!(
+            turn_history_updated_at(&conn).as_deref(),
+            Some("2026-09-10T00:00:12.000Z")
+        );
+        assert_eq!(
+            read_model(&conn)["updatedAt"],
+            json!("2026-09-10T00:00:12.000Z")
+        );
+
+        conn.execute(
+            "UPDATE projection_threads SET deleted_at = ?1 WHERE thread_id <> 'deleted-thread'",
+            rusqlite::params![base],
+        )
+        .unwrap();
+        assert_eq!(turn_history_updated_at(&conn), None);
+        assert_eq!(read_model(&conn)["updatedAt"], json!(base));
     }
 }
