@@ -3,7 +3,7 @@
 //! through Synara: only the official binary reads OAuth credentials, so
 //! tokens/cookies are never extracted or replayed outside it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -137,6 +137,7 @@ struct ClaudeContextUsageState {
     control_enabled: bool,
     last_known_context_window: Option<f64>,
     last_known_auto_compact_threshold: Option<f64>,
+    emitted_context_usage_warnings: HashSet<String>,
 }
 
 impl ClaudeContextUsageState {
@@ -147,6 +148,7 @@ impl ClaudeContextUsageState {
             last_known_auto_compact_threshold: positive_json_number(
                 selected_settings.get("autoCompactWindow"),
             ),
+            emitted_context_usage_warnings: HashSet::new(),
         }
     }
 
@@ -154,6 +156,8 @@ impl ClaudeContextUsageState {
         self.last_known_context_window = resolve_claude_model_context_window(selected_model);
         self.last_known_auto_compact_threshold =
             positive_json_number(selected_settings.get("autoCompactWindow"));
+        self.emitted_context_usage_warnings.remove("near-window");
+        self.emitted_context_usage_warnings.remove("large-prompt");
     }
 
     fn observe_live_context_usage(&mut self, usage: &Value) {
@@ -1038,6 +1042,36 @@ fn claude_terminal_error_message(
         .and_then(Value::as_str);
     normalize_claude_user_visible_error_message(first_error, "failed")
         .unwrap_or_else(|| "Claude turn failed.".to_string())
+}
+
+const QUIET_CLAUDE_SYSTEM_SUBTYPES: &[&str] = &[
+    "notification",
+    "memory_recall",
+    "memory_saved",
+    "session_state_changed",
+    "worker_shutting_down",
+    "elicitation_complete",
+    "control_request_progress",
+    "plugin_install",
+    "turn_duration",
+    "agents_killed",
+    "permission_retry",
+];
+
+fn is_quiet_claude_system_subtype(subtype: &str) -> bool {
+    QUIET_CLAUDE_SYSTEM_SUBTYPES.contains(&subtype) || subtype.starts_with("ui_")
+}
+
+fn claude_data_warning(subtype: &str) -> Option<&'static str> {
+    match subtype {
+        "mirror_error" => Some("Claude could not sync part of this session's transcript."),
+        "instruction_size_warning" => Some("Some Claude instructions exceeded the size limit."),
+        "session_writes_lost" => Some("Claude reported that some session data could not be saved."),
+        "file_attachments_missing" => {
+            Some("Claude reported that some file attachments are missing.")
+        }
+        _ => None,
+    }
 }
 
 fn claude_api_retry_warning(frame: &Value) -> Option<(String, Value)> {
@@ -3019,6 +3053,168 @@ fn context_window_configured_payload(selected_settings: &Value) -> Value {
         json!({"maxTokens": json_token_number(max_tokens)})
     } else {
         json!({"cleared": true})
+    }
+}
+
+const CLAUDE_DEFAULT_CONTEXT_WINDOW_TOKENS: f64 = 200_000.0;
+const CLAUDE_CONTEXT_WARNING_RATIO: f64 = 0.8;
+const CLAUDE_UNCACHED_INGESTION_WARNING_TOKENS: f64 = 50_000.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClaudeContextUsageWarning {
+    key: &'static str,
+    message: String,
+}
+
+struct ClaudeContextUsageWarningDecisions {
+    first: ClaudeContextUsageWarning,
+    second: Option<ClaudeContextUsageWarning>,
+}
+
+fn finite_claude_token_count_or_zero(value: Option<&Value>) -> f64 {
+    value
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn claude_prompt_tokens_from_raw_usage(usage: &serde_json::Map<String, Value>) -> f64 {
+    finite_claude_token_count_or_zero(usage.get("input_tokens"))
+        + finite_claude_token_count_or_zero(usage.get("cache_creation_input_tokens"))
+        + finite_claude_token_count_or_zero(usage.get("cache_read_input_tokens"))
+}
+
+fn format_approx_claude_tokens(tokens: f64) -> String {
+    if tokens >= 1_000.0 {
+        format!("~{}k", (tokens / 1_000.0).round())
+    } else {
+        format!("{}", tokens.round())
+    }
+}
+
+fn decide_claude_context_usage_warnings(
+    raw_usage: &serde_json::Map<String, Value>,
+    context_budget: Option<f64>,
+    emitted_warnings: &HashSet<String>,
+) -> Option<ClaudeContextUsageWarningDecisions> {
+    let prompt_tokens = claude_prompt_tokens_from_raw_usage(raw_usage);
+    if prompt_tokens <= 0.0 {
+        return None;
+    }
+
+    let cached_read_tokens =
+        finite_claude_token_count_or_zero(raw_usage.get("cache_read_input_tokens"));
+    let uncached_tokens = (prompt_tokens - cached_read_tokens).max(0.0);
+    let composition = if cached_read_tokens > 0.0 {
+        format!(
+            " ({} cached reads, {} new/cache-write)",
+            format_approx_claude_tokens(cached_read_tokens),
+            format_approx_claude_tokens(uncached_tokens)
+        )
+    } else {
+        String::new()
+    };
+    let cache_write_tokens =
+        finite_claude_token_count_or_zero(raw_usage.get("cache_creation_input_tokens"));
+    let fresh_input_tokens =
+        finite_claude_token_count_or_zero(raw_usage.get("input_tokens")).max(0.0);
+    let mut first: Option<ClaudeContextUsageWarning> = None;
+
+    if fresh_input_tokens > CLAUDE_UNCACHED_INGESTION_WARNING_TOKENS
+        && !emitted_warnings.contains("uncached-ingestion")
+    {
+        first = Some(ClaudeContextUsageWarning {
+            key: "uncached-ingestion",
+            message: format!(
+                "Claude reported {} input tokens outside cache in one request, plus {} cache writes and {} cache reads. Input includes instructions, tool definitions, history and the current message; it is not a system-prompt measurement.",
+                format_approx_claude_tokens(fresh_input_tokens),
+                format_approx_claude_tokens(cache_write_tokens),
+                format_approx_claude_tokens(cached_read_tokens)
+            ),
+        });
+    }
+
+    let effective_context_budget =
+        context_budget.unwrap_or(CLAUDE_DEFAULT_CONTEXT_WINDOW_TOKENS);
+    if prompt_tokens > effective_context_budget * CLAUDE_CONTEXT_WARNING_RATIO
+        && !emitted_warnings.contains("near-window")
+    {
+        let warning = ClaudeContextUsageWarning {
+            key: "near-window",
+            message: format!(
+                "Claude context is above 80% of the {}k auto-compact budget ({} logical prompt tokens{}). Consider compacting or starting a fresh thread; cached reads cost less than fresh input.",
+                (effective_context_budget / 1_000.0).round(),
+                format_approx_claude_tokens(prompt_tokens),
+                composition
+            ),
+        };
+        if let Some(first) = first {
+            return Some(ClaudeContextUsageWarningDecisions {
+                first,
+                second: Some(warning),
+            });
+        }
+        return Some(ClaudeContextUsageWarningDecisions {
+            first: warning,
+            second: None,
+        });
+    }
+
+    if prompt_tokens > CLAUDE_DEFAULT_CONTEXT_WINDOW_TOKENS
+        && !emitted_warnings.contains("large-prompt")
+    {
+        let warning = ClaudeContextUsageWarning {
+            key: "large-prompt",
+            message: format!(
+                "Claude is processing {} logical prompt tokens per request{}. Large active contexts can consume usage faster; cached reads cost less than fresh input.",
+                format_approx_claude_tokens(prompt_tokens),
+                composition
+            ),
+        };
+        if let Some(first) = first {
+            return Some(ClaudeContextUsageWarningDecisions {
+                first,
+                second: Some(warning),
+            });
+        }
+        return Some(ClaudeContextUsageWarningDecisions {
+            first: warning,
+            second: None,
+        });
+    }
+
+    first.map(|first| ClaudeContextUsageWarningDecisions {
+        first,
+        second: None,
+    })
+}
+
+fn emit_claude_context_usage_warnings(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    turn_id: &str,
+    emitted_warnings: &mut HashSet<String>,
+    raw_usage: &serde_json::Map<String, Value>,
+    context_budget: Option<f64>,
+) {
+    let Some(decisions) =
+        decide_claude_context_usage_warnings(raw_usage, context_budget, emitted_warnings)
+    else {
+        return;
+    };
+    for warning in [Some(decisions.first), decisions.second]
+        .into_iter()
+        .flatten()
+    {
+        emitted_warnings.insert(warning.key.to_string());
+        if warning.key == "uncached-ingestion" {
+            eprintln!(
+                "claude.context.uncached_ingestion thread={thread_id} message={}",
+                warning.message
+            );
+            continue;
+        }
+        append_claude_runtime_warning(conn, thread_id, turn_id, &warning.message, None);
     }
 }
 
@@ -5847,7 +6043,11 @@ fn run_turn(
             match v.get("type").and_then(Value::as_str).unwrap_or("") {
                 "system" => {
                     let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
-                    if subtype == "init" {
+                    if subtype == "thinking_tokens" || is_quiet_claude_system_subtype(subtype) {
+                        // Benign Claude telemetry and bookkeeping never reach the timeline.
+                    } else if let Some(warning) = claude_data_warning(subtype) {
+                        append_claude_runtime_warning(&conn, thread_id, &turn_id, warning, None);
+                    } else if subtype == "init" {
                         // A fresh CLI process establishes the fast-mode baseline;
                         // upstream resets the dedupe signature here even when init
                         // carries no fast-mode fields.
@@ -6126,6 +6326,16 @@ fn run_turn(
                                 }
                             }
                             if usage_is_current {
+                                if let Some(usage_map) = usage.as_object() {
+                                    emit_claude_context_usage_warnings(
+                                        &conn,
+                                        thread_id,
+                                        &turn_id,
+                                        &mut context_usage_state.emitted_context_usage_warnings,
+                                        usage_map,
+                                        Some(max_tokens),
+                                    );
+                                }
                                 if let Some(normalized) = normalized_usage {
                                     let mut payload = without_processed_token_total(normalized);
                                     if let Some(object) = payload.as_object_mut() {
@@ -8565,6 +8775,223 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn claude_context_usage_warning_keys_match_upstream_policy() {
+        assert!(claude_warning_keys(
+            serde_json::json!({"input_tokens": 1_000}),
+            Some(200_000.0),
+            &[]
+        )
+        .is_empty());
+        assert!(claude_warning_keys(
+            serde_json::json!({
+                "input_tokens": 5_000,
+                "cache_creation_input_tokens": 55_000,
+                "cache_read_input_tokens": 1_000,
+            }),
+            Some(200_000.0),
+            &[]
+        )
+        .is_empty());
+        assert_eq!(
+            claude_warning_keys(
+                serde_json::json!({"input_tokens": 2, "cache_read_input_tokens": 170_000}),
+                Some(200_000.0),
+                &[]
+            ),
+            vec!["near-window"]
+        );
+        assert_eq!(
+            claude_warning_keys(
+                serde_json::json!({"input_tokens": 2, "cache_read_input_tokens": 320_000}),
+                Some(1_000_000.0),
+                &[]
+            ),
+            vec!["large-prompt"]
+        );
+        assert_eq!(
+            claude_warning_keys(
+                serde_json::json!({"input_tokens": 190_000}),
+                Some(200_000.0),
+                &[]
+            ),
+            vec!["uncached-ingestion", "near-window"]
+        );
+        assert!(claude_warning_keys(
+            serde_json::json!({"input_tokens": 190_000}),
+            Some(200_000.0),
+            &["uncached-ingestion", "near-window", "large-prompt"]
+        )
+        .is_empty());
+        assert_eq!(
+            claude_warning_keys(
+                serde_json::json!({"input_tokens": 220_000}),
+                Some(200_000.0),
+                &["uncached-ingestion", "near-window"]
+            ),
+            vec!["large-prompt"]
+        );
+    }
+
+    #[test]
+    fn claude_context_usage_near_window_message_matches_upstream() {
+        let empty = std::collections::HashSet::new();
+        let decisions = super::decide_claude_context_usage_warnings(
+            serde_json::json!({
+                "input_tokens": 2,
+                "cache_read_input_tokens": 170_000,
+                "output_tokens": 5,
+            })
+            .as_object()
+            .expect("usage"),
+            Some(200_000.0),
+            &empty,
+        )
+        .expect("near-window");
+        assert_eq!(decisions.first.key, "near-window");
+        assert_eq!(
+            decisions.first.message,
+            "Claude context is above 80% of the 200k auto-compact budget (~170k logical prompt tokens (~170k cached reads, 2 new/cache-write)). Consider compacting or starting a fresh thread; cached reads cost less than fresh input."
+        );
+    }
+
+    #[test]
+    fn claude_context_usage_uncached_message_matches_upstream() {
+        let empty = std::collections::HashSet::new();
+        let decisions = super::decide_claude_context_usage_warnings(
+            serde_json::json!({"input_tokens": 190_000})
+                .as_object()
+                .expect("usage"),
+            Some(200_000.0),
+            &empty,
+        )
+        .expect("uncached warning");
+        assert_eq!(decisions.first.key, "uncached-ingestion");
+        assert_eq!(
+            decisions.first.message,
+            "Claude reported ~190k input tokens outside cache in one request, plus 0 cache writes and 0 cache reads. Input includes instructions, tool definitions, history and the current message; it is not a system-prompt measurement."
+        );
+        assert_eq!(
+            decisions.second.expect("near-window follow-up").key,
+            "near-window"
+        );
+    }
+
+    #[test]
+    fn claude_context_usage_large_prompt_message_matches_upstream() {
+        let empty = std::collections::HashSet::new();
+        let decisions = super::decide_claude_context_usage_warnings(
+            serde_json::json!({"input_tokens": 2, "cache_read_input_tokens": 320_000})
+                .as_object()
+                .expect("usage"),
+            Some(1_000_000.0),
+            &empty,
+        )
+        .expect("large prompt warning");
+        assert_eq!(decisions.first.key, "large-prompt");
+        assert_eq!(
+            decisions.first.message,
+            "Claude is processing ~320k logical prompt tokens per request (~320k cached reads, 2 new/cache-write). Large active contexts can consume usage faster; cached reads cost less than fresh input."
+        );
+        assert!(decisions.second.is_none());
+    }
+
+    #[test]
+    fn claude_context_usage_model_switch_clears_window_warnings_only() {
+        let mut state = super::ClaudeContextUsageState::initial(None, &serde_json::json!({}));
+        state
+            .emitted_context_usage_warnings
+            .extend(["uncached-ingestion", "near-window", "large-prompt"].map(str::to_string));
+        state.reset_for_model(
+            Some("claude-sonnet-5"),
+            &serde_json::json!({"autoCompactWindow": 200_000}),
+        );
+        assert!(
+            state.emitted_context_usage_warnings.contains("uncached-ingestion")
+        );
+        assert!(!state.emitted_context_usage_warnings.contains("near-window"));
+        assert!(!state.emitted_context_usage_warnings.contains("large-prompt"));
+    }
+
+    #[test]
+    fn claude_sdk_mirror_error_warning_matches_upstream() {
+        assert_eq!(
+            super::claude_data_warning("mirror_error"),
+            Some("Claude could not sync part of this session's transcript.")
+        );
+    }
+
+    #[test]
+    fn claude_sdk_remaining_data_warnings_match_upstream() {
+        assert_eq!(
+            super::claude_data_warning("instruction_size_warning"),
+            Some("Some Claude instructions exceeded the size limit.")
+        );
+        assert_eq!(
+            super::claude_data_warning("session_writes_lost"),
+            Some("Claude reported that some session data could not be saved.")
+        );
+        assert_eq!(
+            super::claude_data_warning("file_attachments_missing"),
+            Some("Claude reported that some file attachments are missing.")
+        );
+    }
+
+    #[test]
+    fn claude_quiet_system_subtypes_match_upstream() {
+        for subtype in [
+            "notification",
+            "memory_recall",
+            "memory_saved",
+            "session_state_changed",
+            "worker_shutting_down",
+            "elicitation_complete",
+            "control_request_progress",
+            "plugin_install",
+            "turn_duration",
+            "agents_killed",
+            "permission_retry",
+            "ui_state",
+        ] {
+            assert!(super::is_quiet_claude_system_subtype(subtype));
+        }
+        assert!(!super::is_quiet_claude_system_subtype("mirror_error"));
+        assert!(!super::is_quiet_claude_system_subtype("thinking_tokens"));
+    }
+
+    #[test]
+    fn claude_data_warning_projection_shape_matches_upstream() {
+        let message = "Claude could not sync part of this session's transcript.";
+        let (summary, payload) = super::claude_runtime_warning_activity(message, None);
+        assert_eq!(summary, "Runtime warning");
+        assert_eq!(payload["message"], serde_json::json!(message));
+        assert_eq!(payload["detail"], serde_json::json!(message));
+        assert!(payload.get("data").is_none());
+        assert!(payload.get("nativeEventType").is_none());
+    }
+
+    fn claude_warning_keys(
+        usage: serde_json::Value,
+        budget: Option<f64>,
+        emitted: &[&str],
+    ) -> Vec<String> {
+        let emitted: std::collections::HashSet<String> =
+            emitted.iter().map(|key| key.to_string()).collect();
+        let decisions = super::decide_claude_context_usage_warnings(
+            usage.as_object().expect("usage object"),
+            budget,
+            &emitted,
+        );
+        let mut keys = Vec::new();
+        if let Some(decisions) = decisions {
+            keys.push(decisions.first.key.to_string());
+            if let Some(second) = decisions.second {
+                keys.push(second.key.to_string());
+            }
+        }
+        keys
+    }
+
+    #[test]
     fn claude_live_context_usage_snapshot_prefers_auto_compact_threshold() {
         let usage = serde_json::json!({
             "categories": [],
@@ -9814,6 +10241,51 @@ try:
                 "result": "edge blocked",
                 "session_id": "fake-claude-session",
             })
+        elif "datawarnings" in text:
+            for subtype in (
+                "thinking_tokens",
+                "notification",
+                "memory_recall",
+                "ui_state",
+                "turn_duration",
+                "future_unknown_subtype",
+            ):
+                emit({"type": "system", "subtype": subtype, "session_id": "fake-claude-session"})
+            emit({"type": "system", "subtype": "mirror_error", "error": "SessionStore append failed", "session_id": "fake-claude-session"})
+            emit({"type": "system", "subtype": "instruction_size_warning", "session_id": "fake-claude-session"})
+            emit({"type": "system", "subtype": "session_writes_lost", "session_id": "fake-claude-session"})
+            emit({"type": "system", "subtype": "file_attachments_missing", "session_id": "fake-claude-session"})
+            emit({
+                "type": "assistant",
+                "message": {"id": "msg-ok", "model": "claude-opus-5", "content": [
+                    {"type": "text", "text": "claude done"}]},
+            })
+            emit({
+                "type": "result",
+                "subtype": "success",
+                "result": "done",
+                "session_id": "fake-claude-session",
+            })
+        elif "contextwarn" in text:
+            for suffix in ("1", "2"):
+                emit({
+                    "type": "assistant",
+                    "message": {
+                        "id": "assistant-ctx-" + suffix,
+                        "content": [{"type": "text", "text": "working"}],
+                        "usage": {
+                            "input_tokens": 2,
+                            "cache_read_input_tokens": 170000,
+                            "output_tokens": 5,
+                        },
+                    },
+                })
+            emit({
+                "type": "result",
+                "subtype": "success",
+                "result": "done",
+                "session_id": "fake-claude-session",
+            })
         else:
             emit({
                 "type": "assistant",
@@ -10682,6 +11154,93 @@ finally:
         );
         assert!(quota_warnings[0].sequence < quota_completed.sequence);
         harness.wait_parked("thread-quota");
+    }
+
+    #[test]
+    fn claude_sdk_data_warnings_emit_in_order_and_filter_quiet() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK.lock().unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-data-warnings") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+        harness.create_thread("thread-data-warn");
+        harness.start_turn("thread-data-warn", "turn-data-warn", "datawarnings");
+        assert_eq!(
+            harness.wait_turn_state("thread-data-warn", "turn-data-warn"),
+            "completed"
+        );
+        let rows = claude_turn_activity_rows("thread-data-warn", "turn-data-warn");
+        let warnings: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == "runtime.warning")
+            .collect();
+        let messages: Vec<&str> = warnings
+            .iter()
+            .map(|row| row.payload["message"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            messages,
+            vec![
+                "Claude could not sync part of this session's transcript.",
+                "Some Claude instructions exceeded the size limit.",
+                "Claude reported that some session data could not be saved.",
+                "Claude reported that some file attachments are missing.",
+            ]
+        );
+        for warning in &warnings {
+            assert_eq!(warning.tone, "info");
+            assert_eq!(warning.summary, "Runtime warning");
+            assert_eq!(warning.payload["detail"], warning.payload["message"]);
+            assert!(warning.payload.get("data").is_none());
+            assert!(warning.payload.get("nativeEventType").is_none());
+        }
+        let completed = rows
+            .iter()
+            .find(|row| row.kind == "turn.completed")
+            .expect("turn.completed row");
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.sequence < completed.sequence)
+        );
+        harness.wait_parked("thread-data-warn");
+    }
+
+    #[test]
+    fn claude_context_usage_warning_emits_once_before_usage_update() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK.lock().unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-context-warnings") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+        harness.create_thread("thread-ctx-warn");
+        harness.start_turn("thread-ctx-warn", "turn-ctx-warn", "contextwarn");
+        assert_eq!(
+            harness.wait_turn_state("thread-ctx-warn", "turn-ctx-warn"),
+            "completed"
+        );
+        let rows = claude_turn_activity_rows("thread-ctx-warn", "turn-ctx-warn");
+        let warnings: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == "runtime.warning")
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].tone, "info");
+        assert_eq!(warnings[0].summary, "Runtime warning");
+        assert_eq!(
+            warnings[0].payload["message"],
+            serde_json::json!(
+                "Claude context is above 80% of the 200k auto-compact budget (~170k logical prompt tokens (~170k cached reads, 2 new/cache-write)). Consider compacting or starting a fresh thread; cached reads cost less than fresh input."
+            )
+        );
+        let usage_update = rows
+            .iter()
+            .find(|row| row.kind == "context-window.updated")
+            .expect("context-window.updated row");
+        assert!(warnings[0].sequence < usage_update.sequence);
+        assert_eq!(warnings[0].payload["detail"], warnings[0].payload["message"]);
+        assert!(warnings[0].payload.get("data").is_none());
+        harness.wait_parked("thread-ctx-warn");
     }
 
     #[test]
