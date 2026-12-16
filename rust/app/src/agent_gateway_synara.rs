@@ -339,11 +339,25 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                     "automationId": {"type": "string"},
                     "name": {"type": "string"},
                     "prompt": {"type": "string"},
-                    "everyMinutes": {"type": "number"},
+                    "schedule": {"type": "object"},
                     "enabled": {"type": "boolean"},
                     "maxIterations": {"type": ["number", "null"]},
+                    "stopAfterConsecutiveFailures": {"type": ["number", "null"]},
+                    "notificationPolicy": {"type": "string", "enum": ["all", "failed-runs-only"]},
+                    "completionPolicy": {"type": "object"},
+                    "fastInterval": {"type": "boolean"},
                 }),
-                &["automationId"],
+                &[
+                    "automationId",
+                    "name",
+                    "prompt",
+                    "schedule",
+                    "enabled",
+                    "maxIterations",
+                    "stopAfterConsecutiveFailures",
+                    "notificationPolicy",
+                    "completionPolicy",
+                ],
             ),
         ),
         def(
@@ -359,10 +373,11 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
         ),
         def(
             "synara_view_automation",
-            "Read one automation's full configuration. Get automationId from synara_list_automations.",
+            "View a complete automation definition, recent runs, next run, and persistent-memory excerpt. Call this immediately before synara_update_automation and resend every unchanged mutable field.",
             schema(
                 json!({
                     "automationId": {"type": "string"},
+                    "runLimit": {"type": "number", "minimum": 1, "maximum": 50},
                 }),
                 &["automationId"],
             ),
@@ -1607,53 +1622,288 @@ fn read_kanban_board(args: &Value) -> Result<Value, String> {
     Ok(json!({"projectId": project_id, "columns": Value::Object(columns), "cardCount": rows.len()}))
 }
 
-fn load_automation_view_row(
-    conn: &rusqlite::Connection,
-    automation_id: &str,
-) -> Result<Value, String> {
-    conn.query_row(
-        "SELECT automation_id, project_id, name, prompt, schedule_json, enabled, next_run_at, \
-         model_selection_json, runtime_mode, interaction_mode, mode, target_thread_id, max_iterations, \
-         stop_on_error, minimum_interval_seconds, created_at, updated_at \
-         FROM automation_definitions WHERE automation_id = ?1",
-        [automation_id],
-        |r| {
-            let parse = |raw: Option<String>| raw.and_then(|p| serde_json::from_str::<Value>(&p).ok()).unwrap_or(Value::Null);
-            Ok(json!({
-                "automationId": r.get::<_, String>(0)?,
-                "projectId": r.get::<_, String>(1)?,
-                "name": r.get::<_, Option<String>>(2)?,
-                "prompt": r.get::<_, Option<String>>(3)?,
-                "schedule": parse(r.get::<_, Option<String>>(4)?),
-                "enabled": r.get::<_, bool>(5)?,
-                "nextRunAt": r.get::<_, Option<String>>(6)?,
-                "modelSelection": parse(r.get::<_, Option<String>>(7)?),
-                "runtimeMode": r.get::<_, Option<String>>(8)?,
-                "interactionMode": r.get::<_, Option<String>>(9)?,
-                "mode": r.get::<_, Option<String>>(10)?,
-                "targetThreadId": r.get::<_, Option<String>>(11)?,
-                "maxIterations": r.get::<_, Option<i64>>(12)?,
-                "stopOnError": r.get::<_, bool>(13)?,
-                "minimumIntervalSeconds": r.get::<_, i64>(14)?,
-                "createdAt": r.get::<_, Option<String>>(15)?,
-                "updatedAt": r.get::<_, Option<String>>(16)?,
-            }))
-        },
-    )
-    .map_err(|_| format!("Automation \"{automation_id}\" was not found."))
+const AUTOMATION_VIEW_DEFAULT_RUNS: i64 = 5;
+const AUTOMATION_VIEW_MAX_RUNS: i64 = 50;
+const DEFAULT_AUTOMATION_STOP_CONFIDENCE_THRESHOLD: f64 = 0.8;
+
+fn missing_arg(name: &str) -> String {
+    format!("Missing required argument \"{name}\".")
+}
+
+fn read_string_arg(args: &Value, key: &str, required: bool) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => {
+            if required {
+                Err(missing_arg(key))
+            } else {
+                Ok(None)
+            }
+        }
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err(format!("Argument \"{key}\" must be a non-empty string."))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(format!("Argument \"{key}\" must be a non-empty string.")),
+    }
+}
+
+fn read_number_arg(args: &Value, key: &str) -> Result<Option<f64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(raw)) => raw
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("Argument \"{key}\" must be a number.")),
+        Some(_) => Err(format!("Argument \"{key}\" must be a number.")),
+    }
+}
+
+fn read_boolean_arg(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("Argument \"{key}\" must be a boolean.")),
+    }
+}
+
+fn read_record_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a Value>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) if value.is_object() => Ok(Some(value)),
+        Some(_) => Err(format!("Argument \"{key}\" must be an object.")),
+    }
+}
+
+fn read_required_nullable_positive_integer(args: &Value, key: &str) -> Result<Option<i64>, String> {
+    match args.get(key) {
+        None => Err(missing_arg(key)),
+        Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let number = value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| format!("Argument \"{key}\" must be a number."))?;
+            if number.fract() != 0.0 || number < 1.0 {
+                return Err(format!(
+                    "Argument \"{key}\" must be a positive integer or null."
+                ));
+            }
+            Ok(Some(number as i64))
+        }
+    }
+}
+
+fn read_notification_policy(args: &Value, required: bool) -> Result<Option<String>, String> {
+    let Some(raw) = read_string_arg(args, "notificationPolicy", required)? else {
+        return Ok(None);
+    };
+    if raw != "all" && raw != "failed-runs-only" {
+        return Err(
+            "Argument \"notificationPolicy\" must be \"all\" or \"failed-runs-only\".".into(),
+        );
+    }
+    Ok(Some(raw))
+}
+
+fn decode_completion_policy(args: &Value, required: bool) -> Result<Option<Value>, String> {
+    let Some(raw) = read_record_arg(args, "completionPolicy")? else {
+        if required {
+            return Err(missing_arg("completionPolicy"));
+        }
+        return Ok(None);
+    };
+    let policy_type = read_string_arg(raw, "type", true)?.unwrap_or_default();
+    if policy_type == "none" {
+        return Ok(Some(json!({"type": "none"})));
+    }
+    if policy_type != "ai-evaluated" {
+        return Err(
+            "Argument \"completionPolicy.type\" must be \"none\" or \"ai-evaluated\".".into(),
+        );
+    }
+    let stop_when = read_string_arg(raw, "stopWhen", true)?.unwrap_or_default();
+    let confidence_threshold = read_number_arg(raw, "confidenceThreshold")?
+        .unwrap_or(DEFAULT_AUTOMATION_STOP_CONFIDENCE_THRESHOLD);
+    Ok(Some(json!({
+        "type": "ai-evaluated",
+        "stopWhen": stop_when,
+        "confidenceThreshold": confidence_threshold,
+    })))
+}
+
+fn valid_time_of_day(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        if index != 2 && !byte.is_ascii_digit() {
+            return false;
+        }
+    }
+    let hours: u32 = value[0..2].parse().unwrap_or(99);
+    let minutes: u32 = value[3..5].parse().unwrap_or(99);
+    hours <= 23 && minutes <= 59
+}
+
+fn ascii_digit_at(bytes: &[u8], index: usize) -> bool {
+    bytes.get(index).is_some_and(|byte| byte.is_ascii_digit())
+}
+
+fn valid_iso_second(value: &str) -> bool {
+    let b = value.as_bytes();
+    let len = b.len();
+    if len != 20 && len != 24 {
+        return false;
+    }
+    if !(ascii_digit_at(b, 0)
+        && ascii_digit_at(b, 1)
+        && ascii_digit_at(b, 2)
+        && ascii_digit_at(b, 3)
+        && b[4] == b'-'
+        && ascii_digit_at(b, 5)
+        && ascii_digit_at(b, 6)
+        && b[7] == b'-'
+        && ascii_digit_at(b, 8)
+        && ascii_digit_at(b, 9)
+        && b[10] == b'T'
+        && ascii_digit_at(b, 11)
+        && ascii_digit_at(b, 12)
+        && b[13] == b':'
+        && ascii_digit_at(b, 14)
+        && ascii_digit_at(b, 15)
+        && b[16] == b':'
+        && ascii_digit_at(b, 17)
+        && ascii_digit_at(b, 18))
+    {
+        return false;
+    }
+    if len == 20 {
+        return b[19] == b'Z';
+    }
+    b[19] == b'.'
+        && ascii_digit_at(b, 20)
+        && ascii_digit_at(b, 21)
+        && ascii_digit_at(b, 22)
+        && b[23] == b'Z'
+}
+
+fn decode_schedule(args: &Value) -> Result<Option<Value>, String> {
+    let Some(raw) = read_record_arg(args, "schedule")? else {
+        return Ok(None);
+    };
+    let invalid = |reason: &str| format!("Invalid automation schedule: {reason}");
+    let schedule_type = raw
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("missing type"))?;
+    if schedule_type == "manual" {
+        return Err("Agent schedules cannot use type \"manual\".".into());
+    }
+    let required_string = |key: &str| -> Result<String, String> {
+        raw.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| invalid(&format!("missing or invalid {key}")))
+    };
+    let optional_timezone = || -> Result<Option<String>, String> {
+        match raw.get("timezone") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > 128 {
+                    return Err(invalid("invalid timezone"));
+                }
+                Ok(Some(trimmed.to_string()))
+            }
+            Some(_) => Err(invalid("invalid timezone")),
+        }
+    };
+    let schedule = match schedule_type {
+        "project-event" => {
+            let project_id = required_string("projectId")?;
+            json!({"type": "project-event", "projectId": project_id})
+        }
+        "once" => {
+            let run_at = required_string("runAt")?;
+            if !valid_iso_second(&run_at) {
+                return Err(invalid("invalid runAt"));
+            }
+            json!({"type": "once", "runAt": run_at})
+        }
+        "interval" => {
+            let every = raw
+                .get("everySeconds")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && value.fract() == 0.0 && *value >= 1.0)
+                .ok_or_else(|| invalid("everySeconds must be a positive integer"))?;
+            json!({"type": "interval", "everySeconds": every as i64})
+        }
+        "daily" | "weekdays" => {
+            let time_of_day = required_string("timeOfDay")?;
+            if !valid_time_of_day(&time_of_day) {
+                return Err(invalid("invalid timeOfDay"));
+            }
+            let timezone = optional_timezone()?;
+            let mut value = json!({"type": schedule_type, "timeOfDay": time_of_day});
+            if let Some(timezone) = timezone {
+                value["timezone"] = json!(timezone);
+            }
+            value
+        }
+        "weekly" => {
+            let day_of_week = raw
+                .get("dayOfWeek")
+                .and_then(Value::as_f64)
+                .filter(|value| {
+                    value.is_finite() && value.fract() == 0.0 && (0.0..=6.0).contains(value)
+                })
+                .ok_or_else(|| invalid("dayOfWeek must be an integer from 0 to 6"))?;
+            let time_of_day = required_string("timeOfDay")?;
+            if !valid_time_of_day(&time_of_day) {
+                return Err(invalid("invalid timeOfDay"));
+            }
+            let timezone = optional_timezone()?;
+            let mut value = json!({
+                "type": "weekly",
+                "dayOfWeek": day_of_week as i64,
+                "timeOfDay": time_of_day,
+            });
+            if let Some(timezone) = timezone {
+                value["timezone"] = json!(timezone);
+            }
+            value
+        }
+        "cron" => {
+            let expression = required_string("expression")?;
+            if expression.chars().count() > 120 {
+                return Err(invalid("expression is too long"));
+            }
+            let timezone = required_string("timezone")?;
+            if timezone.chars().count() > 128 {
+                return Err(invalid("timezone is too long"));
+            }
+            json!({"type": "cron", "expression": expression, "timezone": timezone})
+        }
+        _ => return Err(invalid("unknown schedule type")),
+    };
+    Ok(Some(schedule))
 }
 
 fn view_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
-    let automation_id =
-        arg_str(args, "automationId").ok_or("Missing required argument: automationId")?;
+    let automation_id = read_string_arg(args, "automationId", true)?.unwrap_or_default();
     let conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| e.to_string())?;
     require_thread_shell_exists(&conn, caller_thread)?;
     let definition = load_automation_authority_definition(&conn, &automation_id)?;
-    // Automations that run in their own threads are project resources, so any caller in
-    // the project may read one. Heartbeat automations write into somebody's thread and
-    // stay restricted to callers authorized for that thread.
     let project_scoped_read = definition.mode != "heartbeat"
         && match caller_thread {
             Some(caller) => {
@@ -1672,9 +1922,42 @@ fn view_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value, S
             &definition,
         )?;
     }
-    let row = load_automation_view_row(&conn, &automation_id)?;
-    Ok(json!({"automation": row}))
+    let run_limit = read_number_arg(args, "runLimit")?
+        .map(|value| value.round() as i64)
+        .unwrap_or(AUTOMATION_VIEW_DEFAULT_RUNS)
+        .clamp(1, AUTOMATION_VIEW_MAX_RUNS);
+    let definition_value =
+        crate::automation::load_definition_on(&conn, &automation_id).map_err(|e| e.0)?;
+    let runs = crate::automation::list_runs_for_definition(&conn, &automation_id, run_limit)
+        .map_err(|e| e.0)?;
+    let memory = crate::automation::get_memory_on(&conn, &automation_id).map_err(|e| e.0)?;
+    let (memory_excerpt, memory_updated_at) = match memory.as_ref() {
+        Some(entry) => {
+            let content = entry
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (
+                crate::automation::automation_memory_for_envelope(content),
+                entry.get("updatedAt").cloned().unwrap_or(Value::Null),
+            )
+        }
+        None => ("(empty)".to_string(), Value::Null),
+    };
+    let next_run_at = definition_value
+        .get("nextRunAt")
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "definition": definition_value,
+        "nextRunAt": next_run_at,
+        "runs": runs,
+        "memoryExcerpt": memory_excerpt,
+        "memoryUpdatedAt": memory_updated_at,
+    }))
 }
+
+
 
 fn caller_project_id(conn: &rusqlite::Connection, thread_id: &str) -> Option<String> {
     conn.query_row(
@@ -1803,8 +2086,7 @@ fn create_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
 }
 
 fn update_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
-    let automation_id =
-        arg_str(args, "automationId").ok_or("Missing required argument: automationId")?;
+    let automation_id = read_string_arg(args, "automationId", true)?.unwrap_or_default();
     let conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| e.to_string())?;
@@ -1824,44 +2106,67 @@ fn update_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
                 .into(),
         );
     }
-    // Upstream requires a full replacement payload; read the stored definition
-    // and overlay the sent fields so partial input cannot blank the rest.
-    let current = load_automation_view_row(&conn, &automation_id)?;
+    let schedule = decode_schedule(args)?.ok_or_else(|| missing_arg("schedule"))?;
+    let completion_policy =
+        decode_completion_policy(args, true)?.unwrap_or_else(|| json!({"type": "none"}));
+    let enabled = read_boolean_arg(args, "enabled")?.ok_or_else(|| missing_arg("enabled"))?;
+    let now = crate::todo::iso_now_ms();
+    let spacing = crate::automation_schedule::compute_schedule_spacing_seconds(&schedule, &now)?;
+    let fast_schedule = spacing.is_some_and(|seconds| seconds < 60);
+    let current = crate::automation::load_definition_on(&conn, &automation_id).map_err(|e| e.0)?;
+    let current_risks: Vec<String> = current
+        .get("acknowledgedRisks")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let already_acknowledged = current_risks.iter().any(|risk| risk == "fast-interval");
+    let fast_interval = read_boolean_arg(args, "fastInterval")?;
+    if fast_schedule && !already_acknowledged && fast_interval != Some(true) {
+        return Err(
+            "A newly sub-minute schedule requires explicit \"fastInterval\": true acknowledgement."
+                .into(),
+        );
+    }
+    let mut acknowledged_risks = current_risks;
+    if fast_schedule && !already_acknowledged {
+        acknowledged_risks.push("fast-interval".to_string());
+    }
+    let max_iterations = read_required_nullable_positive_integer(args, "maxIterations")?;
+    let stop_after =
+        read_required_nullable_positive_integer(args, "stopAfterConsecutiveFailures")?;
+    let notification_policy = read_notification_policy(args, true)?
+        .ok_or_else(|| missing_arg("notificationPolicy"))?;
+    let name = read_string_arg(args, "name", true)?.unwrap_or_default();
+    let prompt = read_string_arg(args, "prompt", true)?.unwrap_or_default();
     let mut payload = serde_json::Map::new();
     payload.insert("automationId".into(), json!(automation_id));
-    payload.insert(
-        "name".into(),
-        arg_str(args, "name")
-            .map(|s| json!(s))
-            .unwrap_or_else(|| current.get("name").cloned().unwrap_or(Value::Null)),
-    );
-    payload.insert(
-        "prompt".into(),
-        arg_str(args, "prompt")
-            .map(|s| json!(s))
-            .unwrap_or_else(|| current.get("prompt").cloned().unwrap_or(Value::Null)),
-    );
-    let schedule = if let Some(mins) = args.get("everyMinutes").and_then(Value::as_f64) {
-        json!({"type": "interval", "everySeconds": (mins.max(1.0) * 60.0).round() as i64})
-    } else {
-        current.get("schedule").cloned().unwrap_or(Value::Null)
-    };
+    payload.insert("name".into(), json!(name));
+    payload.insert("prompt".into(), json!(prompt));
     payload.insert("schedule".into(), schedule);
+    payload.insert("enabled".into(), json!(enabled));
     payload.insert(
-        "enabled".into(),
-        args.get("enabled")
-            .cloned()
-            .unwrap_or_else(|| current.get("enabled").cloned().unwrap_or(json!(true))),
+        "maxIterations".into(),
+        max_iterations.map(|value| json!(value)).unwrap_or(Value::Null),
     );
-    for key in ["maxIterations"] {
-        if let Some(v) = args.get(key) {
-            payload.insert(key.into(), v.clone());
-        } else if let Some(v) = current.get(key) {
-            payload.insert(key.into(), v.clone());
-        }
-    }
-    crate::automation::handle("automation.update", &Value::Object(payload)).map_err(|e| e.0)
+    payload.insert(
+        "stopAfterConsecutiveFailures".into(),
+        stop_after.map(|value| json!(value)).unwrap_or(Value::Null),
+    );
+    payload.insert("notificationPolicy".into(), json!(notification_policy));
+    payload.insert("completionPolicy".into(), completion_policy);
+    payload.insert("acknowledgedRisks".into(), json!(acknowledged_risks));
+    drop(conn);
+    let updated = crate::automation::handle("automation.update", &Value::Object(payload))
+        .map_err(|e| e.0)?;
+    Ok(json!({ "definition": updated }))
 }
+
 
 fn cancel_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let automation_id =
@@ -6683,7 +6988,7 @@ mod gateway_command_parity_tests {
                 Some("caller"),
             )
             .expect("project scoped read");
-            assert_eq!(viewed["automation"]["automationId"], json!(automation_id));
+            assert_eq!(viewed["definition"]["id"], json!(automation_id));
         }
         assert_eq!(
             view_automation(&json!({"automationId": "heartbeat-elevated"}), Some("caller"))
@@ -6851,12 +7156,18 @@ mod gateway_command_parity_tests {
                 "automationId": "mutable-source",
                 "name": "Changed",
                 "prompt": "Updated",
-                "enabled": false
+                "schedule": {"type": "interval", "everySeconds": 300},
+                "enabled": false,
+                "maxIterations": null,
+                "stopAfterConsecutiveFailures": 3,
+                "notificationPolicy": "all",
+                "completionPolicy": {"type": "none"}
             }),
             Some("caller"),
         )
         .expect("authorized update");
-        assert_eq!(updated["name"], json!("Changed"));
+        assert_eq!(updated["definition"]["name"], json!("Changed"));
+
         let stopped = cancel_automation(
             &json!({"automationId": "cancel-source"}),
             Some("caller"),
@@ -7311,4 +7622,349 @@ mod gateway_command_parity_tests {
             json!({"type": "interval", "everySeconds": 300})
         );
     }
+    #[test]
+    fn automation_view_returns_definition_runs_and_memory_excerpt() {
+        let state = TestState::new("automation-view-shape");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        insert_automation_definition(
+            &conn,
+            "auto-view",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_automation_run(
+            &conn,
+            "run-a",
+            "auto-view",
+            "p",
+            "caller",
+            None,
+            None,
+            "succeeded",
+            "2026-01-01T00:00:00.000Z",
+        );
+        insert_automation_run(
+            &conn,
+            "run-b",
+            "auto-view",
+            "p",
+            "caller",
+            None,
+            None,
+            "failed",
+            "2026-01-02T00:00:00.000Z",
+        );
+        insert_automation_run(
+            &conn,
+            "run-c",
+            "auto-view",
+            "p",
+            "caller",
+            None,
+            None,
+            "running",
+            "2026-01-03T00:00:00.000Z",
+        );
+        conn.execute(
+            "INSERT INTO automation_memory (automation_id, content, updated_at) VALUES (?1, ?2, ?3)",
+            params![
+                "auto-view",
+                "line one\nline two",
+                "2026-01-04T00:00:00.000Z"
+            ],
+        )
+        .unwrap();
+        drop(conn);
+        let viewed = view_automation(
+            &json!({"automationId": "auto-view", "runLimit": 2}),
+            Some("caller"),
+        )
+        .expect("view automation");
+        assert_eq!(viewed["definition"]["id"], json!("auto-view"));
+        assert_eq!(viewed["runs"].as_array().unwrap().len(), 2);
+        assert_eq!(viewed["runs"][0]["id"], json!("run-c"));
+        assert_eq!(viewed["runs"][1]["id"], json!("run-b"));
+        assert_eq!(viewed["memoryExcerpt"], json!("line one\nline two"));
+        assert_eq!(
+            viewed["memoryUpdatedAt"],
+            json!("2026-01-04T00:00:00.000Z")
+        );
+        let default_view =
+            view_automation(&json!({"automationId": "auto-view"}), Some("caller"))
+                .expect("default view");
+        assert_eq!(default_view["runs"].as_array().unwrap().len(), 3);
+        assert_eq!(default_view["nextRunAt"], Value::Null);
+        let conn = state.conn();
+        conn.execute(
+            "DELETE FROM automation_memory WHERE automation_id = 'auto-view'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let empty = view_automation(&json!({"automationId": "auto-view"}), Some("caller"))
+            .expect("view without memory");
+        assert_eq!(empty["memoryExcerpt"], json!("(empty)"));
+        assert_eq!(empty["memoryUpdatedAt"], Value::Null);
+        assert_eq!(
+            crate::automation::automation_memory_for_envelope(""),
+            "(empty)"
+        );
+        let long = "x".repeat(9000);
+        let excerpt = crate::automation::automation_memory_for_envelope(&long);
+        assert!(excerpt.starts_with("[... older automation memory truncated ...]\n"));
+        assert_eq!(excerpt.len(), 8 * 1024);
+    }
+
+    #[test]
+    fn automation_update_requires_full_replacement_fields() {
+        let state = TestState::new("automation-update-validation");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        insert_automation_definition(
+            &conn,
+            "auto-update",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        drop(conn);
+        let base = || -> Value {
+            json!({
+                "automationId": "auto-update",
+                "name": "Monitor",
+                "prompt": "Check",
+                "schedule": {"type": "interval", "everySeconds": 300},
+                "enabled": true,
+                "maxIterations": null,
+                "stopAfterConsecutiveFailures": 3,
+                "notificationPolicy": "all",
+                "completionPolicy": {"type": "none"}
+            })
+        };
+        assert_eq!(
+            update_automation(&json!({"automationId": "auto-update"}), Some("caller")).unwrap_err(),
+            "Missing required argument \"schedule\"."
+        );
+        let mut args = base();
+        args["schedule"] = json!({"type": "manual"});
+        assert_eq!(
+            update_automation(&args, Some("caller")).unwrap_err(),
+            "Agent schedules cannot use type \"manual\"."
+        );
+        let mut args = base();
+        args.as_object_mut().unwrap().remove("completionPolicy");
+        assert_eq!(
+            update_automation(&args, Some("caller")).unwrap_err(),
+            "Missing required argument \"completionPolicy\"."
+        );
+        let mut args = base();
+        args["completionPolicy"] = json!({"type": "bogus"});
+        assert_eq!(
+            update_automation(&args, Some("caller")).unwrap_err(),
+            "Argument \"completionPolicy.type\" must be \"none\" or \"ai-evaluated\"."
+        );
+        let mut args = base();
+        args["completionPolicy"] = json!({"type": "ai-evaluated"});
+        assert_eq!(
+            update_automation(&args, Some("caller")).unwrap_err(),
+            "Missing required argument \"stopWhen\"."
+        );
+        let mut args = base();
+        args.as_object_mut().unwrap().remove("enabled");
+        assert_eq!(
+            update_automation(&args, Some("caller")).unwrap_err(),
+            "Missing required argument \"enabled\"."
+        );
+        let mut args = base();
+        args["notificationPolicy"] = json!("bogus");
+        assert_eq!(
+            update_automation(&args, Some("caller")).unwrap_err(),
+            "Argument \"notificationPolicy\" must be \"all\" or \"failed-runs-only\"."
+        );
+        let mut args = base();
+        args["maxIterations"] = json!(0);
+        assert_eq!(
+            update_automation(&args, Some("caller")).unwrap_err(),
+            "Argument \"maxIterations\" must be a positive integer or null."
+        );
+        let mut args = base();
+        args["schedule"] = json!({"type": "interval", "everySeconds": 30});
+        assert_eq!(
+            update_automation(&args, Some("caller")).unwrap_err(),
+            "A newly sub-minute schedule requires explicit \"fastInterval\": true acknowledgement."
+        );
+        let mut args = base();
+        args.as_object_mut().unwrap().remove("maxIterations");
+        assert_eq!(
+            update_automation(&args, Some("caller")).unwrap_err(),
+            "Missing required argument \"maxIterations\"."
+        );
+    }
+
+    #[test]
+    fn automation_update_persists_policies_and_fast_interval_acknowledgement() {
+        let state = TestState::new("automation-update-persist");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        insert_automation_definition(
+            &conn,
+            "auto-persist",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        drop(conn);
+        let updated = update_automation(
+            &json!({
+                "automationId": "auto-persist",
+                "name": "Fast monitor",
+                "prompt": "Check often",
+                "schedule": {"type": "interval", "everySeconds": 30},
+                "enabled": true,
+                "maxIterations": 10,
+                "stopAfterConsecutiveFailures": 2,
+                "notificationPolicy": "failed-runs-only",
+                "completionPolicy": {
+                    "type": "ai-evaluated",
+                    "stopWhen": "nothing left"
+                },
+                "fastInterval": true
+            }),
+            Some("caller"),
+        )
+        .expect("update with fast interval acknowledgement");
+        let definition = &updated["definition"];
+        assert_eq!(definition["name"], json!("Fast monitor"));
+        assert_eq!(definition["prompt"], json!("Check often"));
+        assert_eq!(
+            definition["schedule"],
+            json!({"type": "interval", "everySeconds": 30})
+        );
+        assert_eq!(definition["notificationPolicy"], json!("failed-runs-only"));
+        assert_eq!(
+            definition["completionPolicy"],
+            json!({
+                "type": "ai-evaluated",
+                "stopWhen": "nothing left",
+                "confidenceThreshold": 0.8
+            })
+        );
+        assert_eq!(definition["acknowledgedRisks"], json!(["fast-interval"]));
+        assert_eq!(definition["completionPolicyVersion"], json!(1));
+        assert_eq!(definition["maxIterations"], json!(10));
+        assert_eq!(definition["stopAfterConsecutiveFailures"], json!(2));
+        assert!(definition["nextRunAt"].as_str().is_some());
+        let conn = state.conn();
+        let row: (
+            String,
+            Option<String>,
+            String,
+            i64,
+            String,
+            Option<i64>,
+            Option<i64>,
+        ) = conn
+            .query_row(
+                "SELECT schedule_json, notification_policy, completion_policy_json, \
+                        completion_policy_version, acknowledged_risks_json, \
+                        stop_after_consecutive_failures, max_iterations \
+                 FROM automation_definitions WHERE automation_id = 'auto-persist'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            serde_json::from_str::<Value>(&row.0).unwrap(),
+            json!({"type": "interval", "everySeconds": 30})
+        );
+        assert_eq!(row.1.as_deref(), Some("failed-runs-only"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&row.2).unwrap(),
+            json!({
+                "type": "ai-evaluated",
+                "stopWhen": "nothing left",
+                "confidenceThreshold": 0.8
+            })
+        );
+        assert_eq!(row.3, 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&row.4).unwrap(),
+            json!(["fast-interval"])
+        );
+        assert_eq!(row.5, Some(2));
+        assert_eq!(row.6, Some(10));
+        let again = update_automation(
+            &json!({
+                "automationId": "auto-persist",
+                "name": "Fast monitor 2",
+                "prompt": "Check often",
+                "schedule": {"type": "interval", "everySeconds": 30},
+                "enabled": true,
+                "maxIterations": 10,
+                "stopAfterConsecutiveFailures": 2,
+                "notificationPolicy": "failed-runs-only",
+                "completionPolicy": {
+                    "type": "ai-evaluated",
+                    "stopWhen": "nothing left",
+                    "confidenceThreshold": 0.8
+                }
+            }),
+            Some("caller"),
+        )
+        .expect("already acknowledged fast schedule needs no fastInterval");
+        assert_eq!(again["definition"]["name"], json!("Fast monitor 2"));
+        assert_eq!(again["definition"]["completionPolicyVersion"], json!(1));
+        assert_eq!(
+            again["definition"]["acknowledgedRisks"],
+            json!(["fast-interval"])
+        );
+        let slowed = update_automation(
+            &json!({
+                "automationId": "auto-persist",
+                "name": "Slower monitor",
+                "prompt": "Check less often",
+                "schedule": {"type": "interval", "everySeconds": 120},
+                "enabled": true,
+                "maxIterations": null,
+                "stopAfterConsecutiveFailures": 2,
+                "notificationPolicy": "all",
+                "completionPolicy": {"type": "none"}
+            }),
+            Some("caller"),
+        )
+        .expect("non-fast schedule updates without fastInterval");
+        assert_eq!(slowed["definition"]["name"], json!("Slower monitor"));
+        assert_eq!(
+            slowed["definition"]["completionPolicy"],
+            json!({"type": "none"})
+        );
+        assert_eq!(slowed["definition"]["completionPolicyVersion"], json!(2));
+        assert_eq!(
+            slowed["definition"]["acknowledgedRisks"],
+            json!(["fast-interval"])
+        );
+    }
+
 }

@@ -380,13 +380,83 @@ fn list_result(payload: &Value) -> Result<Value, WsErr> {
     })
 }
 
-fn load_definition(conn: &Connection, id: &str) -> Result<Value, WsErr> {
+pub(crate) fn load_definition_on(conn: &Connection, id: &str) -> Result<Value, WsErr> {
     conn.query_row(
         &format!("SELECT {DEF_COLS} FROM automation_definitions WHERE automation_id = ?1"),
         params![id],
         |r| Ok(Value::Object(definition_from_row(r))),
     )
     .map_err(|_| err("Automation was not found."))
+}
+
+fn load_definition(conn: &Connection, id: &str) -> Result<Value, WsErr> {
+    load_definition_on(conn, id)
+}
+
+pub(crate) fn list_runs_for_definition(
+    conn: &Connection,
+    automation_id: &str,
+    limit: i64,
+) -> Result<Vec<Value>, WsErr> {
+    let mut out = Vec::new();
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {RUN_COLS} FROM automation_runs \
+             WHERE automation_id = ?1 \
+             ORDER BY scheduled_for DESC, run_id DESC LIMIT ?2"
+        ))
+        .map_err(|e| err(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![automation_id, limit], |r| Ok(run_from_row(r)))
+        .map_err(|e| err(e.to_string()))?;
+    for r in rows.flatten() {
+        out.push(Value::Object(r));
+    }
+    Ok(out)
+}
+
+pub(crate) fn get_memory_on(
+    conn: &Connection,
+    automation_id: &str,
+) -> Result<Option<Value>, WsErr> {
+    conn.query_row(
+        "SELECT automation_id, content, updated_at FROM automation_memory \
+         WHERE automation_id = ?1",
+        params![automation_id],
+        |r| {
+            Ok(json!({
+                "automationId": r.get::<_, String>(0).unwrap_or_default(),
+                "content": r.get::<_, String>(1).unwrap_or_default(),
+                "updatedAt": r.get::<_, String>(2).unwrap_or_default(),
+            }))
+        },
+    )
+    .optional()
+    .map_err(|_| err("Failed to load automation memory."))
+}
+
+const AUTOMATION_MEMORY_INJECTION_MAX_BYTES: usize = 8 * 1024;
+const AUTOMATION_MEMORY_TRUNCATION_MARKER: &str = "[... older automation memory truncated ...]\n";
+
+pub(crate) fn automation_memory_for_envelope(content: &str) -> String {
+    let bytes = content.as_bytes();
+    if bytes.len() <= AUTOMATION_MEMORY_INJECTION_MAX_BYTES {
+        return if content.is_empty() {
+            "(empty)".to_string()
+        } else {
+            content.to_string()
+        };
+    }
+    let marker_bytes = AUTOMATION_MEMORY_TRUNCATION_MARKER.len();
+    let suffix_budget = AUTOMATION_MEMORY_INJECTION_MAX_BYTES.saturating_sub(marker_bytes);
+    let mut start = bytes.len().saturating_sub(suffix_budget);
+    while start < bytes.len() && (bytes[start] & 0xc0) == 0x80 {
+        start += 1;
+    }
+    format!(
+        "{AUTOMATION_MEMORY_TRUNCATION_MARKER}{}",
+        String::from_utf8_lossy(&bytes[start..])
+    )
 }
 
 fn project_exists(conn: &Connection, project_id: &str) -> Result<(), WsErr> {
@@ -430,9 +500,9 @@ fn create(payload: &Value) -> Result<Value, WsErr> {
           proposal_state, max_iterations, stop_after_consecutive_failures, \
           stop_on_error, minimum_interval_seconds, max_runtime_seconds, \
           retry_policy_json, misfire_policy, acknowledged_risks_json, \
-          completion_policy_json, iteration_count, managed_by_project, \
-          created_at, updated_at) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?25,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,'{\"type\":\"none\"}',0,0,?24,?24)",
+          completion_policy_json, completion_policy_version, completion_policy_updated_at, \
+          iteration_count, managed_by_project, created_at, updated_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?25,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,'{\"type\":\"none\"}',1,?24,0,0,?24,?24)",
         rusqlite::params![
             id,
             project_id,
@@ -465,19 +535,31 @@ fn create(payload: &Value) -> Result<Value, WsErr> {
     load_definition(&conn, &id)
 }
 
+fn same_completion_policy(left: &Value, right: &Value) -> bool {
+    let left_type = left.get("type").and_then(Value::as_str).unwrap_or("none");
+    let right_type = right.get("type").and_then(Value::as_str).unwrap_or("none");
+    if left_type != right_type {
+        return false;
+    }
+    if left_type == "none" {
+        return true;
+    }
+    left.get("stopWhen") == right.get("stopWhen")
+        && left.get("confidenceThreshold") == right.get("confidenceThreshold")
+}
+
 fn update(payload: &Value) -> Result<Value, WsErr> {
     let id = payload["id"]
         .as_str()
         .or_else(|| payload["automationId"].as_str())
         .unwrap_or_default();
     let conn = open_state_rw().map_err(|_| err("Failed to update automation."))?;
-    let _existing = load_definition(&conn, id)?;
+    let existing = load_definition(&conn, id)?;
     let now = crate::todo::iso_now_ms();
     // apply provided fields only
     let sets: Vec<(&str, Value)> = [
         ("name", payload.get("name").cloned()),
         ("prompt", payload.get("prompt").cloned()),
-        ("schedule_json", payload.get("schedule").cloned()),
         (
             "model_selection_json",
             payload.get("modelSelection").cloned(),
@@ -501,6 +583,62 @@ fn update(payload: &Value) -> Result<Value, WsErr> {
         };
         conn.execute(&sql, rusqlite::params![id, bound])
             .map_err(|e| err(e.to_string()))?;
+    }
+    if let Some(schedule) = payload.get("schedule").filter(|v| !v.is_null()) {
+        let next_run_at: Option<String> =
+            match crate::automation_schedule::compute_next_run_at(schedule, &now, None) {
+                Ok(next) => next,
+                Err(_) => existing
+                    .get("nextRunAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            };
+        conn.execute(
+            "UPDATE automation_definitions SET schedule_json = ?2, next_run_at = ?3 \
+             WHERE automation_id = ?1",
+            rusqlite::params![id, schedule.to_string(), next_run_at],
+        )
+        .map_err(|e| err(e.to_string()))?;
+    }
+    if let Some(policy) = payload.get("completionPolicy").filter(|v| !v.is_null()) {
+        let current = existing
+            .get("completionPolicy")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "none"}));
+        if !same_completion_policy(&current, policy) {
+            let version = existing
+                .get("completionPolicyVersion")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                + 1;
+            conn.execute(
+                "UPDATE automation_definitions \
+                 SET completion_policy_json = ?2, completion_policy_version = ?3, \
+                     completion_policy_updated_at = ?4 \
+                 WHERE automation_id = ?1",
+                rusqlite::params![id, policy.to_string(), version, now],
+            )
+            .map_err(|e| err(e.to_string()))?;
+        }
+    }
+    if let Some(notification_policy) = payload
+        .get("notificationPolicy")
+        .filter(|v| !v.is_null())
+    {
+        conn.execute(
+            "UPDATE automation_definitions SET notification_policy = ?2 \
+             WHERE automation_id = ?1",
+            rusqlite::params![id, notification_policy.as_str().unwrap_or("all")],
+        )
+        .map_err(|e| err(e.to_string()))?;
+    }
+    if let Some(risks) = payload.get("acknowledgedRisks").filter(|v| !v.is_null()) {
+        conn.execute(
+            "UPDATE automation_definitions SET acknowledged_risks_json = ?2 \
+             WHERE automation_id = ?1",
+            rusqlite::params![id, risks.to_string()],
+        )
+        .map_err(|e| err(e.to_string()))?;
     }
     if let Some(en) = payload.get("enabled") {
         let on = en.as_bool().unwrap_or(false);
