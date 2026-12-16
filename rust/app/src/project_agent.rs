@@ -2665,7 +2665,7 @@ fn save_task(conn: &Connection, t: &Value, expected_revision: Option<i64>) -> Re
             )
             .map_err(|e| err(e.to_string()))?;
         if changed != 1 {
-            return Err(err("Failed to update project task."));
+            return Err(WsErr("revision mismatch".into(), None));
         }
     }
     let task_id = t["id"].as_str().unwrap_or_default();
@@ -3105,49 +3105,151 @@ fn create_task(payload: &Value) -> Result<Value, WsErr> {
     create_task_with_principal(&conn, &input, &principal, None)
 }
 
-fn update_task(payload: &Value) -> Result<Value, WsErr> {
-    let project_id = payload["projectId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let task_id = payload["taskId"].as_str().unwrap_or_default().to_string();
-    let request_id = payload["requestId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let conn = crate::orchestration_engine::open_state_rw()
-        .map_err(|_| err("Failed to update project task."))?;
-    if let Some(r) = replay_receipt(&conn, &request_id, &project_id) {
-        return Ok(r);
-    }
-    let current = get_task(&conn, &task_id)
-        .map_err(|_| err("Failed to load project task."))?
-        .ok_or_else(|| err("Task was not found."))?;
-    if current["projectId"].as_str() != Some(project_id.as_str()) {
-        return Err(err("Task does not belong to this project."));
-    }
-    let wants_accept =
-        payload["accept"].as_bool() == Some(true) || payload["status"].as_str() == Some("done");
-    if wants_accept {
-        let st = current["status"].as_str().unwrap_or_default();
-        if st != "review" && st != "ready" && st != "running" {
-            return Err(err(
-                "Only reviewed work can be accepted against recorded evidence.",
-            ));
+#[derive(Clone)]
+struct UpdateTaskInput {
+    request_id: String,
+    project_id: String,
+    task_id: String,
+    expected_revision: i64,
+    title: Option<String>,
+    description: Option<Option<String>>,
+    acceptance_criteria: Option<Option<String>>,
+    status: Option<String>,
+    depends_on_task_ids: Option<Vec<String>>,
+    archived: Option<bool>,
+    accept: Option<bool>,
+}
+
+fn update_task_optional_nullable_string(
+    payload: &Value,
+    key: &str,
+    max_chars: usize,
+) -> Result<Option<Option<String>>, WsErr> {
+    match payload.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(raw)) if raw.chars().count() <= max_chars => {
+            Ok(Some(Some(raw.clone())))
         }
-        let n: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM project_agent_evidence WHERE task_id = ?1",
-                [&task_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| err(e.to_string()))?;
-        if n == 0 {
-            return Err(err("Acceptance requires recorded evidence."));
-        }
+        Some(_) => Err(err(format!("Invalid tool input: {key}"))),
     }
-    let deps: Vec<String> = if payload.get("dependsOnTaskIds").is_some() {
-        let d: Vec<String> = payload["dependsOnTaskIds"]
+}
+
+fn parse_update_task_input(payload: &Value) -> Result<UpdateTaskInput, WsErr> {
+    let request_id = create_task_required_string(payload, "requestId", Some(256))?;
+    let project_id = create_task_required_string(payload, "projectId", None)?;
+    let task_id = create_task_required_string(payload, "taskId", None)?;
+    let expected_revision = match payload.get("expectedRevision") {
+        Some(Value::Number(number)) => {
+            let value = number.as_i64().or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|value| value.is_finite() && value.fract() == 0.0)
+                    .and_then(|value| {
+                        (value >= i64::MIN as f64 && value <= i64::MAX as f64)
+                            .then_some(value as i64)
+                    })
+            });
+            match value {
+                Some(value) if value >= 0 => value,
+                _ => return Err(err("Invalid tool input: expectedRevision")),
+            }
+        }
+        _ => return Err(err("Invalid tool input: expectedRevision")),
+    };
+    let title = match payload.get("title") {
+        None => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 240 {
+                return Err(err("Invalid tool input: title"));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => return Err(err("Invalid tool input: title")),
+    };
+    let description = update_task_optional_nullable_string(payload, "description", 16_000)?;
+    let acceptance_criteria =
+        update_task_optional_nullable_string(payload, "acceptanceCriteria", 16_000)?;
+    let status = match payload.get("status") {
+        None => None,
+        Some(Value::String(raw))
+            if matches!(
+                raw.as_str(),
+                "planned" | "ready" | "running" | "review" | "done" | "blocked" | "cancelled"
+            ) =>
+        {
+            Some(raw.clone())
+        }
+        Some(_) => return Err(err("Invalid tool input: status")),
+    };
+    let depends_on_task_ids = match payload.get("dependsOnTaskIds") {
+        None => None,
+        Some(Value::Array(items)) => {
+            let mut deps = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    return Err(err("Invalid tool input: dependsOnTaskIds"));
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(err("Invalid tool input: dependsOnTaskIds"));
+                }
+                deps.push(trimmed.to_string());
+            }
+            Some(deps)
+        }
+        Some(_) => return Err(err("Invalid tool input: dependsOnTaskIds")),
+    };
+    let archived = match payload.get("archived") {
+        None => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err(err("Invalid tool input: archived")),
+    };
+    let accept = match payload.get("accept") {
+        None => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err(err("Invalid tool input: accept")),
+    };
+    Ok(UpdateTaskInput {
+        request_id,
+        project_id,
+        task_id,
+        expected_revision,
+        title,
+        description,
+        acceptance_criteria,
+        status,
+        depends_on_task_ids,
+        archived,
+        accept,
+    })
+}
+
+fn revision_conflict_error() -> WsErr {
+    WsErr(
+        "This project record changed. Reload and retry with the latest revision.".into(),
+        Some("conflict"),
+    )
+}
+
+fn is_revision_mismatch(error: &WsErr) -> bool {
+    error.0.contains("revision mismatch")
+}
+
+fn unblock_dependents(
+    conn: &Connection,
+    project_id: &str,
+    accepted_task_id: &str,
+) -> Result<(), WsErr> {
+    let tasks = query_tasks(conn, project_id, None, false, 100, None)
+        .map_err(|_| WsErr("Failed to load dependent tasks.".into(), Some("invalid")))?;
+    for task in &tasks {
+        let status = task["status"].as_str().unwrap_or_default();
+        if status != "planned" && status != "blocked" {
+            continue;
+        }
+        let deps: Vec<String> = task["dependsOnTaskIds"]
             .as_array()
             .map(|a| {
                 a.iter()
@@ -3155,120 +3257,226 @@ fn update_task(payload: &Value) -> Result<Value, WsErr> {
                     .collect()
             })
             .unwrap_or_default();
-        let edges =
-            task_edges(&conn, &project_id).map_err(|_| err("Failed to load task dependencies."))?;
-        if deps_cycle(&task_id, &d, &edges) {
-            return Err(err("Task dependencies cannot form a cycle."));
+        if !deps.iter().any(|dep| dep == accepted_task_id) {
+            continue;
         }
-        for dep in &d {
-            match get_task(&conn, dep).map_err(|_| err("Failed to load a task dependency."))? {
-                Some(t) if t["projectId"].as_str() == Some(project_id.as_str()) => {}
-                _ => return Err(err("Task dependencies must belong to the same project.")),
+        let mut ready = true;
+        for dep in &deps {
+            let prerequisite = get_task(conn, dep)
+                .map_err(|_| WsErr("Failed to load prerequisite task.".into(), Some("invalid")))?;
+            if !prerequisite.is_some_and(|task| task["status"].as_str() == Some("done")) {
+                ready = false;
             }
         }
-        d
-    } else {
-        current["dependsOnTaskIds"]
+        if !ready {
+            continue;
+        }
+        let now = crate::todo::iso_now_ms();
+        let mut dep_task = task.clone();
+        {
+            let object = dep_task.as_object_mut().unwrap();
+            object.insert("status".into(), Value::String("ready".into()));
+            object.insert(
+                "revision".into(),
+                json!(task["revision"].as_i64().unwrap_or(0) + 1),
+            );
+            object.insert("updatedAt".into(), Value::String(now));
+        }
+        save_task(
+            conn,
+            &dep_task,
+            Some(task["revision"].as_i64().unwrap_or(0)),
+        )
+        .map_err(|error| {
+            if is_revision_mismatch(&error) {
+                revision_conflict_error()
+            } else {
+                WsErr(
+                    "Failed to unblock dependent task.".into(),
+                    Some("invalid"),
+                )
+            }
+        })?;
+    }
+    Ok(())
+}
+
+fn update_task_with_principal(
+    conn: &Connection,
+    input: &UpdateTaskInput,
+    principal: &ProjectAgentThreadPrincipal,
+    principal_thread_id: Option<&str>,
+) -> Result<Value, WsErr> {
+    require_project_access(conn, principal, &input.project_id)?;
+    if let Some(existing) = replay_task_receipt(conn, &input.request_id, &input.project_id)? {
+        return Ok(existing);
+    }
+    let current = get_task(conn, &input.task_id)
+        .map_err(|_| WsErr("Failed to load project task.".into(), Some("invalid")))?
+        .ok_or_else(|| WsErr("Task was not found.".into(), Some("not-found")))?;
+    if current["projectId"].as_str() != Some(input.project_id.as_str()) {
+        return Err(WsErr(
+            "Task does not belong to this project.".into(),
+            Some("forbidden"),
+        ));
+    }
+    if principal.kind == "worker"
+        && principal.task_id.as_deref() != current["id"].as_str()
+    {
+        return Err(WsErr(
+            "A worker can only update the task it was assigned.".into(),
+            Some("forbidden"),
+        ));
+    }
+    let wants_accept = input.accept == Some(true) || input.status.as_deref() == Some("done");
+    if wants_accept {
+        if !can_accept_task(principal, &input.project_id) {
+            let message = if principal.kind == "worker" {
+                "A finished provider turn updates an attempt. It cannot mark a task done."
+            } else {
+                "A worker cannot mark a task accepted. Acceptance requires the coordinator or user."
+            };
+            return Err(WsErr(message.into(), Some("forbidden")));
+        }
+        let status = current["status"].as_str().unwrap_or_default();
+        if status != "review" && status != "ready" && status != "running" {
+            return Err(WsErr(
+                "Only reviewed work can be accepted against recorded evidence.".into(),
+                Some("invalid"),
+            ));
+        }
+        let evidence_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM project_agent_evidence WHERE task_id = ?1",
+                [&input.task_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| WsErr("Failed to load task evidence.".into(), Some("invalid")))?;
+        if evidence_count == 0 {
+            return Err(WsErr(
+                "Acceptance requires recorded evidence.".into(),
+                Some("invalid"),
+            ));
+        }
+    }
+    let depends_on_task_ids: Vec<String> = match &input.depends_on_task_ids {
+        Some(deps) => {
+            let edges = task_edges(conn, &input.project_id)
+                .map_err(|_| WsErr("Failed to load task dependencies.".into(), Some("invalid")))?;
+            if deps_cycle(&input.task_id, deps, &edges) {
+                return Err(WsErr(
+                    "Task dependencies cannot form a cycle.".into(),
+                    Some("cycle"),
+                ));
+            }
+            for dependency_id in deps {
+                match get_task(conn, dependency_id)
+                    .map_err(|_| WsErr("Failed to load a task dependency.".into(), Some("invalid")))?
+                {
+                    Some(task)
+                        if task["projectId"].as_str() == Some(input.project_id.as_str()) => {}
+                    _ => {
+                        return Err(WsErr(
+                            "Task dependencies must belong to the same project.".into(),
+                            Some("invalid"),
+                        ))
+                    }
+                }
+            }
+            deps.clone()
+        }
+        None => current["dependsOnTaskIds"]
             .as_array()
             .map(|a| {
                 a.iter()
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default(),
+    };
+    let next_status = if wants_accept {
+        "done".to_string()
+    } else {
+        input.status.clone().unwrap_or_else(|| {
+            current["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
     };
     let now = crate::todo::iso_now_ms();
     let mut updated = current.clone();
-    let o = updated.as_object_mut().unwrap();
-    if let Some(t) = payload["title"].as_str() {
-        o.insert("title".into(), Value::String(t.to_string()));
-    }
-    if let Some(d) = payload.get("description") {
-        o.insert("description".into(), d.clone());
-    }
-    if let Some(c) = payload.get("acceptanceCriteria") {
-        o.insert("acceptanceCriteria".into(), c.clone());
-    }
-    o.insert(
-        "status".into(),
-        Value::String(
-            if wants_accept {
-                "done"
-            } else {
-                payload["status"]
-                    .as_str()
-                    .unwrap_or_else(|| current["status"].as_str().unwrap_or_default())
+    {
+        let object = updated.as_object_mut().unwrap();
+        if let Some(title) = &input.title {
+            object.insert("title".into(), Value::String(title.clone()));
+        }
+        match &input.description {
+            None => {}
+            Some(None) => {
+                object.insert("description".into(), Value::Null);
             }
-            .to_string(),
-        ),
-    );
-    o.insert("dependsOnTaskIds".into(), json!(deps));
-    if let Some(a) = payload.get("archived") {
-        o.insert(
-            "archivedAt".into(),
-            if a.as_bool() == Some(true) {
-                if current["archivedAt"].is_string() {
-                    current["archivedAt"].clone()
+            Some(Some(description)) => {
+                object.insert(
+                    "description".into(),
+                    Value::String(description.clone()),
+                );
+            }
+        }
+        match &input.acceptance_criteria {
+            None => {}
+            Some(None) => {
+                object.insert("acceptanceCriteria".into(), Value::Null);
+            }
+            Some(Some(criteria)) => {
+                object.insert(
+                    "acceptanceCriteria".into(),
+                    Value::String(criteria.clone()),
+                );
+            }
+        }
+        object.insert("status".into(), Value::String(next_status));
+        object.insert("dependsOnTaskIds".into(), json!(depends_on_task_ids));
+        if let Some(archived) = input.archived {
+            object.insert(
+                "archivedAt".into(),
+                if archived {
+                    if current["archivedAt"].is_string() {
+                        current["archivedAt"].clone()
+                    } else {
+                        Value::String(now.clone())
+                    }
                 } else {
-                    Value::String(now.clone())
-                }
-            } else {
-                Value::Null
-            },
-        );
-    }
-    o.insert(
-        "revision".into(),
-        json!(current["revision"].as_i64().unwrap_or(0) + 1),
-    );
-    o.insert("updatedAt".into(), Value::String(now.clone()));
-    let expected = payload["expectedRevision"].as_i64();
-    save_task(&conn, &updated, expected).map_err(|_| err("Failed to update project task."))?;
-    if wants_accept {
-        // unblockDependents: planned/blocked tasks whose deps are all done
-        let tasks = query_tasks(&conn, &project_id, None, false, 100, None)
-            .map_err(|_| err("Failed to load dependent tasks."))?;
-        for task in &tasks {
-            let st = task["status"].as_str().unwrap_or_default();
-            if st != "planned" && st != "blocked" {
-                continue;
-            }
-            let deps: Vec<String> = task["dependsOnTaskIds"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !deps.iter().any(|d| d == &task_id) {
-                continue;
-            }
-            let ready = deps.iter().all(|id| {
-                get_task(&conn, id)
-                    .ok()
-                    .flatten()
-                    .map(|t| t["status"].as_str() == Some("done"))
-                    .unwrap_or(false)
-            });
-            if !ready {
-                continue;
-            }
-            let mut dep_task = task.clone();
-            let d = dep_task.as_object_mut().unwrap();
-            d.insert("status".into(), Value::String("ready".into()));
-            d.insert(
-                "revision".into(),
-                json!(task["revision"].as_i64().unwrap_or(0) + 1),
-            );
-            d.insert("updatedAt".into(), Value::String(now.clone()));
-            let _ = save_task(
-                &conn,
-                &dep_task,
-                Some(task["revision"].as_i64().unwrap_or(0)),
+                    Value::Null
+                },
             );
         }
+        object.insert(
+            "revision".into(),
+            json!(current["revision"].as_i64().unwrap_or(0) + 1),
+        );
+        object.insert("updatedAt".into(), Value::String(now.clone()));
     }
+    save_task(conn, &updated, Some(input.expected_revision)).map_err(|error| {
+        if is_revision_mismatch(&error) {
+            revision_conflict_error()
+        } else {
+            WsErr("Failed to update project task.".into(), Some("invalid"))
+        }
+    })?;
+    if wants_accept {
+        unblock_dependents(conn, &input.project_id, &input.task_id)?;
+    }
+    let actor_kind = match principal.kind.as_str() {
+        "worker" => "worker",
+        "coordinator" => "coordinator",
+        _ => "user",
+    };
+    let actor_thread_id = if principal.kind == "user" {
+        None
+    } else {
+        principal_thread_id
+    };
     let kind = if wants_accept {
         "task-accepted"
     } else {
@@ -3286,18 +3494,38 @@ fn update_task(payload: &Value) -> Result<Value, WsErr> {
         )
     };
     append_activity(
-        &conn,
-        &project_id,
+        conn,
+        &input.project_id,
         kind,
-        "user",
-        None,
+        actor_kind,
+        actor_thread_id,
         updated["goalId"].as_str(),
-        Some(&task_id),
+        Some(&input.task_id),
         &summary,
-        &now,
-    )?;
-    store_receipt(&conn, &request_id, &project_id, "updateTask", &updated);
+        updated["updatedAt"].as_str().unwrap_or(now.as_str()),
+    )
+    .map_err(|_| WsErr("Failed to record project activity.".into(), Some("invalid")))?;
+    save_receipt_row(
+        conn,
+        &input.request_id,
+        &input.project_id,
+        "updateTask",
+        &updated,
+    )
+    .map_err(|_| WsErr("Failed to persist request receipt.".into(), Some("invalid")))?;
     Ok(updated)
+}
+
+fn update_task(payload: &Value) -> Result<Value, WsErr> {
+    let input = parse_update_task_input(payload)?;
+    let conn = crate::orchestration_engine::open_state_rw()
+        .map_err(|_| err("Failed to update project task."))?;
+    let principal = ProjectAgentThreadPrincipal {
+        kind: "user".to_string(),
+        project_id: String::new(),
+        task_id: None,
+    };
+    update_task_with_principal(&conn, &input, &principal, None)
 }
 
 fn start_goal(payload: &Value) -> Result<Value, WsErr> {
@@ -10635,5 +10863,700 @@ mod create_task_tests {
     #[test]
     fn parse_create_task_input_rejects_invalid_payloads() {
         assert!(parse_create_task_input(&json!({"projectId": "hub-1", "goalId": "g", "title": "T"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod update_task_tests {
+    use super::*;
+
+    fn update_test_conn() -> (Connection, String) {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY, kind TEXT, title TEXT,
+                workspace_root TEXT, deleted_at TEXT
+            );
+            CREATE TABLE project_agent_tasks (
+                task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, goal_id TEXT NOT NULL,
+                title TEXT NOT NULL, description TEXT, acceptance_criteria TEXT,
+                status TEXT NOT NULL, assigned_thread_id TEXT, repair_count INTEGER NOT NULL,
+                archived_at TEXT, revision INTEGER NOT NULL, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_task_dependencies (
+                task_id TEXT NOT NULL, depends_on_task_id TEXT NOT NULL, project_id TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_activity (
+                activity_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+                kind TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_thread_id TEXT,
+                goal_id TEXT, task_id TEXT, source_json TEXT, summary TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_receipts (
+                request_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, operation TEXT NOT NULL,
+                result_json TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_evidence (
+                task_id TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let (_, _, _, groups) = crate::server_lifecycle::canonical_workspace_roots();
+        let hub_id = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        let hub_root = groups.join(&hub_id);
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'group','Hub',?2,NULL)",
+            rusqlite::params![hub_id, hub_root.to_string_lossy()],
+        )
+        .unwrap();
+        (conn, hub_id)
+    }
+
+    fn insert_task(conn: &Connection, id: &str, project_id: &str, status: &str) {
+        conn.execute(
+            "INSERT INTO project_agent_tasks
+                (task_id, project_id, goal_id, title, description, acceptance_criteria,
+                 status, repair_count, revision, created_at, updated_at)
+             VALUES (?1, ?2, 'goal-1', ?3, 'old description', NULL, ?4, 0, 1,
+                     '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            rusqlite::params![id, project_id, format!("Task {id}"), status],
+        )
+        .unwrap();
+    }
+
+    fn insert_dependency(conn: &Connection, task_id: &str, dep_id: &str, project_id: &str) {
+        conn.execute(
+            "INSERT INTO project_agent_task_dependencies (task_id, depends_on_task_id, project_id) \
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![task_id, dep_id, project_id],
+        )
+        .unwrap();
+    }
+
+    fn insert_evidence(conn: &Connection, task_id: &str) {
+        conn.execute(
+            "INSERT INTO project_agent_evidence (task_id) VALUES (?1)",
+            [task_id],
+        )
+        .unwrap();
+    }
+
+    fn update_input(project_id: &str, task_id: &str, request_id: &str) -> UpdateTaskInput {
+        UpdateTaskInput {
+            request_id: request_id.to_string(),
+            project_id: project_id.to_string(),
+            task_id: task_id.to_string(),
+            expected_revision: 1,
+            title: None,
+            description: None,
+            acceptance_criteria: None,
+            status: None,
+            depends_on_task_ids: None,
+            archived: None,
+            accept: None,
+        }
+    }
+
+    fn user_principal() -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: "user".to_string(),
+            project_id: String::new(),
+            task_id: None,
+        }
+    }
+
+    fn coordinator_principal(project_id: &str) -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: "coordinator".to_string(),
+            project_id: project_id.to_string(),
+            task_id: None,
+        }
+    }
+
+    fn worker_principal(project_id: &str, task_id: Option<&str>) -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: "worker".to_string(),
+            project_id: project_id.to_string(),
+            task_id: task_id.map(str::to_string),
+        }
+    }
+
+    fn error_of(result: Result<Value, WsErr>) -> (String, Option<&'static str>) {
+        match result {
+            Ok(value) => panic!("expected an error, got {value}"),
+            Err(WsErr(message, code)) => (message, code),
+        }
+    }
+
+    fn count_rows(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn parse_update_task_input_matches_contract_validation() {
+        let parsed = parse_update_task_input(&json!({
+            "requestId": " req-1 ",
+            "projectId": " hub-1 ",
+            "taskId": " task-1 ",
+            "expectedRevision": 3,
+            "title": " New title ",
+            "description": null,
+            "acceptanceCriteria": " criteria ",
+            "status": "running",
+            "dependsOnTaskIds": [" dep-a ", "dep-b"],
+            "archived": true,
+            "accept": false
+        }))
+        .unwrap();
+        assert_eq!(parsed.request_id, "req-1");
+        assert_eq!(parsed.project_id, "hub-1");
+        assert_eq!(parsed.task_id, "task-1");
+        assert_eq!(parsed.expected_revision, 3);
+        assert_eq!(parsed.title.as_deref(), Some("New title"));
+        assert_eq!(parsed.description, Some(None));
+        assert_eq!(parsed.acceptance_criteria, Some(Some(" criteria ".to_string())));
+        assert_eq!(parsed.status.as_deref(), Some("running"));
+        assert_eq!(
+            parsed.depends_on_task_ids,
+            Some(vec!["dep-a".to_string(), "dep-b".to_string()])
+        );
+        assert_eq!(parsed.archived, Some(true));
+        assert_eq!(parsed.accept, Some(false));
+
+        let minimal = parse_update_task_input(&json!({
+            "requestId": "req-2",
+            "projectId": "hub-1",
+            "taskId": "task-1",
+            "expectedRevision": 0,
+            "description": ""
+        }))
+        .unwrap();
+        assert_eq!(minimal.title, None);
+        assert_eq!(minimal.description, Some(Some(String::new())));
+        assert_eq!(minimal.acceptance_criteria, None);
+        assert_eq!(minimal.status, None);
+        assert_eq!(minimal.depends_on_task_ids, None);
+        assert_eq!(minimal.archived, None);
+        assert_eq!(minimal.accept, None);
+    }
+
+    #[test]
+    fn parse_update_task_input_rejects_invalid_payloads() {
+        let base = json!({
+            "requestId": "req-1",
+            "projectId": "hub-1",
+            "taskId": "task-1",
+            "expectedRevision": 1
+        });
+        let mut missing_request = base.clone();
+        missing_request.as_object_mut().unwrap().remove("requestId");
+        assert!(parse_update_task_input(&missing_request).is_err());
+
+        let mut missing_task = base.clone();
+        missing_task.as_object_mut().unwrap().remove("taskId");
+        assert!(parse_update_task_input(&missing_task).is_err());
+
+        let mut missing_revision = base.clone();
+        missing_revision.as_object_mut().unwrap().remove("expectedRevision");
+        assert!(parse_update_task_input(&missing_revision).is_err());
+
+        let invalid_cases = vec![
+            json!({"expectedRevision": -1}),
+            json!({"expectedRevision": 1.5}),
+            json!({"expectedRevision": "1"}),
+            json!({"title": "   "}),
+            json!({"title": "x".repeat(241)}),
+            json!({"title": null}),
+            json!({"description": 5}),
+            json!({"description": "x".repeat(16_001)}),
+            json!({"acceptanceCriteria": false}),
+            json!({"status": "bogus"}),
+            json!({"dependsOnTaskIds": "task-a"}),
+            json!({"dependsOnTaskIds": [1]}),
+            json!({"dependsOnTaskIds": ["  "]}),
+            json!({"archived": "yes"}),
+            json!({"accept": 1}),
+        ];
+        for patch in invalid_cases {
+            let mut payload = base.clone();
+            let object = payload.as_object_mut().unwrap();
+            for (key, value) in patch.as_object().unwrap() {
+                object.insert(key.clone(), value.clone());
+            }
+            assert!(
+                parse_update_task_input(&payload).is_err(),
+                "expected rejection for {patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_task_shape_activity_and_receipt() {
+        let (conn, hub_id) = update_test_conn();
+        insert_task(&conn, "task-1", &hub_id, "ready");
+        insert_task(&conn, "dep-1", &hub_id, "done");
+        let input = UpdateTaskInput {
+            request_id: "req-update".to_string(),
+            project_id: hub_id.clone(),
+            task_id: "task-1".to_string(),
+            expected_revision: 1,
+            title: Some("New title".to_string()),
+            description: Some(None),
+            acceptance_criteria: Some(Some("criteria".to_string())),
+            status: Some("running".to_string()),
+            depends_on_task_ids: Some(vec!["dep-1".to_string()]),
+            archived: None,
+            accept: None,
+        };
+        let updated = update_task_with_principal(&conn, &input, &user_principal(), None).unwrap();
+        assert_eq!(updated["id"], json!("task-1"));
+        assert_eq!(updated["title"], json!("New title"));
+        assert_eq!(updated["description"], json!(null));
+        assert_eq!(updated["acceptanceCriteria"], json!("criteria"));
+        assert_eq!(updated["status"], json!("running"));
+        assert_eq!(updated["dependsOnTaskIds"], json!(["dep-1"]));
+        assert_eq!(updated["archivedAt"], json!(null));
+        assert_eq!(updated["revision"], json!(2));
+        assert_eq!(updated["createdAt"], json!("2026-01-01T00:00:00.000Z"));
+        assert_eq!(
+            get_task(&conn, "task-1").unwrap().unwrap(),
+            updated
+        );
+        let mut stmt = conn
+            .prepare(
+                "SELECT depends_on_task_id FROM project_agent_task_dependencies \
+                 WHERE task_id = 'task-1'",
+            )
+            .unwrap();
+        let deps: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(deps, vec!["dep-1"]);
+
+        let activity = conn
+            .query_row(
+                "SELECT kind, actor_kind, actor_thread_id, goal_id, task_id, summary, created_at \
+                 FROM project_agent_activity WHERE project_id = ?1",
+                [&hub_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(activity.0, "task-updated");
+        assert_eq!(activity.1, "user");
+        assert_eq!(activity.2, None);
+        assert_eq!(activity.3.as_deref(), Some("goal-1"));
+        assert_eq!(activity.4.as_deref(), Some("task-1"));
+        assert_eq!(activity.5, "Updated task: New title");
+        assert_eq!(activity.6, updated["updatedAt"].as_str().unwrap());
+
+        let receipt = conn
+            .query_row(
+                "SELECT project_id, operation, result_json FROM project_agent_receipts \
+                 WHERE request_id = 'req-update'",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt.0, hub_id);
+        assert_eq!(receipt.1, "updateTask");
+        let stored: Value = serde_json::from_str(&receipt.2).unwrap();
+        assert_eq!(stored, updated);
+    }
+
+    #[test]
+    fn update_task_replays_request_id_after_access_check() {
+        let (conn, hub_id) = update_test_conn();
+        insert_task(&conn, "task-1", &hub_id, "ready");
+        let mut first_input = update_input(&hub_id, "task-1", "req-replay");
+        first_input.title = Some("First title".to_string());
+        let first = update_task_with_principal(&conn, &first_input, &user_principal(), None).unwrap();
+
+        let mut replay_input = first_input.clone();
+        replay_input.title = Some("Changed title".to_string());
+        replay_input.expected_revision = 99;
+        let replay = update_task_with_principal(&conn, &replay_input, &user_principal(), None).unwrap();
+        assert_eq!(replay, first);
+        assert_eq!(get_task(&conn, "task-1").unwrap().unwrap()["title"], json!("First title"));
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 1);
+
+        let foreign = coordinator_principal("other-hub");
+        assert_eq!(
+            error_of(update_task_with_principal(
+                &conn,
+                &replay_input,
+                &foreign,
+                Some("coord-other")
+            )),
+            (
+                "This thread cannot access another project's coordinator.".to_string(),
+                Some("forbidden")
+            )
+        );
+    }
+
+    #[test]
+    fn update_task_revision_conflict_leaves_task_and_dependencies_untouched() {
+        let (conn, hub_id) = update_test_conn();
+        insert_task(&conn, "task-1", &hub_id, "ready");
+        insert_task(&conn, "dep-1", &hub_id, "done");
+        insert_dependency(&conn, "task-1", "dep-1", &hub_id);
+
+        for expected in [0, 2] {
+            let mut input = update_input(&hub_id, "task-1", &format!("req-conflict-{expected}"));
+            input.expected_revision = expected;
+            input.title = Some("Changed".to_string());
+            input.depends_on_task_ids = Some(Vec::new());
+            assert_eq!(
+                error_of(update_task_with_principal(
+                    &conn,
+                    &input,
+                    &user_principal(),
+                    None
+                )),
+                (
+                    "This project record changed. Reload and retry with the latest revision."
+                        .to_string(),
+                    Some("conflict")
+                )
+            );
+        }
+        let stored = get_task(&conn, "task-1").unwrap().unwrap();
+        assert_eq!(stored["title"], json!("Task task-1"));
+        assert_eq!(stored["revision"], json!(1));
+        assert_eq!(stored["dependsOnTaskIds"], json!(["dep-1"]));
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 0);
+        assert_eq!(count_rows(&conn, "project_agent_receipts"), 0);
+    }
+
+    #[test]
+    fn update_task_enforces_principal_rules_and_actor_attribution() {
+        let (conn, hub_id) = update_test_conn();
+        insert_task(&conn, "task-1", &hub_id, "ready");
+        insert_evidence(&conn, "task-1");
+
+        let other_worker = worker_principal(&hub_id, Some("task-other"));
+        let input = update_input(&hub_id, "task-1", "req-other-worker");
+        assert_eq!(
+            error_of(update_task_with_principal(
+                &conn,
+                &input,
+                &other_worker,
+                Some("worker-other")
+            )),
+            (
+                "A worker can only update the task it was assigned.".to_string(),
+                Some("forbidden")
+            )
+        );
+
+        let own_worker = worker_principal(&hub_id, Some("task-1"));
+        let mut worker_input = update_input(&hub_id, "task-1", "req-worker-own");
+        worker_input.status = Some("running".to_string());
+        let updated =
+            update_task_with_principal(&conn, &worker_input, &own_worker, Some("worker-1")).unwrap();
+        assert_eq!(updated["status"], json!("running"));
+        let activity = conn
+            .query_row(
+                "SELECT actor_kind, actor_thread_id FROM project_agent_activity \
+                 WHERE project_id = ?1 ORDER BY sequence DESC LIMIT 1",
+                [&hub_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(activity.0, "worker");
+        assert_eq!(activity.1.as_deref(), Some("worker-1"));
+
+        let mut done_input = update_input(&hub_id, "task-1", "req-worker-done");
+        done_input.expected_revision = 2;
+        done_input.status = Some("done".to_string());
+        assert_eq!(
+            error_of(update_task_with_principal(
+                &conn,
+                &done_input,
+                &own_worker,
+                Some("worker-1")
+            )),
+            (
+                "A finished provider turn updates an attempt. It cannot mark a task done."
+                    .to_string(),
+                Some("forbidden")
+            )
+        );
+
+        let member = ProjectAgentThreadPrincipal {
+            kind: "group-member".to_string(),
+            project_id: hub_id.clone(),
+            task_id: None,
+        };
+        let mut accept_input = update_input(&hub_id, "task-1", "req-member-accept");
+        accept_input.expected_revision = 2;
+        accept_input.accept = Some(true);
+        assert_eq!(
+            error_of(update_task_with_principal(
+                &conn,
+                &accept_input,
+                &member,
+                Some("member-1")
+            )),
+            (
+                "A worker cannot mark a task accepted. Acceptance requires the coordinator or user."
+                    .to_string(),
+                Some("forbidden")
+            )
+        );
+
+        let coordinator = coordinator_principal(&hub_id);
+        let accepted = update_task_with_principal(
+            &conn,
+            &accept_input,
+            &coordinator,
+            Some("coord-1"),
+        )
+        .unwrap();
+        assert_eq!(accepted["status"], json!("done"));
+        assert_eq!(accepted["revision"], json!(3));
+        let activity = conn
+            .query_row(
+                "SELECT kind, actor_kind, actor_thread_id, summary FROM project_agent_activity \
+                 WHERE project_id = ?1 ORDER BY sequence DESC LIMIT 1",
+                [&hub_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(activity.0, "task-accepted");
+        assert_eq!(activity.1, "coordinator");
+        assert_eq!(activity.2.as_deref(), Some("coord-1"));
+        assert_eq!(activity.3, "Accepted task: Task task-1");
+
+        let other_coordinator = coordinator_principal("other-hub");
+        let cross_input = update_input(&hub_id, "task-1", "req-cross-coord");
+        assert_eq!(
+            error_of(update_task_with_principal(
+                &conn,
+                &cross_input,
+                &other_coordinator,
+                Some("coord-other")
+            )),
+            (
+                "This thread cannot access another project's coordinator.".to_string(),
+                Some("forbidden")
+            )
+        );
+    }
+
+    #[test]
+    fn update_task_done_requires_evidence_and_unblocks_dependents() {
+        let (conn, hub_id) = update_test_conn();
+        insert_task(&conn, "task-1", &hub_id, "ready");
+        insert_task(&conn, "dep-open", &hub_id, "planned");
+        insert_task(&conn, "dep-planned", &hub_id, "planned");
+        insert_task(&conn, "dep-blocked", &hub_id, "blocked");
+        insert_task(&conn, "dep-archived", &hub_id, "planned");
+        insert_task(&conn, "dep-blocked-open", &hub_id, "planned");
+        insert_dependency(&conn, "dep-planned", "task-1", &hub_id);
+        insert_dependency(&conn, "dep-blocked", "task-1", &hub_id);
+        insert_dependency(&conn, "dep-archived", "task-1", &hub_id);
+        insert_dependency(&conn, "dep-blocked-open", "task-1", &hub_id);
+        insert_dependency(&conn, "dep-blocked-open", "dep-open", &hub_id);
+        conn.execute(
+            "UPDATE project_agent_tasks SET archived_at = '2026-01-02T00:00:00.000Z' \
+             WHERE task_id = 'dep-archived'",
+            [],
+        )
+        .unwrap();
+
+        let mut no_evidence = update_input(&hub_id, "task-1", "req-no-evidence");
+        no_evidence.status = Some("done".to_string());
+        assert_eq!(
+            error_of(update_task_with_principal(
+                &conn,
+                &no_evidence,
+                &user_principal(),
+                None
+            )),
+            (
+                "Acceptance requires recorded evidence.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(
+            get_task(&conn, "task-1").unwrap().unwrap()["status"],
+            json!("ready")
+        );
+
+        let mut not_reviewable = update_input(&hub_id, "dep-open", "req-not-reviewable");
+        not_reviewable.accept = Some(true);
+        assert_eq!(
+            error_of(update_task_with_principal(
+                &conn,
+                &not_reviewable,
+                &user_principal(),
+                None
+            )),
+            (
+                "Only reviewed work can be accepted against recorded evidence.".to_string(),
+                Some("invalid")
+            )
+        );
+
+        insert_evidence(&conn, "task-1");
+        let mut accept = update_input(&hub_id, "task-1", "req-accept");
+        accept.status = Some("done".to_string());
+        let accepted =
+            update_task_with_principal(&conn, &accept, &user_principal(), None).unwrap();
+        assert_eq!(accepted["status"], json!("done"));
+        assert_eq!(accepted["revision"], json!(2));
+
+        let planned = get_task(&conn, "dep-planned").unwrap().unwrap();
+        assert_eq!(planned["status"], json!("ready"));
+        assert_eq!(planned["revision"], json!(2));
+        assert_eq!(planned["dependsOnTaskIds"], json!(["task-1"]));
+
+        let blocked = get_task(&conn, "dep-blocked").unwrap().unwrap();
+        assert_eq!(blocked["status"], json!("ready"));
+        assert_eq!(blocked["revision"], json!(2));
+
+        let still_blocked = get_task(&conn, "dep-blocked-open").unwrap().unwrap();
+        assert_eq!(still_blocked["status"], json!("planned"));
+        assert_eq!(still_blocked["revision"], json!(1));
+
+        let archived = get_task(&conn, "dep-archived").unwrap().unwrap();
+        assert_eq!(archived["status"], json!("planned"));
+        assert_eq!(archived["revision"], json!(1));
+
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 1);
+    }
+
+    #[test]
+    fn update_task_validates_and_preserves_dependencies() {
+        let (conn, hub_id) = update_test_conn();
+        insert_task(&conn, "task-1", &hub_id, "ready");
+        insert_task(&conn, "dep-1", &hub_id, "done");
+        insert_task(&conn, "foreign-task", "other-hub", "done");
+        insert_dependency(&conn, "task-1", "dep-1", &hub_id);
+
+        for dependency_id in ["missing-task", "foreign-task"] {
+            let mut input = update_input(&hub_id, "task-1", "req-bad-dep");
+            input.depends_on_task_ids = Some(vec![dependency_id.to_string()]);
+            assert_eq!(
+                error_of(update_task_with_principal(
+                    &conn,
+                    &input,
+                    &user_principal(),
+                    None
+                )),
+                (
+                    "Task dependencies must belong to the same project.".to_string(),
+                    Some("invalid")
+                )
+            );
+        }
+
+        insert_task(&conn, "cycle-b", &hub_id, "planned");
+        insert_dependency(&conn, "cycle-b", "task-1", &hub_id);
+        let mut cyclic = update_input(&hub_id, "task-1", "req-cycle");
+        cyclic.depends_on_task_ids = Some(vec!["cycle-b".to_string()]);
+        assert_eq!(
+            error_of(update_task_with_principal(
+                &conn,
+                &cyclic,
+                &user_principal(),
+                None
+            )),
+            (
+                "Task dependencies cannot form a cycle.".to_string(),
+                Some("cycle")
+            )
+        );
+
+        let mut title_only = update_input(&hub_id, "task-1", "req-preserve-deps");
+        title_only.title = Some("Renamed".to_string());
+        let updated =
+            update_task_with_principal(&conn, &title_only, &user_principal(), None).unwrap();
+        assert_eq!(updated["dependsOnTaskIds"], json!(["dep-1"]));
+    }
+
+    #[test]
+    fn update_task_reports_missing_cross_project_and_archive_transitions() {
+        let (conn, hub_id) = update_test_conn();
+        insert_task(&conn, "foreign-task", "other-hub", "ready");
+        insert_task(&conn, "task-1", &hub_id, "ready");
+
+        let missing = update_input(&hub_id, "missing-task", "req-missing");
+        assert_eq!(
+            error_of(update_task_with_principal(
+                &conn,
+                &missing,
+                &user_principal(),
+                None
+            )),
+            ("Task was not found.".to_string(), Some("not-found"))
+        );
+
+        let foreign = update_input(&hub_id, "foreign-task", "req-foreign");
+        assert_eq!(
+            error_of(update_task_with_principal(
+                &conn,
+                &foreign,
+                &user_principal(),
+                None
+            )),
+            (
+                "Task does not belong to this project.".to_string(),
+                Some("forbidden")
+            )
+        );
+
+        let mut archive = update_input(&hub_id, "task-1", "req-archive");
+        archive.archived = Some(true);
+        let archived =
+            update_task_with_principal(&conn, &archive, &user_principal(), None).unwrap();
+        let archived_at = archived["archivedAt"].as_str().unwrap().to_string();
+        assert!(!archived_at.is_empty());
+        assert_eq!(archived["revision"], json!(2));
+
+        let mut archive_again = archive.clone();
+        archive_again.request_id = "req-archive-again".to_string();
+        archive_again.expected_revision = 2;
+        let kept =
+            update_task_with_principal(&conn, &archive_again, &user_principal(), None).unwrap();
+        assert_eq!(kept["archivedAt"], json!(archived_at));
+        assert_eq!(kept["revision"], json!(3));
+
+        let mut unarchive = archive.clone();
+        unarchive.request_id = "req-unarchive".to_string();
+        unarchive.expected_revision = 3;
+        unarchive.archived = Some(false);
+        let restored =
+            update_task_with_principal(&conn, &unarchive, &user_principal(), None).unwrap();
+        assert_eq!(restored["archivedAt"], json!(null));
+        assert_eq!(restored["revision"], json!(4));
     }
 }
