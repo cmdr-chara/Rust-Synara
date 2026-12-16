@@ -6964,3 +6964,66 @@ fn claude_cache_review_panel_renders_pending_choices_and_hides_responding() {
     assert!(rt.presented("claude-cache-review-panel").is_none());
     assert_eq!(hidden_panel_height, 0.0);
 }
+
+#[test]
+fn composer_extras_panel_outside_press_dismisses_without_blocking_inner_presses() {
+    let mut state = crate::state::ShellState::default();
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "chat".into();
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let plus = rt.presented("composer-plus").expect("composer plus").0;
+    rt.pointer_down(plus[0] + plus[2] * 0.5, plus[1] + plus[3] * 0.5);
+    rt.pointer_up(plus[0] + plus[2] * 0.5, plus[1] + plus[3] * 0.5);
+    rt.frame(0.016);
+    assert!(rt.state.extras_menu_open, "pressing the composer plus opens the extras panel");
+    assert!(rt.presented("extras-menu").is_some());
+
+    // A press outside the panel dismisses it.
+    rt.pointer_down(600.0, 100.0);
+    rt.pointer_up(600.0, 100.0);
+    rt.frame(0.032);
+    assert!(!rt.state.extras_menu_open, "an outside press dismisses the extras panel");
+
+    // Reopen through the footer trigger for the inner-press checks.
+    let plus = rt.presented("composer-plus").expect("composer plus").0;
+    rt.pointer_down(plus[0] + plus[2] * 0.5, plus[1] + plus[3] * 0.5);
+    rt.pointer_up(plus[0] + plus[2] * 0.5, plus[1] + plus[3] * 0.5);
+    rt.frame(0.040);
+    let panel = rt.presented("extras-menu").expect("extras panel").0;
+
+    // A press inside the panel's padding is not an outside press.
+    let inside_x = panel[0] + panel[2] * 0.5;
+    let inside_y = panel[1] + 2.0;
+    rt.pointer_down(inside_x, inside_y);
+    rt.pointer_up(inside_x, inside_y);
+    rt.frame(0.048);
+    assert!(
+        rt.state.extras_menu_open,
+        "a press on the panel itself keeps the extras panel open",
+    );
+
+    // Inner row presses still win over the panel background.
+    let plan = rt.presented("extras-plan").expect("plan mode row").0;
+    rt.pointer_down(plan[0] + plan[2] * 0.5, plan[1] + plan[3] * 0.5);
+    rt.pointer_up(plan[0] + plan[2] * 0.5, plan[1] + plan[3] * 0.5);
+    rt.frame(0.056);
+    assert_eq!(rt.state.interaction_mode, "plan");
+    assert!(!rt.state.extras_menu_open);
+
+    // The windows subview also dismisses from outside and returns to the root view on reopen.
+    rt.update(|s, _| {
+        s.extras_menu_open = true;
+        s.extras_view = "windows".into();
+    });
+    rt.frame(0.064);
+    assert!(rt.presented("extras-win-caption").is_some());
+    rt.frame(0.072);
+    rt.pointer_down(600.0, 100.0);
+    rt.pointer_up(600.0, 100.0);
+    rt.frame(0.080);
+    assert!(!rt.state.extras_menu_open, "outside press dismisses the window subview");
+    assert_eq!(rt.state.extras_view, "main");
+}

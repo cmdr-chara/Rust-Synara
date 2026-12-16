@@ -15397,6 +15397,11 @@ fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
     )
 }
 
+fn close_extras_menu(s: &mut ShellState) {
+    s.extras_menu_open = false;
+    s.extras_view = "main".to_string();
+}
+
 fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
     // upstream composer "+" extras panel: files, window capture, goal, mode rows, fast toggle.
     if !s.extras_menu_open {
@@ -15457,7 +15462,13 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     .color(k.c.text_faint),
             ),
         );
-        return rune_kit::popover::anchored(k, panel, "composer-plus", rune_kit::Placement::TopStart, 4.0);
+        return rune_kit::popover::anchored(
+            k,
+            panel.on_background_press(|_s: &mut ShellState| {}),
+            "composer-plus",
+            rune_kit::Placement::TopStart,
+            4.0,
+        );
     }
     fn menu_hint_row(key: &str, icon: &'static rune::Icon, label: &str, hint: &str, k: &Kit) -> El {
         row().key(format!("extras-{key}"))
@@ -15536,7 +15547,7 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
     );
     rune_kit::popover::anchored(
         k,
-        panel,
+        panel.on_background_press(|_s: &mut ShellState| {}),
         "composer-plus",
         rune_kit::Placement::TopStart,
         4.0,
@@ -19458,6 +19469,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         overlays.push(custom_model_provider_menu_overlay(s, &k));
     }
     if s.extras_menu_open {
+        overlays.push(rune_kit::scrim("extras-menu-scrim", close_extras_menu));
         overlays.push(extras_menu_overlay(s, &k));
     }
     if s.account_popover_open {
