@@ -559,7 +559,11 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
     let mut preview_by_thread: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT thread_id, text FROM projection_thread_messages          WHERE role = 'assistant' AND (is_streaming IS NULL OR is_streaming = 0)          ORDER BY created_at, message_id",
+        "SELECT messages.thread_id, messages.text FROM projection_thread_messages AS messages \
+         JOIN projection_threads AS threads ON threads.thread_id = messages.thread_id \
+         WHERE threads.deleted_at IS NULL AND messages.role = 'assistant' \
+           AND (messages.is_streaming IS NULL OR messages.is_streaming = 0) \
+         ORDER BY messages.created_at, messages.message_id",
     ) && let Ok(mut rows) = stmt.query([])
     {
         while let Ok(Some(row)) = rows.next() {
@@ -589,6 +593,7 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
 
     for thread in threads.iter_mut() {
         let tid = get(thread, "id").as_str().unwrap_or_default().to_string();
+        let live = get(thread, "deletedAt").is_null();
         let Some(tobj) = thread.as_object_mut() else {
             continue;
         };
@@ -633,34 +638,49 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
 
         let turns = load_turn_objects(conn, &tid);
         tobj.insert("checkpoints".into(), json!(load_checkpoints(&turns)));
-        tobj.insert("latestTurn".into(), select_latest_turn(&turns));
+        tobj.insert(
+            "latestTurn".into(),
+            if live {
+                select_latest_turn(&turns)
+            } else {
+                Value::Null
+            },
+        );
 
         tobj.insert(
             "activities".into(),
-            json!(query_objects(
-                conn,
-                &format!(
-                    "SELECT activity_id AS id, turn_id, tone, kind, summary, payload_json, \
-                     created_at, sequence, \
-                     CASE WHEN sequence IS NOT NULL AND EXISTS ( \
-                       SELECT 1 FROM orchestration_events AS appended \
-                       WHERE appended.sequence = projection_thread_activities.sequence \
-                         AND appended.event_type = 'thread.activity-appended' \
-                         AND json_extract(appended.payload_json, '$.activity.id') = activity_id \
-                         AND json_extract(appended.payload_json, '$.activity.sequence') IS NULL \
-                     ) THEN 'orchestration' END AS sequenceSource \
-                     FROM projection_thread_activities \
-                     WHERE thread_id = '{}' ORDER BY created_at, activity_id",
-                    tid.replace('\'', "''")
-                ),
-                &[],
-                &[],
-                &[],
-            )),
+            if live {
+                json!(query_objects(
+                    conn,
+                    &format!(
+                        "SELECT activity_id AS id, turn_id, tone, kind, summary, payload_json, \
+                         created_at, sequence, \
+                         CASE WHEN sequence IS NOT NULL AND EXISTS ( \
+                           SELECT 1 FROM orchestration_events AS appended \
+                           WHERE appended.sequence = projection_thread_activities.sequence \
+                             AND appended.event_type = 'thread.activity-appended' \
+                             AND json_extract(appended.payload_json, '$.activity.id') = activity_id \
+                             AND json_extract(appended.payload_json, '$.activity.sequence') IS NULL \
+                         ) THEN 'orchestration' END AS sequenceSource \
+                         FROM projection_thread_activities \
+                         WHERE thread_id = '{}' ORDER BY created_at, activity_id",
+                        tid.replace('\'', "''")
+                    ),
+                    &[],
+                    &[],
+                    &[],
+                ))
+            } else {
+                json!([])
+            },
         );
         tobj.insert(
             "messages".into(),
-            json!(load_thread_messages(conn, &tid)),
+            if live {
+                json!(load_thread_messages(conn, &tid))
+            } else {
+                json!([])
+            },
         );
         tobj.insert(
             "pendingInteractions".into(),
@@ -684,20 +704,24 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         );
         tobj.insert(
             "activeTools".into(),
-            json!(query_objects(
-                conn,
-                &format!(
-                    "SELECT item_id, turn_id, started_at, started_event_id \
-                     FROM projection_thread_active_tools WHERE thread_id = '{}'",
-                    tid.replace('\'', "''")
-                ),
-                &[
-                    ("item_id", "itemId"),
-                    ("started_event_id", "startedEventId")
-                ],
-                &[],
-                &[],
-            )),
+            if live {
+                json!(query_objects(
+                    conn,
+                    &format!(
+                        "SELECT item_id, turn_id, started_at, started_event_id \
+                         FROM projection_thread_active_tools WHERE thread_id = '{}'",
+                        tid.replace('\'', "''")
+                    ),
+                    &[
+                        ("item_id", "itemId"),
+                        ("started_event_id", "startedEventId")
+                    ],
+                    &[],
+                    &[],
+                ))
+            } else {
+                json!([])
+            },
         );
     }
     threads
@@ -1108,6 +1132,23 @@ pub fn get_shell_snapshot() -> Result<Value, WsErr> {
     }))
 }
 
+fn thread_detail_snapshot(conn: &Connection, thread_id: &str) -> Result<Value, WsErr> {
+    let sequence = snapshot_sequence(conn);
+    for thread in load_threads(conn) {
+        if get(&thread, "deletedAt").is_null() && get(&thread, "id").as_str() == Some(thread_id) {
+            let mut thread = thread;
+            conform_thread_contract(&mut thread);
+            let history_revision = history_revision_sequence(conn, thread_id, sequence);
+            return Ok(json!({
+                "snapshotSequence": sequence,
+                "thread": thread,
+                "historyRevisionSequence": history_revision,
+            }));
+        }
+    }
+    Ok(Value::Null)
+}
+
 pub fn get_thread_detail_snapshot(payload: &Value) -> Result<Value, WsErr> {
     let thread_id = payload
         .get("threadId")
@@ -1120,21 +1161,7 @@ pub fn get_thread_detail_snapshot(payload: &Value) -> Result<Value, WsErr> {
     let Some(copy) = open_state_copy() else {
         return Err(err("state.sqlite is unavailable"));
     };
-    let conn = &copy.conn;
-    let sequence = snapshot_sequence(conn);
-    for thread in load_threads(conn) {
-        if get(&thread, "id").as_str() == Some(thread_id.as_str()) {
-            let mut thread = thread;
-            conform_thread_contract(&mut thread);
-            let history_revision = history_revision_sequence(conn, &thread_id, sequence);
-            return Ok(json!({
-                "snapshotSequence": sequence,
-                "thread": thread,
-                "historyRevisionSequence": history_revision,
-            }));
-        }
-    }
-    Ok(Value::Null)
+    thread_detail_snapshot(&copy.conn, &thread_id)
 }
 
 const SEARCH_MAX_EXCERPT: usize = 320;
@@ -1666,6 +1693,122 @@ mod tests {
             segments[1]["endedAt"],
             json!("2026-01-01T00:00:03.500Z")
         );
+    }
+
+    fn state_fixture() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../gate/schema.sql"))
+            .unwrap();
+        conn
+    }
+
+    fn seed_live_and_deleted_threads(conn: &Connection) {
+        let at = "2026-07-24T00:00:00.000Z";
+        for (thread_id, deleted_at) in [("thread-live", None), ("thread-deleted", Some(at))] {
+            conn.execute(
+                "INSERT INTO projection_threads \
+                 (thread_id, project_id, title, model_selection_json, created_at, updated_at, deleted_at) \
+                 VALUES (?1, 'project-1', ?2, \
+                   '{\"provider\":\"codex\",\"model\":\"gpt-5\"}', ?3, ?3, ?4)",
+                rusqlite::params![thread_id, format!("Thread {thread_id}"), at, deleted_at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_thread_messages \
+                 (message_id, thread_id, role, text, is_streaming, created_at, updated_at) \
+                 VALUES (?1, ?2, 'user', ?3, 0, ?4, ?4)",
+                rusqlite::params![
+                    format!("message-{thread_id}"),
+                    thread_id,
+                    format!("body-{thread_id}"),
+                    at
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_thread_activities \
+                 (activity_id, thread_id, tone, kind, summary, payload_json, created_at, sequence) \
+                 VALUES (?1, ?2, 'info', 'runtime.note', ?3, '{}', ?4, 1)",
+                rusqlite::params![
+                    format!("activity-{thread_id}"),
+                    thread_id,
+                    format!("summary-{thread_id}"),
+                    at
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_turns \
+                 (thread_id, turn_id, state, requested_at, checkpoint_files_json) \
+                 VALUES (?1, ?2, 'completed', ?3, '[]')",
+                rusqlite::params![thread_id, format!("turn-{thread_id}"), at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_thread_active_tools \
+                 (thread_id, item_id, turn_id, started_at, started_event_id) \
+                 VALUES (?1, ?2, ?3, ?4, 'event-1')",
+                rusqlite::params![
+                    thread_id,
+                    format!("tool-{thread_id}"),
+                    format!("turn-{thread_id}"),
+                    at
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn snapshot_keeps_soft_deleted_row_without_bodies() {
+        let conn = state_fixture();
+        seed_live_and_deleted_threads(&conn);
+
+        let threads = load_threads(&conn);
+        let find = |id: &str| {
+            threads
+                .iter()
+                .find(|thread| get(thread, "id").as_str() == Some(id))
+                .unwrap_or_else(|| panic!("missing thread {id}"))
+        };
+
+        let live = find("thread-live");
+        assert_eq!(live.get("messages").unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(live.get("activities").unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(
+            live.get("activeTools").unwrap().as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(live["latestTurn"]["turnId"], json!("turn-thread-live"));
+
+        let deleted = find("thread-deleted");
+        assert!(!deleted["deletedAt"].is_null());
+        assert_eq!(deleted.get("messages"), Some(&json!([])));
+        assert_eq!(deleted.get("activities"), Some(&json!([])));
+        assert_eq!(deleted.get("activeTools"), Some(&json!([])));
+        assert!(deleted.get("latestTurn").unwrap().is_null());
+    }
+
+    #[test]
+    fn detail_lookup_hides_soft_deleted_threads() {
+        let conn = state_fixture();
+        seed_live_and_deleted_threads(&conn);
+
+        assert!(
+            thread_detail_snapshot(&conn, "thread-deleted")
+                .unwrap()
+                .is_null()
+        );
+        assert!(
+            thread_detail_snapshot(&conn, "thread-missing")
+                .unwrap()
+                .is_null()
+        );
+
+        let detail = thread_detail_snapshot(&conn, "thread-live").unwrap();
+        assert_eq!(detail["thread"]["id"], json!("thread-live"));
+        assert_eq!(detail["thread"]["messages"].as_array().unwrap().len(), 1);
+        assert!(detail.get("historyRevisionSequence").is_some());
     }
 
     #[test]
