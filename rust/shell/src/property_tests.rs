@@ -6592,6 +6592,47 @@ fn composer_footer_tiers_hide_the_upstream_control_groups() {
 }
 
 #[test]
+fn model_chip_keeps_collapsed_account_and_context_labels_in_assistive_description() {
+    let expected_title = |tier: usize| match tier {
+        0 | 2 => "Claude · Work",
+        _ => "Claude · Work · (200k)",
+    };
+    for tier in [0, 2, 3] {
+        let mut state = composer_footer_test_state();
+        pin_composer_footer_tier(&mut state, tier);
+        let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let items: Vec<serde_json::Value> =
+            serde_json::from_str(&rt.a11y_json()).expect("a11y item list");
+        let chip = a11y_item_by_key(&items, "model-chip").expect("model chip a11y node");
+        assert_eq!(
+            chip.get("t"),
+            Some(&json!("Change model and reasoning")),
+            "tier {tier} keeps the trigger's accessible name",
+        );
+        assert_eq!(
+            chip.get("d"),
+            Some(&json!(expected_title(tier))),
+            "tier {tier} exposes the upstream trigger title to assistive tech",
+        );
+    }
+
+    let mut single = composer_footer_test_state();
+    single.provider_account_options.retain(|account| account.instance_id == "claudeAgent");
+    pin_composer_footer_tier(&mut single, 3);
+    let mut rt = rune::Runtime::new(single, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&rt.a11y_json()).expect("a11y item list");
+    let chip = a11y_item_by_key(&items, "model-chip").expect("model chip a11y node");
+    assert_eq!(
+        chip.get("d"),
+        Some(&json!("(200k)")),
+        "without sibling accounts only the collapsed context label is exposed",
+    );
+}
+
+#[test]
 fn composer_footer_max_tier_relocates_home_leading_controls_icon_only() {
     let mut state = composer_footer_test_state();
     state.selected_thread = None;

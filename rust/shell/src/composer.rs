@@ -268,7 +268,7 @@ pub(crate) fn composer_footer_inputs_key(s: &ShellState) -> String {
     let chip = composer_model_chip_summary(s);
     let bars = composer_effort_bars_summary(s);
     format!(
-        "{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         s.surface,
         s.selected_thread,
         s.runtime_mode,
@@ -276,6 +276,7 @@ pub(crate) fn composer_footer_inputs_key(s: &ShellState) -> String {
         chip.instance_id,
         chip.model_label,
         chip.account_name,
+        chip.account_label,
         chip.status_label.unwrap_or_default(),
         chip.context_window_label.unwrap_or_default(),
         chip.shows_fast_badge,
@@ -864,6 +865,7 @@ pub(crate) struct ComposerModelChipSummary {
     pub(crate) instance_id: String,
     pub(crate) model_label: String,
     pub(crate) account_name: Option<String>,
+    pub(crate) account_label: Option<String>,
     pub(crate) account_accent_color: Option<String>,
     pub(crate) status_label: Option<String>,
     pub(crate) context_window_label: Option<String>,
@@ -945,6 +947,7 @@ pub(crate) fn composer_model_chip_summary(s: &ShellState) -> ComposerModelChipSu
             instance_id: String::new(),
             model_label: fallback_label,
             account_name: None,
+            account_label: None,
             account_accent_color: None,
             status_label: None,
             context_window_label: None,
@@ -960,6 +963,10 @@ pub(crate) fn composer_model_chip_summary(s: &ShellState) -> ComposerModelChipSu
         .as_ref()
         .filter(|tab| tab.dotted && !tab.name.is_empty())
         .map(|tab| tab.name.clone());
+    let account_label = account
+        .as_ref()
+        .filter(|tab| !tab.name.is_empty())
+        .map(|tab| tab.label.clone());
     let account_accent_color = account
         .as_ref()
         .and_then(|tab| normalize_provider_accent_color(&tab.accent_color));
@@ -1027,12 +1034,42 @@ pub(crate) fn composer_model_chip_summary(s: &ShellState) -> ComposerModelChipSu
         provider,
         instance_id,
         account_name,
+        account_label,
         account_accent_color,
         status_label,
         context_window_label,
         shows_fast_badge,
         shows_ultrafast_badge,
     }
+}
+
+/// Upstream `ComposerModelMenuTrigger`'s hidden trigger title: the qualified
+/// account label (when the provider has sibling accounts) and the context
+/// window label once narrow-footer degradation hides it, joined with " · ".
+/// Rune prunes visually hidden text from its accessibility tree, so the chip
+/// carries this as its accessible description instead of sr-only spans.
+pub(crate) fn composer_model_chip_title(
+    summary: &ComposerModelChipSummary,
+    footer_plan: ComposerFooterControlsPlan,
+) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(account_label) = summary
+        .account_label
+        .as_deref()
+        .filter(|label| !label.is_empty())
+    {
+        parts.push(account_label);
+    }
+    if !footer_plan.show_context_window_label {
+        if let Some(context_label) = summary
+            .context_window_label
+            .as_deref()
+            .filter(|label| !label.is_empty())
+        {
+            parts.push(context_label);
+        }
+    }
+    parts.join(" · ")
 }
 
 const CAPSULE_H: f32 = 28.0;
@@ -1685,8 +1722,14 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         .radius(9999.0)
         .items_center()
         .min_w(0.0)
-        .shrink()
-        .child(label_wrap);
+        .shrink();
+    let hidden_trigger_title = composer_model_chip_title(&summary, footer_plan);
+    let content = if hidden_trigger_title.is_empty() {
+        content
+    } else {
+        content.description(hidden_trigger_title)
+    };
+    let content = content.child(label_wrap);
 
     crate::motion::interactive_button(content, t.chip_fill)
         .focusable(true)
