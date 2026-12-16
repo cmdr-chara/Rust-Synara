@@ -91,7 +91,7 @@ fn int_field(payload: &Value, key: &str) -> Result<i64, WsErr> {
 }
 
 /// `validateRepository`: exactly one `owner/name` segment pair.
-fn valid_repo(repo: &str) -> bool {
+pub(crate) fn valid_repo(repo: &str) -> bool {
     let Some((owner, name)) = repo.split_once('/') else {
         return false;
     };
@@ -133,7 +133,7 @@ fn selector(repo: &str) -> String {
 }
 
 /// `parseGitHubRepositoryNameWithOwnerFromRemoteUrl` — the four URL forms.
-fn repo_from_remote_url(url: &str) -> Option<String> {
+pub(crate) fn repo_from_remote_url(url: &str) -> Option<String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
