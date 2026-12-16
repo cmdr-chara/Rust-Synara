@@ -294,7 +294,7 @@ struct EditorLaunch {
 fn on_path(cmd: &str) -> Option<String> {
     #[cfg(windows)]
     {
-        return crate::acp_runner::resolve_executable_on_path(cmd)
+        return crate::process_command::resolve_executable_on_path(cmd)
             .map(|path| path.to_string_lossy().into_owned());
     }
     #[cfg(not(windows))]

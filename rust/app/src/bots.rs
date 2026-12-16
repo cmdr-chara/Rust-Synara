@@ -246,13 +246,7 @@ fn provider_binary_available(provider: &str) -> bool {
         other => other,
     };
     let binary = pcfg["binaryPath"].as_str().unwrap_or(fallback).to_string();
-    if binary.contains('/') {
-        std::path::Path::new(&binary).exists()
-    } else {
-        std::env::var_os("PATH")
-            .map(|paths| std::env::split_paths(&paths).any(|p| p.join(&binary).exists()))
-            .unwrap_or(false)
-    }
+    crate::process_command::executable_on_path(&binary)
 }
 
 fn probed_auth_status(provider: &str) -> String {
@@ -315,13 +309,7 @@ fn validate_model_binary(model: &Value) -> Result<(), WsErr> {
     }
     let fallback_binary = if provider == "claudeAgent" { "claude" } else { provider };
     let binary = pcfg["binaryPath"].as_str().unwrap_or(fallback_binary).to_string();
-    let on_path = if binary.contains('/') {
-        std::path::Path::new(&binary).exists()
-    } else {
-        std::env::var_os("PATH")
-            .map(|paths| std::env::split_paths(&paths).any(|p| p.join(&binary).exists()))
-            .unwrap_or(false)
-    };
+    let on_path = crate::process_command::executable_on_path(&binary);
     if !on_path {
         return Err(err(format!("{display} is not installed or not on PATH.")));
     }

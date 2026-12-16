@@ -398,7 +398,7 @@ fn opencode_binary_search_directories(environment: &EnvironmentPairs) -> Vec<std
 fn opencode_path_extensions(environment: &EnvironmentPairs) -> Vec<String> {
     #[cfg(windows)]
     {
-        crate::acp_runner::parse_provider_windows_path_extensions(
+        crate::process_command::parse_provider_windows_path_extensions(
             environment_value(environment, "PATHEXT").unwrap_or(""),
         )
     }
@@ -428,7 +428,7 @@ fn directory_contains_opencode(
         let candidate = directory.join(name);
         #[cfg(windows)]
         {
-            crate::acp_runner::provider_executable_file_with_extensions(
+            crate::process_command::provider_executable_file_with_extensions(
                 &candidate,
                 path_extensions,
             )
@@ -436,7 +436,7 @@ fn directory_contains_opencode(
         #[cfg(not(windows))]
         {
             let _ = path_extensions;
-            crate::acp_runner::provider_executable_file(&candidate)
+            crate::process_command::provider_executable_file(&candidate)
         }
     })
 }

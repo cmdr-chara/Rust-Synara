@@ -2,6 +2,161 @@
 //! output capture, and process-tree teardown. Keep OS-specific termination
 //! here rather than open-coding it in provider or GitHub callers.
 
+use std::path::PathBuf;
+
+#[cfg(windows)]
+pub(crate) fn parse_windows_path_extensions(configured: &str) -> Vec<String> {
+    let fallback = [".COM", ".EXE", ".BAT", ".CMD"];
+    let mut out: Vec<String> = Vec::new();
+    let source: Vec<String> = if configured.trim().is_empty() {
+        fallback.iter().map(|ext| ext.to_string()).collect()
+    } else {
+        configured
+            .split(';')
+            .map(str::trim)
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| {
+                let upper = ext.to_ascii_uppercase();
+                if upper.starts_with('.') { upper } else { format!(".{upper}") }
+            })
+            .collect()
+    };
+    for ext in source {
+        if !out.iter().any(|existing| existing == &ext) {
+            out.push(ext);
+        }
+    }
+    if out.is_empty() {
+        out.extend(fallback.iter().map(|ext| ext.to_string()));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn windows_path_extensions() -> Vec<String> {
+    parse_windows_path_extensions(&std::env::var("PATHEXT").unwrap_or_default())
+}
+
+#[cfg(windows)]
+pub(crate) fn parse_provider_windows_path_extensions(configured: &str) -> Vec<String> {
+    parse_windows_path_extensions(configured)
+}
+
+#[cfg(windows)]
+fn windows_executable_names(binary: &str) -> Vec<String> {
+    let mut names = vec![binary.to_string()];
+    let lower = binary.to_ascii_lowercase();
+    for ext in windows_path_extensions() {
+        if !lower.ends_with(&ext.to_ascii_lowercase()) {
+            names.push(format!("{binary}{}", ext.to_ascii_lowercase()));
+        }
+    }
+    names
+}
+
+fn executable_file_with_windows_extensions(
+    path: &std::path::Path,
+    #[cfg_attr(not(windows), allow(unused_variables))] windows_extensions: &[String],
+) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return metadata.permissions().mode() & 0o111 != 0;
+    }
+    #[cfg(windows)]
+    {
+        let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+            return false;
+        };
+        let ext = format!(".{}", ext.to_ascii_uppercase());
+        windows_extensions.iter().any(|candidate| candidate == &ext)
+            || [".COM", ".EXE", ".BAT", ".CMD"]
+                .iter()
+                .any(|candidate| candidate == &ext)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
+pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        executable_file_with_windows_extensions(path, &windows_path_extensions())
+    }
+    #[cfg(not(windows))]
+    {
+        executable_file_with_windows_extensions(path, &[])
+    }
+}
+
+pub(crate) fn provider_executable_file(path: &std::path::Path) -> bool {
+    is_executable_file(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn provider_executable_file_with_extensions(
+    path: &std::path::Path,
+    extensions: &[String],
+) -> bool {
+    executable_file_with_windows_extensions(path, extensions)
+}
+
+pub(crate) fn executable_on_path(binary: &str) -> bool {
+    if binary.contains('/') || binary.contains(char::from(92)) {
+        return is_executable_file(std::path::Path::new(binary));
+    }
+    #[cfg(windows)]
+    {
+        return resolve_executable_on_path(binary).is_some();
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(binary))))
+            .unwrap_or(false)
+    }
+}
+
+/// Create a provider child process. Windows npm/bun CLIs are often `.cmd`
+/// shims and cannot be spawned directly by CreateProcess; route them through
+/// cmd.exe while preserving piped stdio.
+#[cfg(windows)]
+pub(crate) fn resolve_executable_on_path(binary: &str) -> Option<PathBuf> {
+    if binary.contains('/') || binary.contains(char::from(92)) {
+        return is_executable_file(std::path::Path::new(binary)).then(|| PathBuf::from(binary));
+    }
+    let names = windows_executable_names(binary);
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths).find_map(|dir| {
+            names
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|candidate| is_executable_file(candidate))
+        })
+    })
+}
+
+#[cfg(not(windows))]
+pub(crate) fn resolve_executable_on_path(binary: &str) -> Option<PathBuf> {
+    if binary.contains('/') {
+        return is_executable_file(std::path::Path::new(binary)).then(|| PathBuf::from(binary));
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(binary))
+            .find(|candidate| is_executable_file(candidate))
+    })
+}
+
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CliOutputMode {
     Error,
@@ -477,6 +632,31 @@ pub(crate) fn run_command_capture_with_timeout_output_and_cancellation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_executable_resolution_accepts_backslash_cmd_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "synara-process-command-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let command = root.join("probe.cmd");
+        let plain = root.join("probe");
+        let text = root.join("probe.txt");
+        std::fs::write(&command, "@echo off\r\n").unwrap();
+        std::fs::write(&plain, "").unwrap();
+        std::fs::write(&text, "").unwrap();
+        let command_string = command.to_string_lossy().replace('/', "\\");
+        assert!(command_string.contains('\\'));
+        assert!(executable_on_path(&command_string));
+        assert!(!executable_on_path(&plain.to_string_lossy()));
+        assert!(!executable_on_path(&text.to_string_lossy()));
+        let names = windows_executable_names("probe");
+        assert!(names.iter().any(|name| name == "probe.cmd"));
+        assert!(names.iter().any(|name| name == "probe.exe"));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn stdin_reaches_command_and_output_is_captured() {

@@ -1077,17 +1077,7 @@ fn import_provider_binary_available(
     {
         return true;
     }
-    let binary = configured.unwrap_or(default);
-    if binary.contains('/') || binary.contains('\\') {
-        return std::path::Path::new(binary).is_file();
-    }
-    #[cfg(windows)]
-    let probe = std::process::Command::new("where").arg(binary).output();
-    #[cfg(not(windows))]
-    let probe = std::process::Command::new("sh")
-        .args(["-lc", "command -v \"$1\"", "synara-probe", binary])
-        .output();
-    probe.map(|output| output.status.success()).unwrap_or(false)
+    crate::process_command::executable_on_path(configured.unwrap_or(default))
 }
 
 fn import_thread(payload: &Value) -> Result<Value, WsErr> {

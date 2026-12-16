@@ -4170,7 +4170,7 @@ fn shell_escape(s: &str) -> String {
 
 #[cfg(windows)]
 fn resolve_windows_binary_path(binary: &str) -> Option<String> {
-    crate::acp_runner::resolve_executable_on_path(binary)
+    crate::process_command::resolve_executable_on_path(binary)
         .map(|path| path.to_string_lossy().into_owned())
 }
 
@@ -8204,23 +8204,7 @@ fn update_provider(payload: &Value) -> Result<Value, WsErr> {
 }
 
 pub(crate) fn binary_on_path(binary: &str) -> bool {
-    if binary.contains('/') || binary.contains(char::from(92)) {
-        return std::path::Path::new(binary).is_file();
-    }
-    #[cfg(windows)]
-    {
-        return resolve_windows_binary_path(binary).is_some();
-    }
-    #[cfg(not(windows))]
-    {
-        matches!(
-            run_command_with_timeout(
-                shell_command(&format!("command -v {}", shell_escape(binary))),
-                std::time::Duration::from_secs(5),
-            ),
-            Ok(Some(result)) if result.code == 0
-        )
-    }
+    crate::process_command::executable_on_path(binary)
 }
 
 /// Whether the CLI backing a provider is visible on this host, honoring the
