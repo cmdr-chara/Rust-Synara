@@ -1374,6 +1374,163 @@ fn claude_update_subagent_run(state: &mut ClaudeTaskState, run: ClaudeSubagentRu
         .insert(run.tool_use_id.clone(), run);
 }
 
+/// One assistant tool-use block observed while streaming, keyed by its
+/// content-block index within the current assistant message (upstream
+/// `inFlightTools`). Tracking it from `content_block_start` keeps task
+/// ownership, command/description matching and subagent launch attribution
+/// working before the complete `assistant` frame arrives.
+#[derive(Clone)]
+struct ClaudeStreamingToolUse {
+    tool_use_id: String,
+    tool_name: String,
+    input: Value,
+    partial_json: String,
+}
+
+type ClaudeStreamingToolKey = (String, u64);
+
+fn claude_streaming_parent_key(frame: &Value) -> String {
+    frame
+        .get("parent_tool_use_id")
+        .and_then(Value::as_str)
+        .filter(|parent| !parent.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn claude_streaming_tool_key(frame: &Value, index: u64) -> ClaudeStreamingToolKey {
+    (claude_streaming_parent_key(frame), index)
+}
+
+fn claude_record_streamed_tool_input(
+    task_state: &mut ClaudeTaskState,
+    pending_tools: &mut HashMap<String, (String, Value)>,
+    root_thread_id: &str,
+    tool_use_id: &str,
+    tool_name: &str,
+    input: &Value,
+) {
+    pending_tools.insert(tool_use_id.to_string(), (tool_name.to_string(), input.clone()));
+    if (tool_name == "Task" || tool_name == "Agent")
+        && input.as_object().is_some_and(|object| !object.is_empty())
+    {
+        let description = input
+            .get("description")
+            .and_then(Value::as_str)
+            .or_else(|| input.get("subagent_type").and_then(Value::as_str))
+            .unwrap_or("Task subagent");
+        let _ = claude_ensure_subagent_run(
+            task_state,
+            root_thread_id,
+            tool_use_id,
+            Some(description),
+            Some(input.clone()),
+        );
+    }
+}
+
+fn claude_track_streamed_tool_start(
+    task_state: &mut ClaudeTaskState,
+    pending_tools: &mut HashMap<String, (String, Value)>,
+    root_thread_id: &str,
+    frame: &Value,
+    index: u64,
+    block: &Value,
+) -> Option<(ClaudeStreamingToolKey, ClaudeStreamingToolUse)> {
+    let block_type = block.get("type").and_then(Value::as_str)?;
+    if !matches!(block_type, "tool_use" | "server_tool_use" | "mcp_tool_use") {
+        return None;
+    }
+    let tool_use_id = block
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let tool_name = block
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())?;
+    let input = block
+        .get("input")
+        .filter(|input| input.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if let Some(parent_tool_use_id) = frame
+        .get("parent_tool_use_id")
+        .and_then(Value::as_str)
+        .filter(|parent| !parent.is_empty())
+    {
+        let resolved_parent = claude_resolve_subagent_tool_use_id(task_state, parent_tool_use_id);
+        if task_state.run_history.contains_key(&resolved_parent) {
+            task_state
+                .tool_owners
+                .insert(tool_use_id.to_string(), resolved_parent);
+        }
+    }
+    claude_record_streamed_tool_input(
+        task_state,
+        pending_tools,
+        root_thread_id,
+        tool_use_id,
+        tool_name,
+        &input,
+    );
+    Some((
+        claude_streaming_tool_key(frame, index),
+        ClaudeStreamingToolUse {
+            tool_use_id: tool_use_id.to_string(),
+            tool_name: tool_name.to_string(),
+            input,
+            partial_json: String::new(),
+        },
+    ))
+}
+
+fn claude_apply_streamed_tool_delta(
+    streaming_tools: &mut HashMap<ClaudeStreamingToolKey, ClaudeStreamingToolUse>,
+    task_state: &mut ClaudeTaskState,
+    pending_tools: &mut HashMap<String, (String, Value)>,
+    root_thread_id: &str,
+    frame: &Value,
+    event: &Value,
+) -> bool {
+    if event.pointer("/delta/type").and_then(Value::as_str) != Some("input_json_delta") {
+        return false;
+    }
+    let Some(index) = event.get("index").and_then(Value::as_u64) else {
+        return false;
+    };
+    let Some(partial_json) = event
+        .pointer("/delta/partial_json")
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let key = claude_streaming_tool_key(frame, index);
+    let parsed = streaming_tools.get_mut(&key).and_then(|tool| {
+        tool.partial_json.push_str(partial_json);
+        match serde_json::from_str::<Value>(&tool.partial_json) {
+            Ok(Value::Object(object)) if !object.is_empty() => {
+                let input = Value::Object(object);
+                tool.input = input.clone();
+                Some((tool.tool_use_id.clone(), tool.tool_name.clone(), input))
+            }
+            _ => None,
+        }
+    });
+    let Some((tool_use_id, tool_name, input)) = parsed else {
+        return false;
+    };
+    claude_record_streamed_tool_input(
+        task_state,
+        pending_tools,
+        root_thread_id,
+        &tool_use_id,
+        &tool_name,
+        &input,
+    );
+    true
+}
+
 fn claude_subagent_run_for_task(
     state: &mut ClaudeTaskState,
     tool_use_id: Option<&str>,
@@ -7128,6 +7285,7 @@ fn run_turn(
     let mut auth_refresh_retried = false;
     let mut tracked_tasks: HashMap<String, crate::claude_tasks::TrackedTask> = HashMap::new();
     let mut pending_tools: HashMap<String, (String, Value)> = HashMap::new();
+    let mut streaming_tools: HashMap<ClaudeStreamingToolKey, ClaudeStreamingToolUse> = HashMap::new();
     let mut final_usage: Option<Value> = None;
     let mut final_result_frame: Option<Value> = None;
     let mut settlement_metrics: Option<(f64, f64)> = None;
@@ -7188,7 +7346,39 @@ fn run_turn(
                         cache_request_started_at =
                             Some((message_id.to_string(), iso_now_ms()));
                     }
-                } else if ev_type == "content_block_delta"
+                } else if ev_type == "content_block_start" {
+                    if let (Some(index), Some(block)) = (
+                        v.pointer("/event/index").and_then(Value::as_u64),
+                        v.pointer("/event/content_block"),
+                    ) {
+                        if let Some((index, tool)) = claude_track_streamed_tool_start(
+                            &mut task_state,
+                            &mut pending_tools,
+                            thread_id,
+                            &v,
+                            index,
+                            block,
+                        ) {
+                            streaming_tools.insert(index, tool);
+                        }
+                    }
+                } else if ev_type == "content_block_delta" {
+                    if let Some(event) = v.get("event") {
+                        let _ = claude_apply_streamed_tool_delta(
+                            &mut streaming_tools,
+                            &mut task_state,
+                            &mut pending_tools,
+                            thread_id,
+                            &v,
+                            event,
+                        );
+                    }
+                } else if ev_type == "content_block_stop" {
+                    if let Some(index) = v.pointer("/event/index").and_then(Value::as_u64) {
+                        streaming_tools.remove(&claude_streaming_tool_key(&v, index));
+                    }
+                }
+                if ev_type == "content_block_delta"
                     && v.pointer("/event/delta/type").and_then(Value::as_str) == Some("text_delta")
                 {
                     if let Some(delta_text) =
@@ -11895,6 +12085,93 @@ try:
                 "result": "done",
                 "session_id": "fake-claude-session",
             })
+        elif "streamtaskownership" in text:
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {"type": "message_start", "message": {"id": "msg-stream-1"}},
+            })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "tool_use", "id": "toolu_stream_outer",
+                                      "name": "Task", "input": {}},
+                },
+            })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {
+                    "type": "content_block_delta", "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": '{"description":"Stream outer","subagent_type":"worker-low","prompt":"run"}',
+                    },
+                },
+            })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {"type": "content_block_stop", "index": 0},
+            })
+            emit({
+                "type": "system", "subtype": "task_started", "task_id": "stream-task-outer",
+                "tool_use_id": "toolu_stream_outer", "task_type": "local_agent",
+                "subagent_type": "worker-low", "is_backgrounded": False,
+                "description": "Stream outer", "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "stream_event", "parent_tool_use_id": "toolu_stream_outer",
+                "session_id": "fake-claude-session",
+                "event": {"type": "message_start", "message": {"id": "msg-stream-sub-1"}},
+            })
+            emit({
+                "type": "stream_event", "parent_tool_use_id": "toolu_stream_outer",
+                "session_id": "fake-claude-session",
+                "event": {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "tool_use", "id": "toolu_stream_bash",
+                                      "name": "Bash", "input": {}},
+                },
+            })
+            emit({
+                "type": "stream_event", "parent_tool_use_id": "toolu_stream_outer",
+                "session_id": "fake-claude-session",
+                "event": {
+                    "type": "content_block_delta", "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": '{"command":"sleep 3 && echo stream","description":"Stream bash job","run_in_background":true}',
+                    },
+                },
+            })
+            emit({
+                "type": "system", "subtype": "background_tasks_changed",
+                "tasks": [{"task_id": "stream-bash-bg", "task_type": "local_bash",
+                           "description": "Stream bash job"}],
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "task_started", "task_id": "stream-bash-bg",
+                "tool_use_id": "toolu_stream_bash", "task_type": "local_bash",
+                "is_backgrounded": True, "description": "Stream bash job",
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "task_updated", "task_id": "stream-bash-bg",
+                "patch": {"status": "completed"}, "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "assistant",
+                "message": {"id": "msg-stream-done", "model": "claude-opus-5", "content": [
+                    {"type": "text", "text": "claude done"}]},
+            })
+            emit({
+                "type": "result", "subtype": "success", "result": "done",
+                "session_id": "fake-claude-session",
+            })
         elif "taskownership" in text:
             emit({
                 "type": "assistant",
@@ -12974,6 +13251,167 @@ finally:
                 .all(|warning| warning.sequence < completed.sequence)
         );
         harness.wait_parked("thread-data-warn");
+    }
+
+    #[test]
+    fn claude_stream_tool_deltas_feed_ownership_and_matching() {
+        let mut state = super::ClaudeTaskState::default();
+        let outer = super::ClaudeSubagentRun {
+            tool_use_id: "toolu_outer".to_string(),
+            task_id: Some("task-outer".to_string()),
+            child_thread_id: "child-outer".to_string(),
+            child_message_id: "child-msg".to_string(),
+            owner_tool_use_id: None,
+            background: false,
+            title: Some("Outer worker".to_string()),
+        };
+        state
+            .run_history
+            .insert("toolu_outer".to_string(), outer.clone());
+        state.runs.insert("toolu_outer".to_string(), outer);
+        let mut pending_tools = std::collections::HashMap::new();
+        let mut streaming_tools = std::collections::HashMap::new();
+        let frame = serde_json::json!({
+            "type": "stream_event",
+            "parent_tool_use_id": "toolu_outer",
+        });
+        let block = serde_json::json!({
+            "type": "tool_use", "id": "toolu_bg", "name": "Bash", "input": {},
+        });
+        let (index, tool) = super::claude_track_streamed_tool_start(
+            &mut state,
+            &mut pending_tools,
+            "root-thread",
+            &frame,
+            0,
+            &block,
+        )
+        .expect("streamed tool use");
+        assert_eq!(index, ("toolu_outer".to_string(), 0));
+        streaming_tools.insert(index, tool);
+        assert_eq!(
+            state.tool_owners.get("toolu_bg").map(String::as_str),
+            Some("toolu_outer")
+        );
+        assert!(!super::claude_apply_streamed_tool_delta(
+            &mut streaming_tools,
+            &mut state,
+            &mut pending_tools,
+            "root-thread",
+            &frame,
+            &serde_json::json!({
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": r#"{"command":"sleep 3"#},
+            }),
+        ));
+        assert!(super::claude_apply_streamed_tool_delta(
+            &mut streaming_tools,
+            &mut state,
+            &mut pending_tools,
+            "root-thread",
+            &frame,
+            &serde_json::json!({
+                "index": 0,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": r#"","description":"Sleep briefly"}"#,
+                },
+            }),
+        ));
+        assert_eq!(
+            pending_tools["toolu_bg"].1["description"],
+            serde_json::json!("Sleep briefly")
+        );
+        let by_description = serde_json::json!({
+            "task_id": "bash-bg", "task_type": "local_bash",
+            "description": "Sleep briefly",
+        });
+        assert_eq!(
+            super::claude_resolve_background_task_owner(&state, &pending_tools, &by_description),
+            super::ClaudeTaskTarget::Subagent("toolu_outer".to_string())
+        );
+        let by_command = serde_json::json!({
+            "task_id": "bash-bg", "task_type": "local_bash",
+            "description": "sleep 3",
+        });
+        assert_eq!(
+            super::claude_resolve_background_task_owner(&state, &pending_tools, &by_command),
+            super::ClaudeTaskTarget::Subagent("toolu_outer".to_string())
+        );
+    }
+
+    #[test]
+    fn claude_streamed_tool_use_tracks_ownership_before_assistant_frames() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK.lock().unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-stream-task-ownership") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+        harness.create_thread("thread-stream-owner");
+        harness.start_turn(
+            "thread-stream-owner",
+            "turn-stream-owner",
+            "streamtaskownership",
+        );
+        assert_eq!(
+            harness.wait_turn_state("thread-stream-owner", "turn-stream-owner"),
+            "completed"
+        );
+        let root_rows = claude_turn_activity_rows("thread-stream-owner", "turn-stream-owner");
+        let started = root_rows
+            .iter()
+            .find(|row| row.kind == "task.started")
+            .expect("root task.started");
+        assert_eq!(started.summary, "local_agent task started");
+        assert_eq!(
+            started.payload["taskId"],
+            serde_json::json!("stream-task-outer")
+        );
+        assert_eq!(
+            started.payload["toolUseId"],
+            serde_json::json!("toolu_stream_outer")
+        );
+        assert_eq!(
+            started.payload["detail"],
+            serde_json::json!("Stream outer")
+        );
+        let child_tid: String = {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            conn.query_row(
+                "SELECT thread_id FROM projection_threads \
+                 WHERE parent_thread_id = 'thread-stream-owner' AND title = 'Stream outer'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("child thread launched from streamed Task tool use")
+        };
+        let child_rows = claude_thread_activity_rows(&child_tid);
+        let child_started = child_rows
+            .iter()
+            .find(|row| row.kind == "task.started")
+            .expect("child task.started");
+        assert_eq!(
+            child_started.payload["taskId"],
+            serde_json::json!("stream-bash-bg")
+        );
+        assert_eq!(
+            child_started.payload["toolUseId"],
+            serde_json::json!("toolu_stream_bash")
+        );
+        let child_warnings: Vec<_> = child_rows
+            .iter()
+            .filter(|row| row.kind == "runtime.warning")
+            .collect();
+        assert_eq!(child_warnings.len(), 1);
+        assert_eq!(
+            child_warnings[0].payload["message"],
+            serde_json::json!("Stream bash job")
+        );
+        assert_eq!(child_warnings[0].summary, "Moved to background");
+        assert!(root_rows
+            .iter()
+            .all(|row| row.payload["taskId"] != serde_json::json!("stream-bash-bg")));
+        harness.wait_parked("thread-stream-owner");
     }
 
     #[test]
