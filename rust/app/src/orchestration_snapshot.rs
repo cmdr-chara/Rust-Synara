@@ -157,6 +157,134 @@ fn load_projects(conn: &Connection) -> Vec<Value> {
     )
 }
 
+/// Mirrors upstream `derivePendingThreadRequestIds` over a present pending
+/// interaction projection: only `pending`/`retryable` rows count, and each
+/// `(requestId, lifecycleGeneration)` pair is one open request.
+fn derive_pending_request_counts(pending_interactions: &[Value]) -> (usize, usize) {
+    let mut approvals: HashMap<String, String> = HashMap::new();
+    let mut user_inputs: HashMap<String, String> = HashMap::new();
+    for interaction in pending_interactions {
+        if !matches!(
+            get(interaction, "status").as_str(),
+            Some("pending" | "retryable")
+        ) {
+            continue;
+        }
+        let Some(request_id) = get(interaction, "requestId").as_str() else {
+            continue;
+        };
+        let lifecycle_generation = get(interaction, "lifecycleGeneration")
+            .as_str()
+            .unwrap_or("legacy");
+        let key = format!("{request_id}\0{lifecycle_generation}");
+        let open = if get(interaction, "interactionKind").as_str() == Some("approval") {
+            &mut approvals
+        } else {
+            &mut user_inputs
+        };
+        open.insert(key, request_id.to_string());
+    }
+    (approvals.len(), user_inputs.len())
+}
+
+/// Mirrors upstream `resolveLatestProposedPlan`: prefer the newest plan of the
+/// latest turn, otherwise the newest plan of the thread; a plan is actionable
+/// until its `implementedAt` is set.
+fn latest_proposed_plan_is_actionable(proposed_plans: &[Value], latest_turn: &Value) -> bool {
+    let sort_newest_last = |plans: &mut Vec<&Value>| {
+        plans.sort_by(|left, right| {
+            get(left, "updatedAt")
+                .as_str()
+                .unwrap_or("")
+                .cmp(get(right, "updatedAt").as_str().unwrap_or(""))
+                .then_with(|| {
+                    get(left, "id")
+                        .as_str()
+                        .unwrap_or("")
+                        .cmp(get(right, "id").as_str().unwrap_or(""))
+                })
+        });
+    };
+    let matching_turn_plan = get(latest_turn, "turnId")
+        .as_str()
+        .filter(|turn_id| !turn_id.is_empty())
+        .and_then(|turn_id| {
+            let mut matching: Vec<&Value> = proposed_plans
+                .iter()
+                .filter(|plan| get(plan, "turnId").as_str() == Some(turn_id))
+                .collect();
+            sort_newest_last(&mut matching);
+            matching.last().copied()
+        });
+    let latest_plan = matching_turn_plan.or_else(|| {
+        let mut all: Vec<&Value> = proposed_plans.iter().collect();
+        sort_newest_last(&mut all);
+        all.last().copied()
+    });
+    latest_plan.is_some_and(|plan| get(plan, "implementedAt").is_null())
+}
+
+fn latest_user_message_at(messages: &[Value]) -> Option<String> {
+    let mut latest: Option<&str> = None;
+    for message in messages {
+        if get(message, "role").as_str() != Some("user") {
+            continue;
+        }
+        let Some(created_at) = get(message, "createdAt").as_str() else {
+            continue;
+        };
+        if latest.is_none_or(|current| created_at > current) {
+            latest = Some(created_at);
+        }
+    }
+    latest.map(str::to_string)
+}
+
+/// Full snapshots and thread detail derive the thread summary fields from the
+/// projected rows (`deriveThreadSummaryMetadata` upstream) rather than reading
+/// the persisted summary columns. Shell snapshots keep the stored columns.
+fn apply_derived_thread_summary(thread: &mut Value) {
+    let Some(obj) = thread.as_object_mut() else {
+        return;
+    };
+    let messages = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let pending_interactions = obj
+        .get("pendingInteractions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let proposed_plans = obj
+        .get("proposedPlans")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let latest_turn = obj
+        .get("latestTurn")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let (pending_approvals, pending_user_inputs) =
+        derive_pending_request_counts(&pending_interactions);
+    let latest_user_at = latest_user_message_at(&messages);
+    let actionable = latest_proposed_plan_is_actionable(&proposed_plans, &latest_turn);
+    obj.insert(
+        "latestUserMessageAt".into(),
+        latest_user_at.map(Value::String).unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "hasPendingApprovals".into(),
+        Value::Bool(pending_approvals > 0),
+    );
+    obj.insert(
+        "hasPendingUserInput".into(),
+        Value::Bool(pending_user_inputs > 0),
+    );
+    obj.insert("hasActionableProposedPlan".into(), Value::Bool(actionable));
+}
+
 fn load_turn_objects(conn: &Connection, thread_id: &str) -> Vec<Value> {
     let sql = "SELECT turn_id, pending_message_id, assistant_message_id, state, requested_at, \
          started_at, completed_at, checkpoint_turn_count, checkpoint_ref, checkpoint_status, \
@@ -883,7 +1011,13 @@ pub fn get_snapshot() -> Result<Value, WsErr> {
     let Some(copy) = open_state_copy() else {
         return Err(err("state.sqlite is unavailable"));
     };
-    Ok(read_model(&copy.conn))
+    let mut model = read_model(&copy.conn);
+    if let Some(threads) = model.get_mut("threads").and_then(Value::as_array_mut) {
+        for thread in threads {
+            apply_derived_thread_summary(thread);
+        }
+    }
+    Ok(model)
 }
 
 /// Heavy embeds carried by the full read model that the shell snapshot drops;
@@ -1387,6 +1521,7 @@ fn thread_detail_snapshot(conn: &Connection, thread_id: &str) -> Result<Value, W
     for thread in load_threads(conn) {
         if get(&thread, "deletedAt").is_null() && get(&thread, "id").as_str() == Some(thread_id) {
             let mut thread = thread;
+            apply_derived_thread_summary(&mut thread);
             conform_thread_contract(&mut thread);
             let history_revision = history_revision_sequence(conn, thread_id, sequence);
             return Ok(json!({
@@ -2059,6 +2194,74 @@ mod tests {
         assert_eq!(detail["thread"]["id"], json!("thread-live"));
         assert_eq!(detail["thread"]["messages"].as_array().unwrap().len(), 1);
         assert!(detail.get("historyRevisionSequence").is_some());
+    }
+
+    #[test]
+    fn thread_summary_metadata_is_derived_from_projection_rows() {
+        let conn = state_fixture();
+        let at = "2026-07-24T00:00:00.000Z";
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, model_selection_json, created_at, updated_at, \
+              latest_user_message_at, pending_approval_count, pending_user_input_count, \
+              has_actionable_proposed_plan) \
+             VALUES ('thread-1', 'project-1', 'Thread', \
+               '{\"provider\":\"codex\",\"model\":\"gpt-5\"}', ?1, ?1, \
+               '2026-01-01T00:00:00.000Z', 0, 0, 1)",
+            rusqlite::params![at],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source) \
+             VALUES \
+               ('m-user-1', 'thread-1', 'user', 'one', 0, '2026-07-20T00:00:00.000Z', '2026-07-20T00:00:00.000Z', 'native'), \
+               ('m-user-2', 'thread-1', 'user', 'two', 0, '2026-07-22T00:00:00.000Z', '2026-07-22T00:00:00.000Z', 'native'), \
+               ('m-assistant', 'thread-1', 'assistant', 'reply', 0, '2026-07-23T00:00:00.000Z', '2026-07-23T00:00:00.000Z', 'native'); \
+             INSERT INTO projection_pending_interactions \
+             (interaction_kind, request_id, thread_id, lifecycle_generation, status, created_at) \
+             VALUES \
+               ('approval', 'req-approval', 'thread-1', 'gen-1', 'pending', '2026-07-20T00:00:00.000Z'), \
+               ('approval', 'req-retry', 'thread-1', 'gen-1', 'retryable', '2026-07-20T00:00:01.000Z'), \
+               ('approval', 'req-uncertain', 'thread-1', 'gen-1', 'uncertain', '2026-07-20T00:00:02.000Z'), \
+               ('user-input', 'req-input', 'thread-1', NULL, 'pending', '2026-07-20T00:00:03.000Z'), \
+               ('user-input', 'req-confirmed', 'thread-1', NULL, 'confirmed', '2026-07-20T00:00:04.000Z'); \
+             INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, checkpoint_files_json) \
+             VALUES \
+               ('thread-1', 'turn-old', 'completed', '2026-07-20T00:00:00.000Z', '[]'), \
+               ('thread-1', 'turn-new', 'completed', '2026-07-22T00:00:00.000Z', '[]'); \
+             INSERT INTO projection_thread_proposed_plans \
+             (plan_id, thread_id, turn_id, plan_markdown, created_at, updated_at, implemented_at) \
+             VALUES \
+               ('plan-old', 'thread-1', 'turn-old', 'old', '2026-07-20T00:00:00.000Z', '2026-07-20T00:00:00.000Z', NULL), \
+               ('plan-new', 'thread-1', 'turn-new', 'new', '2026-07-22T00:00:00.000Z', '2026-07-22T00:00:00.000Z', '2026-07-23T00:00:00.000Z');",
+        )
+        .unwrap();
+
+        // Stored summary columns still back the shell snapshot.
+        let raw = load_threads(&conn);
+        let raw_thread = raw
+            .iter()
+            .find(|thread| get(thread, "id").as_str() == Some("thread-1"))
+            .unwrap();
+        assert_eq!(raw_thread["latestUserMessageAt"], json!("2026-01-01T00:00:00.000Z"));
+        assert_eq!(raw_thread["hasPendingApprovals"], json!(false));
+        assert_eq!(raw_thread["hasActionableProposedPlan"], json!(true));
+
+        let detail = thread_detail_snapshot(&conn, "thread-1").unwrap();
+        let thread = &detail["thread"];
+        assert_eq!(thread["latestUserMessageAt"], json!("2026-07-22T00:00:00.000Z"));
+        assert_eq!(thread["hasPendingApprovals"], json!(true));
+        assert_eq!(thread["hasPendingUserInput"], json!(true));
+        assert_eq!(thread["hasActionableProposedPlan"], json!(false));
+
+        // Without a matching turn plan, the newest plan of the thread wins.
+        assert!(latest_proposed_plan_is_actionable(
+            &[json!({"id": "p1", "turnId": "other",
+                     "updatedAt": "2026-01-02T00:00:00.000Z", "implementedAt": null})],
+            &json!({"turnId": "missing"}),
+        ));
     }
 
     #[test]
