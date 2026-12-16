@@ -1122,14 +1122,14 @@ pub(crate) fn detach_worktree_links(worktree: &str) -> Result<(), WsErr> {
 const WORKTREE_LINK_MARKER: &str = "synara-worktree-links.json";
 
 fn worktree_link_marker_path(worktree: &str) -> Result<std::path::PathBuf, WsErr> {
-    let out = run(worktree, &["rev-parse", "--absolute-git-dir"])?;
-    if !out.status.success() {
+    let out = git_default_read_output(worktree, &["rev-parse", "--absolute-git-dir"])?;
+    if !out.succeeded() {
         return Err(err(format!(
             "could not resolve the worktree git dir: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            out.stderr.trim()
         )));
     }
-    let git_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let git_dir = out.stdout.trim().to_string();
     Ok(Path::new(&git_dir).join(WORKTREE_LINK_MARKER))
 }
 
@@ -2018,9 +2018,11 @@ fn parse_git_tree_entries(output: &[u8]) -> Vec<GitTreeEntry> {
         .collect()
 }
 
+#[derive(Debug)]
 struct BoundedGitOutput {
     code: i32,
     stdout: String,
+    stderr: String,
     timed_out: bool,
 }
 
@@ -2030,14 +2032,18 @@ impl BoundedGitOutput {
     }
 }
 
+const DEFAULT_MAX_OUTPUT_BYTES: usize = 1_000_000;
+const DEFAULT_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Run git through the shared process boundary with bounded stdout/stderr
 /// capture, mirroring upstream `executeGit` with `maxOutputBytes` in the
 /// default `"error"` output mode: the child is terminated once either stream
 /// exceeds the cap instead of buffering unbounded output first.
-fn git_bounded_output(
+fn git_bounded_output_with_timeout(
     cwd: &str,
     args: &[&str],
     max_output_bytes: usize,
+    timeout: std::time::Duration,
 ) -> Result<BoundedGitOutput, WsErr> {
     let mut command = Command::new("git");
     command
@@ -2049,7 +2055,7 @@ fn git_bounded_output(
         .stderr(std::process::Stdio::piped());
     let output = crate::process_command::run_command_capture_with_timeout(
         command,
-        std::time::Duration::from_secs(30),
+        timeout,
         None,
         crate::process_command::CliCommandOptions {
             max_buffer_bytes: max_output_bytes,
@@ -2060,8 +2066,31 @@ fn git_bounded_output(
     Ok(BoundedGitOutput {
         code: output.code,
         stdout: output.stdout,
+        stderr: output.stderr,
         timed_out: output.timed_out,
     })
+}
+
+fn git_bounded_output(
+    cwd: &str,
+    args: &[&str],
+    max_output_bytes: usize,
+) -> Result<BoundedGitOutput, WsErr> {
+    git_bounded_output_with_timeout(cwd, args, max_output_bytes, DEFAULT_GIT_TIMEOUT)
+}
+
+/// Local git read using upstream `DEFAULT_MAX_OUTPUT_BYTES` and the default
+/// `DEFAULT_TIMEOUT_MS` (30s) in the `"error"` output mode.
+fn git_default_read_output(cwd: &str, args: &[&str]) -> Result<BoundedGitOutput, WsErr> {
+    git_bounded_output(cwd, args, DEFAULT_MAX_OUTPUT_BYTES)
+}
+
+fn git_read_output_with_timeout(
+    cwd: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<BoundedGitOutput, WsErr> {
+    git_bounded_output_with_timeout(cwd, args, DEFAULT_MAX_OUTPUT_BYTES, timeout)
 }
 
 fn resolve_pr_template_tree_id(cwd: &str, treeish: &str) -> Option<String> {
@@ -2241,11 +2270,11 @@ fn extract_branch_from_ref(reference: &str) -> String {
 }
 
 fn read_config_nullable(cwd: &str, key: &str) -> Option<String> {
-    let output = run(cwd, &["config", "--get", key]).ok()?;
-    if !output.status.success() {
+    let output = git_default_read_output(cwd, &["config", "--get", key]).ok()?;
+    if !output.succeeded() {
         return None;
     }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let value = output.stdout.trim().to_string();
     (!value.is_empty()).then_some(value)
 }
 
@@ -3447,13 +3476,21 @@ struct CurrentUpstream {
     upstream_branch: String,
 }
 
+fn git_success_with_timeout(cwd: &str, args: &[&str], timeout: std::time::Duration) -> bool {
+    git_read_output_with_timeout(cwd, args, timeout)
+        .map(|output| output.succeeded())
+        .unwrap_or(false)
+}
+
 fn git_success(cwd: &str, args: &[&str]) -> bool {
-    run(cwd, args).map(|output| output.status.success()).unwrap_or(false)
+    git_default_read_output(cwd, args)
+        .map(|output| output.succeeded())
+        .unwrap_or(false)
 }
 
 fn git_stdout_lossy(cwd: &str, args: &[&str]) -> Option<String> {
-    let output = run(cwd, args).ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).to_string())
+    let output = git_default_read_output(cwd, args).ok()?;
+    output.succeeded().then_some(output.stdout)
 }
 
 fn git_mutation(cwd: &str, args: &[&str], fallback: &str) -> Result<(), WsErr> {
@@ -3492,15 +3529,16 @@ fn prioritize_remote_names(remote_names: &[String]) -> Vec<String> {
 }
 
 fn list_remote_names(cwd: &str) -> Vec<String> {
-    run(cwd, &["remote"])
-        .map(|output| parse_remote_names(&String::from_utf8_lossy(&output.stdout)))
+    git_default_read_output(cwd, &["remote"])
+        .map(|output| parse_remote_names(&output.stdout))
         .unwrap_or_default()
 }
 
 fn branch_exists(cwd: &str, branch: &str) -> bool {
-    git_success(
+    git_success_with_timeout(
         cwd,
         &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")],
+        std::time::Duration::from_secs(5),
     )
 }
 
@@ -3602,20 +3640,18 @@ fn resolve_current_upstream(cwd: &str) -> Option<CurrentUpstream> {
 
 fn read_action_status(cwd: &str) -> Result<GitActionStatus, WsErr> {
     crate::git_domain::schedule_status_upstream_refresh(cwd);
-    let output = run(
+    let output = git_default_read_output(
         cwd,
         &["status", "--porcelain=2", "--branch", "-z"],
     )?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.succeeded() {
+        let stderr = output.stderr;
         return Err(err(format!(
             "git status: {}",
             stderr.trim().lines().next().unwrap_or("git failed")
         )));
     }
-    let parsed = crate::git_domain::parse_git_status_porcelain(&String::from_utf8_lossy(
-        &output.stdout,
-    ));
+    let parsed = crate::git_domain::parse_git_status_porcelain(&output.stdout);
     let ahead_count = if parsed.upstream_ref.is_none() {
         parsed
             .branch
@@ -4278,25 +4314,37 @@ fn handoff_opt_str(payload: &Value, key: &str) -> Option<String> {
 }
 
 fn read_head_ref(cwd: &str) -> Option<String> {
-    run(cwd, &["rev-parse", "HEAD"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
+    let output = git_read_output_with_timeout(
+        cwd,
+        &["rev-parse", "HEAD"],
+        std::time::Duration::from_secs(5),
+    )
+    .ok()?;
+    if !output.succeeded() {
+        return None;
+    }
+    let trimmed = output.stdout.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 fn read_stash_ref(cwd: &str) -> Option<String> {
-    run(cwd, &["rev-parse", "--verify", "--quiet", "refs/stash"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
+    let output = git_read_output_with_timeout(
+        cwd,
+        &["rev-parse", "--verify", "--quiet", "refs/stash"],
+        std::time::Duration::from_secs(5),
+    )
+    .ok()?;
+    if !output.succeeded() {
+        return None;
+    }
+    let trimmed = output.stdout.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 fn has_worktree_changes(cwd: &str) -> bool {
-    run(cwd, &["status", "--porcelain"])
+    git_default_read_output(cwd, &["status", "--porcelain"])
         .ok()
-        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .map(|output| !output.stdout.trim().is_empty())
         .unwrap_or(false)
 }
 
@@ -4342,14 +4390,18 @@ struct PopResult {
 }
 
 fn drop_stash_by_sha(cwd: &str, sha: &str) {
-    let Ok(out) = run(cwd, &["stash", "list", "--format=%H"]) else {
+    let Ok(out) = git_read_output_with_timeout(
+        cwd,
+        &["stash", "list", "--format=%H"],
+        std::time::Duration::from_secs(5),
+    ) else {
         return;
     };
-    if !out.status.success() {
+    if !out.succeeded() {
         return;
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let index = stdout
+    let index = out
+        .stdout
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -4436,18 +4488,23 @@ fn checkout_branch(cwd: &str, branch: &str) -> Result<(), WsErr> {
 }
 
 fn list_local_branches(cwd: &str) -> Vec<String> {
-    run(cwd, &["branch", "--format=%(refname:short)"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default()
+    let Ok(output) = git_read_output_with_timeout(
+        cwd,
+        &["branch", "--format=%(refname:short)"],
+        std::time::Duration::from_secs(10),
+    ) else {
+        return Vec::new();
+    };
+    if !output.succeeded() {
+        return Vec::new();
+    }
+    output
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 struct Recovery {
@@ -5155,6 +5212,40 @@ a
             resolve_committed_head_restore_ref(cwd, Some("feature"), Some("origin/feature")).unwrap(),
             Some("origin/feature".to_string())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_local_git_reads_are_bounded_to_default_max_output_bytes() {
+        let dir = init_template_repo("bounded-read");
+        let cwd = dir.to_string_lossy().to_string();
+        let git = |args: &[&str]| {
+            let output = Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["config", "test.small", "value"]);
+        assert_eq!(read_config_nullable(&cwd, "test.small").as_deref(), Some("value"));
+
+        let config_path = dir.join(".git").join("config");
+        let mut config = std::fs::read_to_string(&config_path).unwrap();
+        config.push_str("[test]\n\tlarge = ");
+        config.push_str(&"x".repeat(DEFAULT_MAX_OUTPUT_BYTES + 1_000));
+        config.push('\n');
+        std::fs::write(&config_path, config).unwrap();
+
+        let error = git_default_read_output(&cwd, &["config", "--get", "test.large"]).unwrap_err();
+        assert!(
+            error.0.contains("exceeded stdout buffer limit (1000000 bytes)"),
+            "{}",
+            error.0
+        );
+        assert_eq!(read_config_nullable(&cwd, "test.large"), None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
