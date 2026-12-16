@@ -1083,4 +1083,42 @@ mod tests {
         restored.stop();
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn enforced_policy_closes_open_legacy_connections() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _guard = remote_sessions::test_lock();
+        let _state = remote_sessions::RemoteAdmissionResetGuard::new();
+        let dir = temp_dir("legacy-close");
+        let flag = Arc::new(AtomicBool::new(false));
+        let fetch_flag = flag.clone();
+        let mut options = RemoteBillingPolicyOptions::basic(
+            dir.clone(),
+            "http://127.0.0.1:13".to_string(),
+            false,
+        );
+        options.poll_interval_ms = Some(60_000);
+        options.fetch_instance = Some(Arc::new(move || {
+            Ok(Some(fetch_flag.load(Ordering::SeqCst)))
+        }));
+        let policy = RemoteBillingPolicy::start(options);
+        policy.refresh();
+        assert!(!remote_sessions::remote_billing_enforced());
+        let closed = Arc::new(AtomicUsize::new(0));
+        let counter = closed.clone();
+        let registration = remote_sessions::register_legacy_connection(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("legacy connection admitted before enforcement");
+        assert!(remote_sessions::remote_connections_open());
+
+        flag.store(true, Ordering::SeqCst);
+        policy.refresh();
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert!(!remote_sessions::remote_connections_open());
+        drop(registration);
+        policy.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

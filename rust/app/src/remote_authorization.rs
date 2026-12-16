@@ -1157,7 +1157,7 @@ pub fn spawn_if_linked() {
     let host_id = link.host_id;
     let owner_user_id = link.owner_user_id;
     let active: Arc<dyn Fn() -> bool + Send + Sync> =
-        Arc::new(|| !crate::remote_sessions::list().is_empty());
+        Arc::new(crate::remote_sessions::remote_connections_open);
     let poller =
         AuthorizationPoller::new(host_id.clone(), client, trust, PollConfig::default())
             .with_active(active)
@@ -1701,6 +1701,7 @@ mod tests {
     #[test]
     fn connection_opened_event_wakes_an_idle_poller_to_active_cadence() {
         let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
         let monotonic = Arc::new(AtomicU64::new(0));
         let clock = monotonic.clone();
         let client = FakeClient::new(Ok(authorization(true, true, vec![], vec![])));
@@ -1710,7 +1711,7 @@ mod tests {
             Arc::new(FakeTrust::default()),
             config(),
         )
-        .with_active(Arc::new(|| !crate::remote_sessions::list().is_empty()))
+        .with_active(Arc::new(crate::remote_sessions::remote_connections_open))
         .with_monotonic_now(Arc::new(move || clock.load(Ordering::SeqCst)));
         let wiring = wire_poller_events(&poller);
 
@@ -1728,6 +1729,12 @@ mod tests {
         assert_eq!(poller.next_delay_ms(), Some(10));
 
         crate::remote_sessions::remove(&id);
+        assert_eq!(poller.wait_ms(), Some(400));
+        let legacy = crate::remote_sessions::register_legacy_connection(|| {})
+            .expect("legacy connection admitted");
+        assert_eq!(poller.wait_ms(), Some(0));
+        drop(legacy);
+        assert_eq!(poller.wait_ms(), Some(400));
         drop(wiring);
     }
 

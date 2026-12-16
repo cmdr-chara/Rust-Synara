@@ -1,13 +1,14 @@
 //! Active remote session registry, the local subset of upstream
 //! remoteSessions/sessionRegistry.ts. Upstream also gates admission on a
-//! commercial-policy flag, a global deployment billing policy, and an
-//! account-mediated admission guard; this port keeps those admission
-//! semantics while legacy HTTP sockets remain out of scope. The registry owns
-//! which devices hold live sessions, since when, until when, and the ability
-//! to drop them — individually, at credential expiry, or wholesale when trust
-//! or authorization changes.
+//! commercial-policy flag, a global deployment billing policy, an
+//! account-mediated admission guard, and controller-attested SSH admission;
+//! this port keeps those admission semantics, including legacy HTTP/WebSocket
+//! connection registration and enforcement. The registry owns which devices
+//! hold live sessions, since when, until when, and the ability to drop them —
+//! individually, at credential expiry, or wholesale when trust, authorization,
+//! or billing policy changes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -128,6 +129,7 @@ struct RemoteAdmissionState {
     admission_guard: Option<(u64, AdmissionGuard)>,
     global_billing_policy: Option<(u64, GlobalBillingPolicy)>,
     next_policy_id: u64,
+    controller_attested: usize,
 }
 
 fn remote_admission_state() -> &'static Mutex<RemoteAdmissionState> {
@@ -177,13 +179,21 @@ pub struct AdmissionGuardRelease {
 
 impl Drop for AdmissionGuardRelease {
     fn drop(&mut self) {
-        let mut state = admission_state();
-        if state
-            .admission_guard
-            .as_ref()
-            .is_some_and(|(id, _)| *id == self.id)
-        {
-            state.admission_guard = None;
+        let cleared = {
+            let mut state = admission_state();
+            if state
+                .admission_guard
+                .as_ref()
+                .is_some_and(|(id, _)| *id == self.id)
+            {
+                state.admission_guard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared && remote_billing_enforced() {
+            close_legacy_connections();
         }
     }
 }
@@ -233,12 +243,45 @@ pub fn register_global_billing_policy(policy: GlobalBillingPolicy) -> GlobalBill
     GlobalBillingPolicyRelease { id }
 }
 
+/// A desktop-managed SSH host has no account link: its controlling desktop
+/// checks Alto before each SSH session. Only the SSH-trusted ingress registers
+/// this, and only on a host that runs no Remote v2 ingress.
+pub struct ControllerAttestedAdmissionRelease {
+    active: bool,
+}
+
+impl ControllerAttestedAdmissionRelease {
+    /// Idempotent release, matching upstream's returned unsubscribe closure.
+    pub fn release(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut state = admission_state();
+        state.controller_attested = state.controller_attested.saturating_sub(1);
+    }
+}
+
+impl Drop for ControllerAttestedAdmissionRelease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+pub fn register_controller_attested_admission() -> ControllerAttestedAdmissionRelease {
+    let mut state = admission_state();
+    state.controller_attested = state.controller_attested.saturating_add(1);
+    ControllerAttestedAdmissionRelease { active: true }
+}
+
 /// Billing enforcement is only effective when the current admission guard
-/// admits a paid lease for the registered deployment authority.
+/// admits a paid lease for the registered deployment authority, unless a
+/// controller-attested ingress is active.
 pub fn can_admit_remote_session() -> bool {
-    let (enforced, guard, policy_authority) = {
+    let (controller_attested, enforced, guard, policy_authority) = {
         let state = admission_state();
         (
+            state.controller_attested,
             state.remote_billing_enforced,
             state
                 .admission_guard
@@ -250,6 +293,9 @@ pub fn can_admit_remote_session() -> bool {
                 .map(|(_, policy)| (policy.authority.clone(), policy.clone())),
         )
     };
+    if controller_attested > 0 {
+        return true;
+    }
     let enforced = enforced
         || policy_authority
             .as_ref()
@@ -301,12 +347,132 @@ pub fn prepare_billing_policy() {
     }
 }
 
-/// Whether any remote session is live. Legacy HTTP sockets are not part of
-/// this Rust host surface, so sessions are the complete set of open work.
+pub const REMOTE_AUTHORIZATION_UNAVAILABLE_MESSAGE: &str = "Remote authorization unavailable.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteSessionAdmissionRefused;
+
+/// A verified session is local only when its trusted issuance recorded that
+/// fact. Every other verified session waits on admission freshness and must be
+/// currently admissible; local sessions never wait on the account service.
+pub fn require_remote_session_admission(
+    access_origin: Option<&str>,
+) -> Result<(), RemoteSessionAdmissionRefused> {
+    if access_origin == Some("local") {
+        return Ok(());
+    }
+    prepare_remote_admission();
+    if can_admit_remote_session() {
+        Ok(())
+    } else {
+        Err(RemoteSessionAdmissionRefused)
+    }
+}
+
+type LegacyClose = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct LegacyConnectionRegistry {
+    next_id: u64,
+    connections: BTreeMap<u64, LegacyClose>,
+}
+
+fn legacy_connection_registry() -> &'static Mutex<LegacyConnectionRegistry> {
+    static REGISTRY: OnceLock<Mutex<LegacyConnectionRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(LegacyConnectionRegistry::default()))
+}
+
+/// Ownership handle for one registered legacy connection. Dropping or
+/// unregistering it removes only that registration; it never invokes the close
+/// callback.
+pub struct LegacyConnectionRegistration {
+    id: Option<u64>,
+}
+
+impl LegacyConnectionRegistration {
+    pub fn unregister(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        legacy_connection_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .connections
+            .remove(&id);
+    }
+}
+
+impl Drop for LegacyConnectionRegistration {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
+/// Registers one legacy HTTP/WebSocket connection, whose close callback pauses
+/// the stream on admission loss. Admission is refused before registration when
+/// the current policy does not admit a remote session; a refused callback is
+/// neither stored nor notified. Returning the handle mirrors upstream's
+/// unsubscribe closure.
+pub fn register_legacy_connection(
+    close: impl Fn() + Send + Sync + 'static,
+) -> Option<LegacyConnectionRegistration> {
+    if !can_admit_remote_session() {
+        return None;
+    }
+    let id = {
+        let mut registry = legacy_connection_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let id = registry.next_id;
+        registry.next_id = registry.next_id.wrapping_add(1);
+        registry.connections.insert(id, Arc::new(close));
+        id
+    };
+    notify_connection_opened();
+    Some(LegacyConnectionRegistration { id: Some(id) })
+}
+
+/// Upstream `runWithRemoteAdmission`'s registration step: prepare admission
+/// freshness first, then attempt registration. The caller releases the returned
+/// handle when its connection ends.
+pub fn admit_legacy_connection(
+    close: impl Fn() + Send + Sync + 'static,
+) -> Option<LegacyConnectionRegistration> {
+    prepare_remote_admission();
+    register_legacy_connection(close)
+}
+
+/// Closes every registered legacy connection, removing each from the registry
+/// before invoking its close callback so reentrant unregister or close calls are
+/// harmless. The registry lock is released before any callback runs.
+fn close_legacy_connections() {
+    let drained: Vec<LegacyClose> = {
+        let mut registry = legacy_connection_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        std::mem::take(&mut registry.connections)
+            .into_values()
+            .collect()
+    };
+    for close in drained {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| close()));
+    }
+}
+
+/// Whether any remote session or legacy connection is live: what a policy
+/// change or revocation must reach in time.
 pub fn remote_connections_open() -> bool {
-    !registry()
+    if !registry()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+        .is_empty()
+    {
+        return true;
+    }
+    !legacy_connection_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .connections
         .is_empty()
 }
 
@@ -314,6 +480,11 @@ pub fn remote_connections_open() -> bool {
 pub(crate) fn reset_remote_admission_for_test() {
     let mut state = admission_state();
     *state = RemoteAdmissionState::default();
+    legacy_connection_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .connections
+        .clear();
 }
 
 #[cfg(test)]
@@ -500,10 +671,14 @@ pub fn close_all() {
     );
 }
 
-/// Closes every live session with an explicit reason and close code. Repeated
-/// calls are harmless because entries leave the registry before signaling.
+/// Closes every live session with an explicit reason and close code, plus every
+/// legacy connection while billing enforcement is active. Repeated calls are
+/// harmless because entries leave the registry before signaling.
 pub fn close_all_with(reason: &str, code: u16) {
     drop_where(|_| true, reason, code);
+    if remote_billing_enforced() {
+        close_legacy_connections();
+    }
 }
 
 /// Revalidates live sessions against the current account authorization
@@ -990,5 +1165,311 @@ mod tests {
         assert_eq!(billing_policy_revision(), before.wrapping_add(1));
         set_remote_billing_enforced(false);
         assert_eq!(billing_policy_revision(), before.wrapping_add(2));
+    }
+
+    #[test]
+    fn legacy_connections_remain_open_while_billing_enforcement_is_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = test_lock();
+        let _state = RemoteAdmissionResetGuard::new();
+        let closed = Arc::new(AtomicUsize::new(0));
+        let counter = closed.clone();
+        let release = register_legacy_connection(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("unenforced admission allows a legacy connection");
+        assert!(remote_connections_open());
+        let guard_release = register_admission_guard(AdmissionGuard::new(
+            "https://account.example",
+            || false,
+        ));
+        close_all_with(
+            "Remote authorization unavailable",
+            REMOTE_SESSION_RESTART_CLOSE_CODE,
+        );
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        drop(guard_release);
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        assert!(remote_connections_open());
+        assert!(can_admit_remote_session());
+        assert!(list().is_empty());
+        drop(release);
+        assert!(!remote_connections_open());
+    }
+
+    #[test]
+    fn enforced_legacy_admission_follows_guard_replacement_and_release() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _guard = test_lock();
+        let _state = RemoteAdmissionResetGuard::new();
+        set_remote_billing_enforced(true);
+        let close = |closed: &Arc<AtomicUsize>| {
+            let closed = closed.clone();
+            move || {
+                closed.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let closed = Arc::new(AtomicUsize::new(0));
+        assert!(!can_admit_remote_session());
+        assert!(register_legacy_connection(close(&closed)).is_none());
+
+        let release_old_guard = register_admission_guard(AdmissionGuard::new(
+            "https://account.example",
+            || true,
+        ));
+        let registered = register_legacy_connection(close(&closed));
+        assert!(registered.is_some());
+        let available = Arc::new(AtomicBool::new(true));
+        let flag = available.clone();
+        let release_guard = register_admission_guard(AdmissionGuard::new(
+            "https://account.example",
+            move || flag.load(Ordering::SeqCst),
+        ));
+        drop(release_old_guard);
+        assert!(can_admit_remote_session());
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+
+        available.store(false, Ordering::SeqCst);
+        assert!(!can_admit_remote_session());
+        assert!(register_legacy_connection(close(&closed)).is_none());
+        close_all_with(
+            "Remote authorization unavailable",
+            REMOTE_SESSION_RESTART_CLOSE_CODE,
+        );
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert!(!remote_connections_open());
+        drop(release_guard);
+        assert!(!can_admit_remote_session());
+
+        let recovered = Arc::new(AtomicUsize::new(0));
+        let recovered_guard = register_admission_guard(AdmissionGuard::new(
+            "https://account.example",
+            || true,
+        ));
+        let recovered_registration = register_legacy_connection(close(&recovered));
+        assert!(recovered_registration.is_some());
+        assert!(remote_connections_open());
+        drop(recovered_guard);
+        assert_eq!(recovered.load(Ordering::SeqCst), 1);
+        // A stale handle dropped after enforcement closed it never invokes the callback.
+        drop(registered);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        drop(recovered_registration);
+        assert_eq!(recovered.load(Ordering::SeqCst), 1);
+        assert!(!can_admit_remote_session());
+        assert!(list().is_empty());
+        assert!(!remote_connections_open());
+    }
+
+    #[test]
+    fn legacy_registration_refuses_before_storage_and_unregister_skips_close_callback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = test_lock();
+        let _state = RemoteAdmissionResetGuard::new();
+        set_remote_billing_enforced(true);
+        let closed = Arc::new(AtomicUsize::new(0));
+        let listeners = Arc::new(AtomicUsize::new(0));
+        let listener_counter = listeners.clone();
+        let subscription = on_connection_opened(move || {
+            listener_counter.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let counter = closed.clone();
+        assert!(register_legacy_connection(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .is_none());
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        assert_eq!(listeners.load(Ordering::SeqCst), 0);
+        assert!(!remote_connections_open());
+
+        set_remote_billing_enforced(false);
+        let counter = closed.clone();
+        let mut registration = register_legacy_connection(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("unenforced registration");
+        assert_eq!(listeners.load(Ordering::SeqCst), 1);
+        assert!(remote_connections_open());
+        registration.unregister();
+        registration.unregister();
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        assert!(!remote_connections_open());
+
+        let counter = closed.clone();
+        let second = register_legacy_connection(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("second registration");
+        assert_eq!(listeners.load(Ordering::SeqCst), 2);
+        drop(second);
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        assert!(!remote_connections_open());
+
+        drop(subscription);
+        let counter = closed.clone();
+        let third = register_legacy_connection(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("third registration");
+        assert_eq!(listeners.load(Ordering::SeqCst), 2);
+        drop(third);
+    }
+
+    #[test]
+    fn close_all_closes_registered_legacy_connections_once_without_holding_locks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = test_lock();
+        let _state = RemoteAdmissionResetGuard::new();
+        set_remote_billing_enforced(true);
+        let _guard_release = register_admission_guard(AdmissionGuard::new(
+            "https://account.example",
+            || true,
+        ));
+        let first = Arc::new(AtomicUsize::new(0));
+        let first_counter = first.clone();
+        let registration = register_legacy_connection(move || {
+            // Reentering the registry from the close callback must not deadlock.
+            let _ = remote_connections_open();
+            let _ = can_admit_remote_session();
+            first_counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("first legacy connection");
+        let second = Arc::new(AtomicUsize::new(0));
+        let second_counter = second.clone();
+        let second_registration = register_legacy_connection(move || {
+            second_counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("second legacy connection");
+        assert!(remote_connections_open());
+
+        drop(registration);
+        close_all_with("remote access disabled", HOST_SESSION_CLOSE_REVOKED);
+        assert_eq!(first.load(Ordering::SeqCst), 0);
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+        drop(second_registration);
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+        close_all_with("remote access disabled", HOST_SESSION_CLOSE_REVOKED);
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+        assert!(!remote_connections_open());
+    }
+
+    #[test]
+    fn controller_attested_admission_bypasses_enforced_guard_and_release_is_idempotent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = test_lock();
+        let _state = RemoteAdmissionResetGuard::new();
+        set_remote_billing_enforced(true);
+        assert!(!can_admit_remote_session());
+        let mut first = register_controller_attested_admission();
+        assert!(can_admit_remote_session());
+        let mut second = register_controller_attested_admission();
+        let closed = Arc::new(AtomicUsize::new(0));
+        let counter = closed.clone();
+        let registration = register_legacy_connection(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("controller-attested admission admits the connection");
+
+        first.release();
+        first.release();
+        assert!(can_admit_remote_session());
+        // closeAll still enforces legacy cleanup while enforcement is active.
+        close_all_with("remote access disabled", HOST_SESSION_CLOSE_REVOKED);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert!(can_admit_remote_session());
+        drop(registration);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+
+        second.release();
+        assert!(!can_admit_remote_session());
+        assert!(!remote_connections_open());
+    }
+
+    #[test]
+    fn require_remote_session_admission_skips_prepare_only_for_local_issuance() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _guard = test_lock();
+        let _state = RemoteAdmissionResetGuard::new();
+        set_remote_billing_enforced(true);
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let prepare_counter = prepares.clone();
+        let available = Arc::new(AtomicBool::new(false));
+        let flag = available.clone();
+        let _guard_release = register_admission_guard(
+            AdmissionGuard::new("https://account.example", move || {
+                flag.load(Ordering::SeqCst)
+            })
+            .with_prepare(move || {
+                prepare_counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        assert_eq!(require_remote_session_admission(Some("local")), Ok(()));
+        assert_eq!(prepares.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            require_remote_session_admission(Some("remote")),
+            Err(RemoteSessionAdmissionRefused)
+        );
+        assert_eq!(prepares.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            require_remote_session_admission(None),
+            Err(RemoteSessionAdmissionRefused)
+        );
+        assert_eq!(prepares.load(Ordering::SeqCst), 2);
+
+        available.store(true, Ordering::SeqCst);
+        assert_eq!(require_remote_session_admission(Some("remote")), Ok(()));
+        assert_eq!(prepares.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            REMOTE_AUTHORIZATION_UNAVAILABLE_MESSAGE,
+            "Remote authorization unavailable."
+        );
+    }
+
+    #[test]
+    fn admit_legacy_connection_prepares_freshness_before_refusing_or_registering() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _guard = test_lock();
+        let _state = RemoteAdmissionResetGuard::new();
+        set_remote_billing_enforced(true);
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let prepare_counter = prepares.clone();
+        let available = Arc::new(AtomicBool::new(false));
+        let flag = available.clone();
+        let _guard_release = register_admission_guard(
+            AdmissionGuard::new("https://account.example", move || {
+                flag.load(Ordering::SeqCst)
+            })
+            .with_prepare(move || {
+                prepare_counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let listeners = Arc::new(AtomicUsize::new(0));
+        let listener_counter = listeners.clone();
+        let subscription = on_connection_opened(move || {
+            listener_counter.fetch_add(1, Ordering::SeqCst);
+        });
+
+        assert!(admit_legacy_connection(|| {}).is_none());
+        assert_eq!(prepares.load(Ordering::SeqCst), 1);
+        assert_eq!(listeners.load(Ordering::SeqCst), 0);
+
+        available.store(true, Ordering::SeqCst);
+        let registration = admit_legacy_connection(|| {});
+        assert!(registration.is_some());
+        assert_eq!(prepares.load(Ordering::SeqCst), 2);
+        assert_eq!(listeners.load(Ordering::SeqCst), 1);
+        assert!(remote_connections_open());
+        drop(registration);
+        assert!(!remote_connections_open());
+        drop(subscription);
     }
 }
