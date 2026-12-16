@@ -2615,20 +2615,54 @@ fn stash_drop(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
     Ok(None)
 }
 
-fn remove_index_lock(cwd: &str) -> Result<Option<Value>, WsErr> {
-    require_repo(cwd)?;
-    let git_dir = stdout(cwd, &["rev-parse", "--git-dir"], "git rev-parse failed")?;
-    let git_dir = git_dir.trim();
-    let lock = if std::path::Path::new(git_dir).is_absolute() {
-        std::path::PathBuf::from(git_dir)
+const REMOVE_INDEX_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Mirrors upstream's post-`--git-path` validation: the trimmed path must be
+/// non-empty and have `index.lock` as its basename, otherwise it is rejected
+/// with the upstream `GitCore.removeIndexLock` command error. Relative paths
+/// resolve against `cwd`, matching upstream `path.resolve`.
+fn resolve_index_lock_path(cwd: &str, raw_lock_path: &str) -> Result<std::path::PathBuf, WsErr> {
+    let raw = raw_lock_path.trim();
+    let basename_is_lock = std::path::Path::new(raw)
+        .file_name()
+        .map(|name| name == std::ffi::OsStr::new("index.lock"))
+        .unwrap_or(false);
+    if raw.is_empty() || !basename_is_lock {
+        return Err(crate::git_pr::git_command_error(
+            "GitCore.removeIndexLock",
+            cwd,
+            &["rev-parse", "--git-path", "index.lock"],
+            "Git did not return a valid index lock path.",
+        ));
+    }
+    let path = std::path::Path::new(raw);
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        std::path::Path::new(cwd).join(git_dir)
-    }
-    .join("index.lock");
-    if lock.exists() {
-        std::fs::remove_file(&lock)
-            .map_err(|e| err(format!("failed to remove index.lock: {e}")))?;
-    }
+        std::path::Path::new(cwd).join(path)
+    })
+}
+
+fn remove_index_lock(cwd: &str) -> Result<Option<Value>, WsErr> {
+    let resolve_args = ["rev-parse", "--git-path", "index.lock"];
+    let output = crate::git_pr::git_timed_output_required(
+        "GitCore.removeIndexLock.resolvePath",
+        cwd,
+        &resolve_args,
+        REMOVE_INDEX_LOCK_TIMEOUT,
+        None,
+    )?;
+    let lock_path = resolve_index_lock_path(cwd, &output.stdout)?;
+    // Upstream always attempts the removal so a missing lock surfaces as an
+    // error instead of being silently treated as success.
+    std::fs::remove_file(&lock_path).map_err(|cause| {
+        crate::git_pr::git_command_error(
+            "GitCore.removeIndexLock",
+            cwd,
+            &["rm", &lock_path.to_string_lossy()],
+            &cause.to_string(),
+        )
+    })?;
     Ok(None)
 }
 
@@ -3663,5 +3697,181 @@ mod checkout_stash_mutation_tests {
         assert!(error.0.contains(cwd), "{}", error.0);
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+}
+
+#[cfg(test)]
+mod remove_index_lock_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "synara-ril-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    fn init_repo(tag: &str) -> PathBuf {
+        let dir = temp_path(tag);
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.name", "Remove Index Lock Test"]);
+        git(&dir, &["config", "user.email", "ril@example.test"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "seed"]);
+        dir
+    }
+
+    fn git_path_lock(dir: &Path) -> PathBuf {
+        let raw = git(dir, &["rev-parse", "--git-path", "index.lock"]);
+        let raw = raw.trim();
+        if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            dir.join(raw)
+        }
+    }
+
+    #[test]
+    fn resolve_index_lock_path_rejects_invalid_basenames() {
+        let cwd = "C:\\repo";
+        let expected = crate::git_pr::git_command_error(
+            "GitCore.removeIndexLock",
+            cwd,
+            &["rev-parse", "--git-path", "index.lock"],
+            "Git did not return a valid index lock path.",
+        );
+        for raw in ["", "   ", ".git/other.lock", ".git/index.lock.bak", ".git"] {
+            let error = resolve_index_lock_path(cwd, raw).unwrap_err();
+            assert_eq!(error.0, expected.0, "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_index_lock_path_resolves_relative_and_keeps_absolute() {
+        assert_eq!(
+            resolve_index_lock_path("C:\\repo", ".git/index.lock").unwrap(),
+            Path::new("C:\\repo").join(".git/index.lock")
+        );
+        let absolute = std::env::temp_dir().join("other-repo").join("index.lock");
+        let raw = absolute.to_string_lossy().to_string();
+        assert_eq!(resolve_index_lock_path("C:\\repo", &raw).unwrap(), absolute);
+    }
+
+    #[test]
+    fn remove_index_lock_removes_repository_lock() {
+        let repo = init_repo("remove");
+        let cwd = repo.to_str().unwrap();
+        let lock_path = repo.join(".git").join("index.lock");
+        std::fs::write(&lock_path, "").unwrap();
+        assert!(lock_path.exists());
+
+        let result = handle("git.removeIndexLock", &json!({"cwd": cwd})).unwrap();
+        assert!(result.is_none());
+        assert!(!lock_path.exists());
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn remove_index_lock_surfaces_missing_lock_error() {
+        let repo = init_repo("missing");
+        let cwd = repo.to_str().unwrap();
+        let lock_path = git_path_lock(&repo);
+        assert!(!lock_path.exists());
+
+        let error = handle("git.removeIndexLock", &json!({"cwd": cwd})).unwrap_err();
+        let expected_prefix = format!(
+            "Git command failed in GitCore.removeIndexLock: git rm {} ({cwd}) - ",
+            lock_path.to_string_lossy()
+        );
+        assert!(error.0.starts_with(&expected_prefix), "{}", error.0);
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn remove_index_lock_reports_relative_path_resolution_failure() {
+        let dir = temp_path("no-repo");
+        // A missing cwd makes `git -C` fail deterministically, independent of
+        // whether the OS temp directory happens to sit inside a repository.
+        let cwd = dir.join("absent").to_string_lossy().to_string();
+
+        let error = handle("git.removeIndexLock", &json!({"cwd": cwd})).unwrap_err();
+        assert!(
+            error.0.starts_with(
+                "Git command failed in GitCore.removeIndexLock.resolvePath: git rev-parse --git-path index.lock ("
+            ),
+            "{}",
+            error.0
+        );
+        assert!(error.0.contains(&cwd), "{}", error.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_index_lock_follows_linked_worktree_gitfile_indirection() {
+        let repo = init_repo("worktree");
+        let worktree = repo.with_file_name(format!(
+            "{}-wt",
+            repo.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(&worktree);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "linked",
+                worktree.to_str().unwrap(),
+            ],
+        );
+
+        let main_lock = repo.join(".git").join("index.lock");
+        let worktree_lock = git_path_lock(&worktree);
+        // The linked worktree's lock resolves through its gitfile into the
+        // shared common dir, not the main worktree's `.git/index.lock`.
+        assert_ne!(worktree_lock, main_lock);
+        std::fs::write(&main_lock, "").unwrap();
+        std::fs::write(&worktree_lock, "").unwrap();
+
+        let result = handle(
+            "git.removeIndexLock",
+            &json!({"cwd": worktree.to_str().unwrap()}),
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert!(!worktree_lock.exists());
+        assert!(main_lock.exists());
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&worktree);
     }
 }
