@@ -35,7 +35,6 @@ pub enum ShellCommand {
     SetClaudeEnableArtifacts(bool),
     SetClaudeBinaryPath(String, String),
     SetClaudeHomePath(String, String),
-    SetArchiveDeletesOrphanedWorktree(bool),
     ResetProviderEnablement(Vec<String>, Vec<String>),
     UpdateCustomModels(Vec<(String, Vec<String>, Vec<String>)>),
     RefreshProviders,
@@ -70,6 +69,8 @@ pub enum ShellCommand {
     },
     ArchiveThread(String),
     UnarchiveThread(String),
+    ArchiveUndoExpired(String, i64),
+    ArchiveCleanupDismissed(String, i64),
     PinThread(String, bool),
     DeleteThread(String),
     RenameThread(String, String),
@@ -140,6 +141,66 @@ pub fn shared_client() -> Option<Arc<Client>> {
 }
 
 static SIDEBAR_PALETTE_QUERY_SIGNAL: OnceLock<Sender<()>> = OnceLock::new();
+
+const ARCHIVE_UNDO_TOAST_DURATION: Duration = Duration::from_secs(8);
+
+#[derive(Default)]
+struct ArchiveCleanupState {
+    sequences_by_thread_id: std::collections::HashMap<String, i64>,
+    undo_pending_thread_ids: std::collections::HashSet<String>,
+}
+
+static ARCHIVE_CLEANUP_STATE: OnceLock<Mutex<ArchiveCleanupState>> = OnceLock::new();
+
+fn archive_cleanup_state() -> &'static Mutex<ArchiveCleanupState> {
+    ARCHIVE_CLEANUP_STATE.get_or_init(|| Mutex::new(ArchiveCleanupState::default()))
+}
+
+fn register_archive_cleanup_sequence(thread_id: &str, sequence: i64) {
+    archive_cleanup_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sequences_by_thread_id
+        .insert(thread_id.to_string(), sequence);
+}
+
+pub(crate) fn begin_archive_undo(thread_id: &str) {
+    archive_cleanup_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .undo_pending_thread_ids
+        .insert(thread_id.to_string());
+}
+
+fn clear_archive_cleanup_state(thread_id: &str) {
+    let mut state = archive_cleanup_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state.sequences_by_thread_id.remove(thread_id);
+    state.undo_pending_thread_ids.remove(thread_id);
+}
+
+fn finish_archive_undo(thread_id: &str) {
+    archive_cleanup_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .undo_pending_thread_ids
+        .remove(thread_id);
+}
+
+fn claim_archive_cleanup_sequence(thread_id: &str, sequence: i64) -> bool {
+    let mut state = archive_cleanup_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if state.undo_pending_thread_ids.contains(thread_id) {
+        return false;
+    }
+    if state.sequences_by_thread_id.get(thread_id).copied() != Some(sequence) {
+        return false;
+    }
+    state.sequences_by_thread_id.remove(thread_id);
+    true
+}
 
 pub(crate) fn signal_sidebar_palette_query_changed() {
     if let Some(tx) = SIDEBAR_PALETTE_QUERY_SIGNAL.get() {
@@ -1147,6 +1208,12 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 }
                 ShellCommand::ArchiveThread(tid) => archive_thread(&client, &handle, tid),
                 ShellCommand::UnarchiveThread(tid) => unarchive_thread(&client, &handle, tid),
+                ShellCommand::ArchiveUndoExpired(tid, sequence) => {
+                    finish_archive_undo_cleanup(&client, &handle, &tid, sequence)
+                }
+                ShellCommand::ArchiveCleanupDismissed(tid, sequence) => {
+                    finish_archive_undo_cleanup(&client, &handle, &tid, sequence)
+                }
                 ShellCommand::FetchBillingStatus => fetch_billing_status(&client, &handle),
                 ShellCommand::BillingCheckout(interval) => billing_redirect(&client, &handle, "account.billingCheckout", json!({ "interval": interval }), "Opened checkout in browser"),
                 ShellCommand::BillingPortal => billing_redirect(&client, &handle, "account.billingPortal", json!({}), "Opened billing portal in browser"),
@@ -1409,12 +1476,6 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                             push_error_toast(s, "Claude setting update failed", &error);
                         }),
                     }
-                }
-                ShellCommand::SetArchiveDeletesOrphanedWorktree(enabled) => {
-                    let _ = client.call_result(
-                        "server.updateSettings",
-                        json!({"archiveDeletesOrphanedWorktree": enabled}),
-                    );
                 }
                 ShellCommand::ResetProviderEnablement(providers, rollback_disabled) => {
                     let mut providers_patch = Map::new();
@@ -3192,8 +3253,15 @@ fn dispatch_thread_command(
 
 fn archive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
     match dispatch_thread_command(client, "thread.archive", &tid) {
-        Ok(Some(_)) => {
+        Ok(Some(receipt)) => {
+            let sequence = receipt.get("sequence").and_then(Value::as_i64);
+            if let Some(sequence) = sequence {
+                register_archive_cleanup_sequence(&tid, sequence);
+                schedule_archive_cleanup_expiry(&tid, sequence);
+            }
             refresh_shell_snapshot(client, handle);
+            let toast_tid = tid.clone();
+            let toast_sequence = sequence;
             handle.update(move |s, _tx| {
                 let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
                 s.toasts.push(crate::state::ToastRow {
@@ -3201,7 +3269,8 @@ fn archive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Str
                     title: "Thread archived".into(),
                     body: "It was removed from the sidebar.".into(),
                     action_label: "Undo".into(),
-                    action_thread_id: tid.clone(),
+                    action_thread_id: toast_tid,
+                    archive_cleanup_sequence: toast_sequence,
                     ..Default::default()
                 });
             });
@@ -3218,6 +3287,7 @@ fn archive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Str
 fn unarchive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
     match dispatch_thread_command(client, "thread.unarchive", &tid) {
         Ok(Some(_)) => {
+            clear_archive_cleanup_state(&tid);
             refresh_shell_snapshot(client, handle);
             handle.update(move |s, _tx| {
                 s.archive_delete_confirm = None;
@@ -3225,10 +3295,176 @@ fn unarchive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: S
             });
         }
         Ok(None) => {
+            finish_archive_undo(&tid);
             handle.update(|s, _tx| push_error_toast(s, "Thread not restored", "The backend returned an empty reply."));
         }
         Err(error) => {
+            finish_archive_undo(&tid);
             handle.update(move |s, _tx| push_error_toast(s, "Thread not restored", &error));
+        }
+    }
+}
+
+struct ArchiveCleanupTarget {
+    cwd: String,
+    path: String,
+}
+
+fn resolve_archive_cleanup_target(
+    archived: bool,
+    worktree_path: &str,
+    associated_worktree_path: &str,
+    project_root: Option<&str>,
+) -> Option<ArchiveCleanupTarget> {
+    if !archived {
+        return None;
+    }
+    let path = [worktree_path, associated_worktree_path]
+        .into_iter()
+        .map(str::trim)
+        .find(|value| !value.is_empty())?;
+    let cwd = project_root?.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    Some(ArchiveCleanupTarget {
+        cwd: cwd.to_string(),
+        path: path.to_string(),
+    })
+}
+
+fn archive_cleanup_target_from_state(
+    s: &ShellState,
+    thread_id: &str,
+) -> Option<ArchiveCleanupTarget> {
+    if !s
+        .settings_toggles
+        .get("wt-delete-on-archive")
+        .copied()
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let thread = s.threads.iter().find(|thread| thread.id == thread_id)?;
+    let project_root = s
+        .projects
+        .iter()
+        .find(|project| project.id == thread.project_id)
+        .map(|project| project.root.as_str());
+    resolve_archive_cleanup_target(
+        !thread.archived_at.is_empty(),
+        &thread.worktree_path,
+        &thread.associated_worktree_path,
+        project_root,
+    )
+}
+
+fn format_worktree_path_for_display(worktree_path: &str) -> String {
+    let trimmed = worktree_path.trim();
+    if trimmed.is_empty() {
+        return worktree_path.to_string();
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let normalized = normalized.trim_end_matches('/');
+    let last = normalized.rsplit('/').next().unwrap_or("").trim();
+    if last.is_empty() {
+        trimmed.to_string()
+    } else {
+        last.to_string()
+    }
+}
+
+fn schedule_archive_cleanup_expiry(thread_id: &str, sequence: i64) {
+    let thread_id = thread_id.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(ARCHIVE_UNDO_TOAST_DURATION);
+        send(ShellCommand::ArchiveUndoExpired(thread_id, sequence));
+    });
+}
+
+fn discard_archive_undo_toast(
+    handle: &AppHandle<ShellState>,
+    thread_id: &str,
+    sequence: i64,
+) {
+    let thread_id = thread_id.to_string();
+    handle.update(move |s, _tx| {
+        s.toasts.retain(|toast| {
+            !(toast.action_thread_id == thread_id
+                && toast.archive_cleanup_sequence == Some(sequence))
+        });
+    });
+}
+
+fn finish_archive_undo_cleanup(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    thread_id: &str,
+    sequence: i64,
+) {
+    discard_archive_undo_toast(handle, thread_id, sequence);
+    release_archived_worktree(client, handle, thread_id, sequence);
+}
+
+fn release_archived_worktree(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    thread_id: &str,
+    sequence: i64,
+) {
+    if !claim_archive_cleanup_sequence(thread_id, sequence) {
+        return;
+    }
+    let (tx, rx) = channel();
+    let lookup_thread_id = thread_id.to_string();
+    handle.update(move |s, _tx| {
+        let _ = tx.send(archive_cleanup_target_from_state(s, &lookup_thread_id));
+    });
+    let Some(target) = rx.recv().ok().flatten() else {
+        return;
+    };
+    let display_name = format_worktree_path_for_display(&target.path);
+    let payload = json!({
+        "cwd": target.cwd,
+        "path": target.path.clone(),
+        "force": false,
+        "reclaimTemporaryBranch": false,
+        "archiveCleanup": {
+            "threadId": thread_id,
+            "archiveSequence": sequence,
+        },
+    });
+    match client.call_result("git.removeWorktree", payload) {
+        Ok(_) => {
+            let body =
+                format!("{display_name} was deleted. Its branch remains available for recovery.");
+            handle.update(move |s, _tx| {
+                let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
+                s.toasts.push(crate::state::ToastRow {
+                    id,
+                    title: "Worktree removed".into(),
+                    body,
+                    ..Default::default()
+                });
+            });
+        }
+        Err(error) => {
+            eprintln!(
+                "Kept worktree after archiving its thread: threadId={} worktreePath={} error={}",
+                thread_id, target.path, error
+            );
+            let body = format!(
+                "{display_name} could not be removed safely. Check its task, Git status, or connection."
+            );
+            handle.update(move |s, _tx| {
+                let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
+                s.toasts.push(crate::state::ToastRow {
+                    id,
+                    title: "Worktree kept".into(),
+                    body,
+                    ..Default::default()
+                });
+            });
         }
     }
 }
@@ -5785,5 +6021,112 @@ mod plugin_logo_tests {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="8"><rect width="10" height="8" fill="#f00"/></svg>"##;
         let pixels = decode_plugin_logo_bytes(svg).expect("svg should rasterize");
         assert_eq!(pixels.size().0, 40);
+    }
+}
+
+#[cfg(test)]
+mod archive_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn display_name_uses_the_last_path_component() {
+        assert_eq!(
+            format_worktree_path_for_display("/home/user/.synara/worktrees/repo/feature-a"),
+            "feature-a",
+        );
+        assert_eq!(
+            format_worktree_path_for_display("C:\\worktrees\\feature-a\\"),
+            "feature-a",
+        );
+        assert_eq!(
+            format_worktree_path_for_display("/tmp/custom-worktrees/my-worktree/"),
+            "my-worktree",
+        );
+        assert_eq!(format_worktree_path_for_display("  "), "  ");
+    }
+
+    #[test]
+    fn target_resolution_falls_back_to_the_associated_worktree_and_requires_archive() {
+        let target = resolve_archive_cleanup_target(
+            true,
+            " ",
+            " /worktrees/feature-a ",
+            Some(" /repo "),
+        )
+        .expect("associated worktree should resolve");
+        assert_eq!(target.cwd, "/repo");
+        assert_eq!(target.path, "/worktrees/feature-a");
+
+        assert!(resolve_archive_cleanup_target(false, "/worktrees/a", "", Some("/repo")).is_none());
+        assert!(resolve_archive_cleanup_target(true, "/worktrees/a", "", None).is_none());
+        assert!(resolve_archive_cleanup_target(true, "/worktrees/a", "", Some(" ")).is_none());
+        assert!(resolve_archive_cleanup_target(true, " ", " ", Some("/repo")).is_none());
+    }
+
+    #[test]
+    fn target_resolution_reads_the_archived_thread_and_local_setting() {
+        let mut state = crate::state::ShellState::default();
+        state
+            .settings_toggles
+            .insert("wt-delete-on-archive".into(), true);
+        state.projects.push(crate::state::ProjectRow {
+            id: "project-1".into(),
+            root: "C:/repo".into(),
+            ..Default::default()
+        });
+        state.threads.push(crate::state::ThreadRow {
+            id: "thread-1".into(),
+            project_id: "project-1".into(),
+            archived_at: "2026-09-01T00:00:00.000Z".into(),
+            worktree_path: "C:/worktrees/feature-a".into(),
+            ..Default::default()
+        });
+
+        let target = archive_cleanup_target_from_state(&state, "thread-1")
+            .expect("archived worktree should resolve when opted in");
+        assert_eq!(target.cwd, "C:/repo");
+        assert_eq!(target.path, "C:/worktrees/feature-a");
+
+        state.threads[0].worktree_path.clear();
+        state.threads[0].associated_worktree_path = "C:/worktrees/feature-b".into();
+        let target = archive_cleanup_target_from_state(&state, "thread-1")
+            .expect("associated worktree should resolve");
+        assert_eq!(target.path, "C:/worktrees/feature-b");
+
+        state.threads[0].archived_at.clear();
+        assert!(archive_cleanup_target_from_state(&state, "thread-1").is_none());
+        state.threads[0].archived_at = "2026-09-01T00:00:00.000Z".into();
+        state
+            .settings_toggles
+            .insert("wt-delete-on-archive".into(), false);
+        assert!(archive_cleanup_target_from_state(&state, "thread-1").is_none());
+    }
+
+    #[test]
+    fn cleanup_claim_matches_the_latest_archive_sequence_once() {
+        let thread_id = "test-thread-sequence";
+        clear_archive_cleanup_state(thread_id);
+        register_archive_cleanup_sequence(thread_id, 7);
+
+        assert!(!claim_archive_cleanup_sequence(thread_id, 6));
+        assert!(claim_archive_cleanup_sequence(thread_id, 7));
+        assert!(!claim_archive_cleanup_sequence(thread_id, 7));
+    }
+
+    #[test]
+    fn undo_pending_blocks_cleanup_until_the_undo_resolves() {
+        let thread_id = "test-thread-undo-pending";
+        clear_archive_cleanup_state(thread_id);
+        register_archive_cleanup_sequence(thread_id, 9);
+
+        begin_archive_undo(thread_id);
+        assert!(!claim_archive_cleanup_sequence(thread_id, 9));
+        finish_archive_undo(thread_id);
+        assert!(claim_archive_cleanup_sequence(thread_id, 9));
+
+        register_archive_cleanup_sequence(thread_id, 10);
+        begin_archive_undo(thread_id);
+        clear_archive_cleanup_state(thread_id);
+        assert!(!claim_archive_cleanup_sequence(thread_id, 10));
     }
 }

@@ -1906,6 +1906,7 @@ mod state {
         pub action_label: String,
         pub action_thread_id: String,
         pub action_path: String,
+        pub archive_cleanup_sequence: Option<i64>,
     }
 
     #[derive(Clone, Default)]
@@ -6130,6 +6131,7 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
         let action_label = t.action_label.clone();
         let action_thread_id = t.action_thread_id.clone();
         let action_path = t.action_path.clone();
+        let archive_cleanup_sequence = t.archive_cleanup_sequence;
         let mut text_col = col().key(format!("toast-text-{id}"))
             .grow(1.0)
             .gap(2.0)
@@ -6196,6 +6198,7 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                             .child(text(action_label).font(type_::LABEL).color(k.c.text_base))
                             .on_press(move |s: &mut ShellState| {
                                 if !action_tid.is_empty() {
+                                    crate::commands::begin_archive_undo(&action_tid);
                                     crate::commands::send(
                                         crate::commands::ShellCommand::UnarchiveThread(
                                             action_tid.clone(),
@@ -6246,6 +6249,16 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                             )
                             .on_press(move |s: &mut ShellState| {
                                 s.toasts.retain(|x| x.id != id);
+                                if !action_thread_id.is_empty() {
+                                    if let Some(sequence) = archive_cleanup_sequence {
+                                        crate::commands::send(
+                                            crate::commands::ShellCommand::ArchiveCleanupDismissed(
+                                                action_thread_id.clone(),
+                                                sequence,
+                                            ),
+                                        );
+                                    }
+                                }
                             }),
                     ),
             ),
@@ -10518,11 +10531,6 @@ fn toggle_setting_key(s: &mut ShellState, key: &str) {
     let current = s.settings_toggles.get(key).copied().unwrap_or(false);
     s.settings_toggles.insert(key.to_string(), !current);
     save_settings_toggles(&s.settings_toggles);
-    if key == "wt-delete-on-archive" {
-        crate::commands::send(
-            crate::commands::ShellCommand::SetArchiveDeletesOrphanedWorktree(!current),
-        );
-    }
 }
 
 #[cfg(test)]
@@ -10594,6 +10602,23 @@ mod settings_toggle_persistence_tests {
         assert_eq!(disabled, vec!["codex".to_string(), "claudeAgent".to_string()]);
         toggle_provider_in_disabled_list(&mut disabled, "codex");
         assert_eq!(disabled, vec!["claudeAgent".to_string()]);
+    }
+
+    #[test]
+    fn archive_worktree_delete_toggle_is_client_persisted() {
+        let mut toggles = default_layout_toggles();
+        toggles.insert("wt-delete-on-archive".into(), true);
+        let mut object = serde_json::Map::new();
+        insert_settings_toggles_into_object(&toggles, &mut object);
+        assert_eq!(
+            object
+                .get("archiveDeletesOrphanedWorktree")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        let mut restored = default_layout_toggles();
+        merge_settings_toggles_from_object(&mut restored, &object);
+        assert_eq!(restored.get("wt-delete-on-archive"), Some(&true));
     }
 
     #[test]
@@ -11680,6 +11705,7 @@ fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
                     .child(
                         archive_button(format!("archive-restore-{}", t.id), "Restore".into(), false, k)
                             .on_press(move |_s: &mut ShellState| {
+                                crate::commands::begin_archive_undo(&tid_restore);
                                 crate::commands::send(crate::commands::ShellCommand::UnarchiveThread(tid_restore.clone()));
                             }),
                     )

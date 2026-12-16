@@ -3220,99 +3220,7 @@ fn collect_subagent_descendants(conn: &Connection, root: &str) -> Vec<String> {
     out
 }
 
-const ARCHIVE_WORKTREE_CLEANUP_DELAY: std::time::Duration = std::time::Duration::from_secs(8);
-
-struct ArchiveWorktreeCleanup {
-    cwd: String,
-    path: String,
-    thread_id: String,
-    archive_sequence: i64,
-}
-
-fn should_auto_cleanup_archive(command: &Map<String, Value>, enabled: bool) -> bool {
-    if !enabled {
-        return false;
-    }
-    let command_id = s(command, "commandId").unwrap_or_default();
-    // Retention and gateway archives are server-originated; upstream only
-    // releases a worktree from the user's archive action after its undo period.
-    !command_id.starts_with("thread-retention:")
-        && !command_id.starts_with("gateway-mcp-")
-}
-
-fn archive_worktree_cleanup_target(
-    conn: &Connection,
-    thread_id: &str,
-    archive_sequence: i64,
-) -> Option<ArchiveWorktreeCleanup> {
-    let (worktree_path, associated_path, workspace_root): (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = conn
-        .query_row(
-            "SELECT t.worktree_path, t.associated_worktree_path, \
-                    (SELECT workspace_root FROM projection_projects WHERE project_id = t.project_id) \
-             FROM projection_threads t WHERE t.thread_id = ?1",
-            params![thread_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .ok()?;
-    let path = [worktree_path, associated_path]
-        .into_iter()
-        .flatten()
-        .map(|value| value.trim().to_string())
-        .find(|value| !value.is_empty())?;
-    let cwd = workspace_root?.trim().to_string();
-    if cwd.is_empty() {
-        return None;
-    }
-    Some(ArchiveWorktreeCleanup {
-        cwd,
-        path,
-        thread_id: thread_id.to_string(),
-        archive_sequence,
-    })
-}
-
-fn spawn_archive_worktree_cleanup(
-    target: ArchiveWorktreeCleanup,
-    delay: std::time::Duration,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
-        }
-        if let Err(error) = crate::git_domain::cleanup_archived_worktree(
-            &target.cwd,
-            &target.path,
-            &target.thread_id,
-            target.archive_sequence,
-        ) {
-            eprintln!(
-                "orchestration: kept worktree after archiving thread: threadId={} worktreePath={} error={}",
-                target.thread_id, target.path, error.0
-            );
-        }
-    })
-}
-
 fn thread_archive(command: &Map<String, Value>, archive: bool) -> Result<Value, WsErr> {
-    let (value, _handle) = thread_archive_with_cleanup(
-        command,
-        archive,
-        crate::server_settings::archive_deletes_orphaned_worktree(),
-        ARCHIVE_WORKTREE_CLEANUP_DELAY,
-    )?;
-    Ok(value)
-}
-
-fn thread_archive_with_cleanup(
-    command: &Map<String, Value>,
-    archive: bool,
-    auto_cleanup_enabled: bool,
-    cleanup_delay: std::time::Duration,
-) -> Result<(Value, Option<std::thread::JoinHandle<()>>), WsErr> {
     let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
     let conn = open_state_rw()?;
@@ -3382,16 +3290,7 @@ fn thread_archive_with_cleanup(
         sets.push(("updated_at", json!(occurred_at)));
         update_projection(&conn, id, &sets)?;
     }
-    let cleanup_target =
-        if archive && should_auto_cleanup_archive(command, auto_cleanup_enabled) {
-            archive_worktree_cleanup_target(&conn, &thread_id, seq)
-        } else {
-            None
-        };
-    drop(conn);
-    let handle =
-        cleanup_target.map(|target| spawn_archive_worktree_cleanup(target, cleanup_delay));
-    Ok((json!({ "sequence": seq }), handle))
+    Ok(json!({ "sequence": seq }))
 }
 
 fn thread_delete(command: &Map<String, Value>) -> Result<Value, WsErr> {
@@ -17205,7 +17104,6 @@ mod archive_cleanup_tests {
     use super::*;
     use std::path::{Path, PathBuf};
     use std::sync::MutexGuard;
-    use std::time::Duration;
 
     struct TestState {
         _guard: MutexGuard<'static, ()>,
@@ -17365,16 +17263,30 @@ mod archive_cleanup_tests {
         command
     }
 
-    fn archive(
-        command: &Map<String, Value>,
-        enabled: bool,
-        delay: Duration,
-    ) -> (Value, Option<std::thread::JoinHandle<()>>) {
-        thread_archive_with_cleanup(command, true, enabled, delay).unwrap()
+    fn request_archive_cleanup(
+        repo: &Path,
+        worktree: &Path,
+        thread_id: &str,
+        sequence: i64,
+        force: bool,
+    ) -> Result<Option<Value>, WsErr> {
+        crate::git_domain::handle(
+            "git.removeWorktree",
+            &json!({
+                "cwd": repo.to_string_lossy().to_string(),
+                "path": worktree.to_string_lossy().to_string(),
+                "force": force,
+                "reclaimTemporaryBranch": false,
+                "archiveCleanup": {
+                    "threadId": thread_id,
+                    "archiveSequence": sequence,
+                },
+            }),
+        )
     }
 
     #[test]
-    fn enabled_archive_releases_a_clean_managed_worktree_and_keeps_its_branch() {
+    fn archive_command_leaves_worktree_cleanup_to_the_client() {
         let state = TestState::new("removes");
         let repo = init_repo(&state.home);
         let worktree = add_worktree(&state.home, &repo, "topic");
@@ -17390,10 +17302,36 @@ mod archive_cleanup_tests {
         );
         drop(conn);
 
-        let (value, handle) =
-            archive(&command("thread.archive", "t1", "cmd-archive"), true, Duration::ZERO);
+        let value =
+            thread_archive(&command("thread.archive", "t1", "cmd-archive"), true).unwrap();
         assert!(value.get("sequence").and_then(Value::as_i64).is_some());
-        handle.unwrap().join().unwrap();
+        assert!(
+            worktree.exists(),
+            "the server must not release worktrees without a client request"
+        );
+    }
+
+    #[test]
+    fn validated_archive_cleanup_releases_a_clean_managed_worktree_and_keeps_its_branch() {
+        let state = TestState::new("removes-validated");
+        let repo = init_repo(&state.home);
+        let worktree = add_worktree(&state.home, &repo, "topic");
+        let conn = state.conn();
+        insert_project(&conn, "p", &repo);
+        insert_thread(
+            &conn,
+            "t1",
+            "p",
+            Some(&worktree),
+            Some(&worktree),
+            Some("stopped"),
+        );
+        drop(conn);
+
+        let value =
+            thread_archive(&command("thread.archive", "t1", "cmd-archive"), true).unwrap();
+        let sequence = value.get("sequence").and_then(Value::as_i64).unwrap();
+        request_archive_cleanup(&repo, &worktree, "t1", sequence, false).unwrap();
 
         assert!(!worktree.exists(), "managed worktree must be removed");
         assert!(
@@ -17414,30 +17352,7 @@ mod archive_cleanup_tests {
     }
 
     #[test]
-    fn disabled_archive_keeps_the_worktree() {
-        let state = TestState::new("disabled");
-        let repo = init_repo(&state.home);
-        let worktree = add_worktree(&state.home, &repo, "topic-disabled");
-        let conn = state.conn();
-        insert_project(&conn, "p", &repo);
-        insert_thread(
-            &conn,
-            "t1",
-            "p",
-            Some(&worktree),
-            Some(&worktree),
-            Some("stopped"),
-        );
-        drop(conn);
-
-        let (_value, handle) =
-            archive(&command("thread.archive", "t1", "cmd-disabled"), false, Duration::ZERO);
-        assert!(handle.is_none());
-        assert!(worktree.exists());
-    }
-
-    #[test]
-    fn archive_target_falls_back_to_the_associated_worktree_after_moving_local() {
+    fn archive_cleanup_falls_back_to_the_associated_worktree_after_moving_local() {
         let state = TestState::new("associated");
         let repo = init_repo(&state.home);
         let worktree = add_worktree(&state.home, &repo, "topic-associated");
@@ -17446,12 +17361,10 @@ mod archive_cleanup_tests {
         insert_thread(&conn, "t1", "p", None, Some(&worktree), Some("stopped"));
         drop(conn);
 
-        let (_value, handle) = archive(
-            &command("thread.archive", "t1", "cmd-associated"),
-            true,
-            Duration::ZERO,
-        );
-        handle.unwrap().join().unwrap();
+        let value =
+            thread_archive(&command("thread.archive", "t1", "cmd-associated"), true).unwrap();
+        let sequence = value.get("sequence").and_then(Value::as_i64).unwrap();
+        request_archive_cleanup(&repo, &worktree, "t1", sequence, false).unwrap();
         assert!(!worktree.exists());
     }
 
@@ -17472,26 +17385,12 @@ mod archive_cleanup_tests {
         );
         drop(conn);
 
-        let (value, handle) =
-            archive(&command("thread.archive", "t1", "cmd-restore"), false, Duration::ZERO);
-        assert!(handle.is_none());
+        let value =
+            thread_archive(&command("thread.archive", "t1", "cmd-restore"), true).unwrap();
         let sequence = value.get("sequence").and_then(Value::as_i64).unwrap();
+        thread_archive(&command("thread.unarchive", "t1", "cmd-restore-undo"), false).unwrap();
 
-        thread_archive_with_cleanup(
-            &command("thread.unarchive", "t1", "cmd-restore-undo"),
-            false,
-            false,
-            Duration::ZERO,
-        )
-        .unwrap();
-
-        let error = crate::git_domain::cleanup_archived_worktree(
-            repo.to_str().unwrap(),
-            worktree.to_str().unwrap(),
-            "t1",
-            sequence,
-        )
-        .unwrap_err();
+        let error = request_archive_cleanup(&repo, &worktree, "t1", sequence, false).unwrap_err();
         assert_eq!(error.0, "Archive cleanup is no longer safe for this task.");
         assert!(worktree.exists());
     }
@@ -17513,22 +17412,15 @@ mod archive_cleanup_tests {
         );
         drop(conn);
 
-        let (value, handle) =
-            archive(&command("thread.archive", "t1", "cmd-owner"), false, Duration::ZERO);
-        assert!(handle.is_none());
+        let value =
+            thread_archive(&command("thread.archive", "t1", "cmd-owner"), true).unwrap();
         let sequence = value.get("sequence").and_then(Value::as_i64).unwrap();
 
         let conn = state.conn();
         insert_thread(&conn, "t2", "p", Some(&worktree), None, Some("stopped"));
         drop(conn);
 
-        let error = crate::git_domain::cleanup_archived_worktree(
-            repo.to_str().unwrap(),
-            worktree.to_str().unwrap(),
-            "t1",
-            sequence,
-        )
-        .unwrap_err();
+        let error = request_archive_cleanup(&repo, &worktree, "t1", sequence, false).unwrap_err();
         assert_eq!(error.0, "Another task still refers to this worktree.");
         assert!(worktree.exists());
     }
@@ -17551,29 +17443,20 @@ mod archive_cleanup_tests {
         );
         drop(conn);
 
-        let (_value, handle) =
-            archive(&command("thread.archive", "t1", "cmd-dirty"), true, Duration::ZERO);
-        handle.unwrap().join().unwrap();
+        let value =
+            thread_archive(&command("thread.archive", "t1", "cmd-dirty"), true).unwrap();
+        let sequence = value.get("sequence").and_then(Value::as_i64).unwrap();
+        let error = request_archive_cleanup(&repo, &worktree, "t1", sequence, true).unwrap_err();
+        assert!(
+            error.0.contains("contains modified or untracked files"),
+            "{}",
+            error.0
+        );
         assert!(worktree.exists(), "dirty checkout is never force-removed");
         assert_eq!(
             std::fs::read_to_string(worktree.join("a.txt")).unwrap(),
             "uncommitted\n"
         );
-    }
-
-    #[test]
-    fn server_originated_archives_do_not_auto_release_worktrees() {
-        let retention = command("thread.archive", "t1", "thread-retention:abc");
-        let gateway = command("thread.archive", "t1", "gateway-mcp-abc-archive");
-        let user = command(
-            "thread.archive",
-            "t1",
-            "7f1b5f80-9f5e-4d24-bb5d-cb4b9f94fd3c",
-        );
-        assert!(!should_auto_cleanup_archive(&retention, true));
-        assert!(!should_auto_cleanup_archive(&gateway, true));
-        assert!(should_auto_cleanup_archive(&user, true));
-        assert!(!should_auto_cleanup_archive(&user, false));
     }
 }
 
