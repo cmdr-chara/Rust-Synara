@@ -8,11 +8,12 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use crate::process_command::{
-    CliCommandOptions, CliOutputCallback, CliOutputMode, run_command_capture_with_timeout,
-    run_command_capture_with_timeout_and_output_callback,
+    CliCommandOptions, CliOutputCallback, CliOutputMode,
+    run_command_capture_with_timeout_output_and_cancellation,
 };
 use crate::todo::WsErr;
 
@@ -24,6 +25,34 @@ const MAX_CLONE_PROGRESS_MESSAGE_CHARS: usize = 240;
 const CLONE_SLOTS_LIMIT: usize = 2;
 
 pub(crate) type ProvisionProgress = Arc<Mutex<dyn FnMut(Value) + Send>>;
+pub(crate) type ProvisionCancellation = Arc<AtomicBool>;
+
+static PROVISION_CANCELLATIONS: LazyLock<Mutex<HashMap<String, ProvisionCancellation>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn begin_stream_cancellation(stream_key: &str) -> ProvisionCancellation {
+    let token = Arc::new(AtomicBool::new(false));
+    if let Ok(mut tokens) = PROVISION_CANCELLATIONS.lock() {
+        tokens.insert(stream_key.to_string(), token.clone());
+    }
+    token
+}
+
+pub(crate) fn end_stream_cancellation(stream_key: &str) {
+    if let Ok(mut tokens) = PROVISION_CANCELLATIONS.lock() {
+        tokens.remove(stream_key);
+    }
+}
+
+pub(crate) fn cancel_stream(stream_key: &str) {
+    let token = PROVISION_CANCELLATIONS
+        .lock()
+        .ok()
+        .and_then(|mut tokens| tokens.remove(stream_key));
+    if let Some(token) = token {
+        token.store(true, Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone)]
 struct ProvisionInput {
@@ -53,16 +82,24 @@ pub fn handles(tag: &str) -> bool {
 /// `handle_streaming`, which is the upstream wire shape.
 pub fn handle(_tag: &str, payload: &Value) -> Result<Value, WsErr> {
     let progress: ProvisionProgress = Arc::new(Mutex::new(|_| {}));
-    provision_and_register(payload, progress)
+    provision_and_register(payload, progress, Arc::new(AtomicBool::new(false)))
 }
 
-pub fn handle_streaming(payload: &Value, progress: ProvisionProgress) -> Result<(), WsErr> {
-    provision_and_register(payload, progress).map(|_| ())
+pub fn handle_streaming(
+    payload: &Value,
+    progress: ProvisionProgress,
+    cancellation: ProvisionCancellation,
+) -> Result<(), WsErr> {
+    provision_and_register(payload, progress, cancellation).map(|_| ())
 }
 
-fn provision_and_register(payload: &Value, progress: ProvisionProgress) -> Result<Value, WsErr> {
+fn provision_and_register(
+    payload: &Value,
+    progress: ProvisionProgress,
+    cancellation: ProvisionCancellation,
+) -> Result<Value, WsErr> {
     let input = input_from_payload(payload)?;
-    let checkout = provision_checkout(&input, &progress)?;
+    let checkout = provision_checkout(&input, &progress, &cancellation)?;
     let result = register_checkout(&input, &checkout, &progress)?;
     publish(
         &progress,
@@ -135,6 +172,7 @@ fn publish_phase(
 fn provision_checkout(
     input: &ProvisionInput,
     progress: &ProvisionProgress,
+    cancellation: &ProvisionCancellation,
 ) -> Result<Checkout, WsErr> {
     publish_phase(
         progress,
@@ -181,69 +219,93 @@ fn provision_checkout(
     let workspace_root = dest.to_string_lossy().to_string();
 
     let lock_key = crate::orchestration_engine::normalize_root_pub(&workspace_root);
-    let destination_lock = destination_lock(&lock_key);
-    let _destination_guard = destination_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let destination_lock = destination_lock_entry(&lock_key);
+    let provisioning_result = match lock_destination_cancelable(
+        &destination_lock.mutex,
+        cancellation,
+    ) {
+        Err(error) => Err(error),
+        Ok(destination_guard) => {
+            let result = (|| {
+                if let Some(existing) =
+                    inspect_existing_destination(&dest, &repository, &workspace_root, cancellation)?
+                {
+                    return Ok(existing);
+                }
 
-    if let Some(existing) = inspect_existing_destination(&dest, &repository, &workspace_root)? {
-        return Ok(existing);
-    }
+                publish_phase(
+                    progress,
+                    &input.operation_id,
+                    "resolving-access",
+                    "Resolving GitHub access",
+                );
+                let staging_path = parent.join(format!(
+                    ".synara-clone-{}-{}",
+                    std::process::id(),
+                    crate::os_random::uuid_v4().replace('-', "")
+                ));
+                let mut promoted = false;
+                let result = (|| {
+                    publish_phase(
+                        progress,
+                        &input.operation_id,
+                        "cloning",
+                        format!("Cloning {repository}"),
+                    );
+                    {
+                        let _slot = CloneSlot::acquire(cancellation)?;
+                        clone_to_staging(
+                            input,
+                            &repository,
+                            &parent,
+                            &staging_path,
+                            progress,
+                            cancellation,
+                        )?;
+                    }
 
-    publish_phase(
-        progress,
-        &input.operation_id,
-        "resolving-access",
-        "Resolving GitHub access",
-    );
-    let staging_path = parent.join(format!(
-        ".synara-clone-{}-{}",
-        std::process::id(),
-        crate::os_random::uuid_v4().replace('-', "")
-    ));
-    let mut promoted = false;
-    let result = (|| {
-        publish_phase(
-            progress,
-            &input.operation_id,
-            "cloning",
-            format!("Cloning {repository}"),
-        );
-        {
-            let _slot = CloneSlot::acquire();
-            clone_to_staging(input, &repository, &parent, &staging_path, progress)?;
+                    publish_phase(
+                        progress,
+                        &input.operation_id,
+                        "verifying",
+                        "Verifying checkout",
+                    );
+                    if !verify_checkout(&staging_path, &repository, cancellation)? {
+                        return Err(provisioning_error(
+                            "CLONE_FAILED",
+                            "The cloned repository's origin does not match the requested GitHub repository.",
+                        ));
+                    }
+
+                    if let Some(appeared) = inspect_existing_destination(
+                        &dest,
+                        &repository,
+                        &workspace_root,
+                        cancellation,
+                    )? {
+                        return Ok(appeared);
+                    }
+
+                    std::fs::rename(&staging_path, &dest).map_err(classify_promotion_failure)?;
+                    promoted = true;
+                    Ok(Checkout {
+                        repository,
+                        workspace_root,
+                        checkout: "created",
+                        recovery_path: Some(staging_path.clone()),
+                    })
+                })();
+                if !promoted {
+                    let _ = std::fs::remove_dir_all(&staging_path);
+                }
+                result
+            })();
+            drop(destination_guard);
+            result
         }
-
-        publish_phase(
-            progress,
-            &input.operation_id,
-            "verifying",
-            "Verifying checkout",
-        );
-        if !verify_checkout(&staging_path, &repository)? {
-            return Err(provisioning_error(
-                "CLONE_FAILED",
-                "The cloned repository's origin does not match the requested GitHub repository.",
-            ));
-        }
-
-        if let Some(appeared) = inspect_existing_destination(&dest, &repository, &workspace_root)? {
-            return Ok(appeared);
-        }
-
-        std::fs::rename(&staging_path, &dest).map_err(classify_promotion_failure)?;
-        promoted = true;
-        Ok(Checkout {
-            repository,
-            workspace_root,
-            checkout: "created",
-            recovery_path: Some(staging_path.clone()),
-        })
-    })();
-    if !promoted {
-        let _ = std::fs::remove_dir_all(&staging_path);
-    }
-    result
+    };
+    release_destination_lock(&lock_key, &destination_lock);
+    provisioning_result
 }
 
 fn register_checkout(
@@ -363,6 +425,7 @@ fn inspect_existing_destination(
     dest: &Path,
     repository: &str,
     workspace_root: &str,
+    cancellation: &ProvisionCancellation,
 ) -> Result<Option<Checkout>, WsErr> {
     if !dest.exists() {
         return Ok(None);
@@ -373,7 +436,7 @@ fn inspect_existing_destination(
             "The destination already exists and is not a directory. Choose another folder name.",
         ));
     }
-    if !verify_checkout(dest, repository)? {
+    if !verify_checkout(dest, repository, cancellation)? {
         return Err(provisioning_error(
             "DESTINATION_CONFLICT",
             "The destination already contains different files or a different repository. Choose another folder name.",
@@ -387,7 +450,11 @@ fn inspect_existing_destination(
     }))
 }
 
-fn verify_checkout(workspace_root: &Path, expected_repository: &str) -> Result<bool, WsErr> {
+fn verify_checkout(
+    workspace_root: &Path,
+    expected_repository: &str,
+    cancellation: &ProvisionCancellation,
+) -> Result<bool, WsErr> {
     let mut command = Command::new("git");
     command
         .args(["remote", "get-url", "origin"])
@@ -395,7 +462,7 @@ fn verify_checkout(workspace_root: &Path, expected_repository: &str) -> Result<b
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let output = run_command_capture_with_timeout(
+    let output = run_command_capture_with_timeout_output_and_cancellation(
         command,
         VERIFY_TIMEOUT,
         None,
@@ -403,8 +470,19 @@ fn verify_checkout(workspace_root: &Path, expected_repository: &str) -> Result<b
             max_buffer_bytes: VERIFY_OUTPUT_LIMIT_BYTES,
             output_mode: CliOutputMode::Error,
         },
+        None,
+        Some(cancellation.clone()),
     )
-    .map_err(|error| classify_clone_failure(error.message(), false))?;
+    .map_err(|error| {
+        if cancellation.load(Ordering::SeqCst) {
+            provisioning_interrupted()
+        } else {
+            classify_clone_failure(error.message(), false)
+        }
+    })?;
+    if cancellation.load(Ordering::SeqCst) {
+        return Err(provisioning_interrupted());
+    }
     if output.timed_out {
         return Err(classify_clone_failure(
             "git remote get-url origin timed out.",
@@ -438,6 +516,7 @@ fn clone_to_staging(
     parent: &Path,
     staging_path: &Path,
     progress: &ProvisionProgress,
+    cancellation: &ProvisionCancellation,
 ) -> Result<(), WsErr> {
     let on_output = clone_progress_output_callback(&input.operation_id, progress);
     let parent_text = parent.to_string_lossy().to_string();
@@ -449,9 +528,16 @@ fn clone_to_staging(
         "--jq".to_string(),
         ".login".to_string(),
     ];
-    let github_cli_ready = crate::github_inbox::gh_run(&viewer_args, &parent_text)
-        .ok()
-        .is_some_and(|output| !output.stdout.trim().is_empty());
+    if cancellation.load(Ordering::SeqCst) {
+        return Err(provisioning_interrupted());
+    }
+    let github_cli_ready =
+        crate::github_inbox::gh_run_cancelable(&viewer_args, &parent_text, cancellation.clone())
+            .ok()
+            .is_some_and(|output| !output.stdout.trim().is_empty());
+    if cancellation.load(Ordering::SeqCst) {
+        return Err(provisioning_interrupted());
+    }
 
     if github_cli_ready {
         let mut command = Command::new("gh");
@@ -474,7 +560,7 @@ fn clone_to_staging(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        return run_clone_command(command, on_output);
+        return run_clone_command(command, on_output, cancellation);
     }
 
     let url = format!("https://github.com/{repository}.git");
@@ -494,11 +580,18 @@ fn clone_to_staging(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    run_clone_command(command, on_output)
+    run_clone_command(command, on_output, cancellation)
 }
 
-fn run_clone_command(command: Command, on_output: CliOutputCallback) -> Result<(), WsErr> {
-    let output = run_command_capture_with_timeout_and_output_callback(
+fn run_clone_command(
+    command: Command,
+    on_output: CliOutputCallback,
+    cancellation: &ProvisionCancellation,
+) -> Result<(), WsErr> {
+    if cancellation.load(Ordering::SeqCst) {
+        return Err(provisioning_interrupted());
+    }
+    let output = run_command_capture_with_timeout_output_and_cancellation(
         command,
         CLONE_TIMEOUT,
         None,
@@ -507,8 +600,18 @@ fn run_clone_command(command: Command, on_output: CliOutputCallback) -> Result<(
             output_mode: CliOutputMode::Truncate,
         },
         Some(on_output),
+        Some(cancellation.clone()),
     )
-    .map_err(|error| classify_clone_failure(error.message(), false))?;
+    .map_err(|error| {
+        if cancellation.load(Ordering::SeqCst) {
+            provisioning_interrupted()
+        } else {
+            classify_clone_failure(error.message(), false)
+        }
+    })?;
+    if cancellation.load(Ordering::SeqCst) {
+        return Err(provisioning_interrupted());
+    }
     if output.timed_out {
         return Err(classify_clone_failure("", true));
     }
@@ -668,16 +771,49 @@ fn provisioning_error(code: &'static str, message: &'static str) -> WsErr {
     WsErr(message.to_string(), Some(code))
 }
 
-fn destination_lock(key: &str) -> Arc<Mutex<()>> {
-    static LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
-        std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-    let mut locks = LOCKS
+fn provisioning_interrupted() -> WsErr {
+    WsErr(
+        "GitHub project provisioning was interrupted.".to_string(),
+        Some("INTERRUPTED"),
+    )
+}
+
+struct DestinationLockEntry {
+    mutex: Mutex<()>,
+    users: AtomicUsize,
+}
+
+static DESTINATION_LOCKS: LazyLock<Mutex<HashMap<String, Arc<DestinationLockEntry>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn destination_lock_entry(key: &str) -> Arc<DestinationLockEntry> {
+    let mut locks = DESTINATION_LOCKS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks
-        .entry(key.to_string())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+    if let Some(entry) = locks.get(key) {
+        entry.users.fetch_add(1, Ordering::SeqCst);
+        return entry.clone();
+    }
+    let entry = Arc::new(DestinationLockEntry {
+        mutex: Mutex::new(()),
+        users: AtomicUsize::new(1),
+    });
+    locks.insert(key.to_string(), entry.clone());
+    entry
+}
+
+fn release_destination_lock(key: &str, entry: &Arc<DestinationLockEntry>) {
+    let mut locks = DESTINATION_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous_users = entry.users.fetch_sub(1, Ordering::SeqCst);
+    if previous_users == 1
+        && locks
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, entry))
+    {
+        locks.remove(key);
+    }
 }
 
 static CLONE_SLOTS: std::sync::LazyLock<(Mutex<usize>, Condvar)> =
@@ -686,16 +822,42 @@ static CLONE_SLOTS: std::sync::LazyLock<(Mutex<usize>, Condvar)> =
 struct CloneSlot;
 
 impl CloneSlot {
-    fn acquire() -> Self {
+    fn acquire(cancellation: &ProvisionCancellation) -> Result<Self, WsErr> {
         let (lock, condvar) = &*CLONE_SLOTS;
         let mut used = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *used >= CLONE_SLOTS_LIMIT {
-            used = condvar
-                .wait(used)
+        loop {
+            if cancellation.load(Ordering::SeqCst) {
+                return Err(provisioning_interrupted());
+            }
+            if *used < CLONE_SLOTS_LIMIT {
+                *used += 1;
+                return Ok(Self);
+            }
+            let (guard, _) = condvar
+                .wait_timeout(used, std::time::Duration::from_millis(100))
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            used = guard;
         }
-        *used += 1;
-        Self
+    }
+}
+
+fn lock_destination_cancelable<'a>(
+    lock: &'a Mutex<()>,
+    cancellation: &ProvisionCancellation,
+) -> Result<std::sync::MutexGuard<'a, ()>, WsErr> {
+    loop {
+        if cancellation.load(Ordering::SeqCst) {
+            return Err(provisioning_interrupted());
+        }
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                return Ok(poisoned.into_inner());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
     }
 }
 
@@ -869,4 +1031,42 @@ fn normalize_real_path(path: PathBuf) -> PathBuf {
     text.strip_prefix("\\\\?\\")
         .map(PathBuf::from)
         .unwrap_or(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_lock_entries_are_released_after_their_last_user() {
+        let key = format!("test-lock-{}", crate::os_random::uuid_v4());
+        let first = destination_lock_entry(&key);
+        let second = destination_lock_entry(&key);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.users.load(Ordering::SeqCst), 2);
+        release_destination_lock(&key, &first);
+        assert!(
+            DESTINATION_LOCKS
+                .lock()
+                .expect("lock map")
+                .contains_key(&key)
+        );
+        release_destination_lock(&key, &second);
+        assert!(
+            !DESTINATION_LOCKS
+                .lock()
+                .expect("lock map")
+                .contains_key(&key)
+        );
+    }
+
+    #[test]
+    fn cancelled_clone_slot_acquisition_returns_before_a_slot_is_available() {
+        let cancellation = Arc::new(AtomicBool::new(true));
+        let error = match CloneSlot::acquire(&cancellation) {
+            Err(error) => error,
+            Ok(_) => panic!("cancelled acquire should fail"),
+        };
+        assert_eq!(error.1, Some("INTERRUPTED"));
+    }
 }

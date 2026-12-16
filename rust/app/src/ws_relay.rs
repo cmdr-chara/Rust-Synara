@@ -20,7 +20,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use crate::state::AppState;
 
-fn rpc_id_key(v: &serde_json::Value) -> String {
+pub(crate) fn rpc_id_key(v: &serde_json::Value) -> String {
     // Effect RPC clients use numeric request ids while the native shell uses
     // string ids; responses must echo the original JSON type verbatim. Internally
     // streams are keyed by this normalized string form either way.
@@ -676,6 +676,7 @@ pub(crate) async fn intercept_todo_pub(
     streams: &std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>,
     >,
+    stream_namespace: &str,
     desktop_update_authority: Option<&str>,
     session_role: &str,
 ) -> Option<Option<ClientMessage>> {
@@ -684,6 +685,7 @@ pub(crate) async fn intercept_todo_pub(
         todos,
         native_tx,
         streams,
+        stream_namespace,
         desktop_update_authority,
         session_role,
     )
@@ -717,6 +719,7 @@ async fn intercept_todo(
     streams: &std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>,
     >,
+    stream_namespace: &str,
     desktop_update_authority: Option<&str>,
     session_role: &str,
 ) -> Option<Option<ClientMessage>> {
@@ -925,15 +928,20 @@ async fn intercept_todo(
         // then a null success Exit.
         let tx = native_tx.clone();
         let rid = request_id.clone();
+        let stream_key = rpc_id_key(&request_id);
+        let cancellation_key = format!("{stream_namespace}:{stream_key}");
+        let cancellation = crate::projects_provision::begin_stream_cancellation(&cancellation_key);
+        let cancellation_key_for_task = cancellation_key.clone();
         let task = tokio::spawn(async move {
             let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
             let payload2 = payload.clone();
+            let cancellation2 = cancellation.clone();
             let join = tokio::task::spawn_blocking(move || {
                 let progress: crate::projects_provision::ProvisionProgress =
                     std::sync::Arc::new(std::sync::Mutex::new(move |event| {
                         let _ = ptx.send(event);
                     }));
-                crate::projects_provision::handle_streaming(&payload2, progress)
+                crate::projects_provision::handle_streaming(&payload2, progress, cancellation2)
             });
             let tx2 = tx.clone();
             let rid2 = rid.clone();
@@ -951,6 +959,7 @@ async fn intercept_todo(
                 }
             });
             let result = join.await;
+            crate::projects_provision::end_stream_cancellation(&cancellation_key_for_task);
             let _ = forwarder.await;
             let reply = match result {
                 Ok(Ok(())) => serde_json::json!({
@@ -969,7 +978,7 @@ async fn intercept_todo(
             let _ = tx.send(ClientMessage::Text(reply.to_string().into()));
         });
         if let Ok(mut map) = streams.lock() {
-            map.insert(rpc_id_key(&request_id), task);
+            map.insert(stream_key, task);
         }
         return Some(None);
     }
@@ -2375,7 +2384,9 @@ fn error_json(crate::todo::WsErr(message, code): crate::todo::WsErr) -> serde_js
         }
         return error;
     }
-    let retryable = matches!(code, Some("NETWORK_ERROR" | "CLONE_FAILED"));
+    let retryable = matches!(code, Some("NETWORK_ERROR"))
+        || (matches!(code, Some("CLONE_FAILED"))
+            && message != "The cloned repository's origin does not match the requested GitHub repository.");
     serde_json::json!({
         "_tag": "WsRpcError",
         "message": message,
@@ -2400,6 +2411,7 @@ async fn serve_native_socket(
         std::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let streams_in = streams.clone();
+    let stream_namespace = format!("ws-{}", crate::os_random::uuid_v4());
     let writer = tokio::spawn(async move {
         while let Some(m) = native_rx.recv().await {
             if client_tx.send(m).await.is_err() {
@@ -2435,6 +2447,9 @@ async fn serve_native_socket(
                             .cloned()
                             .unwrap_or(serde_json::Value::Null);
                         let key = rpc_id_key(&rid);
+                        crate::projects_provision::cancel_stream(&format!(
+                            "{stream_namespace}:{key}"
+                        ));
                         if let Ok(mut map) = streams_in.lock() {
                             if let Some(task) = map.remove(&key) {
                                 task.abort();
@@ -2448,6 +2463,7 @@ async fn serve_native_socket(
                     &todos,
                     &native_tx,
                     &streams_in,
+                    &stream_namespace,
                     desktop_update_authority.as_deref(),
                     session_role.as_str(),
                 )
@@ -2504,7 +2520,8 @@ async fn serve_native_socket(
     // would strand a generation of sqlite-polling zombie tasks (and the
     // writer itself, which waits for all senders to drop).
     if let Ok(mut map) = streams.lock() {
-        for (_, task) in map.drain() {
+        for (key, task) in map.drain() {
+            crate::projects_provision::cancel_stream(&format!("{stream_namespace}:{key}"));
             task.abort();
         }
     }
@@ -2652,7 +2669,7 @@ mod admission_tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let streams = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let request = r#"{"_tag":"Request","id":"cv-list","tag":"canvas.list","payload":{}}"#;
-        let reply = super::intercept_todo(request, &todos, &tx, &streams, None, "owner")
+        let reply = super::intercept_todo(request, &todos, &tx, &streams, "test", None, "owner")
             .await
             .flatten()
             .expect("canvas.list should be handled natively");
@@ -2678,7 +2695,7 @@ mod admission_tests {
         let streams = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let request =
             r#"{"_tag":"Request","id":"ag-status","tag":"server.getAutoGateStatus","payload":{}}"#;
-        let reply = super::intercept_todo(request, &todos, &tx, &streams, None, "owner")
+        let reply = super::intercept_todo(request, &todos, &tx, &streams, "test", None, "owner")
             .await
             .flatten()
             .expect("auto gate status should be handled natively");
@@ -2701,7 +2718,7 @@ mod admission_tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let streams = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let request = r#"{"_tag":"Request","id":"ag-download","tag":"server.downloadAutoGateModel","payload":{}}"#;
-        let reply = super::intercept_todo(request, &todos, &tx, &streams, None, "owner").await;
+        let reply = super::intercept_todo(request, &todos, &tx, &streams, "test", None, "owner").await;
         assert!(matches!(reply, Some(None)));
         if let Ok(mut map) = streams.lock() {
             for (_, task) in map.drain() {
@@ -2723,7 +2740,7 @@ mod admission_tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let streams = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let request = r#"{"_tag":"Request","id":"1","tag":"account.status","payload":{}}"#;
-        let reply = super::intercept_todo(request, &todos, &tx, &streams, None, "client")
+        let reply = super::intercept_todo(request, &todos, &tx, &streams, "test", None, "client")
             .await
             .flatten()
             .expect("owner-only RPC should produce a refusal");

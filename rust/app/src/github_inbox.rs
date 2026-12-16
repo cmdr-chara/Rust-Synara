@@ -229,7 +229,21 @@ pub(crate) fn gh_run_with_options(
     cwd: &str,
     options: GhRunOptions,
 ) -> Result<GhOutput, String> {
-    gh_run_inner(args, cwd, None, options)
+    gh_run_inner(args, cwd, None, options, None)
+}
+
+pub(crate) fn gh_run_cancelable(
+    args: &[String],
+    cwd: &str,
+    cancellation: crate::process_command::CliCancellationToken,
+) -> Result<GhOutput, String> {
+    gh_run_inner(
+        args,
+        cwd,
+        None,
+        GhRunOptions::default(),
+        Some(cancellation),
+    )
 }
 
 pub(crate) fn gh_stdin(args: &[String], stdin: &str, cwd: &str) -> Result<GhOutput, String> {
@@ -242,7 +256,7 @@ pub(crate) fn gh_stdin_with_options(
     cwd: &str,
     options: GhRunOptions,
 ) -> Result<GhOutput, String> {
-    gh_run_inner(args, cwd, Some(stdin.to_string()), options)
+    gh_run_inner(args, cwd, Some(stdin.to_string()), options, None)
 }
 
 fn gh_run_inner(
@@ -250,6 +264,7 @@ fn gh_run_inner(
     cwd: &str,
     stdin: Option<String>,
     options: GhRunOptions,
+    cancellation: Option<crate::process_command::CliCancellationToken>,
 ) -> Result<GhOutput, String> {
     let mut command = Command::new("gh");
     command
@@ -263,7 +278,7 @@ fn gh_run_inner(
         })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let out = crate::process_command::run_command_capture_with_timeout(
+    let out = crate::process_command::run_command_capture_with_timeout_output_and_cancellation(
         command,
         options.timeout,
         stdin,
@@ -271,6 +286,8 @@ fn gh_run_inner(
             max_buffer_bytes: options.max_buffer_bytes,
             output_mode: options.output_mode,
         },
+        None,
+        cancellation,
     )
     .map_err(|error| normalize_gh_command_error(args, &error))?;
     let output = GhOutput {

@@ -55,6 +55,7 @@ impl CliCommandError {
 
 pub(crate) type CliOutputCallback =
     std::sync::Arc<std::sync::Mutex<dyn FnMut(&str, bool) + Send>>;
+pub(crate) type CliCancellationToken = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CliCommandOptions {
@@ -263,11 +264,29 @@ pub(crate) fn run_command_capture_with_timeout(
 }
 
 pub(crate) fn run_command_capture_with_timeout_and_output_callback(
+    command: std::process::Command,
+    timeout: std::time::Duration,
+    stdin: Option<String>,
+    options: CliCommandOptions,
+    output_callback: Option<CliOutputCallback>,
+) -> Result<CliCommandCapture, CliCommandError> {
+    run_command_capture_with_timeout_output_and_cancellation(
+        command,
+        timeout,
+        stdin,
+        options,
+        output_callback,
+        None,
+    )
+}
+
+pub(crate) fn run_command_capture_with_timeout_output_and_cancellation(
     mut command: std::process::Command,
     timeout: std::time::Duration,
     stdin: Option<String>,
     options: CliCommandOptions,
     output_callback: Option<CliOutputCallback>,
+    cancellation: Option<CliCancellationToken>,
 ) -> Result<CliCommandCapture, CliCommandError> {
     enum CommandProbeEvent {
         SpawnError(String),
@@ -279,6 +298,7 @@ pub(crate) fn run_command_capture_with_timeout_and_output_callback(
     let (tx, rx) = std::sync::mpsc::channel();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_cancel = cancel.clone();
+    let waiter_label = label.clone();
     std::thread::spawn(move || {
         match command.spawn() {
             Ok(mut child) => {
@@ -400,7 +420,43 @@ pub(crate) fn run_command_capture_with_timeout_and_output_callback(
                 stderr_truncated: false,
             });
         }
-        match rx.recv_timeout(deadline - now) {
+        if cancellation
+            .as_ref()
+            .is_some_and(|token| token.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(pid) = pid {
+                terminate_process_id(pid);
+            }
+            let cleanup_deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let now = std::time::Instant::now();
+                if now >= cleanup_deadline {
+                    break;
+                }
+                match rx.recv_timeout(cleanup_deadline - now) {
+                    Ok(CommandProbeEvent::Spawned(spawned_pid)) => {
+                        terminate_process_id(spawned_pid);
+                    }
+                    Ok(CommandProbeEvent::SpawnError(error)) => {
+                        return Err(CliCommandError::Spawn(error));
+                    }
+                    Ok(CommandProbeEvent::Finished(result)) => return result,
+                    Err(_) => break,
+                }
+            }
+            return Err(CliCommandError::Run(format!(
+                "Command cancelled before completion: {waiter_label}"
+            )));
+        }
+        let remaining = deadline - now;
+        let wait_slice = if cancellation.is_some() {
+            remaining.min(std::time::Duration::from_millis(100))
+        } else {
+            remaining
+        };
+        match rx.recv_timeout(wait_slice) {
             Ok(CommandProbeEvent::SpawnError(error)) => {
                 return Err(CliCommandError::Spawn(error));
             }
@@ -408,28 +464,7 @@ pub(crate) fn run_command_capture_with_timeout_and_output_callback(
                 pid = Some(spawned_pid);
             }
             Ok(CommandProbeEvent::Finished(result)) => return result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                if let Some(pid) = pid {
-                    terminate_process_id(pid);
-                    if let Ok(CommandProbeEvent::Finished(mut result)) =
-                        rx.recv_timeout(std::time::Duration::from_secs(2))
-                    {
-                        if let Ok(output) = &mut result {
-                            output.timed_out = true;
-                        }
-                        return result;
-                    }
-                }
-                return Ok(CliCommandCapture {
-                    code: -1,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    timed_out: true,
-                    stdout_truncated: false,
-                    stderr_truncated: false,
-                });
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(CliCommandError::Internal(
                     "provider command output pipe disconnected".to_string(),
@@ -527,6 +562,49 @@ mod tests {
         assert!(output.timed_out);
         assert!(output.stdout.contains("partial-out"), "{}", output.stdout);
         assert!(output.stderr.contains("partial-err"), "{}", output.stderr);
+    }
+
+    #[test]
+    fn cancellation_token_terminates_a_running_command() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("cmd.exe");
+            command.args(["/C", "ping", "-n", "30", "127.0.0.1", ">nul"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "sleep 30"]);
+            command
+        };
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let cancellation: CliCancellationToken =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancellation2 = cancellation.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            cancellation2.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let result = run_command_capture_with_timeout_output_and_cancellation(
+            command,
+            std::time::Duration::from_secs(10),
+            None,
+            CliCommandOptions::default(),
+            None,
+            Some(cancellation),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "cancellation did not stop the command promptly: {result:?}"
+        );
+        if let Ok(output) = result {
+            assert!(!output.timed_out);
+        }
     }
 
     #[test]

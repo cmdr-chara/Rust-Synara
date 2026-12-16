@@ -553,6 +553,7 @@ pub async fn serve_inner(
         std::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let streams_in = streams.clone();
+    let stream_namespace = format!("remote-ws-{}", crate::os_random::uuid_v4());
     let writer = tokio::spawn(async move {
         while let Some(m) = native_rx.recv().await {
             let text = match m {
@@ -588,11 +589,30 @@ pub async fn serve_inner(
         };
         match msg {
             Ok(tokio_tungstenite::tungstenite::Message::Text(t)) => {
+                if t.contains("\"_tag\":\"Interrupt\"") {
+                    if let Ok(m) = serde_json::from_str::<serde_json::Value>(&t) {
+                        let rid = m
+                            .get("requestId")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        let key = crate::ws_relay::rpc_id_key(&rid);
+                        crate::projects_provision::cancel_stream(&format!(
+                            "{stream_namespace}:{key}"
+                        ));
+                        if let Ok(mut map) = streams_in.lock() {
+                            if let Some(task) = map.remove(&key) {
+                                task.abort();
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if let Some(reply) = crate::ws_relay::intercept_todo_pub(
                     &t,
                     &todos,
                     &native_tx,
                     &streams_in,
+                    &stream_namespace,
                     desktop_update_authority.as_deref(),
                     "client",
                 )
@@ -625,6 +645,12 @@ pub async fn serve_inner(
             }
             Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => break,
             _ => {}
+        }
+    }
+    if let Ok(mut map) = streams.lock() {
+        for (key, task) in map.drain() {
+            crate::projects_provision::cancel_stream(&format!("{stream_namespace}:{key}"));
+            task.abort();
         }
     }
     writer.abort();
