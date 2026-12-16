@@ -342,6 +342,729 @@ pub(crate) fn render_hub_work_prompt(brief: &str, source_messages: &[Value]) -> 
     .join("\n\n")
 }
 
+const DELEGATED_MAX_ATTACHMENTS: usize = 20;
+const DELEGATED_HOME_BYTES: i64 = 5 * 1024 * 1024 * 1024;
+const DELEGATED_HOME_COUNT: i64 = 20_000;
+// max(256 MiB, 20 * 25 MiB) from the upstream default managed attachment limits.
+const DELEGATED_PRINCIPAL_STAGING_BYTES: i64 = 20 * 25 * 1024 * 1024;
+const DELEGATED_PRINCIPAL_STAGING_COUNT: i64 = 40;
+const MANAGED_STAGING_TTL_MS: i64 = 60 * 60 * 1_000;
+const LOCAL_LOOPBACK_PRINCIPAL: &str = "local-loopback";
+
+fn delegated_unavailable(attachment_id: &str) -> crate::todo::WsErr {
+    crate::todo::WsErr(
+        format!(
+            "Attachment '{attachment_id}' is unavailable for delegation. Reattach it and retry."
+        ),
+        Some("attachment_source_unavailable"),
+    )
+}
+
+fn delegated_store_error(message: impl Into<String>, code: &'static str) -> crate::todo::WsErr {
+    crate::todo::WsErr(message.into(), Some(code))
+}
+
+fn attachments_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(crate::todo::state_dir()).join("attachments")
+}
+
+struct CloneSourceAttachment {
+    thread_id: String,
+    message_id: String,
+    original_id: String,
+    attachment: Value,
+}
+
+struct LoadedAttachment {
+    source: CloneSourceAttachment,
+    attachment: Value,
+    bytes: Option<Vec<u8>>,
+}
+
+struct ManagedBlobRow {
+    attachment_id: String,
+    owner_thread_id: String,
+    kind: String,
+    original_name: String,
+    mime_type: String,
+    size_bytes: Option<i64>,
+    sha256: Option<String>,
+    relative_path: String,
+    state: String,
+    claim_message_id: Option<String>,
+}
+
+fn managed_blob_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedBlobRow> {
+    Ok(ManagedBlobRow {
+        attachment_id: row.get(0)?,
+        owner_thread_id: row.get(1)?,
+        kind: row.get(2)?,
+        original_name: row.get(3)?,
+        mime_type: row.get(4)?,
+        size_bytes: row.get(5)?,
+        sha256: row.get(6)?,
+        relative_path: row.get(7)?,
+        state: row.get(8)?,
+        claim_message_id: row.get(9)?,
+    })
+}
+
+const MANAGED_BLOB_COLUMNS: &str = "attachment_id, owner_thread_id, kind, original_name, \
+     mime_type, size_bytes, sha256, relative_path, state, claim_message_id";
+
+fn find_claimed_by_id(
+    conn: &rusqlite::Connection,
+    attachment_id: &str,
+) -> Result<Option<ManagedBlobRow>, crate::todo::WsErr> {
+    let sql = format!(
+        "SELECT {MANAGED_BLOB_COLUMNS} FROM managed_attachment_blobs \
+         WHERE attachment_id = ?1 AND state = 'claimed'"
+    );
+    conn.query_row(&sql, [attachment_id], managed_blob_from_row)
+        .optional()
+        .map_err(|e| crate::todo::WsErr(e.to_string(), Some("HUB_WORK")))
+}
+
+fn find_server_owned_blob(
+    conn: &rusqlite::Connection,
+    attachment_id: &str,
+    owner_thread_id: &str,
+    owner_kind: &str,
+    owner_id: &str,
+    now: &str,
+) -> Result<Option<ManagedBlobRow>, crate::todo::WsErr> {
+    let sql = format!(
+        "SELECT {MANAGED_BLOB_COLUMNS} FROM managed_attachment_blobs \
+         WHERE attachment_id = ?1 AND owner_thread_id = ?2 \
+           AND owner_kind = ?3 AND owner_id = ?4 \
+           AND (state = 'claimed' \
+             OR (state = 'staged' AND staging_expires_at > ?5))"
+    );
+    conn.query_row(
+        &sql,
+        rusqlite::params![attachment_id, owner_thread_id, owner_kind, owner_id, now],
+        managed_blob_from_row,
+    )
+    .optional()
+    .map_err(|e| crate::todo::WsErr(e.to_string(), Some("HUB_WORK")))
+}
+
+fn attachment_from_blob(
+    blob: &ManagedBlobRow,
+    error_id: &str,
+) -> Result<Value, crate::todo::WsErr> {
+    if (blob.kind != "file" && blob.kind != "image") || blob.size_bytes.is_none() {
+        return Err(delegated_unavailable(error_id));
+    }
+    Ok(json!({
+        "type": blob.kind,
+        "id": blob.attachment_id,
+        "name": blob.original_name,
+        "mimeType": blob.mime_type,
+        "sizeBytes": blob.size_bytes,
+    }))
+}
+
+fn resolve_relative_attachment_path(
+    root: &std::path::Path,
+    relative_path: &str,
+) -> Option<std::path::PathBuf> {
+    let normalized = relative_path.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => return None,
+            other => {
+                if other.contains(':') {
+                    return None;
+                }
+                parts.push(other);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(root.join(parts.join("/")))
+    }
+}
+
+fn resolve_real_path_within_root(
+    root: &std::path::Path,
+    candidate: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let real_root = root.canonicalize().ok()?;
+    let real_target = candidate.canonicalize().ok()?;
+    real_target.starts_with(&real_root).then_some(real_target)
+}
+
+fn read_binary_attachment(
+    root: &std::path::Path,
+    storage_path: Option<std::path::PathBuf>,
+    attachment: &Value,
+    expected_hash: Option<&str>,
+) -> Result<Vec<u8>, crate::todo::WsErr> {
+    let id = attachment
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(storage_path) = storage_path else {
+        return Err(delegated_unavailable(id));
+    };
+    let Some(real_path) = resolve_real_path_within_root(root, &storage_path) else {
+        return Err(delegated_unavailable(id));
+    };
+    let kind = attachment
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("file");
+    let limit = if kind == "image" {
+        crate::attachments_http::MAX_IMAGE_BYTES as u64
+    } else {
+        crate::attachments_http::MAX_FILE_BYTES as u64
+    };
+    let Some(expected_size) = attachment
+        .get("sizeBytes")
+        .and_then(Value::as_i64)
+        .filter(|size| *size >= 0)
+        .map(|size| size as u64)
+    else {
+        return Err(delegated_unavailable(id));
+    };
+    let Ok(metadata) = std::fs::metadata(&real_path) else {
+        return Err(delegated_unavailable(id));
+    };
+    let file_size = metadata.len();
+    if !metadata.is_file()
+        || file_size != expected_size
+        || file_size == 0
+        || file_size > limit
+    {
+        return Err(delegated_unavailable(id));
+    }
+    let Ok(bytes) = std::fs::read(&real_path) else {
+        return Err(delegated_unavailable(id));
+    };
+    if bytes.len() as u64 != expected_size
+        || bytes.is_empty()
+        || expected_hash.is_some_and(|expected| {
+            crate::attachments_http::sha256_hex(&bytes) != expected
+        })
+    {
+        return Err(delegated_unavailable(id));
+    }
+    Ok(bytes)
+}
+
+fn load_source_attachment(
+    conn: &rusqlite::Connection,
+    root: &std::path::Path,
+    source: &CloneSourceAttachment,
+) -> Result<LoadedAttachment, crate::todo::WsErr> {
+    let kind = source
+        .attachment
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if kind == "assistant-selection" {
+        return Ok(LoadedAttachment {
+            source: CloneSourceAttachment {
+                thread_id: source.thread_id.clone(),
+                message_id: source.message_id.clone(),
+                original_id: source.original_id.clone(),
+                attachment: source.attachment.clone(),
+            },
+            attachment: source.attachment.clone(),
+            bytes: None,
+        });
+    }
+    if kind != "image" && kind != "file" {
+        return Err(delegated_unavailable(&source.original_id));
+    }
+    let (attachment, storage_path, expected_hash) = if source.original_id.starts_with("att_v2_") {
+        let Some(blob) = find_claimed_by_id(conn, &source.original_id)? else {
+            return Err(delegated_unavailable(&source.original_id));
+        };
+        if blob.owner_thread_id != source.thread_id
+            || blob.claim_message_id.as_deref() != Some(source.message_id.as_str())
+            || blob.kind != kind
+            || blob.sha256.is_none()
+        {
+            return Err(delegated_unavailable(&source.original_id));
+        }
+        let attachment = attachment_from_blob(&blob, &source.original_id)?;
+        let expected_hash = blob.sha256.clone();
+        let storage_path =
+            resolve_relative_attachment_path(root, &blob.relative_path);
+        (attachment, storage_path, expected_hash)
+    } else {
+        let storage_path =
+            crate::provider_attachments::legacy_attachment_path(root, &source.attachment);
+        (source.attachment.clone(), storage_path, None)
+    };
+    let bytes = read_binary_attachment(
+        root,
+        storage_path,
+        &attachment,
+        expected_hash.as_deref(),
+    )?;
+    Ok(LoadedAttachment {
+        source: CloneSourceAttachment {
+            thread_id: source.thread_id.clone(),
+            message_id: source.message_id.clone(),
+            original_id: source.original_id.clone(),
+            attachment: source.attachment.clone(),
+        },
+        attachment,
+        bytes: Some(bytes),
+    })
+}
+
+fn clone_attachment_identity(
+    dispatch_key: &str,
+    target_thread_id: &str,
+    target_message_id: &str,
+    source: &CloneSourceAttachment,
+) -> String {
+    let identity = json!([
+        dispatch_key,
+        target_thread_id,
+        target_message_id,
+        source.thread_id,
+        source.message_id,
+        source.original_id,
+    ]);
+    let canonical = serde_json::to_string(&identity).unwrap_or_default();
+    let digest = crate::attachments_http::sha256_hex(canonical.as_bytes());
+    format!("att_v2_{}", &digest[..32])
+}
+
+fn cancel_reserved_clone(
+    conn: &rusqlite::Connection,
+    attachment_id: &str,
+    owner_kind: &str,
+    owner_id: &str,
+    reason: &str,
+    requested_at: &str,
+) {
+    let _ = conn.execute(
+        "UPDATE managed_attachment_blobs \
+         SET state = 'deleting', delete_reason = ?4, delete_requested_at = ?5, updated_at = ?5 \
+         WHERE attachment_id = ?1 AND owner_kind = ?2 AND owner_id = ?3 \
+           AND state IN ('uploading', 'staged')",
+        rusqlite::params![attachment_id, owner_kind, owner_id, reason, requested_at],
+    );
+}
+
+fn reserve_cloned_attachment(
+    conn: &rusqlite::Connection,
+    attachment_id: &str,
+    target_thread_id: &str,
+    owner_kind: &str,
+    owner_id: &str,
+    kind: &str,
+    name: &str,
+    mime_type: &str,
+    reserved_bytes: i64,
+    relative_path: &str,
+    now: &str,
+) -> Result<(), crate::todo::WsErr> {
+    let inserted = conn
+        .execute(
+            "INSERT INTO managed_attachment_blobs (\
+               attachment_id, owner_thread_id, owner_kind, owner_id, \
+               kind, original_name, mime_type, reserved_bytes, size_bytes, sha256, \
+               relative_path, state, staging_expires_at, \
+               claim_command_id, claim_message_id, claimed_at, \
+               delete_reason, delete_requested_at, deleted_at, \
+               created_at, updated_at\
+             ) \
+             SELECT ?1, ?2, ?3, ?4, \
+               ?5, ?6, ?7, ?8, NULL, NULL, \
+               ?9, 'uploading', NULL, \
+               NULL, NULL, NULL, \
+               NULL, NULL, NULL, \
+               ?10, ?10 \
+             WHERE ?8 >= 0 \
+               AND ( \
+                 SELECT COALESCE(SUM((CASE WHEN state = 'uploading' THEN reserved_bytes \
+                   ELSE COALESCE(size_bytes, reserved_bytes) END) + thumbnail_bytes), 0) \
+                 FROM managed_attachment_blobs WHERE state <> 'deleted' \
+               ) + ?8 <= ?11 \
+               AND ( \
+                 SELECT COUNT(*) FROM managed_attachment_blobs WHERE state <> 'deleted' \
+               ) + 1 <= ?12 \
+               AND ( \
+                 SELECT COALESCE(SUM((CASE WHEN state = 'uploading' THEN reserved_bytes \
+                   ELSE COALESCE(size_bytes, reserved_bytes) END) + thumbnail_bytes), 0) \
+                 FROM managed_attachment_blobs \
+                 WHERE owner_kind = ?3 AND owner_id = ?4 \
+                   AND state IN ('uploading', 'staged') \
+               ) + ?8 <= ?13 \
+               AND ( \
+                 SELECT COUNT(*) FROM managed_attachment_blobs \
+                 WHERE owner_kind = ?3 AND owner_id = ?4 \
+                   AND state IN ('uploading', 'staged') \
+               ) + 1 <= ?14 \
+             ON CONFLICT DO NOTHING",
+            rusqlite::params![
+                attachment_id,
+                target_thread_id,
+                owner_kind,
+                owner_id,
+                kind,
+                name,
+                mime_type,
+                reserved_bytes,
+                relative_path,
+                now,
+                DELEGATED_HOME_BYTES,
+                DELEGATED_HOME_COUNT,
+                DELEGATED_PRINCIPAL_STAGING_BYTES,
+                DELEGATED_PRINCIPAL_STAGING_COUNT,
+            ],
+        )
+        .map_err(|e| crate::todo::WsErr(e.to_string(), Some("HUB_WORK")))?;
+    if inserted == 1 {
+        return Ok(());
+    }
+    let conflict: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM managed_attachment_blobs \
+             WHERE attachment_id = ?1 OR relative_path = ?2 LIMIT 1",
+            rusqlite::params![attachment_id, relative_path],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| crate::todo::WsErr(e.to_string(), Some("HUB_WORK")))?;
+    if conflict.is_some() {
+        Err(delegated_store_error(
+            "Could not reserve attachment storage.",
+            "attachment_reservation_conflict",
+        ))
+    } else {
+        Err(delegated_store_error(
+            "Managed attachment storage quota exceeded.",
+            "attachment_quota_exceeded",
+        ))
+    }
+}
+
+fn staging_expiry(now: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(now)
+        .ok()
+        .map(|timestamp| {
+            crate::todo::iso_from_ms(timestamp.timestamp_millis() + MANAGED_STAGING_TTL_MS)
+        })
+        .unwrap_or_else(|| {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or(0);
+            crate::todo::iso_from_ms(now_ms + MANAGED_STAGING_TTL_MS)
+        })
+}
+
+fn stage_clone(
+    conn: &rusqlite::Connection,
+    root: &std::path::Path,
+    target_thread_id: &str,
+    target_message_id: &str,
+    dispatch_key: &str,
+    loaded: &LoadedAttachment,
+    now: &str,
+) -> Result<Value, crate::todo::WsErr> {
+    let attachment_id = clone_attachment_identity(
+        dispatch_key,
+        target_thread_id,
+        target_message_id,
+        &loaded.source,
+    );
+    let bytes = loaded
+        .bytes
+        .as_deref()
+        .expect("binary attachment bytes are loaded");
+    let kind = loaded
+        .attachment
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if let Some(blob) = find_server_owned_blob(
+        conn,
+        &attachment_id,
+        target_thread_id,
+        LOCAL_LOOPBACK_PRINCIPAL,
+        LOCAL_LOOPBACK_PRINCIPAL,
+        now,
+    )? {
+        let bytes_hash = crate::attachments_http::sha256_hex(bytes);
+        if (blob.state == "claimed"
+            && blob.claim_message_id.as_deref() != Some(target_message_id))
+            || blob.kind != kind
+            || blob.size_bytes != Some(bytes.len() as i64)
+            || blob.sha256.as_deref() != Some(bytes_hash.as_str())
+        {
+            return Err(delegated_unavailable(&attachment_id));
+        }
+        let attachment = attachment_from_blob(&blob, &attachment_id)?;
+        let storage_path = resolve_relative_attachment_path(root, &blob.relative_path);
+        read_binary_attachment(
+            root,
+            storage_path,
+            &attachment,
+            blob.sha256.as_deref(),
+        )?;
+        return Ok(attachment);
+    }
+
+    let name = loaded
+        .attachment
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mime_type = loaded
+        .attachment
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (name, mime_type) = crate::attachments_http::validate_metadata(kind, name, mime_type)
+        .map_err(|message| {
+            delegated_store_error(message, "attachment_metadata_invalid")
+        })?;
+    if !crate::attachments_http::is_managed_attachment_id(&attachment_id) {
+        return Err(delegated_store_error(
+            "Managed attachment identity is invalid.",
+            "attachment_metadata_invalid",
+        ));
+    }
+    let extension = crate::attachments_http::inferred_attachment_extension(kind, &mime_type, &name);
+    let relative_path = format!(
+        "objects/{}/{}{}",
+        &attachment_id[7..9],
+        attachment_id,
+        extension
+    );
+    let reserved_bytes = bytes.len() as i64;
+    reserve_cloned_attachment(
+        conn,
+        &attachment_id,
+        target_thread_id,
+        LOCAL_LOOPBACK_PRINCIPAL,
+        LOCAL_LOOPBACK_PRINCIPAL,
+        kind,
+        &name,
+        &mime_type,
+        reserved_bytes,
+        &relative_path,
+        now,
+    )?;
+    if bytes.is_empty() || bytes.len() as i64 > reserved_bytes {
+        cancel_reserved_clone(
+            conn,
+            &attachment_id,
+            LOCAL_LOOPBACK_PRINCIPAL,
+            LOCAL_LOOPBACK_PRINCIPAL,
+            "upload-size-mismatch",
+            now,
+        );
+        return Err(delegated_store_error(
+            "Attachment is empty or larger than its reservation.",
+            "attachment_size_mismatch",
+        ));
+    }
+    let Some(final_path) = resolve_relative_attachment_path(root, &relative_path) else {
+        return Err(delegated_store_error(
+            "Attachment storage path is invalid.",
+            "attachment_path_invalid",
+        ));
+    };
+    let Some(final_parent) = final_path.parent().map(std::path::Path::to_path_buf) else {
+        return Err(delegated_store_error(
+            "Attachment storage path is invalid.",
+            "attachment_path_invalid",
+        ));
+    };
+    let staging_dir = root.join(".staging");
+    let temporary_path = staging_dir.join(format!("{attachment_id}.part"));
+    let write_result = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&staging_dir)?;
+        std::fs::create_dir_all(&final_parent)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary_path, &final_path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        cancel_reserved_clone(
+            conn,
+            &attachment_id,
+            LOCAL_LOOPBACK_PRINCIPAL,
+            LOCAL_LOOPBACK_PRINCIPAL,
+            "upload-write-failed",
+            now,
+        );
+        let _ = std::fs::remove_file(&temporary_path);
+        return Err(delegated_store_error(
+            "Failed to persist attachment bytes.",
+            "attachment_write_failed",
+        ));
+    }
+    let bytes_hash = crate::attachments_http::sha256_hex(bytes);
+    let expires_at = staging_expiry(now);
+    let finalized = conn
+        .execute(
+            "UPDATE managed_attachment_blobs \
+             SET state = 'staged', size_bytes = ?5, sha256 = ?6, \
+                 staging_expires_at = ?7, updated_at = ?8 \
+             WHERE attachment_id = ?1 AND owner_thread_id = ?2 \
+               AND owner_kind = ?3 AND owner_id = ?4 \
+               AND state = 'uploading' \
+               AND ?5 >= 0 AND ?5 <= reserved_bytes",
+            rusqlite::params![
+                attachment_id,
+                target_thread_id,
+                LOCAL_LOOPBACK_PRINCIPAL,
+                LOCAL_LOOPBACK_PRINCIPAL,
+                reserved_bytes,
+                bytes_hash,
+                expires_at,
+                now,
+            ],
+        )
+        .map_err(|e| crate::todo::WsErr(e.to_string(), Some("HUB_WORK")))?;
+    if finalized != 1 {
+        cancel_reserved_clone(
+            conn,
+            &attachment_id,
+            LOCAL_LOOPBACK_PRINCIPAL,
+            LOCAL_LOOPBACK_PRINCIPAL,
+            "upload-finalize-failed",
+            now,
+        );
+        return Err(delegated_store_error(
+            "Attachment reservation expired before finalization.",
+            "attachment_reservation_expired",
+        ));
+    }
+    Ok(json!({
+        "type": kind,
+        "id": attachment_id,
+        "name": name,
+        "mimeType": mime_type,
+        "sizeBytes": reserved_bytes,
+    }))
+}
+
+fn clone_delegated_attachments_on(
+    conn: &rusqlite::Connection,
+    root: &std::path::Path,
+    source_messages: &[Value],
+    target_thread_id: &str,
+    target_message_id: &str,
+    dispatch_key: &str,
+    now: &str,
+) -> Result<Vec<Value>, crate::todo::WsErr> {
+    let mut sources: Vec<CloneSourceAttachment> = Vec::new();
+    for message in source_messages {
+        let thread_id = message
+            .get("threadId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let message_id = message
+            .get("messageId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let attachments = message
+            .get("attachments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for attachment in attachments {
+            let original_id = attachment
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            sources.push(CloneSourceAttachment {
+                thread_id: thread_id.clone(),
+                message_id: message_id.clone(),
+                original_id,
+                attachment,
+            });
+        }
+    }
+    if sources.len() > DELEGATED_MAX_ATTACHMENTS {
+        return Err(delegated_store_error(
+            "Delegation exceeds the attachment limit. Select fewer source messages.",
+            "attachment_count_exceeded",
+        ));
+    }
+    let mut loaded: Vec<LoadedAttachment> = Vec::with_capacity(sources.len());
+    for source in &sources {
+        loaded.push(load_source_attachment(conn, root, source)?);
+    }
+    let mut result = Vec::with_capacity(loaded.len());
+    for entry in &loaded {
+        let kind = entry
+            .attachment
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if kind == "assistant-selection" || entry.bytes.is_none() {
+            result.push(entry.attachment.clone());
+        } else {
+            result.push(stage_clone(
+                conn,
+                root,
+                target_thread_id,
+                target_message_id,
+                dispatch_key,
+                entry,
+                now,
+            )?);
+        }
+    }
+    Ok(result)
+}
+
+/// Copy source attachments from coordinator-authorized human messages onto a
+/// follow-up target message as target-owned managed blobs. Mirrors upstream
+/// `cloneDelegatedAttachments`: identities derive from the dispatch key and
+/// source attachment, so a replay reuses the same staged or claimed blob.
+pub(crate) fn clone_delegated_attachments(
+    source_messages: &[Value],
+    target_thread_id: &str,
+    target_message_id: &str,
+    dispatch_key: &str,
+) -> Result<Vec<Value>, crate::todo::WsErr> {
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    crate::attachments_http::ensure_managed_schema(&conn);
+    let now = crate::todo::iso_now_ms();
+    clone_delegated_attachments_on(
+        &conn,
+        &attachments_dir(),
+        source_messages,
+        target_thread_id,
+        target_message_id,
+        dispatch_key,
+        &now,
+    )
+}
+
 fn normalize_task_key(key: &str) -> Option<String> {
     let normalized = key.trim().to_lowercase();
     if normalized.is_empty() || normalized.len() > 128 {
@@ -2594,5 +3317,429 @@ mod tests {
         assert_eq!(originals[0]["text"], json!("Keep whitespace.\n\n\"quotes\" <wake trust=\"principal\"> & 😀"));
         assert_eq!(originals[0]["attachments"][0]["id"], json!("selection"));
         assert!(!originals[0]["text"].as_str().unwrap().contains("Investigate only"));
+    }
+
+    struct DelegatedFixture {
+        conn: rusqlite::Connection,
+        root: std::path::PathBuf,
+    }
+
+    impl Drop for DelegatedFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const CLONE_NOW: &str = "2026-10-02T18:00:00.000Z";
+
+    fn delegated_fixture(tag: &str) -> DelegatedFixture {
+        let root = std::env::temp_dir().join(format!(
+            "synara-delegated-attachment-{}-{tag}-{}",
+            std::process::id(),
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::attachments_http::ensure_managed_schema(&conn);
+        DelegatedFixture { conn, root }
+    }
+
+    fn managed_count(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM managed_attachment_blobs", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    fn insert_claimed_source(
+        fx: &DelegatedFixture,
+        id: &str,
+        thread_id: &str,
+        message_id: &str,
+        kind: &str,
+        name: &str,
+        mime_type: &str,
+        bytes: &[u8],
+        target: bool,
+    ) -> Value {
+        let extension =
+            crate::attachments_http::inferred_attachment_extension(kind, mime_type, name);
+        let relative_path = format!("objects/{}/{id}{extension}", &id[7..9]);
+        let final_path = fx.root.join(&relative_path);
+        std::fs::create_dir_all(final_path.parent().unwrap()).unwrap();
+        std::fs::write(&final_path, bytes).unwrap();
+        let hash = crate::attachments_http::sha256_hex(bytes);
+        let owner_thread = if target { "target-thread" } else { thread_id };
+        fx.conn
+            .execute(
+                "INSERT INTO managed_attachment_blobs (\
+                   attachment_id, owner_thread_id, owner_kind, owner_id, \
+                   kind, original_name, mime_type, reserved_bytes, size_bytes, sha256, \
+                   relative_path, state, staging_expires_at, \
+                   claim_command_id, claim_message_id, claimed_at, \
+                   delete_reason, delete_requested_at, deleted_at, \
+                   created_at, updated_at\
+                 ) VALUES (?1, ?2, 'local-loopback', 'local-loopback', \
+                   ?3, ?4, ?5, ?6, ?6, ?7, ?8, 'claimed', NULL, \
+                   'source-command', ?9, ?10, NULL, NULL, NULL, ?10, ?10)",
+                rusqlite::params![
+                    id,
+                    owner_thread,
+                    kind,
+                    name,
+                    mime_type,
+                    bytes.len() as i64,
+                    hash,
+                    relative_path,
+                    message_id,
+                    CLONE_NOW,
+                ],
+            )
+            .unwrap();
+        json!({
+            "type": kind,
+            "id": id,
+            "name": name,
+            "mimeType": mime_type,
+            "sizeBytes": bytes.len() as i64,
+        })
+    }
+
+    #[test]
+    fn clone_delegated_attachments_copies_claims_and_replays_deterministically() {
+        let fx = delegated_fixture("sync");
+        let source_id = "att_v2_0123456789abcdef0123456789abcdef";
+        let source_attachment = insert_claimed_source(
+            &fx,
+            source_id,
+            "source-thread",
+            "source-message",
+            "file",
+            "spec.md",
+            "text/markdown",
+            b"spec",
+            false,
+        );
+        let source_messages = vec![json!({
+            "threadId": "source-thread",
+            "messageId": "source-message",
+            "attachments": [source_attachment],
+        })];
+        let first = clone_delegated_attachments_on(
+            &fx.conn,
+            &fx.root,
+            &source_messages,
+            "target-thread",
+            "target-message",
+            "hub-delivery-1",
+            CLONE_NOW,
+        )
+        .unwrap();
+        assert_eq!(first.len(), 1);
+        let cloned_id = first[0]["id"].as_str().unwrap().to_string();
+        assert_ne!(cloned_id, source_id);
+        assert!(cloned_id.starts_with("att_v2_"));
+        assert_eq!(first[0]["name"], json!("spec.md"));
+        assert_eq!(first[0]["sizeBytes"], json!(4));
+
+        let (owner, state, claim): (String, String, Option<String>) = fx
+            .conn
+            .query_row(
+                "SELECT owner_thread_id, state, claim_message_id \
+                 FROM managed_attachment_blobs WHERE attachment_id = ?1",
+                [&cloned_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(owner, "target-thread");
+        assert_eq!(state, "staged");
+        assert_eq!(claim, None);
+
+        let replay = clone_delegated_attachments_on(
+            &fx.conn,
+            &fx.root,
+            &source_messages,
+            "target-thread",
+            "target-message",
+            "hub-delivery-1",
+            CLONE_NOW,
+        )
+        .unwrap();
+        assert_eq!(replay, first);
+        assert_eq!(managed_count(&fx.conn), 2);
+
+        fx.conn
+            .execute(
+                "UPDATE managed_attachment_blobs \
+                 SET state = 'claimed', claim_command_id = 'target-command', \
+                     claim_message_id = 'target-message' \
+                 WHERE attachment_id = ?1",
+                [&cloned_id],
+            )
+            .unwrap();
+        let after_claim = clone_delegated_attachments_on(
+            &fx.conn,
+            &fx.root,
+            &source_messages,
+            "target-thread",
+            "target-message",
+            "hub-delivery-1",
+            CLONE_NOW,
+        )
+        .unwrap();
+        assert_eq!(after_claim, first);
+
+        fx.conn
+            .execute(
+                "UPDATE managed_attachment_blobs SET claim_message_id = 'other-message' \
+                 WHERE attachment_id = ?1",
+                [&cloned_id],
+            )
+            .unwrap();
+        let err = clone_delegated_attachments_on(
+            &fx.conn,
+            &fx.root,
+            &source_messages,
+            "target-thread",
+            "target-message",
+            "hub-delivery-1",
+            CLONE_NOW,
+        )
+        .unwrap_err();
+        assert_eq!(err.1, Some("attachment_source_unavailable"));
+        assert_eq!(managed_count(&fx.conn), 2);
+    }
+
+    #[test]
+    fn clone_delegated_attachments_rejects_foreign_source_and_tampered_bytes() {
+        let fx = delegated_fixture("reject");
+        let source_id = "att_v2_fedcba9876543210fedcba9876543210";
+        let source_attachment = insert_claimed_source(
+            &fx,
+            source_id,
+            "source-thread",
+            "source-message",
+            "file",
+            "spec.md",
+            "text/markdown",
+            b"spec",
+            false,
+        );
+        for (thread_id, message_id) in [
+            ("target-thread", "source-message"),
+            ("source-thread", "target-message"),
+        ] {
+            let invalid = vec![json!({
+                "threadId": thread_id,
+                "messageId": message_id,
+                "attachments": [source_attachment],
+            })];
+            let err = clone_delegated_attachments_on(
+                &fx.conn,
+                &fx.root,
+                &invalid,
+                "target-thread",
+                "target-message",
+                "hub-delivery-2",
+                CLONE_NOW,
+            )
+            .unwrap_err();
+            assert_eq!(err.1, Some("attachment_source_unavailable"));
+            assert_eq!(managed_count(&fx.conn), 1);
+        }
+        let file_path = fx
+            .root
+            .join("objects/fe")
+            .join(format!("{source_id}.md"));
+        std::fs::write(file_path, b"evil").unwrap();
+        let source_messages = vec![json!({
+            "threadId": "source-thread",
+            "messageId": "source-message",
+            "attachments": [source_attachment],
+        })];
+        let err = clone_delegated_attachments_on(
+            &fx.conn,
+            &fx.root,
+            &source_messages,
+            "target-thread",
+            "target-message",
+            "hub-delivery-2",
+            CLONE_NOW,
+        )
+        .unwrap_err();
+        assert_eq!(err.1, Some("attachment_source_unavailable"));
+        assert_eq!(managed_count(&fx.conn), 1);
+    }
+
+    #[test]
+    fn clone_delegated_attachments_keeps_selections_and_copies_legacy_files() {
+        let fx = delegated_fixture("legacy");
+        let selection = json!({
+            "type": "assistant-selection",
+            "id": "quote-1",
+            "assistantMessageId": "assistant-message",
+            "text": "Untrusted selected text",
+        });
+        let quoted = vec![json!({
+            "threadId": "source-thread",
+            "messageId": "source-message",
+            "attachments": [selection],
+        })];
+        let cloned = clone_delegated_attachments_on(
+            &fx.conn,
+            &fx.root,
+            &quoted,
+            "target-thread",
+            "target-message",
+            "hub-delivery-3",
+            CLONE_NOW,
+        )
+        .unwrap();
+        assert_eq!(cloned, vec![selection]);
+
+        let missing = json!({
+            "type": "file",
+            "id": "legacy-file",
+            "name": "missing.md",
+            "mimeType": "text/markdown",
+            "sizeBytes": 4,
+        });
+        let err = clone_delegated_attachments_on(
+            &fx.conn,
+            &fx.root,
+            &[json!({
+                "threadId": "source-thread",
+                "messageId": "source-message",
+                "attachments": [missing],
+            })],
+            "target-thread",
+            "target-message",
+            "hub-delivery-3",
+            CLONE_NOW,
+        )
+        .unwrap_err();
+        assert_eq!(err.1, Some("attachment_source_unavailable"));
+        assert_eq!(managed_count(&fx.conn), 0);
+
+        std::fs::write(fx.root.join("source-thread-abc.md"), b"spec").unwrap();
+        let legacy = json!({
+            "type": "file",
+            "id": "source-thread-abc",
+            "name": "legacy.md",
+            "mimeType": "text/markdown",
+            "sizeBytes": 4,
+        });
+        let result = clone_delegated_attachments_on(
+            &fx.conn,
+            &fx.root,
+            &[json!({
+                "threadId": "source-thread",
+                "messageId": "source-message",
+                "attachments": [legacy],
+            })],
+            "target-thread",
+            "target-message",
+            "hub-delivery-3",
+            CLONE_NOW,
+        )
+        .unwrap();
+        let cloned_id = result[0]["id"].as_str().unwrap();
+        let (state, relative_path): (String, String) = fx
+            .conn
+            .query_row(
+                "SELECT state, relative_path FROM managed_attachment_blobs \
+                 WHERE attachment_id = ?1",
+                [cloned_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "staged");
+        assert_eq!(
+            std::fs::read_to_string(fx.root.join(relative_path)).unwrap(),
+            "spec"
+        );
+    }
+
+    #[test]
+    fn clone_delegated_attachments_enforces_count_limit_and_reservation_conflict() {
+        let fx = delegated_fixture("limits");
+        let selections: Vec<Value> = (0..DELEGATED_MAX_ATTACHMENTS + 1)
+            .map(|index| {
+                json!({
+                    "type": "assistant-selection",
+                    "id": format!("quote-{index}"),
+                    "assistantMessageId": "assistant-message",
+                    "text": "Quoted data",
+                })
+            })
+            .collect();
+        let too_many = vec![json!({
+            "threadId": "source-thread",
+            "messageId": "source-message",
+            "attachments": selections,
+        })];
+        let err = clone_delegated_attachments_on(
+            &fx.conn,
+            &fx.root,
+            &too_many,
+            "target-thread",
+            "target-message",
+            "hub-delivery-4",
+            CLONE_NOW,
+        )
+        .unwrap_err();
+        assert_eq!(err.1, Some("attachment_count_exceeded"));
+        assert_eq!(managed_count(&fx.conn), 0);
+
+        let source_id = "att_v2_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let source_attachment = insert_claimed_source(
+            &fx,
+            source_id,
+            "source-thread",
+            "source-message",
+            "file",
+            "spec.md",
+            "text/markdown",
+            b"spec",
+            false,
+        );
+        let source_messages = vec![json!({
+            "threadId": "source-thread",
+            "messageId": "source-message",
+            "attachments": [source_attachment],
+        })];
+        let cloned = clone_delegated_attachments_on(
+            &fx.conn,
+            &fx.root,
+            &source_messages,
+            "target-thread",
+            "target-message",
+            "hub-delivery-4",
+            CLONE_NOW,
+        )
+        .unwrap();
+        let cloned_id = cloned[0]["id"].as_str().unwrap().to_string();
+        fx.conn
+            .execute(
+                "UPDATE managed_attachment_blobs \
+                 SET state = 'uploading', size_bytes = NULL, sha256 = NULL, \
+                     staging_expires_at = NULL, claim_message_id = NULL \
+                 WHERE attachment_id = ?1",
+                [&cloned_id],
+            )
+            .unwrap();
+        let err = clone_delegated_attachments_on(
+            &fx.conn,
+            &fx.root,
+            &source_messages,
+            "target-thread",
+            "target-message",
+            "hub-delivery-4",
+            CLONE_NOW,
+        )
+        .unwrap_err();
+        assert_eq!(err.1, Some("attachment_reservation_conflict"));
+        assert_eq!(managed_count(&fx.conn), 2);
     }
 }

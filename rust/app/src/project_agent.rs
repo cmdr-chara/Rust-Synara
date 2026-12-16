@@ -837,6 +837,175 @@ fn ensure_project_bot_playbook(conn: &Connection, project_id: &str) -> Result<()
     )
 }
 
+struct ReadDocumentInput {
+    project_id: String,
+    logical_path: String,
+    revision: Option<i64>,
+}
+
+fn parse_read_document_input(args: &Value) -> Result<ReadDocumentInput, WsErr> {
+    let project_id = match args.get("projectId") {
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(err("Invalid tool input: projectId"));
+            }
+            trimmed.to_string()
+        }
+        _ => return Err(err("Invalid tool input: projectId")),
+    };
+    let logical_path = match args.get("logicalPath") {
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 512 {
+                return Err(err("Invalid tool input: logicalPath"));
+            }
+            trimmed.to_string()
+        }
+        _ => return Err(err("Invalid tool input: logicalPath")),
+    };
+    let revision = match args.get("revision") {
+        None => None,
+        Some(Value::Number(number)) => {
+            let value = number.as_i64().or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|value| value.is_finite() && value.fract() == 0.0)
+                    .and_then(|value| {
+                        (value >= i64::MIN as f64 && value <= i64::MAX as f64)
+                            .then_some(value as i64)
+                    })
+            });
+            match value {
+                Some(value) if value >= 1 => Some(value),
+                _ => return Err(err("Invalid tool input: revision")),
+            }
+        }
+        Some(_) => return Err(err("Invalid tool input: revision")),
+    };
+    Ok(ReadDocumentInput {
+        project_id,
+        logical_path,
+        revision,
+    })
+}
+
+fn read_document_result(
+    conn: &Connection,
+    project_id: &str,
+    logical_path: &str,
+    revision: Option<i64>,
+) -> Result<Value, WsErr> {
+    let head = conn
+        .query_row(
+            "SELECT revision, content_hash, disk_hash, conflict_pending, updated_at \
+             FROM project_agent_document_heads WHERE project_id = ?1 AND logical_path = ?2",
+            rusqlite::params![project_id, logical_path],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    let Some((h_rev, h_hash, h_disk, _h_conflict, h_updated)) = head else {
+        return Err(err("Document was not found."));
+    };
+    // document revision (latest unless a specific revision was asked for)
+    let mut sql = String::from(
+        "SELECT revision_id, revision, content, content_hash, author_kind, author_thread_id, \
+         sources_json, created_at FROM project_agent_documents \
+         WHERE project_id = ?1 AND logical_path = ?2",
+    );
+    let mut params: Vec<rusqlite::types::Value> = vec![
+        project_id.to_string().into(),
+        logical_path.to_string().into(),
+    ];
+    if let Some(r) = revision {
+        sql.push_str(" AND revision = ?");
+        params.push(r.into());
+    }
+    sql.push_str(" ORDER BY revision DESC LIMIT 1");
+    let doc = conn
+        .query_row(&sql, params_from_iter(params), |row| {
+            Ok(json!({
+                "id": sval(row, 0),
+                "projectId": project_id,
+                "logicalPath": logical_path,
+                "revision": row.get::<_, i64>(1)?,
+                "content": row.get::<_, String>(2)?,
+                "contentHash": row.get::<_, Option<String>>(3)?,
+                "authorKind": row.get::<_, Option<String>>(4)?,
+                "authorThreadId": row.get::<_, Option<String>>(5)?,
+                "sources": match row.get::<_, Option<String>>(6)? {
+                    Some(s) => serde_json::from_str(&s).unwrap_or(Value::Null),
+                    None => Value::Null,
+                },
+                "createdAt": row.get::<_, Option<String>>(7)?,
+            }))
+        })
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    let Some(document) = doc else {
+        return Err(err("Document revision was not found."));
+    };
+    // disk mirror: hash it when it exists and is a regular file
+    let path = doc_context_path(project_id, logical_path);
+    let disk_hash = std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())
+        .and_then(|_| {
+            let mut f = std::fs::File::open(&path).ok()?;
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).ok()?;
+            Some(format!("{:x}", Sha256::digest(&buf)))
+        });
+    let synced_marker = h_disk
+        .clone()
+        .unwrap_or_else(|| h_hash.clone().unwrap_or_default());
+    let content_hash = h_hash.clone().unwrap_or_default();
+    let conflict_pending = match &disk_hash {
+        Some(dh) => *dh != synced_marker && *dh != content_hash,
+        None => false,
+    };
+    let mut hist_stmt = conn
+        .prepare(
+            "SELECT revision, content_hash, author_kind, created_at FROM project_agent_documents \
+             WHERE project_id = ?1 AND logical_path = ?2 ORDER BY revision DESC LIMIT 50",
+        )
+        .map_err(|e| err(e.to_string()))?;
+    let mut hist_rows = hist_stmt
+        .query(rusqlite::params![project_id, logical_path])
+        .map_err(|e| err(e.to_string()))?;
+    let mut history = Vec::new();
+    while let Some(row) = hist_rows.next().map_err(|e| err(e.to_string()))? {
+        history.push(json!({
+            "revision": ival(row, 0),
+            "contentHash": sval(row, 1),
+            "authorKind": sval(row, 2),
+            "createdAt": sval(row, 3),
+        }));
+    }
+    Ok(json!({
+        "head": {
+            "projectId": project_id,
+            "logicalPath": logical_path,
+            "revision": h_rev,
+            "contentHash": h_hash,
+            "diskHash": disk_hash.map(Value::String).unwrap_or(Value::Null),
+            "conflictPending": conflict_pending,
+            "updatedAt": h_updated,
+        },
+        "document": document,
+        "history": history,
+    }))
+}
+
 fn read_document(payload: &Value) -> Result<Value, WsErr> {
     let project_id = payload["projectId"]
         .as_str()
@@ -844,115 +1013,19 @@ fn read_document(payload: &Value) -> Result<Value, WsErr> {
         .to_string();
     let logical_path = normalize_doc_path(payload["logicalPath"].as_str().unwrap_or(""))?;
     let revision = payload["revision"].as_i64();
-    let pid = project_id.clone();
     with_state_copy("Failed to read project document.", move |conn| {
-        let head = conn
-            .query_row(
-                "SELECT revision, content_hash, disk_hash, conflict_pending, updated_at \
-                 FROM project_agent_document_heads WHERE project_id = ?1 AND logical_path = ?2",
-                rusqlite::params![pid, logical_path],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| err(e.to_string()))?;
-        let Some((h_rev, h_hash, h_disk, _h_conflict, h_updated)) = head else {
-            return Err(err("Document was not found."));
-        };
-        // document revision (latest unless a specific revision was asked for)
-        let mut sql = String::from(
-            "SELECT revision_id, revision, content, content_hash, author_kind, author_thread_id, \
-             sources_json, created_at FROM project_agent_documents \
-             WHERE project_id = ?1 AND logical_path = ?2",
-        );
-        let mut params: Vec<rusqlite::types::Value> =
-            vec![pid.clone().into(), logical_path.clone().into()];
-        if let Some(r) = revision {
-            sql.push_str(" AND revision = ?");
-            params.push(r.into());
-        }
-        sql.push_str(" ORDER BY revision DESC LIMIT 1");
-        let doc = conn
-            .query_row(&sql, params_from_iter(params), |row| {
-                Ok(json!({
-                    "id": sval(row, 0),
-                    "projectId": pid.clone(),
-                    "logicalPath": logical_path.clone(),
-                    "revision": row.get::<_, i64>(1)?,
-                    "content": row.get::<_, String>(2)?,
-                    "contentHash": row.get::<_, Option<String>>(3)?,
-                    "authorKind": row.get::<_, Option<String>>(4)?,
-                    "authorThreadId": row.get::<_, Option<String>>(5)?,
-                    "sources": match row.get::<_, Option<String>>(6)? {
-                        Some(s) => serde_json::from_str(&s).unwrap_or(Value::Null),
-                        None => Value::Null,
-                    },
-                    "createdAt": row.get::<_, Option<String>>(7)?,
-                }))
-            })
-            .optional()
-            .map_err(|e| err(e.to_string()))?;
-        let Some(document) = doc else {
-            return Err(err("Document revision was not found."));
-        };
-        // disk mirror: hash it when it exists and is a regular file
-        let path = doc_context_path(&pid, &logical_path);
-        let disk_hash = std::fs::symlink_metadata(&path)
-            .ok()
-            .filter(|m| !m.file_type().is_symlink() && m.is_file())
-            .and_then(|_| {
-                let mut f = std::fs::File::open(&path).ok()?;
-                let mut buf = Vec::new();
-                f.read_to_end(&mut buf).ok()?;
-                Some(format!("{:x}", Sha256::digest(&buf)))
-            });
-        let synced_marker = h_disk
-            .clone()
-            .unwrap_or_else(|| h_hash.clone().unwrap_or_default());
-        let content_hash = h_hash.clone().unwrap_or_default();
-        let conflict_pending = match &disk_hash {
-            Some(dh) => *dh != synced_marker && *dh != content_hash,
-            None => false,
-        };
-        let mut hist_stmt = conn
-            .prepare(
-                "SELECT revision, content_hash, author_kind, created_at FROM project_agent_documents \
-                 WHERE project_id = ?1 AND logical_path = ?2 ORDER BY revision DESC LIMIT 50",
-            )
-            .map_err(|e| err(e.to_string()))?;
-        let mut hist_rows = hist_stmt
-            .query(rusqlite::params![pid, logical_path])
-            .map_err(|e| err(e.to_string()))?;
-        let mut history = Vec::new();
-        while let Some(row) = hist_rows.next().map_err(|e| err(e.to_string()))? {
-            history.push(json!({
-                "revision": ival(row, 0),
-                "contentHash": sval(row, 1),
-                "authorKind": sval(row, 2),
-                "createdAt": sval(row, 3),
-            }));
-        }
-        Ok(json!({
-            "head": {
-                "projectId": pid,
-                "logicalPath": logical_path,
-                "revision": h_rev,
-                "contentHash": h_hash,
-                "diskHash": disk_hash.map(Value::String).unwrap_or(Value::Null),
-                "conflictPending": conflict_pending,
-                "updatedAt": h_updated,
-            },
-            "document": document,
-            "history": history,
-        }))
+        read_document_result(conn, &project_id, &logical_path, revision)
     })
+}
+
+pub(crate) fn read_document_for_thread(args: &Value, caller_thread: &str) -> Result<Value, WsErr> {
+    let copy = open_state_copy().ok_or_else(|| err("Failed to read project document."))?;
+    let conn = &copy.conn;
+    let principal = resolve_project_agent_thread_principal(conn, caller_thread)?;
+    let input = parse_read_document_input(args)?;
+    require_project_access(conn, &principal, &input.project_id)?;
+    let logical_path = normalize_doc_path(&input.logical_path)?;
+    read_document_result(conn, &input.project_id, &logical_path, input.revision)
 }
 
 fn list_thread_index(payload: &Value) -> Result<Value, WsErr> {
@@ -8555,5 +8628,317 @@ mod list_tasks_tool_tests {
             .unwrap()
             .iter()
             .any(|task| task["id"] == json!("task-arch")));
+    }
+}
+
+#[cfg(test)]
+mod read_document_tool_tests {
+    use super::*;
+
+    fn hash(content: &str) -> String {
+        format!("{:x}", Sha256::digest(content.as_bytes()))
+    }
+
+    fn read_document_test_conn(project_id: &str) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_agent_document_heads (
+                project_id TEXT NOT NULL, logical_path TEXT NOT NULL, revision INTEGER NOT NULL,
+                content_hash TEXT, disk_hash TEXT, conflict_pending INTEGER NOT NULL,
+                updated_at TEXT, PRIMARY KEY (project_id, logical_path)
+            );
+            CREATE TABLE project_agent_documents (
+                revision_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, logical_path TEXT NOT NULL,
+                revision INTEGER NOT NULL, content TEXT NOT NULL, content_hash TEXT,
+                author_kind TEXT, author_thread_id TEXT, sources_json TEXT, created_at TEXT
+            );",
+        )
+        .unwrap();
+        let old = "# Guide\n\nOld\n";
+        let new = "# Guide\n\nNew\n";
+        conn.execute(
+            "INSERT INTO project_agent_documents VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            rusqlite::params![
+                "rev-1",
+                project_id,
+                "docs/guide.md",
+                1,
+                old,
+                hash(old),
+                "user",
+                Option::<String>::None,
+                "[]",
+                "2026-01-01T00:00:00.000Z",
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_documents VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            rusqlite::params![
+                "rev-2",
+                project_id,
+                "docs/guide.md",
+                2,
+                new,
+                hash(new),
+                "coordinator",
+                Some("thread-c"),
+                "[{\"path\":\"docs/guide.md\"}]",
+                "2026-01-02T00:00:00.000Z",
+            ],
+        )
+        .unwrap();
+        // A decoy in another project must never leak into this history.
+        conn.execute(
+            "INSERT INTO project_agent_documents VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            rusqlite::params![
+                "rev-other",
+                "other-hub",
+                "docs/guide.md",
+                5,
+                "other",
+                hash("other"),
+                "user",
+                Option::<String>::None,
+                "[]",
+                "2026-01-05T00:00:00.000Z",
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_document_heads VALUES (?1,?2,?3,?4,?4,0,?5)",
+            rusqlite::params![
+                project_id,
+                "docs/guide.md",
+                2,
+                hash(new),
+                "2026-01-02T00:00:00.000Z",
+            ],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn read_document_input_matches_contract_validation() {
+        let parsed = parse_read_document_input(&json!({
+            "projectId": " hub-1 ",
+            "logicalPath": " docs/guide.md ",
+        }))
+        .unwrap();
+        assert_eq!(parsed.project_id, "hub-1");
+        assert_eq!(parsed.logical_path, "docs/guide.md");
+        assert!(parsed.revision.is_none());
+
+        let parsed = parse_read_document_input(&json!({
+            "projectId": "hub-1",
+            "logicalPath": "docs/guide.md",
+            "revision": 2,
+        }))
+        .unwrap();
+        assert_eq!(parsed.revision, Some(2));
+
+        // Integral JSON floats decode as PositiveInt, matching Effect's Int check.
+        let parsed = parse_read_document_input(&json!({
+            "projectId": "hub-1",
+            "logicalPath": "docs/guide.md",
+            "revision": 2.0,
+        }))
+        .unwrap();
+        assert_eq!(parsed.revision, Some(2));
+
+        // logicalPath max length is 512 characters.
+        let at_limit = "a".repeat(512);
+        assert!(parse_read_document_input(&json!({
+            "projectId": "hub-1",
+            "logicalPath": at_limit,
+        }))
+        .is_ok());
+
+        for invalid in [
+            json!({}),
+            json!({"projectId": null, "logicalPath": "docs/guide.md"}),
+            json!({"projectId": 7, "logicalPath": "docs/guide.md"}),
+            json!({"projectId": "   ", "logicalPath": "docs/guide.md"}),
+            json!({"projectId": "hub-1"}),
+            json!({"projectId": "hub-1", "logicalPath": null}),
+            json!({"projectId": "hub-1", "logicalPath": 7}),
+            json!({"projectId": "hub-1", "logicalPath": "   "}),
+            json!({"projectId": "hub-1", "logicalPath": "a".repeat(513)}),
+            json!({"projectId": "hub-1", "logicalPath": "docs/guide.md", "revision": 0}),
+            json!({"projectId": "hub-1", "logicalPath": "docs/guide.md", "revision": -1}),
+            json!({"projectId": "hub-1", "logicalPath": "docs/guide.md", "revision": 2.5}),
+            json!({"projectId": "hub-1", "logicalPath": "docs/guide.md", "revision": "2"}),
+            json!({"projectId": "hub-1", "logicalPath": "docs/guide.md", "revision": null}),
+        ] {
+            let error = parse_read_document_input(&invalid).err().unwrap().0;
+            assert!(
+                error.starts_with("Invalid tool input: "),
+                "unexpected error {error:?} for {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_document_path_normalization_matches_shared_rules() {
+        assert_eq!(normalize_doc_path("docs/guide.md").unwrap(), "docs/guide.md");
+        assert_eq!(normalize_doc_path("./notes.md").unwrap(), "notes.md");
+        assert_eq!(normalize_doc_path("docs\\guide.md").unwrap(), "docs/guide.md");
+
+        assert_eq!(
+            normalize_doc_path("../secret.md").unwrap_err().0,
+            "Document path rejects segment \"..\"."
+        );
+        assert_eq!(
+            normalize_doc_path("/etc/passwd").unwrap_err().0,
+            "Document path must be relative."
+        );
+        assert_eq!(
+            normalize_doc_path("docs/../../escape.md").unwrap_err().0,
+            "Document path rejects segment \"..\"."
+        );
+        assert_eq!(
+            normalize_doc_path("   ").unwrap_err().0,
+            "Document path is empty."
+        );
+    }
+
+    #[test]
+    fn read_document_result_matches_head_document_history_shape() {
+        let project_id = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        let conn = read_document_test_conn(&project_id);
+        let newest = read_document_result(&conn, &project_id, "docs/guide.md", None).unwrap();
+
+        let head = &newest["head"];
+        for key in [
+            "projectId",
+            "logicalPath",
+            "revision",
+            "contentHash",
+            "diskHash",
+            "conflictPending",
+            "updatedAt",
+        ] {
+            assert!(head.get(key).is_some(), "missing head.{key} in {newest}");
+        }
+        assert_eq!(head["projectId"], json!(project_id));
+        assert_eq!(head["logicalPath"], json!("docs/guide.md"));
+        assert_eq!(head["revision"], json!(2));
+        assert_eq!(head["contentHash"], json!(hash("# Guide\n\nNew\n")));
+        assert_eq!(head["updatedAt"], json!("2026-01-02T00:00:00.000Z"));
+        assert!(!head["conflictPending"].as_bool().unwrap());
+
+        let document = &newest["document"];
+        for key in [
+            "id",
+            "projectId",
+            "logicalPath",
+            "revision",
+            "content",
+            "contentHash",
+            "authorKind",
+            "authorThreadId",
+            "sources",
+            "createdAt",
+        ] {
+            assert!(
+                document.get(key).is_some(),
+                "missing document.{key} in {newest}"
+            );
+        }
+        assert_eq!(document["id"], json!("rev-2"));
+        assert_eq!(document["revision"], json!(2));
+        assert_eq!(document["content"], json!("# Guide\n\nNew\n"));
+        assert_eq!(document["authorKind"], json!("coordinator"));
+        assert_eq!(document["authorThreadId"], json!("thread-c"));
+        assert_eq!(document["sources"], json!([{"path": "docs/guide.md"}]));
+        assert_eq!(document["createdAt"], json!("2026-01-02T00:00:00.000Z"));
+
+        let history = newest["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["revision"], json!(2));
+        assert_eq!(history[1]["revision"], json!(1));
+        assert_eq!(history[1]["authorKind"], json!("user"));
+        for entry in history {
+            for key in ["revision", "contentHash", "authorKind", "createdAt"] {
+                assert!(entry.get(key).is_some(), "missing history.{key} in {entry}");
+            }
+        }
+
+        // A specific revision returns that document while head stays latest.
+        let first = read_document_result(&conn, &project_id, "docs/guide.md", Some(1)).unwrap();
+        assert_eq!(first["head"]["revision"], json!(2));
+        assert_eq!(first["document"]["revision"], json!(1));
+        assert_eq!(first["document"]["content"], json!("# Guide\n\nOld\n"));
+        assert_eq!(first["document"]["authorKind"], json!("user"));
+        assert!(first["document"]["authorThreadId"].is_null());
+        assert_eq!(first["history"].as_array().unwrap().len(), 2);
+
+        let missing = read_document_result(&conn, &project_id, "docs/missing.md", None)
+            .unwrap_err()
+            .0;
+        assert_eq!(missing, "Document was not found.");
+
+        let missing_revision =
+            read_document_result(&conn, &project_id, "docs/guide.md", Some(9))
+                .unwrap_err()
+                .0;
+        assert_eq!(missing_revision, "Document revision was not found.");
+    }
+
+    #[test]
+    fn require_project_access_matches_principal_rules() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY, kind TEXT, workspace_root TEXT, deleted_at TEXT
+            );",
+        )
+        .unwrap();
+        let hub_id = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        let (_, _, _, groups) = crate::server_lifecycle::canonical_workspace_roots();
+        let hub_root = groups.join(&hub_id);
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'group',?2,NULL)",
+            rusqlite::params![hub_id, hub_root.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES ('repo-1','repo',?1,NULL)",
+            rusqlite::params![
+                std::env::temp_dir().join("read-doc-repo").to_string_lossy()
+            ],
+        )
+        .unwrap();
+
+        let worker = ProjectAgentThreadPrincipal {
+            kind: "worker".to_string(),
+            project_id: hub_id.clone(),
+            task_id: None,
+        };
+        assert!(require_project_access(&conn, &worker, &hub_id).is_ok());
+        assert_eq!(
+            require_project_access(&conn, &worker, "other-hub")
+                .unwrap_err()
+                .0,
+            "This thread cannot access another project's coordinator."
+        );
+
+        let user = ProjectAgentThreadPrincipal {
+            kind: "user".to_string(),
+            project_id: "ignored".to_string(),
+            task_id: None,
+        };
+        assert!(require_project_access(&conn, &user, &hub_id).is_ok());
+        assert_eq!(
+            require_project_access(&conn, &user, "missing-hub")
+                .unwrap_err()
+                .0,
+            "Project \"missing-hub\" was not found."
+        );
+        assert_eq!(
+            require_project_access(&conn, &user, "repo-1").unwrap_err().0,
+            "The coordinator is only available on hubs."
+        );
     }
 }

@@ -383,7 +383,7 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
         ),
         def(
             "synara_project_read_document",
-            "Read a shared project document by relative path (e.g. memory/MEMORY.md or memory/<date>-<slug>.md).",
+            "Read a shared project document by relative path. Additional documents are retrieved through this tool instead of being injected into context.",
             schema(
                 json!({
                     "projectId": {"type": "string"},
@@ -2659,6 +2659,17 @@ fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value,
             }
         }
     }
+    let attachments = if source_present {
+        crate::hub_work::clone_delegated_attachments(
+            &source_messages,
+            &thread_id,
+            &message_id,
+            &suffix,
+        )
+        .map_err(|e| e.0)?
+    } else {
+        Vec::new()
+    };
     let admission = if source_present {
         crate::hub_work::admit_followup(&thread_id, &followup_command_id, &message_id)
             .map_err(|e| e.0)?
@@ -2686,7 +2697,7 @@ fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value,
         "message": {
             "messageId": message_id,
             "text": text,
-            "attachments": [],
+            "attachments": attachments,
         },
     });
     let mut dispatched = dispatch_command(command.clone());
@@ -4011,29 +4022,9 @@ fn project_list_threads(args: &Value) -> Result<Value, String> {
     Ok(json!({"threads": rows}))
 }
 
-fn project_read_document(args: &Value) -> Result<Value, String> {
-    let project_id = arg_str(args, "projectId").ok_or("Missing required argument: projectId")?;
-    let logical_path =
-        arg_str(args, "logicalPath").ok_or("Missing required argument: logicalPath")?;
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
-    conn.query_row(
-        "SELECT content, revision, author_kind, created_at FROM project_agent_documents \
-         WHERE project_id = ?1 AND logical_path = ?2 ORDER BY revision DESC LIMIT 1",
-        rusqlite::params![project_id, logical_path],
-        |r| {
-            Ok(json!({
-                "logicalPath": logical_path,
-                "content": r.get::<_, String>(0)?,
-                "revision": r.get::<_, i64>(1)?,
-                "authorKind": r.get::<_, Option<String>>(2)?,
-                "createdAt": r.get::<_, Option<String>>(3)?,
-            }))
-        },
-    )
-    .map(|doc| json!({"document": doc}))
-    .map_err(|_| format!("Document \"{logical_path}\" was not found in this project."))
+fn project_read_document(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let caller = caller_thread.ok_or("This tool requires a calling thread.")?;
+    crate::project_agent::read_document_for_thread(args, caller).map_err(|error| error.0)
 }
 
 fn project_write_document(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
@@ -4649,6 +4640,7 @@ pub(crate) fn call_synara_tool(
             | "synara_project_forget"
             | "synara_project_get_overview"
             | "synara_project_list_tasks"
+            | "synara_project_read_document"
     ) {
         // Linked-repository workers may use hub resources despite living in a
         // different project; the service resolves hub membership itself.
@@ -4678,7 +4670,7 @@ pub(crate) fn call_synara_tool(
         "synara_get_usage" | "synara_list_provider_usage" => account_usage(args),
         "synara_project_list_tasks" => project_list_tasks(args, caller_thread),
         "synara_project_list_threads" => project_list_threads(args),
-        "synara_project_read_document" => project_read_document(args),
+        "synara_project_read_document" => project_read_document(args, caller_thread),
         "synara_project_write_document" => project_write_document(args, caller_thread),
         "synara_project_remember" => project_remember(args, caller_thread),
         "synara_project_forget" => project_forget(args, caller_thread),

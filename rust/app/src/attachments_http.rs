@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::todo::state_dir;
 
-const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
 pub(crate) const MAX_ATTACHMENT_UPLOAD_BYTES: usize = MAX_FILE_BYTES;
 pub(crate) const ATTACHMENT_THUMBNAIL_MAX_BYTES: usize = 256 * 1024;
 // Upstream DEFAULT_MANAGED_ATTACHMENT_LIMITS: 5 GiB home storage and
@@ -167,7 +167,7 @@ pub(crate) fn inferred_attachment_extension(kind: &str, mime_type: &str, name: &
     }
 }
 
-fn validate_metadata(
+pub(crate) fn validate_metadata(
     kind: &str,
     name: &str,
     mime_type: &str,
@@ -243,7 +243,7 @@ fn iso_in(seconds: u64) -> String {
     crate::todo::iso_from_ms(ms)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = sha2::Sha256::new();
     h.update(bytes);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()

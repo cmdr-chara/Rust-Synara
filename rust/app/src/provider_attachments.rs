@@ -58,7 +58,7 @@ fn normalize_relative_path(raw: &str) -> Option<String> {
     }
 }
 
-fn resolve_relative_within_root(
+pub(crate) fn resolve_relative_within_root(
     root: &std::path::Path,
     relative_path: &str,
 ) -> Option<std::path::PathBuf> {
@@ -73,7 +73,7 @@ fn resolve_relative_within_root(
     }
 }
 
-fn legacy_attachment_path(
+pub(crate) fn legacy_attachment_path(
     root: &std::path::Path,
     attachment: &Value,
 ) -> Option<std::path::PathBuf> {
