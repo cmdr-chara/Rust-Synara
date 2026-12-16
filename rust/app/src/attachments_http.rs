@@ -158,12 +158,12 @@ fn now_iso() -> String {
 }
 
 fn iso_in(seconds: u64) -> String {
-    let secs = std::time::SystemTime::now()
+    let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-        + seconds;
-    crate::projects_fileops::iso8601(secs)
+        + (seconds as i64) * 1000;
+    crate::todo::iso_from_ms(ms)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -286,12 +286,12 @@ pub fn run_cleanup_sweep() {
 }
 
 fn iso_in_now_minus(seconds: u64) -> String {
-    let secs = std::time::SystemTime::now()
+    let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-        .saturating_sub(seconds);
-    crate::projects_fileops::iso8601(secs)
+        .saturating_sub((seconds as i64) * 1000);
+    crate::todo::iso_from_ms(ms)
 }
 
 /// Starts the 5-minute sweep loop behind the same single-writer assumption as

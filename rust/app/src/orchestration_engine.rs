@@ -199,6 +199,303 @@ fn validate_accepted_attachment_retry(
     Ok(())
 }
 
+fn attachment_claim_invariant(reason: &str) -> WsErr {
+    err(format!(
+        "Managed attachment claim was rejected: {reason}."
+    ))
+}
+
+fn iso_timestamp_millis(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|timestamp| timestamp.timestamp_millis())
+}
+
+fn iso_timestamp_gt(left: &str, right: &str) -> bool {
+    match (iso_timestamp_millis(left), iso_timestamp_millis(right)) {
+        (Some(left), Some(right)) => left > right,
+        _ => left > right,
+    }
+}
+
+fn iso_timestamp_lte(left: &str, right: &str) -> bool {
+    match (iso_timestamp_millis(left), iso_timestamp_millis(right)) {
+        (Some(left), Some(right)) => left <= right,
+        _ => left <= right,
+    }
+}
+
+fn attachment_placeholders(start: usize, count: usize) -> String {
+    (start..start + count)
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn classify_attachment_claim_rejection(
+    conn: &Connection,
+    attachment_ids: &[String],
+    owner_thread_id: &str,
+    now: &str,
+) -> Result<&'static str, WsErr> {
+    let placeholders = attachment_placeholders(1, attachment_ids.len());
+    let sql = format!(
+        "SELECT owner_thread_id, owner_kind, owner_id, state, staging_expires_at \
+         FROM managed_attachment_blobs WHERE attachment_id IN ({placeholders})"
+    );
+    let mut statement = conn
+        .prepare(&sql)
+        .map_err(|e| err(format!("read managed attachment claim: {e}")))?;
+    let rows = statement
+        .query_map(
+            rusqlite::params_from_iter(attachment_ids.iter()),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .map_err(|e| err(format!("read managed attachment claim: {e}")))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| err(format!("read managed attachment claim: {e}")))?;
+    if rows.len() != attachment_ids.len() {
+        return Ok("missing");
+    }
+    if rows.iter().any(|(thread, kind, owner, _, _)| {
+        thread != owner_thread_id || kind != "local-loopback" || owner != "local-loopback"
+    }) {
+        return Ok("owner-mismatch");
+    }
+    if rows.iter().any(|(_, _, _, state, expires)| {
+        state == "staged" && expires.as_deref().is_none_or(|value| iso_timestamp_lte(value, now))
+    }) {
+        return Ok("expired");
+    }
+    Ok("already-claimed")
+}
+
+fn validate_attachment_claim_available(
+    conn: &Connection,
+    command: &Map<String, Value>,
+) -> Result<(), WsErr> {
+    let Some((attachment_ids, thread_id, message_id)) = command_attachment_claim(command) else {
+        return Ok(());
+    };
+    if attachment_ids.is_empty() {
+        return Ok(());
+    }
+    if attachment_ids
+        .iter()
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        != attachment_ids.len()
+    {
+        return Err(attachment_claim_invariant("duplicate-id"));
+    }
+    let now = iso_now_ms();
+    let placeholders = attachment_placeholders(1, attachment_ids.len());
+    let sql = format!(
+        "SELECT owner_thread_id, owner_kind, owner_id, state, staging_expires_at, claim_message_id \
+         FROM managed_attachment_blobs WHERE attachment_id IN ({placeholders})"
+    );
+    let mut statement = conn
+        .prepare(&sql)
+        .map_err(|e| err(format!("read managed attachment claim: {e}")))?;
+    let rows = statement
+        .query_map(
+            rusqlite::params_from_iter(attachment_ids.iter()),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .map_err(|e| err(format!("read managed attachment claim: {e}")))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| err(format!("read managed attachment claim: {e}")))?;
+    if rows.len() != attachment_ids.len() {
+        return Err(attachment_claim_invariant("missing"));
+    }
+    if rows.iter().any(|(thread, kind, owner, _, _, _)| {
+        thread != &thread_id || kind != "local-loopback" || owner != "local-loopback"
+    }) {
+        return Err(attachment_claim_invariant("owner-mismatch"));
+    }
+    for (_, _, _, state, expires, claim_message_id) in rows {
+        let eligible = (state == "staged"
+            && expires
+                .as_deref()
+                .is_some_and(|value| iso_timestamp_gt(value, now.as_str())))
+            || (state == "claimed" && claim_message_id.as_deref() == Some(message_id.as_str()));
+        if !eligible {
+            let reason = if state == "staged"
+                && expires
+                    .as_deref()
+                    .is_none_or(|value| iso_timestamp_lte(value, now.as_str()))
+            {
+                "expired"
+            } else {
+                "already-claimed"
+            };
+            return Err(attachment_claim_invariant(reason));
+        }
+    }
+    Ok(())
+}
+
+fn reject_attachment_invariant_with_receipt(
+    conn: &Connection,
+    command: &Map<String, Value>,
+    error: WsErr,
+) -> WsErr {
+    insert_invariant_rejected_receipt(conn, command, &error.0);
+    error
+}
+
+fn claim_attachments_for_accepted_command(
+    conn: &Connection,
+    command: &Map<String, Value>,
+) -> Result<(), WsErr> {
+    let Some((attachment_ids, thread_id, message_id)) = command_attachment_claim(command) else {
+        return Ok(());
+    };
+    if attachment_ids.is_empty() {
+        return Ok(());
+    }
+    if attachment_ids
+        .iter()
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        != attachment_ids.len()
+    {
+        return Err(attachment_claim_invariant("duplicate-id"));
+    }
+    let command_id = s(command, "commandId").unwrap_or_default();
+    let now = iso_now_ms();
+    let count = attachment_ids.len();
+    let first_ids_start = 5usize;
+    let owner_thread_index = first_ids_start + count;
+    let owner_kind_index = owner_thread_index + 1;
+    let owner_id_index = owner_kind_index + 1;
+    let now_index = owner_id_index + 1;
+    let message_index = now_index + 1;
+    let second_ids_start = message_index + 1;
+    let second_owner_thread_index = second_ids_start + count;
+    let second_owner_kind_index = second_owner_thread_index + 1;
+    let second_owner_id_index = second_owner_kind_index + 1;
+    let second_now_index = second_owner_id_index + 1;
+    let second_message_index = second_now_index + 1;
+    let count_index = second_message_index + 1;
+    let sql = format!(
+        "UPDATE managed_attachment_blobs \
+         SET state = 'claimed', \
+             claim_command_id = COALESCE(claim_command_id, ?1), \
+             claim_message_id = ?2, \
+             claimed_at = COALESCE(claimed_at, ?3), \
+             staging_expires_at = NULL, \
+             updated_at = ?4 \
+         WHERE attachment_id IN ({first_ids}) \
+           AND owner_thread_id = ?{owner_thread_index} \
+           AND owner_kind = ?{owner_kind_index} \
+           AND owner_id = ?{owner_id_index} \
+           AND ( \
+             (state = 'staged' AND julianday(staging_expires_at) > julianday(?{now_index})) \
+             OR (state = 'claimed' AND claim_message_id = ?{message_index}) \
+           ) \
+           AND ( \
+             SELECT COUNT(*) FROM managed_attachment_blobs AS eligible \
+             WHERE eligible.attachment_id IN ({second_ids}) \
+               AND eligible.owner_thread_id = ?{second_owner_thread_index} \
+               AND eligible.owner_kind = ?{second_owner_kind_index} \
+               AND eligible.owner_id = ?{second_owner_id_index} \
+               AND ( \
+                 (eligible.state = 'staged' AND julianday(eligible.staging_expires_at) > julianday(?{second_now_index})) \
+                 OR (eligible.state = 'claimed' AND eligible.claim_message_id = ?{second_message_index}) \
+               ) \
+           ) = ?{count_index}",
+        first_ids = attachment_placeholders(first_ids_start, count),
+        second_ids = attachment_placeholders(second_ids_start, count),
+    );
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        command_id.into(),
+        message_id.clone().into(),
+        now.clone().into(),
+        now.clone().into(),
+    ];
+    values.extend(attachment_ids.iter().cloned().map(Into::into));
+    values.push(thread_id.clone().into());
+    values.push("local-loopback".to_string().into());
+    values.push("local-loopback".to_string().into());
+    values.push(now.clone().into());
+    values.push(message_id.clone().into());
+    values.extend(attachment_ids.iter().cloned().map(Into::into));
+    values.push(thread_id.clone().into());
+    values.push("local-loopback".to_string().into());
+    values.push("local-loopback".to_string().into());
+    values.push(now.clone().into());
+    values.push(message_id.into());
+    values.push((count as i64).into());
+    let updated = conn
+        .execute(&sql, rusqlite::params_from_iter(values))
+        .map_err(|e| err(format!("claim managed attachments: {e}")))?;
+    if updated == count {
+        return Ok(());
+    }
+    let reason = classify_attachment_claim_rejection(conn, &attachment_ids, &thread_id, &now)?;
+    Err(attachment_claim_invariant(reason))
+}
+
+fn command_aggregate_ref(command: &Map<String, Value>) -> (&'static str, String) {
+    let command_type = s(command, "type").unwrap_or_default();
+    if command_type.starts_with("space.") {
+        ("space", s(command, "spaceId").unwrap_or_default())
+    } else if command_type.starts_with("project.") {
+        ("project", s(command, "projectId").unwrap_or_default())
+    } else {
+        ("thread", s(command, "threadId").unwrap_or_default())
+    }
+}
+
+fn insert_invariant_rejected_receipt(conn: &Connection, command: &Map<String, Value>, detail: &str) {
+    let Some(command_id) = s(command, "commandId") else {
+        return;
+    };
+    let (aggregate_kind, aggregate_id) = command_aggregate_ref(command);
+    let snapshot_sequence: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let (fingerprint_version, command_fingerprint) = fingerprint_orchestration_command(command);
+    let _ = conn.execute(
+        "INSERT INTO orchestration_command_receipts \
+         (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, \
+          fingerprint_version, command_fingerprint) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 'rejected', ?6, ?7, ?8)",
+        params![
+            command_id,
+            aggregate_kind,
+            aggregate_id,
+            iso_now_ms(),
+            snapshot_sequence,
+            detail,
+            fingerprint_version,
+            command_fingerprint,
+        ],
+    );
+}
+
 fn command_receipt_verdict(command: &Map<String, Value>) -> Result<Option<Value>, WsErr> {
     let Some(command_id) = s(command, "commandId") else {
         return Ok(None);
@@ -919,6 +1216,98 @@ mod command_fingerprint_tests {
         });
         validate_accepted_attachment_retry(&conn, no_managed_attachments.as_object().unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn accepted_command_claims_attachments_atomically_with_upstream_reasons() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE managed_attachment_blobs (
+                attachment_id TEXT PRIMARY KEY,
+                owner_thread_id TEXT NOT NULL,
+                owner_kind TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                state TEXT NOT NULL,
+                staging_expires_at TEXT,
+                claim_command_id TEXT,
+                claim_message_id TEXT,
+                claimed_at TEXT,
+                updated_at TEXT
+            );",
+        )
+        .unwrap();
+        let insert = |id: &str, thread: &str, state: &str, expires: Option<&str>, message: Option<&str>| {
+            conn.execute(
+                "INSERT INTO managed_attachment_blobs \
+                 (attachment_id, owner_thread_id, owner_kind, owner_id, state, staging_expires_at, claim_message_id) \
+                 VALUES (?1, ?2, 'local-loopback', 'local-loopback', ?3, ?4, ?5)",
+                params![id, thread, state, expires, message],
+            )
+            .unwrap();
+        };
+        insert("att-staged", "thread-a", "staged", Some("2999-01-01T00:00:00Z"), None);
+        insert("att-missing-owner", "thread-b", "staged", Some("2999-01-01T00:00:00.000Z"), None);
+        insert("att-expired", "thread-a", "staged", Some("2000-01-01T00:00:00.000Z"), None);
+        insert("att-claimed", "thread-a", "claimed", None, Some("other-message"));
+        insert("att-same", "thread-a", "claimed", None, Some("message-a"));
+
+        let command_for = |ids: &[&str]| {
+            json!({
+                "type": "thread.message.assistant.complete",
+                "commandId": "command-claim",
+                "threadId": "thread-a",
+                "messageId": "message-a",
+                "attachments": ids.iter().map(|id| json!({"type":"image","id":id})).collect::<Vec<_>>()
+            })
+        };
+        let claim_error = |ids: &[&str]| {
+            let command = command_for(ids);
+            validate_attachment_claim_available(&conn, command.as_object().unwrap())
+                .err()
+                .map(|error| error.0)
+        };
+        assert_eq!(
+            claim_error(&["att-staged", "att-staged"]).as_deref(),
+            Some("Managed attachment claim was rejected: duplicate-id.")
+        );
+        assert_eq!(
+            claim_error(&["att-staged", "missing"]).as_deref(),
+            Some("Managed attachment claim was rejected: missing.")
+        );
+        assert_eq!(
+            claim_error(&["att-missing-owner"]).as_deref(),
+            Some("Managed attachment claim was rejected: owner-mismatch.")
+        );
+        assert_eq!(
+            claim_error(&["att-expired"]).as_deref(),
+            Some("Managed attachment claim was rejected: expired.")
+        );
+        assert_eq!(
+            claim_error(&["att-claimed"]).as_deref(),
+            Some("Managed attachment claim was rejected: already-claimed.")
+        );
+        assert_eq!(claim_error(&["att-staged", "att-same"]), None);
+
+        let command = command_for(&["att-staged", "att-same"]);
+        claim_attachments_for_accepted_command(&conn, command.as_object().unwrap()).unwrap();
+        let row: (String, String, String, Option<String>) = conn
+            .query_row(
+                "SELECT state, claim_command_id, claim_message_id, staging_expires_at \
+                 FROM managed_attachment_blobs WHERE attachment_id = 'att-staged'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "claimed".to_string(),
+                "command-claim".to_string(),
+                "message-a".to_string(),
+                None
+            )
+        );
+        claim_attachments_for_accepted_command(&conn, command.as_object().unwrap()).unwrap();
     }
 }
 
@@ -2171,6 +2560,14 @@ fn commit_events(
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| err(e.to_string()))?;
+    if let Err(error) = claim_attachments_for_accepted_command(&tx, command) {
+        let detail = error.0.clone();
+        drop(tx);
+        if detail.starts_with("Managed attachment claim was rejected:") {
+            insert_invariant_rejected_receipt(conn, command, &detail);
+        }
+        return Err(error);
+    }
     let mut sequence = 0i64;
     for ev in events {
         let stream_version: i64 = tx
@@ -3700,6 +4097,9 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
     let row = require_thread(&conn, &thread_id)?;
+    if let Err(error) = validate_attachment_claim_available(&conn, command) {
+        return Err(reject_attachment_invariant_with_receipt(&conn, command, error));
+    }
 
     // Quit-resume continuations started as regular turns must satisfy the
     // same atomic precondition as thread.turn.resume, and they inherit the
@@ -11020,21 +11420,6 @@ fn project_message_sent(conn: &Connection, thread_id: &str, p: &Value) -> Result
         ],
     )
     .map_err(|e| err(format!("message projection: {e}")))?;
-    // Managed attachment claim: a persisted message carrying attachment ids
-    // claims the staged blobs so the sweep never reclaims media a turn
-    // actually references — mirrors upstream claim semantics.
-    if let Some(arr) = g("attachments").as_array() {
-        let ids: Vec<String> = arr
-            .iter()
-            .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
-            .filter(|id| id.starts_with("att_v2_"))
-            .collect();
-        if !ids.is_empty() {
-            if let Some(mid) = message_id.as_str() {
-                crate::attachments_http::claim_attachments_for_message(mid, thread_id, &ids);
-            }
-        }
-    }
     Ok(())
 }
 
@@ -11122,6 +11507,9 @@ fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
     require_thread(&conn, &thread_id)?;
+    if let Err(error) = validate_attachment_claim_available(&conn, command) {
+        return Err(reject_attachment_invariant_with_receipt(&conn, command, error));
+    }
     let existing: Option<(String, i64, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT role, is_streaming, turn_id, async_user_input_json \
@@ -11206,10 +11594,10 @@ fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<
         settle.payload["text"] = json!("");
         events.push(settle);
     }
+    let seq = commit_events(&conn, &events, command)?;
     for ev in &events {
         project_message_sent(&conn, &thread_id, &ev.payload)?;
     }
-    let seq = commit_events(&conn, &events, command)?;
     Ok(json!({ "sequence": seq }))
 }
 
