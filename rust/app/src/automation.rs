@@ -25,6 +25,28 @@ fn iso_now() -> String {
         .unwrap_or_default()
 }
 
+pub(crate) const SCHEDULE_JITTER_SALT_SETTING_KEY: &str = "schedule-jitter-salt";
+
+/// Upstream `getOrCreateInstallSalt`: persist one random installation salt
+/// that seeds deterministic per-automation schedule phase offsets.
+pub(crate) fn get_or_create_install_salt(conn: &Connection, now: &str) -> Result<String, WsErr> {
+    use base64::Engine as _;
+    let generated =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crate::os_random::random_bytes(32));
+    conn.execute(
+        "INSERT OR IGNORE INTO automation_settings (setting_key, setting_value, updated_at) \
+         VALUES (?1, ?2, ?3)",
+        params![SCHEDULE_JITTER_SALT_SETTING_KEY, generated, now],
+    )
+    .map_err(|e| err(format!("Failed to initialize automation schedule jitter. {e}")))?;
+    conn.query_row(
+        "SELECT setting_value FROM automation_settings WHERE setting_key = ?1",
+        params![SCHEDULE_JITTER_SALT_SETTING_KEY],
+        |row| row.get::<_, String>(0),
+    )
+    .map_err(|e| err(format!("Failed to initialize automation schedule jitter. {e}")))
+}
+
 /// Opens the state db copy and runs `f` on the connection.
 fn with_state_copy<T>(
     message: &'static str,
@@ -757,6 +779,7 @@ fn create(payload: &Value) -> Result<Value, WsErr> {
     validate_execution_policies(&retry_policy)?;
     validate_risk_acknowledgements(runtime_mode, worktree_mode, &acknowledged_risks)?;
     let id = crate::orchestration_engine::uuid_v4();
+    let schedule_install_salt = get_or_create_install_salt(&conn, &now)?;
     let stop_after = match payload.get("stopAfterConsecutiveFailures") {
         None => Some(3),
         Some(Value::Null) => None,
@@ -770,8 +793,12 @@ fn create(payload: &Value) -> Result<Value, WsErr> {
     // A created automation must become fireable: compute the first occurrence
     // from its schedule. Manual/project-event schedules yield no next run.
     let initial_next_run: Option<String> =
-        crate::automation_schedule::compute_next_run_at(&schedule, &now, None)
-            .map_err(err)?;
+        crate::automation_schedule::compute_next_run_at(
+            &schedule,
+            &now,
+            Some((&schedule_install_salt, &id)),
+        )
+        .map_err(err)?;
     let notification_policy = payload
         .get("notificationPolicy")
         .and_then(Value::as_str)
@@ -998,14 +1025,18 @@ fn update(payload: &Value) -> Result<Value, WsErr> {
             .map_err(|e| err(e.to_string()))?;
     }
     if let Some(schedule) = payload.get("schedule").filter(|v| !v.is_null()) {
-        let next_run_at: Option<String> =
-            match crate::automation_schedule::compute_next_run_at(schedule, &now, None) {
-                Ok(next) => next,
-                Err(_) => existing
-                    .get("nextRunAt")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            };
+        let schedule_install_salt = get_or_create_install_salt(&conn, &now)?;
+        let next_run_at: Option<String> = match crate::automation_schedule::compute_next_run_at(
+            schedule,
+            &now,
+            Some((&schedule_install_salt, id)),
+        ) {
+            Ok(next) => next,
+            Err(_) => existing
+                .get("nextRunAt")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        };
         conn.execute(
             "UPDATE automation_definitions SET schedule_json = ?2, next_run_at = ?3 \
              WHERE automation_id = ?1",
@@ -1121,14 +1152,14 @@ fn resolve_proposal(payload: &Value) -> Result<Value, WsErr> {
     }
     let accepted = resolution == "accepted";
     let now = crate::todo::iso_now_ms();
-    if accepted {
+    let schedule = def.get("schedule").cloned().unwrap_or(Value::Null);
+    let next_run_at: Option<String> = if accepted {
         let acknowledged_risks = string_array(def.get("acknowledgedRisks"));
         let max_iterations = def.get("maxIterations").and_then(Value::as_i64);
         let minimum_interval_seconds = def
             .get("minimumIntervalSeconds")
             .and_then(Value::as_i64)
             .unwrap_or(MINIMUM_INTERVAL_SECONDS);
-        let schedule = def.get("schedule").cloned().unwrap_or(Value::Null);
         validate_schedule_policy(
             &schedule,
             true,
@@ -1137,15 +1168,25 @@ fn resolve_proposal(payload: &Value) -> Result<Value, WsErr> {
             &acknowledged_risks,
             &now,
         )?;
-    }
+        let schedule_install_salt = get_or_create_install_salt(&conn, &now)?;
+        crate::automation_schedule::compute_next_run_at(
+            &schedule,
+            &now,
+            Some((&schedule_install_salt, id)),
+        )
+        .map_err(err)?
+    } else {
+        None
+    };
     let changed = conn
         .execute(
-            "UPDATE automation_definitions SET enabled = ?2, proposal_state = ?3, \
-             archived_at = ?4, updated_at = ?5 \
+            "UPDATE automation_definitions SET enabled = ?2, next_run_at = ?3, \
+             proposal_state = ?4, archived_at = ?5, updated_at = ?6 \
              WHERE automation_id = ?1 AND proposal_state = 'pending'",
             rusqlite::params![
                 id,
                 if accepted { 1 } else { 0 },
+                next_run_at,
                 resolution,
                 if accepted { None } else { Some(now.clone()) },
                 now,
@@ -1592,11 +1633,12 @@ pub(crate) fn restart_exhausted_bounded_definition(
     let computed_next_run_at = if matches!(schedule_type, "manual" | "project-event") {
         None
     } else {
+        let schedule_install_salt = get_or_create_install_salt(conn, now)?;
         crate::automation_schedule::compute_next_run_at_after(
             &definition.schedule,
             now,
             now,
-            None,
+            Some((&schedule_install_salt, &definition.id)),
         )
         .ok()
         .flatten()
@@ -2087,6 +2129,9 @@ mod tests {
             );
             CREATE TABLE automation_pending_completion_evaluations (
                 run_id TEXT PRIMARY KEY, automation_id TEXT, thread_id TEXT, finished_at TEXT
+            );
+            CREATE TABLE automation_settings (
+                setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL, updated_at TEXT NOT NULL
             );",
         )
         .unwrap();
@@ -2465,5 +2510,21 @@ mod tests {
             .unwrap();
         assert_eq!(iteration_count, 0);
         assert_eq!(updated_at, now);
+    }
+
+    #[test]
+    fn install_salt_is_created_once_and_reused() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        let first = get_or_create_install_salt(&conn, now).unwrap();
+        let second = get_or_create_install_salt(&conn, "2026-06-16T11:00:00.000Z").unwrap();
+        assert_eq!(first, second);
+        assert!(first.len() > 20);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM automation_settings", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

@@ -543,6 +543,7 @@ where
     if !try_acquire_scheduler_lease(conn, owner_id, now)? {
         return Ok(false);
     }
+    let schedule_install_salt = crate::automation::get_or_create_install_salt(conn, now)?;
     let deferred_runs = list_due_deferred_runs(conn, now, pass_limit)?;
     let mut dispatched_deferred = 0usize;
     for run_id in deferred_runs {
@@ -585,7 +586,13 @@ where
             }
             continue;
         }
-        match fire_occurrence_on(conn, &automation, now, settings) {
+        match fire_occurrence_on(
+            conn,
+            &automation,
+            now,
+            settings,
+            &schedule_install_salt,
+        ) {
             Ok(Some(job)) => {
                 if let Err(e) = dispatch(&job) {
                     eprintln!(
@@ -711,6 +718,7 @@ struct ScheduledOccurrence {
 fn scheduled_occurrence_for_definition(
     automation: &DueAutomation,
     now: &str,
+    jitter_context: Option<(&str, &str)>,
 ) -> ScheduledOccurrence {
     let planned_scheduled_for = automation
         .next_run_at
@@ -726,7 +734,7 @@ fn scheduled_occurrence_for_definition(
         &automation.schedule,
         &scheduled_for,
         now,
-        None,
+        jitter_context,
     )
     .ok()
     .flatten();
@@ -828,11 +836,16 @@ fn fire_occurrence_on(
     automation: &DueAutomation,
     now: &str,
     settings: &Value,
+    schedule_install_salt: &str,
 ) -> Result<Option<PendingDispatch>, WsErr> {
     if automation.proposal_state.as_deref() == Some("pending") {
         return Ok(None);
     }
-    let occurrence = scheduled_occurrence_for_definition(automation, now);
+    let occurrence = scheduled_occurrence_for_definition(
+        automation,
+        now,
+        Some((schedule_install_salt, &automation.id)),
+    );
     let scheduled_for = occurrence.scheduled_for;
     let next = occurrence.next_run_at;
     let schedule_type = automation
@@ -3030,6 +3043,9 @@ mod tests {
             CREATE TABLE automation_pending_completion_evaluations (
                 run_id TEXT PRIMARY KEY, automation_id TEXT, thread_id TEXT, finished_at TEXT
             );
+            CREATE TABLE automation_settings (
+                setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
             CREATE TABLE automation_scheduler_leases (
                 lease_key TEXT PRIMARY KEY, owner_id TEXT NOT NULL, acquired_at TEXT NOT NULL,
                 heartbeat_at TEXT NOT NULL, lease_expires_at TEXT NOT NULL
@@ -3082,6 +3098,15 @@ mod tests {
         conn.execute(
             "UPDATE automation_definitions SET next_run_at = ?2 WHERE automation_id = ?1",
             params![automation_id, due_at],
+        )
+        .unwrap();
+    }
+
+    fn seed_install_salt(conn: &rusqlite::Connection, salt: &str) {
+        conn.execute(
+            "INSERT INTO automation_settings (setting_key, setting_value, updated_at) \
+             VALUES ('schedule-jitter-salt', ?1, '2026-06-16T09:00:00.000Z')",
+            params![salt],
         )
         .unwrap();
     }
@@ -5068,5 +5093,108 @@ mod tests {
         assert!(result["completionEvaluation"].is_object());
         assert_eq!(result["completionEvaluation"]["stopMatched"], json!(true));
         assert_eq!(run_result(&conn, "other-job"), None);
+    }
+
+    #[test]
+    fn due_pass_advances_daily_schedule_with_deterministic_install_jitter() {
+        let conn = test_conn();
+        seed_install_salt(&conn, "install-salt");
+        let now = "2026-06-17T09:30:15.000Z";
+        insert_definition(&conn, "automation-a", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions SET schedule_json = ?1, next_run_at = ?2 \
+             WHERE automation_id = 'automation-a'",
+            params![
+                json!({"type": "daily", "timeOfDay": "09:30"}).to_string(),
+                now
+            ],
+        )
+        .unwrap();
+        let settings = provider_enabled_settings();
+        let mut dispatched = Vec::new();
+        let ran = run_due_once_with_settings(&conn, now, "owner", 3, &settings, &mut |job| {
+            dispatched.push((job.automation.id.clone(), job.scheduled_for.clone()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        assert_eq!(
+            dispatched,
+            vec![("automation-a".to_string(), now.to_string())]
+        );
+        let next_run: Option<String> = conn
+            .query_row(
+                "SELECT next_run_at FROM automation_definitions \
+                 WHERE automation_id = 'automation-a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(next_run.as_deref(), Some("2026-06-18T09:30:15.000Z"));
+    }
+
+    #[test]
+    fn due_pass_preserves_dense_cron_cadence_with_long_jitter() {
+        let conn = test_conn();
+        seed_install_salt(&conn, "install-salt");
+        let now = "2026-06-16T10:00:33.000Z";
+        insert_definition(&conn, "automation-0", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions SET schedule_json = ?1, next_run_at = ?2 \
+             WHERE automation_id = 'automation-0'",
+            params![
+                json!({"type": "cron", "expression": "* * * * *", "timezone": "UTC"}).to_string(),
+                now
+            ],
+        )
+        .unwrap();
+        let settings = provider_enabled_settings();
+        let ran = run_due_once_with_settings(&conn, now, "owner", 3, &settings, &mut |_job| {
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        let next_run: Option<String> = conn
+            .query_row(
+                "SELECT next_run_at FROM automation_definitions \
+                 WHERE automation_id = 'automation-0'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(next_run.as_deref(), Some("2026-06-16T10:01:33.000Z"));
+    }
+
+    #[test]
+    fn due_pass_creates_one_stable_persisted_install_salt() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-salt", "standalone", None);
+        set_definition_due(&conn, "auto-salt", now);
+        let settings = provider_enabled_settings();
+        let ran = run_due_once_with_settings(&conn, now, "owner", 3, &settings, &mut |_job| {
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        let first: String = conn
+            .query_row(
+                "SELECT setting_value FROM automation_settings \
+                 WHERE setting_key = 'schedule-jitter-salt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(first.len() > 20);
+        let second =
+            crate::automation::get_or_create_install_salt(&conn, "2026-06-16T10:05:00.000Z")
+                .unwrap();
+        assert_eq!(second, first);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM automation_settings", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

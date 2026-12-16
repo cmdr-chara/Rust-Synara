@@ -640,4 +640,81 @@ mod tests {
         assert!((0..120).contains(&a));
         assert!((0..120).contains(&c));
     }
+
+    #[test]
+    fn jitter_matches_upstream_hash_vectors() {
+        assert_eq!(
+            deterministic_jitter_seconds("install-salt", "automation-a"),
+            15
+        );
+        assert_eq!(
+            deterministic_jitter_seconds("install-salt", "automation-b"),
+            38
+        );
+        assert_eq!(
+            deterministic_jitter_seconds("install-salt", "automation-0"),
+            93
+        );
+    }
+
+    #[test]
+    fn jitter_shifts_wall_clock_and_cron_occurrences() {
+        let context = Some(("install-salt", "automation-a"));
+        let daily = json!({"type":"daily","timeOfDay":"09:30"});
+        assert_eq!(
+            compute_next_run_at(&daily, "2026-06-16T10:00:00.000Z", context)
+                .unwrap()
+                .as_deref(),
+            Some("2026-06-17T09:30:15.000Z")
+        );
+
+        let cron = json!({"type":"cron","expression":"30 9 * * *","timezone":"UTC"});
+        let unjittered = compute_next_run_at(&cron, "2026-06-16T10:00:00.000Z", None)
+            .unwrap()
+            .unwrap();
+        let jittered = compute_next_run_at(&cron, "2026-06-16T10:00:00.000Z", context)
+            .unwrap()
+            .unwrap();
+        let delta = parse_iso(&jittered, "timestamp").unwrap()
+            - parse_iso(&unjittered, "timestamp").unwrap();
+        assert!((0..=119_000).contains(&delta));
+    }
+
+    #[test]
+    fn jitter_preserves_dense_cron_cadence_with_long_offset() {
+        let context = Some(("install-salt", "automation-0"));
+        let cron = json!({"type":"cron","expression":"* * * * *","timezone":"UTC"});
+        let first = compute_next_run_at(&cron, "2026-06-16T10:00:00.000Z", context)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, "2026-06-16T10:00:33.000Z");
+        let second = compute_next_run_at_after(&cron, &first, &first, context)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, "2026-06-16T10:01:33.000Z");
+    }
+
+    #[test]
+    fn jitter_skips_interval_once_and_manual_schedules() {
+        let context = Some(("install-salt", "automation-a"));
+        let interval = json!({"type":"interval","everySeconds":300});
+        assert_eq!(
+            compute_next_run_at(&interval, "2026-06-16T10:00:00.000Z", context)
+                .unwrap()
+                .as_deref(),
+            Some("2026-06-16T10:05:00.000Z")
+        );
+        let once = json!({"type":"once","runAt":"2026-06-16T10:05:00.000Z"});
+        assert_eq!(
+            compute_next_run_at(&once, "2026-06-16T10:00:00.000Z", context)
+                .unwrap()
+                .as_deref(),
+            Some("2026-06-16T10:05:00.000Z")
+        );
+        let manual = json!({"type":"manual"});
+        assert_eq!(
+            compute_next_run_at(&manual, "2026-06-16T10:00:00.000Z", context).unwrap(),
+            None
+        );
+    }
 }
