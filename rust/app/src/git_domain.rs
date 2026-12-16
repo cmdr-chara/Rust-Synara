@@ -830,62 +830,24 @@ fn git_status(cwd: &str) -> Result<Value, WsErr> {
     }))
 }
 
+/// `resolveGitHubRepository`: configured remotes in upstream preference order
+/// (branch remote, `remote.pushDefault`, `origin`, then sorted names), expanding
+/// `url.*.insteadOf` aliases and keeping the first occurrence per repository.
 fn github_repository(cwd: &str) -> Result<Value, WsErr> {
     require_repo(cwd)?;
-    let out = stdout(cwd, &["remote", "-v"], "git remote failed")?;
-    let mut repos: Vec<(String, String)> = Vec::new();
-    let mut first: Option<usize> = None;
-    for line in out.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(name), Some(url)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        // First remote wins only for `origin`; keep the primary slot for it.
-        let Some(nwo) = parse_github_nwo(url) else {
-            continue;
-        };
-        let entry = (nwo.clone(), format!("https://github.com/{nwo}"));
-        if !repos.iter().any(|(n, _)| *n == nwo) {
-            repos.push(entry);
-            if name == "origin" && first.is_none() {
-                first = Some(repos.len() - 1);
-            }
-        }
-    }
-    let primary = first
-        .and_then(|i| repos.get(i).cloned())
-        .or_else(|| repos.first().cloned());
+    let repositories: Vec<Value> = crate::pull_requests::resolve_repositories(cwd)?
+        .into_iter()
+        .map(|name_with_owner| {
+            json!({
+                "nameWithOwner": name_with_owner,
+                "url": format!("https://github.com/{name_with_owner}"),
+            })
+        })
+        .collect();
     Ok(json!({
-        "repository": primary.map(|(name_with_owner, url)| json!({
-            "nameWithOwner": name_with_owner,
-            "url": url,
-        })),
-        "repositories": repos.iter().map(|(n, u)| json!({
-            "nameWithOwner": n, "url": u,
-        })).collect::<Vec<_>>(),
+        "repository": repositories.first().cloned().unwrap_or(Value::Null),
+        "repositories": repositories,
     }))
-}
-
-/// `owner/repo` out of https, ssh and git URL shapes.
-fn parse_github_nwo(url: &str) -> Option<String> {
-    let u = url.trim().trim_end_matches(".git").trim_end_matches('/');
-    let path = if let Some(rest) = u.strip_prefix("git@github.com:") {
-        rest
-    } else if let Some(rest) = u.strip_prefix("ssh://git@github.com/") {
-        rest
-    } else if u.starts_with("https://github.com/") || u.starts_with("http://github.com/") {
-        u.split("github.com/").nth(1)?
-    } else {
-        return None;
-    };
-    let mut segs = path.split('/');
-    let (Some(owner), Some(repo)) = (segs.next(), segs.next()) else {
-        return None;
-    };
-    if segs.next().is_some() || owner.is_empty() || repo.is_empty() {
-        return None;
-    }
-    Some(format!("{owner}/{repo}"))
 }
 
 const BRANCH_DIFF_MAX_BYTES: usize = 10_000_000;
@@ -2971,6 +2933,49 @@ mod repository_mutation_tests {
         );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&worktree);
+    }
+
+    #[test]
+    fn github_repository_uses_upstream_remote_preference_order() {
+        let root = temp_dir("github-repository");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "GitHub Repository Test"]);
+        git(&["config", "user.email", "github-repository@example.test"]);
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        git(&["add", "base.txt"]);
+        git(&["commit", "-m", "initial"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/platform.git",
+        ]);
+        git(&[
+            "remote",
+            "add",
+            "upstream",
+            "git@github.com:acme/widgets.git",
+        ]);
+        git(&["config", "branch.main.remote", "upstream"]);
+
+        let value = github_repository(root.to_str().unwrap()).unwrap();
+        assert_eq!(value["repository"]["nameWithOwner"], "acme/widgets");
+        assert_eq!(value["repository"]["url"], "https://github.com/acme/widgets");
+        let repositories = value["repositories"].as_array().unwrap();
+        assert_eq!(repositories.len(), 2);
+        assert_eq!(repositories[0]["nameWithOwner"], "acme/widgets");
+        assert_eq!(repositories[1]["nameWithOwner"], "acme/platform");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
