@@ -20,9 +20,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::acp_runner::{
-    AssistantTextTracker, append_activity, err, next_provider_runtime_sequence,
-    readable_reasoning_detail, session_set_event, set_session, set_turn_state,
-    turn_start_delivery_mode, upsert_reasoning_activity,
+    AssistantTextTracker, append_activity, append_context_window_updated, append_event, err,
+    next_provider_runtime_sequence, readable_reasoning_detail, session_set_event, set_session,
+    set_turn_state, turn_start_delivery_mode, upsert_reasoning_activity,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
@@ -965,6 +965,173 @@ fn codex_assistant_message_has_text(
     .map_err(|e| err(format!("assistant message lookup: {e}")))
 }
 
+fn codex_json_number(value: f64) -> Value {
+    if value.fract() == 0.0 && value >= i64::MIN as f64 && value <= i64::MAX as f64 {
+        json!(value as i64)
+    } else {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
+    }
+}
+
+/// Upstream `normalizeCodexTokenUsage`: unwrap the app-server totals/last
+/// snapshot, prefer the latest request's tokens for the context-window meter,
+/// and keep the cumulative usage only when both input and output are known.
+fn normalize_codex_token_usage(value: &Value) -> Option<Value> {
+    let usage = value.as_object()?;
+    let total_usage = usage
+        .get("total_token_usage")
+        .or_else(|| usage.get("total"))
+        .and_then(Value::as_object);
+    let last_usage = usage
+        .get("last_token_usage")
+        .or_else(|| usage.get("last"))
+        .and_then(Value::as_object);
+    let number = |object: Option<&serde_json::Map<String, Value>>, keys: &[&str]| -> Option<f64> {
+        let object = object?;
+        keys.iter().find_map(|key| {
+            object
+                .get(*key)
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite())
+        })
+    };
+    let total_processed_tokens = number(total_usage, &["total_tokens", "totalTokens"]);
+    let used_tokens = number(last_usage, &["total_tokens", "totalTokens"])
+        .or(total_processed_tokens)
+        .filter(|value| *value > 0.0)?;
+    let max_tokens = number(Some(usage), &["model_context_window", "modelContextWindow"]);
+    let input_tokens = number(last_usage, &["input_tokens", "inputTokens"]);
+    let cached_input_tokens = number(last_usage, &["cached_input_tokens", "cachedInputTokens"]);
+    let output_tokens = number(last_usage, &["output_tokens", "outputTokens"]);
+    let reasoning_output_tokens =
+        number(last_usage, &["reasoning_output_tokens", "reasoningOutputTokens"]);
+    let total_input = number(total_usage, &["input_tokens", "inputTokens"]);
+    let total_output = number(total_usage, &["output_tokens", "outputTokens"]);
+    let total_cached = number(total_usage, &["cached_input_tokens", "cachedInputTokens"]);
+    let total_writes = number(
+        total_usage,
+        &["cacheWriteInputTokens", "cache_write_input_tokens"],
+    );
+
+    let mut out = serde_json::Map::new();
+    out.insert("usedTokens".to_string(), codex_json_number(used_tokens));
+    if let (Some(total_input), Some(total_output)) = (total_input, total_output) {
+        let mut cumulative = serde_json::Map::new();
+        cumulative.insert("inputTokens".to_string(), codex_json_number(total_input));
+        cumulative.insert("outputTokens".to_string(), codex_json_number(total_output));
+        if let Some(total_cached) = total_cached {
+            cumulative.insert(
+                "cachedInputTokens".to_string(),
+                codex_json_number(total_cached),
+            );
+        }
+        if let Some(total_writes) = total_writes {
+            cumulative.insert(
+                "cacheCreationInputTokens".to_string(),
+                codex_json_number(total_writes),
+            );
+        }
+        out.insert("cumulativeUsage".to_string(), Value::Object(cumulative));
+    }
+    if let Some(total_processed_tokens) =
+        total_processed_tokens.filter(|value| *value > used_tokens)
+    {
+        out.insert(
+            "totalProcessedTokens".to_string(),
+            codex_json_number(total_processed_tokens),
+        );
+    }
+    if let Some(value) = max_tokens {
+        out.insert("maxTokens".to_string(), codex_json_number(value));
+    }
+    if let Some(value) = input_tokens {
+        out.insert("inputTokens".to_string(), codex_json_number(value));
+    }
+    if let Some(value) = cached_input_tokens {
+        out.insert("cachedInputTokens".to_string(), codex_json_number(value));
+    }
+    if let Some(value) = output_tokens {
+        out.insert("outputTokens".to_string(), codex_json_number(value));
+    }
+    if let Some(value) = reasoning_output_tokens {
+        out.insert(
+            "reasoningOutputTokens".to_string(),
+            codex_json_number(value),
+        );
+    }
+    out.insert(
+        "lastUsedTokens".to_string(),
+        codex_json_number(used_tokens),
+    );
+    if let Some(value) = input_tokens {
+        out.insert("lastInputTokens".to_string(), codex_json_number(value));
+    }
+    if let Some(value) = cached_input_tokens {
+        out.insert(
+            "lastCachedInputTokens".to_string(),
+            codex_json_number(value),
+        );
+    }
+    if let Some(value) = output_tokens {
+        out.insert("lastOutputTokens".to_string(), codex_json_number(value));
+    }
+    if let Some(value) = reasoning_output_tokens {
+        out.insert(
+            "lastReasoningOutputTokens".to_string(),
+            codex_json_number(value),
+        );
+    }
+    out.insert("compactsAutomatically".to_string(), json!(true));
+    Some(Value::Object(out))
+}
+
+fn apply_codex_live_token_usage(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    provider_thread_id: &str,
+    params: &Value,
+) -> Result<bool, WsErr> {
+    let source = params
+        .get("tokenUsage")
+        .filter(|value| value.is_object())
+        .unwrap_or(params);
+    let Some(usage) = normalize_codex_token_usage(source) else {
+        return Ok(false);
+    };
+    if append_context_window_updated(
+        conn,
+        thread_id,
+        turn_id,
+        "codex",
+        &usage,
+        Some(provider_thread_id),
+    )? {
+        let payload = json!({
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "usage": usage,
+            "raw": {
+                "source": "codex.app-server.notification",
+                "method": "thread/tokenUsage/updated",
+                "payload": params,
+            },
+        });
+        if let Err(error) = append_event(
+            conn,
+            thread_id,
+            "thread.token-usage.updated",
+            &iso_now_ms(),
+            payload,
+        ) {
+            eprintln!("codex_runner: usage event failed: {}", error.0);
+        }
+    }
+    Ok(true)
+}
+
 fn apply_codex_assistant_runtime_event(
     conn: &Connection,
     tracker: &AssistantTextTracker,
@@ -1253,6 +1420,7 @@ fn apply_codex_reasoning_runtime_event(
 
 struct LateCodexAssistant {
     provider_turn_id: String,
+    provider_thread_id: String,
     tracker: Arc<AssistantTextTracker>,
     completion_text: Option<String>,
     reasoning: Arc<CodexReasoningTracker>,
@@ -1292,6 +1460,7 @@ fn codex_event_turn_id(params: &Value) -> Option<String> {
 fn register_late_codex_assistant(
     thread_id: &str,
     provider_turn_id: &str,
+    provider_thread_id: &str,
     tracker: Arc<AssistantTextTracker>,
     completion_text: Option<String>,
     reasoning: Arc<CodexReasoningTracker>,
@@ -1302,6 +1471,7 @@ fn register_late_codex_assistant(
             thread_id.to_string(),
             LateCodexAssistant {
                 provider_turn_id: provider_turn_id.to_string(),
+                provider_thread_id: provider_thread_id.to_string(),
                 tracker,
                 completion_text,
                 reasoning,
@@ -1387,6 +1557,7 @@ fn try_apply_codex_late_runtime_event(
         || method == "item/completed"
         || method == "item/reasoning/summaryTextDelta"
         || method == "item/reasoning/textDelta"
+        || method == "thread/tokenUsage/updated"
         || codex_is_row_making_event(method, params);
     if !interesting {
         return Ok(false);
@@ -1395,13 +1566,16 @@ fn try_apply_codex_late_runtime_event(
         map.get(thread_id).map(|entry| {
             (
                 entry.provider_turn_id.clone(),
+                entry.provider_thread_id.clone(),
                 entry.tracker.clone(),
                 entry.completion_text.clone(),
                 entry.reasoning.clone(),
             )
         })
     });
-    let Some((provider_turn_id, tracker, mut completion_text, reasoning)) = entry else {
+    let Some((provider_turn_id, provider_thread_id, tracker, mut completion_text, reasoning)) =
+        entry
+    else {
         return Ok(false);
     };
     if let Some(turn_id) = codex_event_turn_id(params)
@@ -1409,6 +1583,24 @@ fn try_apply_codex_late_runtime_event(
         && provider_turn_id != turn_id
     {
         return Ok(false);
+    }
+    if method == "thread/tokenUsage/updated" {
+        let source = params
+            .get("tokenUsage")
+            .filter(|value| value.is_object())
+            .unwrap_or(params);
+        let Some(usage) = normalize_codex_token_usage(source) else {
+            return Ok(false);
+        };
+        append_context_window_updated(
+            conn,
+            thread_id,
+            tracker.turn_id(),
+            "codex",
+            &usage,
+            Some(&provider_thread_id),
+        )?;
+        return Ok(true);
     }
     let attachments_dir = crate::provider_attachments::attachments_dir();
     if matches!(
@@ -3291,6 +3483,17 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     usage_windows = next;
                 }
             }
+            if method == "thread/tokenUsage/updated" {
+                if let Err(error) = apply_codex_live_token_usage(
+                    &conn,
+                    thread_id,
+                    &turn_id,
+                    &provider_thread_id,
+                    params,
+                ) {
+                    eprintln!("codex_runner: context window activity failed: {}", error.0);
+                }
+            }
             match method {
                 "item/started" | "item/updated" | "item/completed" => {
                     // Codex multi-agent v2 announces spawned subagents with
@@ -3457,6 +3660,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         register_late_codex_assistant(
             thread_id,
             &provider_turn_id,
+            &provider_thread_id,
             assistant_text.clone(),
             completion_text.clone(),
             codex_reasoning.clone(),
@@ -4991,6 +5195,7 @@ exec python3 '{}' \"$@\"
         super::register_late_codex_assistant(
             key,
             "provider-turn-1",
+            "provider-thread-1",
             tracker.clone(),
             None,
             std::sync::Arc::new(super::CodexReasoningTracker::new("thread", "turn")),
@@ -5198,6 +5403,7 @@ exec python3 '{}' \"$@\"
         super::register_late_codex_assistant(
             key,
             "provider-turn-1",
+            "provider-thread-1",
             tracker,
             None,
             reasoning.clone(),
@@ -5284,6 +5490,285 @@ exec python3 '{}' \"$@\"
         let events_after_settle = activity_event_count(&conn);
         assert!(!super::settle_late_codex_assistants_for_thread(&conn, key, &attachments_dir).unwrap());
         assert_eq!(activity_event_count(&conn), events_after_settle);
+        super::clear_late_codex_assistants_for_thread(key);
+    }
+
+    fn context_window_rows(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+    ) -> Vec<(Option<String>, serde_json::Value)> {
+        let mut statement = conn
+            .prepare(
+                "SELECT turn_id, payload_json FROM projection_thread_activities \
+                 WHERE thread_id = ?1 AND kind = 'context-window.updated' \
+                 ORDER BY sequence, rowid",
+            )
+            .unwrap();
+        statement
+            .query_map(rusqlite::params![thread_id], |row| {
+                let raw: String = row.get(1)?;
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    serde_json::from_str(&raw).unwrap(),
+                ))
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    fn event_count(conn: &rusqlite::Connection, event_type: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM orchestration_events WHERE event_type = ?1",
+            rusqlite::params![event_type],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn codex_token_usage_normalization_matches_upstream_snapshot() {
+        let camel = super::normalize_codex_token_usage(&json!({
+            "total": {
+                "inputTokens": 11_833,
+                "cachedInputTokens": 3456,
+                "cacheWriteInputTokens": 500,
+                "outputTokens": 6,
+                "reasoningOutputTokens": 0,
+                "totalTokens": 11_839,
+            },
+            "last": {
+                "inputTokens": 120,
+                "cachedInputTokens": 0,
+                "outputTokens": 6,
+                "reasoningOutputTokens": 0,
+                "totalTokens": 126,
+            },
+            "modelContextWindow": 258_400,
+        }))
+        .expect("normalized usage");
+        assert_eq!(
+            camel,
+            json!({
+                "usedTokens": 126,
+                "cumulativeUsage": {
+                    "inputTokens": 11_833,
+                    "outputTokens": 6,
+                    "cachedInputTokens": 3456,
+                    "cacheCreationInputTokens": 500,
+                },
+                "totalProcessedTokens": 11_839,
+                "maxTokens": 258_400,
+                "inputTokens": 120,
+                "cachedInputTokens": 0,
+                "outputTokens": 6,
+                "reasoningOutputTokens": 0,
+                "lastUsedTokens": 126,
+                "lastInputTokens": 120,
+                "lastCachedInputTokens": 0,
+                "lastOutputTokens": 6,
+                "lastReasoningOutputTokens": 0,
+                "compactsAutomatically": true,
+            })
+        );
+
+        let snake = super::normalize_codex_token_usage(&json!({
+            "total_token_usage": {
+                "input_tokens": 11_833,
+                "cached_input_tokens": 3456,
+                "cache_write_input_tokens": 500,
+                "output_tokens": 6,
+                "reasoning_output_tokens": 0,
+                "total_tokens": 11_839,
+            },
+            "last_token_usage": {
+                "input_tokens": 120,
+                "cached_input_tokens": 0,
+                "output_tokens": 6,
+                "reasoning_output_tokens": 0,
+                "total_tokens": 126,
+            },
+            "model_context_window": 258_400,
+        }))
+        .expect("normalized numeric usage");
+        assert_eq!(snake, camel);
+
+        // A zero/absent latest total is not a context-window snapshot.
+        assert!(super::normalize_codex_token_usage(&json!({
+            "last": {"totalTokens": 0}
+        }))
+        .is_none());
+        assert!(super::normalize_codex_token_usage(&json!({})).is_none());
+    }
+
+    #[test]
+    fn codex_live_token_usage_projects_deduped_context_window_activity() {
+        let conn = assistant_delivery_test_conn();
+        let params = json!({
+            "threadId": "provider-thread-1",
+            "turnId": "provider-turn-1",
+            "tokenUsage": {
+                "total": {"inputTokens": 11_833, "outputTokens": 6, "totalTokens": 11_839},
+                "last": {"inputTokens": 120, "outputTokens": 6, "totalTokens": 126},
+                "modelContextWindow": 258_400,
+            },
+        });
+        assert!(super::apply_codex_live_token_usage(
+            &conn,
+            "thread",
+            "turn",
+            "provider-thread-1",
+            &params,
+        )
+        .unwrap());
+        let rows = context_window_rows(&conn, "thread");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.as_deref(), Some("turn"));
+        assert_eq!(rows[0].1["usedTokens"], json!(126));
+        assert_eq!(rows[0].1["maxTokens"], json!(258_400));
+        assert_eq!(rows[0].1["provider"], json!("codex"));
+        assert_eq!(rows[0].1["usageSessionId"], json!("provider-thread-1"));
+        assert_eq!(activity_event_count(&conn), 1);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 1);
+
+        // Repeating the same snapshot appends neither another activity nor
+        // another usage event.
+        assert!(super::apply_codex_live_token_usage(
+            &conn,
+            "thread",
+            "turn",
+            "provider-thread-1",
+            &params,
+        )
+        .unwrap());
+        assert_eq!(context_window_rows(&conn, "thread").len(), 1);
+        assert_eq!(activity_event_count(&conn), 1);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 1);
+
+        let mut changed = params.clone();
+        changed["tokenUsage"]["last"]["totalTokens"] = json!(200);
+        assert!(super::apply_codex_live_token_usage(
+            &conn,
+            "thread",
+            "turn",
+            "provider-thread-1",
+            &changed,
+        )
+        .unwrap());
+        let rows = context_window_rows(&conn, "thread");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].1["usedTokens"], json!(200));
+        assert_eq!(activity_event_count(&conn), 2);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 2);
+    }
+
+    #[test]
+    fn codex_late_token_usage_appends_deduped_activity_without_reopening_message() {
+        let conn = assistant_delivery_test_conn();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+              attachments_json, source, starts_new_turn) \
+             VALUES ('late-codex-msg', 'thread', 'turn', 'assistant', 'Settled.', 0, \
+                     'now', 'now', '[]', 'native', 0)",
+            [],
+        )
+        .unwrap();
+        let key = "thread";
+        let tracker = std::sync::Arc::new(crate::acp_runner::AssistantTextTracker::new(
+            false,
+            "thread",
+            "late-codex-msg",
+            "turn",
+        ));
+        super::register_late_codex_assistant(
+            key,
+            "provider-turn-1",
+            "provider-thread-1",
+            tracker,
+            None,
+            std::sync::Arc::new(super::CodexReasoningTracker::new("thread", "turn")),
+            "completed",
+        );
+        let params = json!({
+            "turnId": "provider-turn-1",
+            "threadId": "provider-thread-1",
+            "tokenUsage": {
+                "total": {"inputTokens": 11_833, "outputTokens": 6, "totalTokens": 11_839},
+                "last": {"inputTokens": 120, "outputTokens": 6, "totalTokens": 126},
+                "modelContextWindow": 258_400,
+            },
+        });
+        assert!(super::try_apply_codex_late_runtime_event(
+            &conn,
+            key,
+            "thread/tokenUsage/updated",
+            &params,
+            901,
+        )
+        .unwrap());
+        let rows = context_window_rows(&conn, "thread");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.as_deref(), Some("turn"));
+        assert_eq!(rows[0].1["usedTokens"], json!(126));
+        assert_eq!(rows[0].1["provider"], json!("codex"));
+        assert_eq!(rows[0].1["usageSessionId"], json!("provider-thread-1"));
+        assert_eq!(activity_event_count(&conn), 1);
+        assert!(assistant_delivery_test_payloads(&conn).is_empty());
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "late-codex-msg").unwrap(),
+            ("Settled.".to_string(), 0)
+        );
+
+        // A foreign provider turn is ignored.
+        let mut foreign = params.clone();
+        foreign["turnId"] = json!("provider-turn-other");
+        assert!(!super::try_apply_codex_late_runtime_event(
+            &conn,
+            key,
+            "thread/tokenUsage/updated",
+            &foreign,
+            902,
+        )
+        .unwrap());
+        assert_eq!(context_window_rows(&conn, "thread").len(), 1);
+        assert_eq!(activity_event_count(&conn), 1);
+
+        // Repeating the snapshot leaves the settled message and activity intact.
+        assert!(super::try_apply_codex_late_runtime_event(
+            &conn,
+            key,
+            "thread/tokenUsage/updated",
+            &params,
+            903,
+        )
+        .unwrap());
+        assert_eq!(context_window_rows(&conn, "thread").len(), 1);
+        assert_eq!(activity_event_count(&conn), 1);
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "late-codex-msg").unwrap(),
+            ("Settled.".to_string(), 0)
+        );
+
+        let mut changed = params.clone();
+        changed["tokenUsage"]["last"]["totalTokens"] = json!(260);
+        assert!(super::try_apply_codex_late_runtime_event(
+            &conn,
+            key,
+            "thread/tokenUsage/updated",
+            &changed,
+            904,
+        )
+        .unwrap());
+        let rows = context_window_rows(&conn, "thread");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].1["usedTokens"], json!(260));
+        assert_eq!(activity_event_count(&conn), 2);
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "late-codex-msg").unwrap(),
+            ("Settled.".to_string(), 0)
+        );
+        assert!(assistant_delivery_test_payloads(&conn).is_empty());
         super::clear_late_codex_assistants_for_thread(key);
     }
 }

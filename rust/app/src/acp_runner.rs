@@ -1583,6 +1583,7 @@ impl AcpReasoningTracker {
 
 struct LateAcpAssistant {
     session_id: String,
+    provider: String,
     tracker: Arc<AssistantTextTracker>,
     reasoning: Option<Arc<AcpReasoningTracker>>,
 }
@@ -1596,6 +1597,7 @@ static LATE_ACP_ASSISTANTS: LazyLock<Mutex<HashMap<String, LateAcpAssistant>>> =
 pub(crate) fn register_late_acp_assistant(
     thread_id: &str,
     session_id: &str,
+    provider: &str,
     tracker: Arc<AssistantTextTracker>,
     reasoning: Option<Arc<AcpReasoningTracker>>,
 ) {
@@ -1604,6 +1606,7 @@ pub(crate) fn register_late_acp_assistant(
             thread_id.to_string(),
             LateAcpAssistant {
                 session_id: session_id.to_string(),
+                provider: provider.to_string(),
                 tracker,
                 reasoning,
             },
@@ -1639,7 +1642,10 @@ pub(crate) fn settle_late_acp_assistants_for_thread(
 
 fn apply_late_acp_update(
     conn: &Connection,
+    thread_id: &str,
     tracker: &AssistantTextTracker,
+    provider: &str,
+    session_id: &str,
     reasoning: Option<&AcpReasoningTracker>,
     update: &Value,
     runtime_sequence: i64,
@@ -1672,6 +1678,17 @@ fn apply_late_acp_update(
             reasoning.push_late_chunk(text);
             true
         }
+        "usage_update" => apply_acp_usage_update(
+            conn,
+            thread_id,
+            tracker.turn_id(),
+            provider,
+            session_id,
+            update,
+            None,
+            false,
+        )
+        .unwrap_or(false),
         _ => false,
     }
 }
@@ -1695,23 +1712,43 @@ fn route_late_acp_notification(v: &Value) -> bool {
         .unwrap_or("");
     if !matches!(
         kind,
-        "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update"
+        "agent_message_chunk"
+            | "agent_thought_chunk"
+            | "tool_call"
+            | "tool_call_update"
+            | "usage_update"
     ) {
         return false;
     }
     let entry = LATE_ACP_ASSISTANTS.lock().ok().and_then(|map| {
-        map.values()
-            .find(|entry| entry.session_id == session_id)
-            .map(|entry| (entry.tracker.clone(), entry.reasoning.clone()))
+        map.iter()
+            .find(|(_, entry)| entry.session_id == session_id)
+            .map(|(thread_id, entry)| {
+                (
+                    thread_id.clone(),
+                    entry.provider.clone(),
+                    entry.tracker.clone(),
+                    entry.reasoning.clone(),
+                )
+            })
     });
-    let Some((tracker, reasoning)) = entry else {
+    let Some((thread_id, provider, tracker, reasoning)) = entry else {
         return false;
     };
     let Ok(conn) = open_state_rw() else {
         return true;
     };
     let sequence = next_provider_runtime_sequence();
-    apply_late_acp_update(&conn, &tracker, reasoning.as_deref(), update, sequence);
+    apply_late_acp_update(
+        &conn,
+        &thread_id,
+        &tracker,
+        &provider,
+        session_id,
+        reasoning.as_deref(),
+        update,
+        sequence,
+    );
     true
 }
 
@@ -1910,6 +1947,87 @@ pub(crate) fn append_activity(
         summary,
         payload,
     )
+}
+
+/// Upstream `buildContextWindowActivityPayload`: flatten a normalized usage
+/// snapshot into the context-window activity payload, stamping the emitting
+/// provider and optional usage session. Snapshots without any token signal are
+/// not projected.
+pub(crate) fn context_window_activity_payload(
+    provider: &str,
+    usage: &Value,
+    usage_session_id: Option<&str>,
+) -> Option<Value> {
+    let object = usage.as_object()?;
+    let number = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+    };
+    let has_token_usage = number("usedTokens").is_some_and(|value| value > 0.0);
+    let has_percent_usage = number("usedPercent").is_some();
+    let has_known_window = number("maxTokens").is_some();
+    let has_processed_tokens = number("totalProcessedTokens").is_some_and(|value| value > 0.0);
+    if !has_token_usage && !has_percent_usage && !has_known_window && !has_processed_tokens {
+        return None;
+    }
+    let mut payload = object.clone();
+    payload.insert("provider".to_string(), json!(provider));
+    if let Some(session_id) = usage_session_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        payload.insert("usageSessionId".to_string(), json!(session_id));
+    }
+    Some(Value::Object(payload))
+}
+
+/// Upstream `dispatchActivityUpdate` dedupe for `context-window.updated`: the
+/// identity is per thread/provider and a consecutive identical snapshot
+/// (including its turn) is suppressed instead of appending another event.
+/// Late updates stay accepted; they never reopen messages or turn rows.
+pub(crate) fn append_context_window_updated(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    provider: &str,
+    usage: &Value,
+    usage_session_id: Option<&str>,
+) -> Result<bool, WsErr> {
+    let Some(payload) = context_window_activity_payload(provider, usage, usage_session_id) else {
+        return Ok(false);
+    };
+    let previous: Option<(String, String)> = conn
+        .query_row(
+            "SELECT COALESCE(turn_id, ''), payload_json FROM projection_thread_activities \
+             WHERE thread_id = ?1 AND kind = 'context-window.updated' \
+               AND json_extract(payload_json, '$.provider') = ?2 \
+             ORDER BY (CASE WHEN sequence IS NULL THEN 0 ELSE 1 END) DESC, sequence DESC, \
+                      created_at DESC, activity_id DESC LIMIT 1",
+            params![thread_id, provider],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| err(format!("context window lookup: {e}")))?;
+    if let Some((previous_turn, raw_payload)) = previous {
+        let same_payload = serde_json::from_str::<Value>(&raw_payload)
+            .ok()
+            .is_some_and(|previous_payload| previous_payload == payload);
+        if same_payload && previous_turn == turn_id {
+            return Ok(false);
+        }
+    }
+    append_activity(
+        conn,
+        thread_id,
+        turn_id,
+        "info",
+        "context-window.updated",
+        "Context window updated",
+        &payload,
+    )?;
+    Ok(true)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -5354,6 +5472,80 @@ fn acp_total_cost_usd(usage: Option<&Value>) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// Project one ACP `usage_update` through the upstream context-window
+/// pipeline: normalize, stamp provider/session, suppress consecutive identical
+/// snapshots, and keep live turns' cost-patched usage for `turn.completed`.
+/// Late updates for finalized turns only append durable activity/events; they
+/// never reopen a settled message or turn row.
+fn apply_acp_usage_update(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    provider: &str,
+    session_id: &str,
+    update: &Value,
+    raw_params: Option<&Value>,
+    track_turn_usage: bool,
+) -> Result<bool, WsErr> {
+    let Some(base_usage) = acp_usage_snapshot(update) else {
+        return Ok(false);
+    };
+    let mut usage = base_usage.clone();
+    let mut turn_usage_updated = false;
+    if track_turn_usage {
+        if let Ok(mut map) = TURN_USAGE.lock() {
+            let previous = map.get(turn_id).cloned();
+            apply_acp_cost_patch(&mut usage, update, previous.as_ref());
+            map.insert(turn_id.to_string(), usage.clone());
+            turn_usage_updated = true;
+        }
+    }
+    if !turn_usage_updated {
+        apply_acp_cost_patch(&mut usage, update, None);
+    }
+    let projectable =
+        context_window_activity_payload(provider, &base_usage, Some(session_id)).is_some();
+    let changed = match append_context_window_updated(
+        conn,
+        thread_id,
+        turn_id,
+        provider,
+        &base_usage,
+        Some(session_id),
+    ) {
+        Ok(changed) => changed,
+        Err(error) => {
+            eprintln!("acp_runner: context window activity failed: {}", error.0);
+            true
+        }
+    };
+    if changed || !projectable {
+        let raw_payload = raw_params
+            .cloned()
+            .unwrap_or_else(|| json!({"sessionId": session_id, "update": update}));
+        let payload = json!({
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "usage": usage,
+            "raw": {
+                "source": "acp.jsonrpc",
+                "method": "session/update",
+                "payload": raw_payload,
+            },
+        });
+        if let Err(error) = append_event(
+            conn,
+            thread_id,
+            "thread.token-usage.updated",
+            &iso_now_ms(),
+            payload,
+        ) {
+            eprintln!("acp_runner: usage event failed: {}", error.0);
+        }
+    }
+    Ok(true)
+}
+
 /// Normalize the ACP end-turn token object into Synara's per-model accounting
 /// shape. Antigravity reports these counters for the completed prompt turn;
 /// cache fields use the ACP names rather than Claude's names on the wire.
@@ -7449,32 +7641,19 @@ fn run_turn(
                         }
                     }
                     "usage_update" => {
-                        if let Some(mut usage) = acp_usage_snapshot(&update) {
-                            if let Ok(mut map) = TURN_USAGE.lock() {
-                                let previous = map.get(&t_id).cloned();
-                                apply_acp_cost_patch(&mut usage, &update, previous.as_ref());
-                                map.insert(t_id.clone(), usage.clone());
-                            }
-                            if let Ok(c) = open_state_rw() {
-                                let payload = json!({
-                                    "threadId": tid,
-                                    "turnId": t_id,
-                                    "usage": usage,
-                                    "raw": {
-                                        "source": "acp.jsonrpc",
-                                        "method": "session/update",
-                                        "payload": v.get("params").cloned().unwrap_or(Value::Null),
-                                    },
-                                });
-                                if let Err(e) = append_event(
-                                    &c,
-                                    &tid,
-                                    "thread.token-usage.updated",
-                                    &iso_now_ms(),
-                                    payload,
-                                ) {
-                                    eprintln!("acp_runner: usage event failed: {}", e.0);
-                                }
+                        if let Ok(c) = open_state_rw() {
+                            let raw_params = v.get("params").cloned().unwrap_or(Value::Null);
+                            if let Err(e) = apply_acp_usage_update(
+                                &c,
+                                &tid,
+                                &t_id,
+                                provider,
+                                &session_id,
+                                &update,
+                                Some(&raw_params),
+                                true,
+                            ) {
+                                eprintln!("acp_runner: usage update failed: {}", e.0);
                             }
                         }
                     }
@@ -7638,6 +7817,7 @@ fn run_turn(
             register_late_acp_assistant(
                 thread_id,
                 &session_id_out,
+                provider,
                 text_tracker.clone(),
                 Some(reasoning.clone()),
             );
@@ -9643,7 +9823,16 @@ mod tests {
             "sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": " Tail."}
         });
-        assert!(apply_late_acp_update(&conn, &tracker, None, &update, 532));
+        assert!(apply_late_acp_update(
+            &conn,
+            "thread",
+            &tracker,
+            "cursor",
+            "late-acp-session-test",
+            None,
+            &update,
+            532
+        ));
         assert_eq!(message_sent_payloads(&conn).len(), 2);
         assert_eq!(
             message_row(&conn, "late-route").unwrap(),
@@ -9651,7 +9840,13 @@ mod tests {
         );
 
         let key = "late-acp-route-thread-test";
-        register_late_acp_assistant(key, "late-acp-session-test", tracker.clone(), None);
+        register_late_acp_assistant(
+            key,
+            "late-acp-session-test",
+            "cursor",
+            tracker.clone(),
+            None,
+        );
         assert!(settle_late_acp_assistants_for_thread(&conn, key, &attachments_dir).unwrap());
         clear_late_acp_assistants_for_thread(key);
         let payloads = message_sent_payloads(&conn);
@@ -9807,7 +10002,10 @@ mod tests {
         });
         assert!(apply_late_acp_update(
             &conn,
+            "thread",
             &tracker,
+            "cursor",
+            "late-acp-reasoning-session",
             Some(&reasoning),
             &update,
             701
@@ -9823,6 +10021,7 @@ mod tests {
         register_late_acp_assistant(
             key,
             "late-acp-reasoning-session",
+            "cursor",
             tracker.clone(),
             Some(reasoning.clone()),
         );
@@ -9840,5 +10039,210 @@ mod tests {
         assert!(!settle_late_acp_assistants_for_thread(&conn, key, &attachments_dir).unwrap());
         assert_eq!(activity_event_count(&conn), events_before_late + 1);
         clear_late_acp_assistants_for_thread(key);
+    }
+
+    fn context_window_rows(conn: &Connection) -> Vec<(Option<String>, Value)> {
+        let mut statement = conn
+            .prepare(
+                "SELECT turn_id, payload_json FROM projection_thread_activities \
+                 WHERE thread_id = 'thread' AND kind = 'context-window.updated' \
+                 ORDER BY sequence, rowid",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                let raw: String = row.get(1)?;
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    serde_json::from_str::<Value>(&raw).unwrap(),
+                ))
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    fn event_count(conn: &Connection, event_type: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM orchestration_events WHERE event_type = ?1",
+            params![event_type],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn acp_usage_update_projects_deduped_context_window_activity() {
+        let conn = assistant_completion_test_conn();
+        let turn = "turn-acp-usage-test";
+
+        let first = json!({
+            "sessionUpdate": "usage_update",
+            "size": 1_000_000,
+            "used": 42_000,
+            "cost": {"amount": 0.2, "currency": "USD"},
+        });
+        assert!(
+            apply_acp_usage_update(
+                &conn,
+                "thread",
+                turn,
+                "cursor",
+                "session-1",
+                &first,
+                None,
+                true,
+            )
+            .unwrap()
+        );
+        let rows = context_window_rows(&conn);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.as_deref(), Some(turn));
+        assert_eq!(rows[0].1["usedTokens"], json!(42_000));
+        assert_eq!(rows[0].1["compactsAutomatically"], json!(true));
+        assert!(
+            (rows[0].1["usedPercent"].as_f64().unwrap() - 4.2).abs() < 1e-9,
+            "unexpected usedPercent: {}",
+            rows[0].1["usedPercent"]
+        );
+        assert_eq!(rows[0].1["maxTokens"], json!(1_000_000));
+        assert_eq!(rows[0].1["provider"], json!("cursor"));
+        assert_eq!(rows[0].1["usageSessionId"], json!("session-1"));
+        assert_eq!(activity_event_count(&conn), 1);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 1);
+
+        // Identical consecutive snapshots emit neither another activity nor
+        // another usage event.
+        assert!(
+            apply_acp_usage_update(
+                &conn,
+                "thread",
+                turn,
+                "cursor",
+                "session-1",
+                &first,
+                None,
+                true,
+            )
+            .unwrap()
+        );
+        assert_eq!(context_window_rows(&conn).len(), 1);
+        assert_eq!(activity_event_count(&conn), 1);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 1);
+
+        // A changed snapshot appends a new row; the cost patch carries forward
+        // to the turn's live usage state.
+        let changed = json!({"sessionUpdate": "usage_update", "size": 1_000_000, "used": 43_000});
+        assert!(
+            apply_acp_usage_update(
+                &conn,
+                "thread",
+                turn,
+                "cursor",
+                "session-1",
+                &changed,
+                None,
+                true,
+            )
+            .unwrap()
+        );
+        let rows = context_window_rows(&conn);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].1["usedTokens"], json!(43_000));
+        assert_eq!(rows[1].1["usageSessionId"], json!("session-1"));
+        assert_eq!(activity_event_count(&conn), 2);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 2);
+        let live_usage = TURN_USAGE
+            .lock()
+            .unwrap()
+            .get(turn)
+            .cloned()
+            .expect("live turn usage cached");
+        assert_eq!(live_usage["costAmount"], json!(0.2));
+        TURN_USAGE.lock().unwrap().remove(turn);
+
+        // A zero-percent snapshot with a known window is still projected.
+        let zero = json!({"sessionUpdate": "usage_update", "size": 1_000_000, "used": 0});
+        assert!(
+            apply_acp_usage_update(
+                &conn,
+                "thread",
+                turn,
+                "cursor",
+                "session-1",
+                &zero,
+                None,
+                true,
+            )
+            .unwrap()
+        );
+        let rows = context_window_rows(&conn);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].1["usedTokens"], json!(0));
+        assert_eq!(rows[2].1["usedPercent"], json!(0.0));
+        assert_eq!(rows[2].1["maxTokens"], json!(1_000_000));
+        TURN_USAGE.lock().unwrap().remove(turn);
+    }
+
+    #[test]
+    fn acp_late_usage_update_appends_deduped_activity_without_reopening_message() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let tracker = AssistantTextTracker::new(false, "thread", "late-usage-msg", "turn");
+        tracker.push_chunk("Settled answer.", "2026-01-01T00:00:00.000Z", 811);
+        tracker.flush_pending_with_conn(&conn);
+        assert!(tracker.finish_with_conn(&conn, &attachments_dir).unwrap());
+        let settled_messages = message_sent_payloads(&conn);
+        let settled_row = message_row(&conn, "late-usage-msg").unwrap();
+        let activities_before = activity_event_count(&conn);
+        let usage_events_before = event_count(&conn, "thread.token-usage.updated");
+
+        let update = json!({
+            "sessionUpdate": "usage_update",
+            "size": 1_000,
+            "used": 400,
+        });
+        assert!(apply_late_acp_update(
+            &conn,
+            "thread",
+            &tracker,
+            "cursor",
+            "late-usage-session",
+            None,
+            &update,
+            812,
+        ));
+        let rows = context_window_rows(&conn);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.as_deref(), Some("turn"));
+        assert_eq!(rows[0].1["usedTokens"], json!(400));
+        assert_eq!(rows[0].1["usedPercent"], json!(40.0));
+        assert_eq!(rows[0].1["provider"], json!("cursor"));
+        assert_eq!(rows[0].1["usageSessionId"], json!("late-usage-session"));
+        assert_eq!(activity_event_count(&conn), activities_before + 1);
+        assert_eq!(
+            event_count(&conn, "thread.token-usage.updated"),
+            usage_events_before + 1
+        );
+
+        // Duplicate late usage preserves the settled message and emits nothing.
+        assert!(apply_late_acp_update(
+            &conn,
+            "thread",
+            &tracker,
+            "cursor",
+            "late-usage-session",
+            None,
+            &update,
+            813,
+        ));
+        assert_eq!(context_window_rows(&conn).len(), 1);
+        assert_eq!(activity_event_count(&conn), activities_before + 1);
+        assert_eq!(
+            event_count(&conn, "thread.token-usage.updated"),
+            usage_events_before + 1
+        );
+        assert_eq!(message_sent_payloads(&conn), settled_messages);
+        assert_eq!(message_row(&conn, "late-usage-msg").unwrap(), settled_row);
     }
 }
