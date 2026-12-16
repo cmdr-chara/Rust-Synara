@@ -351,6 +351,7 @@ struct ParkedClaude {
     session_id: Option<String>,
     launch_key: String,
     fast_mode_signature: Option<String>,
+    last_result_uuid: Option<String>,
     cache_observation: Option<Value>,
     token_accounting: ClaudeTokenAccounting,
     last_known_token_usage: Option<Value>,
@@ -2355,6 +2356,18 @@ struct ClaudeResultLeg {
     cache_read_tokens: Option<f64>,
 }
 
+/// Port of upstream `lastResultUuid` in `handleResultMessage`: store the frame's
+/// uuid and report whether it replays the previously handled result. A missing
+/// or empty uuid never dedupes but still replaces the stored identity, matching
+/// the upstream truthiness test plus unconditional assignment.
+fn is_duplicate_result_uuid(last_result_uuid: &mut Option<String>, uuid: Option<&str>) -> bool {
+    if uuid.is_some_and(|uuid| !uuid.is_empty()) && last_result_uuid.as_deref() == uuid {
+        return true;
+    }
+    *last_result_uuid = uuid.map(str::to_string);
+    false
+}
+
 fn claude_result_leg_usage(usage: Option<&Value>, max_tokens: f64) -> ClaudeResultLeg {
     let snapshot = normalize_claude_context_usage(usage, max_tokens);
     let reported_zero_usage = usage.and_then(Value::as_object).is_some_and(|object| {
@@ -4300,6 +4313,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                 session_id: stored_session,
                 launch_key,
                 fast_mode_signature: None,
+                last_result_uuid: None,
                 cache_observation: None,
                 token_accounting: ClaudeTokenAccounting::default(),
                 last_known_token_usage: None,
@@ -4609,6 +4623,9 @@ fn run_turn(
     let mut last_fast_mode_signature = parked
         .as_ref()
         .and_then(|parked| parked.fast_mode_signature.clone());
+    let mut last_result_uuid = parked
+        .as_ref()
+        .and_then(|parked| parked.last_result_uuid.clone());
     let mut monitor_cursor = crate::claude_monitor::MonitorCursor::default();
     let turn_started_at = {
         let now = std::time::SystemTime::now()
@@ -5395,6 +5412,17 @@ fn run_turn(
                     compaction_message_id = None;
                 }
                 "result" => {
+                    // Port of upstream `lastResultUuid`: a replayed result frame
+                    // with the same non-empty uuid is dropped before it can touch
+                    // retry, token accounting, cache observation, compaction state,
+                    // or emitted completion. Missing/empty uuids never dedupe but
+                    // still replace the stored identity, matching JS assignment.
+                    if is_duplicate_result_uuid(
+                        &mut last_result_uuid,
+                        v.get("uuid").and_then(Value::as_str),
+                    ) {
+                        continue;
+                    }
                     // Pending steers end with their turn: one the CLI still
                     // holds runs as its own next turn, where foreground work
                     // no longer delays it (upstream turn-end clear).
@@ -5615,6 +5643,7 @@ fn run_turn(
                 session_id: session_id.clone(),
                 launch_key,
                 fast_mode_signature: last_fast_mode_signature.clone(),
+                last_result_uuid: last_result_uuid.clone(),
                 cache_observation: cache_observation.clone(),
                 token_accounting: token_accounting.clone(),
                 last_known_token_usage: last_known_token_usage.clone(),
@@ -7811,6 +7840,38 @@ for line in sys.stdin:
             Some(625.0)
         );
         assert_eq!(accounting.processed_token_result_baseline, 625.0);
+    }
+
+    #[test]
+    fn duplicate_result_uuid_dedupes_only_immediate_nonempty_replay() {
+        let mut last = None;
+        assert!(!super::is_duplicate_result_uuid(&mut last, Some("result-1")));
+        assert_eq!(last.as_deref(), Some("result-1"));
+
+        // A replay of the same non-empty uuid is dropped and keeps the state.
+        assert!(super::is_duplicate_result_uuid(&mut last, Some("result-1")));
+        assert_eq!(last.as_deref(), Some("result-1"));
+
+        // A different uuid advances the identity.
+        assert!(!super::is_duplicate_result_uuid(&mut last, Some("result-2")));
+        assert_eq!(last.as_deref(), Some("result-2"));
+        assert!(!super::is_duplicate_result_uuid(&mut last, Some("result-1")));
+        assert_eq!(last.as_deref(), Some("result-1"));
+    }
+
+    #[test]
+    fn missing_or_empty_result_uuid_never_dedupes_but_replaces_identity() {
+        let mut last = Some("result-1".to_string());
+        assert!(!super::is_duplicate_result_uuid(&mut last, None));
+        assert_eq!(last, None);
+        // The previous identity is cleared, so it is accepted again.
+        assert!(!super::is_duplicate_result_uuid(&mut last, Some("result-1")));
+
+        // Empty string is falsy upstream: never dedupes, stored as "".
+        assert!(!super::is_duplicate_result_uuid(&mut last, Some("")));
+        assert_eq!(last.as_deref(), Some(""));
+        assert!(!super::is_duplicate_result_uuid(&mut last, Some("")));
+        assert_eq!(last.as_deref(), Some(""));
     }
 
     #[test]
