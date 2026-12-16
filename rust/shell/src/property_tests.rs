@@ -7223,3 +7223,62 @@ fn composer_send_button_switches_to_resume_task_for_interrupted_turns() {
         "a draft keeps the normal Send affordance",
     );
 }
+
+#[test]
+fn composer_attachment_content_is_sendable_and_rendered_in_started_thread() {
+    use crate::composer::{
+        composer_has_sendable_content, composer_submit_intent, ComposerSubmitIntent,
+    };
+    let mut state = composer_footer_test_state();
+    state.prompt = rune::TextEdit::new("");
+    state.attachments.clear();
+    assert!(!composer_has_sendable_content(&state));
+    assert_eq!(composer_submit_intent(&state), ComposerSubmitIntent::None);
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&rt.a11y_json()).expect("a11y item list");
+    let send = a11y_item_by_key(&items, "send-button").expect("send button a11y node");
+    assert_eq!(send.get("dis"), Some(&json!(true)), "empty composer disables Send");
+
+    rt.update(|s, _| s.attachments.push("pasted.png".into()));
+    for index in 1..=10 {
+        rt.frame(index as f64 * 0.016);
+    }
+    assert!(composer_has_sendable_content(&rt.state));
+    assert_eq!(composer_submit_intent(&rt.state), ComposerSubmitIntent::Send);
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&rt.a11y_json()).expect("a11y item list");
+    let chip = a11y_item_by_key(&items, "composer-attach-0").expect("started-thread attachment chip");
+    assert_eq!(chip.get("t"), Some(&json!("Remove pasted.png")));
+    assert_eq!(chip.get("k"), Some(&json!("button")));
+    let send = a11y_item_by_key(&items, "send-button").expect("send button a11y node");
+    assert_ne!(
+        send.get("dis"),
+        Some(&json!(true)),
+        "an attachment-only draft enables Send",
+    );
+
+    let chip = rt.presented("composer-attach-0").expect("attachment chip rect").0;
+    let x = chip[0] + chip[2] * 0.5;
+    let y = chip[1] + chip[3] * 0.5;
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.176);
+    assert!(rt.state.attachments.is_empty(), "pressing the chip removes the attachment");
+    assert_eq!(composer_submit_intent(&rt.state), ComposerSubmitIntent::None);
+
+    rt.update(|s, _| s.attachments.push("pasted.png".into()));
+    for index in 12..=20 {
+        rt.frame(index as f64 * 0.016);
+    }
+    let chip = rt.presented("composer-attach-0").expect("attachment chip rect").0;
+    assert!(chip[3] > 0.0);
+    rt.update(|_s, tx| tx.focus("composer-attach-0", true));
+    rt.frame(0.352);
+    assert_eq!(rt.presented_focus_key(), Some("composer-attach-0"));
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(0.368);
+    assert!(rt.state.attachments.is_empty(), "keyboard activates the chip remove action");
+}

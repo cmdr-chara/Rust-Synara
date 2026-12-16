@@ -94,6 +94,26 @@ pub(crate) fn composer_has_sendable_content(s: &ShellState) -> bool {
     !s.prompt.text.trim().is_empty() || !s.attachments.is_empty()
 }
 
+/// Upstream `ChatComposerFooter`/`ChatView` primary action: a draft with text or
+/// any attachment submits; only an empty draft with an eligible interrupted turn
+/// resumes. Matches `hasContent` taking precedence over `showResume`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerSubmitIntent {
+    Send,
+    Resume,
+    None,
+}
+
+pub(crate) fn composer_submit_intent(s: &ShellState) -> ComposerSubmitIntent {
+    if composer_has_sendable_content(s) {
+        ComposerSubmitIntent::Send
+    } else if composer_show_resume(s) && !composer_resume_disabled(s) {
+        ComposerSubmitIntent::Resume
+    } else {
+        ComposerSubmitIntent::None
+    }
+}
+
 /// Upstream `showComposerResume` eligibility excluding the empty-composer
 /// content check: a server thread with messages, no live work, no pending
 /// request, no usage-limit wait, no held cache review, and no actionable plan
@@ -1894,7 +1914,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
 }
 
 fn send_button(s: &ShellState, t: &Synara) -> El {
-    let has_text = !s.prompt.text.trim().is_empty();
+    let has_content = composer_has_sendable_content(s);
     if s.working {
         // upstream: while a turn runs the send circle becomes a stop control —
         // prominent fill with a small filled square glyph inside
@@ -1973,10 +1993,11 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
     el().key("send-button")
         .role("button")
         .label("Send message")
+        .disabled(!has_content)
         .size(28.0, 28.0)
         .radius(9999.0)
         .center()
-        .fill(if has_text {
+        .fill(if has_content {
             t.foreground
         } else {
             // measured upstream disabled prominent circle: #3a3a3a dark / #cdcdcd light
@@ -1985,20 +2006,21 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         .press_scale(0.94)
         .press_motion(crate::motion::press_in(), crate::motion::press_out())
         .child(
-            rune::icon(&ARROW_UP, 14.0).color(if has_text {
+            rune::icon(&ARROW_UP, 14.0).color(if has_content {
                 t.background
             } else {
                 crate::theme::c(if s.ui_dark_theme() { "#141414" } else { "#ffffff" })
             }),
         )
         .on_press(|s: &mut ShellState| {
-            let text = s.prompt.text.clone();
-            if !text.trim().is_empty() {
-                let attachments = s.attachments.clone();
-                s.prompt = rune::TextEdit::new("");
-                s.attachments.clear();
-                crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
+            if !composer_has_sendable_content(s) {
+                return;
             }
+            let text = s.prompt.text.clone();
+            let attachments = s.attachments.clone();
+            s.prompt = rune::TextEdit::new("");
+            s.attachments.clear();
+            crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
         })
         .chain_on_layout_tx(|s: &mut ShellState, rect, tx| {
             if !composer_footer_uses_status_row(s) {
@@ -2537,16 +2559,18 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
         .w_full()
         .placeholder(placeholder, placeholder_color)
         .on_edit(|s: &mut ShellState| &mut s.prompt)
-        .on_submit(|s: &mut ShellState, _tx| {
-            let text = s.prompt.text.clone();
-            if !text.trim().is_empty() {
+        .on_submit(|s: &mut ShellState, _tx| match composer_submit_intent(s) {
+            ComposerSubmitIntent::Send => {
+                let text = s.prompt.text.clone();
                 let attachments = s.attachments.clone();
                 s.prompt = rune::TextEdit::new("");
                 s.attachments.clear();
                 crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
-            } else if composer_show_resume(s) && !composer_resume_disabled(s) {
+            }
+            ComposerSubmitIntent::Resume => {
                 crate::commands::send(crate::commands::ShellCommand::ResumeTurn);
             }
+            ComposerSubmitIntent::None => {}
         });
     rune::auto_grow(field, min_lines, max_lines).grow(1.0)
 }
@@ -2604,6 +2628,56 @@ fn started_status_right_controls(s: &ShellState, t: &Synara) -> El {
         right = right.child(context_meter(s, t));
     }
     right
+}
+
+/// Shared composer attachment chips (`ComposerReferenceAttachments`): upstream
+/// renders them above the editor in both the home and started-thread layouts.
+fn composer_attachments_row(s: &ShellState, t: &Synara, horizontal_padding: f32) -> El {
+    if s.attachments.is_empty() {
+        return el().key("composer-attachments-none");
+    }
+    let mut chips = row()
+        .key("composer-attachments")
+        .px(horizontal_padding)
+        .pb(2.0)
+        .gap(6.0)
+        .items_center();
+    for (i, name) in s.attachments.iter().enumerate() {
+        let nm = name.clone();
+        chips = chips.child(
+            crate::motion::chip_motion(
+                crate::motion::interactive_button(
+                    row()
+                        .key(format!("composer-attach-{i}"))
+                        .role("button")
+                        .label(format!("Remove {name}"))
+                        .px(8.0)
+                        .py(3.0)
+                        .gap(5.0)
+                        .items_center()
+                        .radius(9999.0)
+                        .border(1.0, t.border)
+                        .fill(t.chip_fill)
+                        .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.muted_foreground))
+                        .child(text(name.clone()).font(type_::LABEL).color(t.foreground))
+                        .child(
+                            text("\u{00d7}".to_string())
+                                .font(type_::LABEL)
+                                .color(t.muted_foreground),
+                        ),
+                    t.button_secondary_hover,
+                ),
+            )
+            .focusable(true)
+            .press_on_return()
+            .on_press(move |s: &mut ShellState| {
+                if let Some(pos) = s.attachments.iter().position(|a| a == &nm) {
+                    s.attachments.remove(pos);
+                }
+            }),
+        );
+    }
+    chips.into()
 }
 
 fn pill_composer(s: &ShellState, t: &Synara) -> El {
@@ -2673,6 +2747,7 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
                 .radius(22.0)
                 .px(6.0)
                 .py(6.0)
+                .child(composer_attachments_row(s, t, 6.0))
                 .child(row().key("pill-row").child(pill))
                 .child(strip),
         )
@@ -2734,40 +2809,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // upstream home/empty-state composer: three rows inside the card —
     // project/branch + workspace row, editor row with change-model hint,
     // footer row with + / full-access / model chip / send.
-    let mut chips = row().key("composer-attachments").px(12.0).pb(2.0).gap(6.0).items_center();
-    let mut has_chips = false;
-    for (i, name) in s.attachments.iter().enumerate() {
-        has_chips = true;
-        let nm = name.clone();
-        chips = chips.child(
-            crate::motion::chip_motion(
-                crate::motion::interactive_button(
-                    row().key(format!("composer-attach-{i}"))
-                        .px(8.0)
-                        .py(3.0)
-                        .gap(5.0)
-                        .items_center()
-                        .radius(9999.0)
-                        .border(1.0, t.border)
-                        .fill(t.chip_fill)
-                        .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.muted_foreground))
-                        .child(text(nm.clone()).font(type_::LABEL).color(t.foreground))
-                        .child(
-                            text("\u{00d7}".to_string())
-                                .font(type_::LABEL)
-                                .color(t.muted_foreground),
-                        ),
-                    t.button_secondary_hover,
-                ),
-            )
-            .on_press(move |s: &mut ShellState| {
-                if let Some(pos) = s.attachments.iter().position(|a| a == &nm) {
-                    s.attachments.remove(pos);
-                }
-            }),
-        );
-    }
-    let attach_row: El = if has_chips { chips.into() } else { el().key("composer-attachments-none").into() };
+    let attach_row = composer_attachments_row(s, t, 12.0);
 
     // upstream: the editor row is only the input; "Change model" is the chip's
     // accessibility label, never visible text.

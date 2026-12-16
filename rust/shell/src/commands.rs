@@ -4111,7 +4111,11 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
     let Some(pid) = rx.recv().ok().flatten() else {
         return Err("Add a project before sending.".to_string());
     };
-    let title: String = text.chars().take(40).collect();
+    let title: String = if text.trim().is_empty() {
+        "New thread".to_string()
+    } else {
+        text.chars().take(40).collect()
+    };
     let tid = dispatch_thread_create(client, handle, &pid, &title)?;
     open_created_thread(handle, &tid);
     Ok(tid)
