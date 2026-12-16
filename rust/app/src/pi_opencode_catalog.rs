@@ -643,6 +643,12 @@ const PI_AUTH_LOCK_STALE: Duration = Duration::from_millis(30_000);
 const PI_AUTH_LOCK_WAIT: Duration = Duration::from_millis(30_000);
 const PI_AUTH_LOCK_MAX_DELAY: Duration = Duration::from_millis(2_000);
 const PI_AUTH_LOCK_MAX_WINDOWS_PERMISSION_RETRIES: u32 = 5;
+/// `proper-lockfile` defaults a held lock's refresh interval to `stale / 2`
+/// clamped to at most `stale / 2` and at least 1s. Pi 1.4.0 passes
+/// `stale: 30_000` and no `update`, so the heartbeat runs every 15s; a
+/// transient stat/utimes error retries after 1s while the lock is still fresh.
+const PI_AUTH_LOCK_UPDATE: Duration = Duration::from_millis(15_000);
+const PI_AUTH_LOCK_UPDATE_RETRY: Duration = Duration::from_millis(1_000);
 
 /// Pi 1.4.0 `FileAuthStorageBackend.withLockAsync` passes
 /// `proper-lockfile` a 30s stale threshold and a 30s acquisition deadline.
@@ -652,6 +658,7 @@ struct PiAuthLockOptions {
     wait: Duration,
     max_delay: Duration,
     max_windows_permission_retries: u32,
+    update: Duration,
 }
 
 impl Default for PiAuthLockOptions {
@@ -661,6 +668,7 @@ impl Default for PiAuthLockOptions {
             wait: PI_AUTH_LOCK_WAIT,
             max_delay: PI_AUTH_LOCK_MAX_DELAY,
             max_windows_permission_retries: PI_AUTH_LOCK_MAX_WINDOWS_PERMISSION_RETRIES,
+            update: PI_AUTH_LOCK_UPDATE,
         }
     }
 }
@@ -694,15 +702,26 @@ fn classify_pi_auth_lock_error(error: &std::io::Error) -> PiAuthLockAttemptError
 /// `proper-lockfile` lock attempt: create the lock directory, or when it
 /// already exists reclaim it if its mtime is strictly older than `stale`, then
 /// retry once without a stale check so a racing owner cannot be evicted.
+/// Returns the directory mtime observed immediately after acquisition.
 fn try_acquire_pi_auth_lock_once(
     lock_path: &std::path::Path,
     stale: Duration,
     now: std::time::SystemTime,
-) -> Result<(), PiAuthLockAttemptError> {
+) -> Result<std::time::SystemTime, PiAuthLockAttemptError> {
     let mut allow_stale = !stale.is_zero();
     loop {
         match std::fs::create_dir(lock_path) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                return match std::fs::metadata(lock_path)
+                    .and_then(|metadata| metadata.modified())
+                {
+                    Ok(mtime) => Ok(mtime),
+                    Err(_) => {
+                        let _ = std::fs::remove_dir(lock_path);
+                        Err(PiAuthLockAttemptError::Fatal)
+                    }
+                };
+            }
             Err(error) => match classify_pi_auth_lock_error(&error) {
                 PiAuthLockAttemptError::Locked => {}
                 other => return Err(other),
@@ -761,10 +780,39 @@ where
     let mut windows_permission_retries: u32 = 0;
     loop {
         match try_acquire_pi_auth_lock_once(lock_path, options.stale, now()) {
-            Ok(()) => {
-                return Ok(PiAuthLockGuard {
-                    path: Some(lock_path.to_path_buf()),
+            Ok(mtime) => {
+                let shared = std::sync::Arc::new(PiAuthLockShared {
+                    state: Mutex::new(PiAuthLockState {
+                        mtime,
+                        last_update: std::time::SystemTime::now(),
+                        compromised: false,
+                        released: false,
+                    }),
+                    wake: std::sync::Condvar::new(),
                 });
+                let heartbeat_path = lock_path.to_path_buf();
+                let heartbeat_shared = shared.clone();
+                let heartbeat = std::thread::Builder::new()
+                    .name("pi-auth-lock-heartbeat".to_string())
+                    .spawn(move || {
+                        pi_auth_lock_heartbeat_loop(
+                            heartbeat_path,
+                            heartbeat_shared,
+                            options.stale,
+                            options.update,
+                        );
+                    });
+                return match heartbeat {
+                    Ok(handle) => Ok(PiAuthLockGuard {
+                        path: Some(lock_path.to_path_buf()),
+                        shared,
+                        heartbeat: Some(handle),
+                    }),
+                    Err(_) => {
+                        let _ = std::fs::remove_dir(lock_path);
+                        Err(())
+                    }
+                };
             }
             Err(PiAuthLockAttemptError::Fatal) => return Err(()),
             Err(error) => {
@@ -789,11 +837,255 @@ where
     }
 }
 
+struct PiAuthLockState {
+    mtime: std::time::SystemTime,
+    last_update: std::time::SystemTime,
+    compromised: bool,
+    released: bool,
+}
+
+struct PiAuthLockShared {
+    state: Mutex<PiAuthLockState>,
+    wake: std::sync::Condvar,
+}
+
+fn pi_auth_lock_is_over_threshold(
+    last_update: std::time::SystemTime,
+    stale: Duration,
+    now: std::time::SystemTime,
+) -> bool {
+    last_update
+        .checked_add(stale)
+        .map_or(true, |deadline| deadline < now)
+}
+
+fn set_pi_auth_lock_mtime(
+    path: &std::path::Path,
+    mtime: std::time::SystemTime,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        let directory = std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        directory.set_modified(mtime)
+    }
+    #[cfg(unix)]
+    {
+        let directory = std::fs::File::open(path)?;
+        directory.set_modified(mtime)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (path, mtime);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "lock heartbeat unsupported",
+        ))
+    }
+}
+
+fn read_pi_auth_lock_mtime(path: &std::path::Path) -> std::io::Result<std::time::SystemTime> {
+    std::fs::metadata(path)?
+        .modified()
+        .map_err(|_| std::io::Error::other("lock mtime unavailable"))
+}
+
+fn pi_auth_lock_mark_compromised(state: &mut PiAuthLockState) {
+    state.compromised = true;
+    state.released = true;
+}
+
+/// One `proper-lockfile` `updateLock` tick. The held directory mtime must still
+/// equal the mtime we last set; a missing directory, a foreign mtime, or an
+/// update failure past `stale` marks the lock compromised and stops refreshing.
+/// A fresh lock recovers from a transient stat/utimes error after 1s.
+fn pi_auth_lock_heartbeat_tick_locked(
+    lock_path: &std::path::Path,
+    state: &mut PiAuthLockState,
+    stale: Duration,
+    update: Duration,
+    now: std::time::SystemTime,
+) -> Option<Duration> {
+    if state.released || state.compromised {
+        return None;
+    }
+    let metadata = match std::fs::metadata(lock_path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::NotFound
+                || pi_auth_lock_is_over_threshold(state.last_update, stale, now)
+            {
+                pi_auth_lock_mark_compromised(state);
+                return None;
+            }
+            return Some(PI_AUTH_LOCK_UPDATE_RETRY);
+        }
+    };
+    let observed = match metadata.modified() {
+        Ok(observed) => observed,
+        Err(_) => {
+            pi_auth_lock_mark_compromised(state);
+            return None;
+        }
+    };
+    if observed != state.mtime {
+        pi_auth_lock_mark_compromised(state);
+        return None;
+    }
+    let update_result = set_pi_auth_lock_mtime(lock_path, now);
+    if state.released {
+        return None;
+    }
+    let over_threshold = pi_auth_lock_is_over_threshold(state.last_update, stale, now);
+    let refreshed = match update_result {
+        Ok(()) => read_pi_auth_lock_mtime(lock_path),
+        Err(error) => Err(error),
+    };
+    match refreshed {
+        Ok(actual) => {
+            state.mtime = actual;
+            state.last_update = now;
+            Some(update)
+        }
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::NotFound || over_threshold {
+                pi_auth_lock_mark_compromised(state);
+                None
+            } else {
+                Some(PI_AUTH_LOCK_UPDATE_RETRY)
+            }
+        }
+    }
+}
+
+fn pi_auth_lock_heartbeat_tick(
+    lock_path: &std::path::Path,
+    shared: &PiAuthLockShared,
+    stale: Duration,
+    update: Duration,
+    now: std::time::SystemTime,
+) -> Option<Duration> {
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pi_auth_lock_heartbeat_tick_locked(lock_path, &mut state, stale, update, now)
+}
+
+fn pi_auth_lock_heartbeat_loop(
+    lock_path: std::path::PathBuf,
+    shared: std::sync::Arc<PiAuthLockShared>,
+    stale: Duration,
+    update: Duration,
+) {
+    let mut deadline = std::time::Instant::now() + update;
+    loop {
+        let state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.released || state.compromised {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            drop(state);
+            match pi_auth_lock_heartbeat_tick(
+                &lock_path,
+                &shared,
+                stale,
+                update,
+                std::time::SystemTime::now(),
+            ) {
+                Some(next_delay) => deadline = std::time::Instant::now() + next_delay,
+                None => return,
+            }
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let (state, _) = shared
+            .wake
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.released || state.compromised {
+            return;
+        }
+        drop(state);
+    }
+}
+
 struct PiAuthLockGuard {
     path: Option<std::path::PathBuf>,
+    shared: std::sync::Arc<PiAuthLockShared>,
+    heartbeat: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PiAuthLockGuard {
+    fn is_compromised(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .compromised
+    }
+
+    fn ensure_not_compromised(&self) -> Result<(), ()> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.compromised || state.released {
+            return Err(());
+        }
+        let Some(path) = self.path.as_ref() else {
+            return Err(());
+        };
+        // Pi 1.4.0 checks the onCompromised flag at each `withLockAsync`
+        // checkpoint; mirror the held mtime identity synchronously too so a
+        // lost lock fails closed even before the next heartbeat tick.
+        match std::fs::metadata(path).and_then(|metadata| metadata.modified()) {
+            Ok(observed) if observed == state.mtime => Ok(()),
+            _ => {
+                pi_auth_lock_mark_compromised(&mut state);
+                Err(())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn tick_heartbeat_for_test(
+        &self,
+        stale: Duration,
+        update: Duration,
+        now: std::time::SystemTime,
+    ) -> Option<Duration> {
+        let Some(path) = self.path.as_ref() else {
+            return None;
+        };
+        pi_auth_lock_heartbeat_tick(path, &self.shared, stale, update, now)
+    }
+
+    fn stop_heartbeat(&mut self) {
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.released = true;
+            self.shared.wake.notify_all();
+        }
+        if let Some(handle) = self.heartbeat.take() {
+            let _ = handle.join();
+        }
+    }
+
     fn release(mut self) -> Result<(), ()> {
         self.release_inner()
     }
@@ -802,6 +1094,19 @@ impl PiAuthLockGuard {
         let Some(path) = self.path.take() else {
             return Ok(());
         };
+        self.stop_heartbeat();
+        let compromised = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .compromised;
+        if compromised {
+            // `proper-lockfile` marks a compromised lock released and its
+            // release callback returns ERELEASED without removing the
+            // directory, which may now belong to a newer holder.
+            return Err(());
+        }
         match std::fs::remove_dir(&path) {
             Ok(()) => Ok(()),
             // `proper-lockfile` removeLock ignores ENOENT.
@@ -841,6 +1146,7 @@ where
         std::time::SystemTime::now,
     )?;
     let outcome = (|| -> Result<Option<Value>, ()> {
+        lock.ensure_not_compromised()?;
         let loaded_revision = auth_file_revision(path);
         let content = std::fs::read_to_string(path).map_err(|_| ())?;
         let parsed: Value = if content.is_empty() {
@@ -852,17 +1158,22 @@ where
             return Err(());
         };
         let current_credential = current_data.get(provider).cloned();
-        match modify(current_credential.as_ref())? {
+        let modify_result = modify(current_credential.as_ref())?;
+        lock.ensure_not_compromised()?;
+        match modify_result {
             Some(next_value) => {
                 current_data.insert(provider.to_string(), next_value.clone());
                 let merged = Value::Object(current_data);
                 let serialized = serde_json::to_string_pretty(&merged).map_err(|_| ())?;
+                lock.ensure_not_compromised()?;
                 write_credential_atomic(path, &serialized).map_err(|_| ())?;
+                lock.ensure_not_compromised()?;
                 update_auth_snapshot(path, merged, None);
                 Ok(Some(next_value))
             }
             None => {
                 update_auth_snapshot(path, Value::Object(current_data), loaded_revision);
+                lock.ensure_not_compromised()?;
                 Ok(current_credential)
             }
         }
@@ -5407,6 +5718,25 @@ mod tests {
             wait: Duration::from_millis(wait_ms),
             max_delay: Duration::from_millis(2),
             max_windows_permission_retries: 2,
+            update: PI_AUTH_LOCK_UPDATE,
+        }
+    }
+
+    fn auth_lock_heartbeat_options(wait_ms: u64, update_ms: u64) -> PiAuthLockOptions {
+        PiAuthLockOptions {
+            update: Duration::from_millis(update_ms),
+            ..auth_lock_test_options(wait_ms)
+        }
+    }
+
+    fn wait_for_lock_compromised(guard: &PiAuthLockGuard) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !guard.is_compromised() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "heartbeat must mark the compromised lock"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -5420,6 +5750,7 @@ mod tests {
         assert_eq!(defaults.wait, Duration::from_millis(30_000));
         assert_eq!(defaults.max_delay, Duration::from_millis(2_000));
         assert_eq!(defaults.max_windows_permission_retries, 5);
+        assert_eq!(defaults.update, Duration::from_millis(15_000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5553,7 +5884,7 @@ mod tests {
                                     "expires": 2
                                 })))
                             },
-                            auth_lock_test_options(1_000),
+                            auth_lock_test_options(30_000),
                         )
                     })
                 })
@@ -5599,6 +5930,180 @@ mod tests {
             std::fs::read_to_string(&auth_path).unwrap(),
             original.to_string()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn remove_lock_dir_with_retry(lock_path: &std::path::Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match std::fs::remove_dir(lock_path) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("remove lock directory: {error:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn auth_lock_heartbeat_refreshes_mtime_while_held_and_releases_cleanup() {
+        let dir = temp_auth_dir("pi-auth-lock-heartbeat");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+        let guard = acquire_pi_auth_lock_with(
+            &lock_path,
+            auth_lock_heartbeat_options(100, 5),
+            std::time::SystemTime::now,
+        )
+        .expect("acquire lock");
+        let before = std::fs::metadata(&lock_path).unwrap().modified().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let current = std::fs::metadata(&lock_path).unwrap().modified().unwrap();
+            if current != before {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "heartbeat must refresh the held lock directory mtime"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!guard.is_compromised());
+        guard.release().unwrap();
+        assert!(!lock_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_lock_heartbeat_compromises_replaced_lock_and_preserves_new_holder() {
+        let dir = temp_auth_dir("pi-auth-lock-replaced");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+        let guard = acquire_pi_auth_lock_with(
+            &lock_path,
+            auth_lock_heartbeat_options(100, 5),
+            std::time::SystemTime::now,
+        )
+        .expect("acquire lock");
+        remove_lock_dir_with_retry(&lock_path);
+        std::fs::create_dir(&lock_path).unwrap();
+        set_pi_auth_lock_mtime(
+            &lock_path,
+            std::time::SystemTime::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        wait_for_lock_compromised(&guard);
+        assert!(guard.release().is_err());
+        assert!(
+            lock_path.is_dir(),
+            "compromised release must not remove a newer holder's lock"
+        );
+        remove_lock_dir_with_retry(&lock_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_lock_heartbeat_compromises_missing_lock() {
+        let dir = temp_auth_dir("pi-auth-lock-missing");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+        let guard = acquire_pi_auth_lock_with(
+            &lock_path,
+            auth_lock_heartbeat_options(100, 5),
+            std::time::SystemTime::now,
+        )
+        .expect("acquire lock");
+        remove_lock_dir_with_retry(&lock_path);
+        wait_for_lock_compromised(&guard);
+        assert!(guard.release().is_err());
+        assert!(!lock_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_lock_heartbeat_tick_refreshes_owner_mtime_and_enforces_stale_threshold() {
+        let dir = temp_auth_dir("pi-auth-lock-heartbeat-tick");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+        let options = PiAuthLockOptions {
+            update: Duration::from_secs(3600),
+            ..auth_lock_test_options(100)
+        };
+        let guard =
+            acquire_pi_auth_lock_with(&lock_path, options, std::time::SystemTime::now).unwrap();
+        let before = std::fs::metadata(&lock_path).unwrap().modified().unwrap();
+        let tick_now = before + Duration::from_secs(10);
+        let next = guard
+            .tick_heartbeat_for_test(PI_AUTH_LOCK_STALE, PI_AUTH_LOCK_UPDATE, tick_now)
+            .expect("owned fresh lock keeps heartbeating");
+        assert_eq!(next, PI_AUTH_LOCK_UPDATE);
+        assert!(
+            std::fs::metadata(&lock_path).unwrap().modified().unwrap() > before,
+            "heartbeat tick must update the lock directory mtime"
+        );
+        assert!(!guard.is_compromised());
+
+        let t = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        assert!(!pi_auth_lock_is_over_threshold(
+            t,
+            PI_AUTH_LOCK_STALE,
+            t + PI_AUTH_LOCK_STALE
+        ));
+        assert!(pi_auth_lock_is_over_threshold(
+            t,
+            PI_AUTH_LOCK_STALE,
+            t + PI_AUTH_LOCK_STALE + Duration::from_millis(1)
+        ));
+
+        remove_lock_dir_with_retry(&lock_path);
+        assert!(
+            guard
+                .tick_heartbeat_for_test(PI_AUTH_LOCK_STALE, PI_AUTH_LOCK_UPDATE, tick_now)
+                .is_none()
+        );
+        assert!(guard.is_compromised());
+        assert!(guard.release().is_err());
+        assert!(!lock_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_lock_compromised_during_mutation_fails_closed_without_write() {
+        let dir = temp_auth_dir("pi-auth-lock-compromised-mutation");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+        let original = json!({"opencode": {"type": "api_key", "key": "keep"}});
+        std::fs::write(&auth_path, original.to_string()).unwrap();
+        let result = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "opencode",
+            |_| {
+                remove_lock_dir_with_retry(&lock_path);
+                std::fs::create_dir(&lock_path).unwrap();
+                set_pi_auth_lock_mtime(
+                    &lock_path,
+                    std::time::SystemTime::now() + Duration::from_secs(1),
+                )
+                .unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(Some(json!({"type": "api_key", "key": "changed"})))
+            },
+            auth_lock_heartbeat_options(1_000, 2),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&auth_path).unwrap(),
+            original.to_string(),
+            "a compromised lock must not persist the mutation"
+        );
+        assert!(
+            lock_path.is_dir(),
+            "compromised release must leave the newer holder's lock in place"
+        );
+        remove_lock_dir_with_retry(&lock_path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
