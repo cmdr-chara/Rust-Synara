@@ -5407,18 +5407,72 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
     if !supported {
         return Err(err(format!("Provider '{provider}' cannot resume turns.")));
     }
-    let cwd: Option<String> = conn
-        .query_row(
-            "SELECT p.workspace_root FROM projection_projects p              JOIN projection_threads t ON t.project_id = p.project_id              WHERE t.thread_id = ?1",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .ok();
-    let Some(cwd) = cwd else {
+    let (working_directory, project_root) = usage_limit_workspace_scope(&conn, &thread_id);
+    let Some(cwd) = working_directory.clone().or_else(|| project_root.clone()) else {
         return Err(err(format!(
             "Thread '{thread_id}' has no workspace to resume in."
         )));
     };
+    if recovery_resuming {
+        let (model_selection_raw, interaction_mode): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT model_selection_json, interaction_mode \
+                 FROM projection_threads WHERE thread_id = ?1",
+                params![thread_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .unwrap_or((None, None));
+        let model_selection: Value = model_selection_raw
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(Value::Null);
+        let actual_provider = model_selection.get("provider").and_then(Value::as_str);
+        let actual_instance = model_selection
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .or(actual_provider);
+        let actual_model = model_selection.get("model").and_then(Value::as_str);
+        let expected_provider = recovery.get("provider").and_then(Value::as_str);
+        let expected_instance = recovery.get("providerInstanceId").and_then(Value::as_str);
+        let expected_model = recovery.get("model").and_then(Value::as_str);
+        let expected_binding = recovery.get("bindingKey").and_then(Value::as_str);
+        let model_matches = actual_provider == expected_provider
+            && actual_instance == expected_instance
+            && actual_model == expected_model
+            && interaction_mode.as_deref() != Some("plan");
+        let binding_matches = model_matches
+            && expected_binding.is_some_and(|expected| {
+                usage_limit_recovery_binding_key(
+                    expected_provider.unwrap_or(""),
+                    expected_instance.unwrap_or(""),
+                    working_directory.as_deref(),
+                    project_root.as_deref(),
+                )
+                .as_deref()
+                    == Some(expected)
+            });
+        if !binding_matches {
+            let mut cancel = Map::new();
+            cancel.insert("type".into(), json!("thread.usage-limit.cancel"));
+            cancel.insert(
+                "commandId".into(),
+                json!(format!("ul-cancel-delivery:{command_id}")),
+            );
+            cancel.insert("threadId".into(), json!(thread_id));
+            if let Some(recovery_id) = recovery_id.clone() {
+                cancel.insert("recoveryId".into(), json!(recovery_id));
+            }
+            cancel.insert("createdAt".into(), json!(iso_now_ms()));
+            let _ = usage_limit_dispatch_with_conn(&conn, &cancel);
+            return Err(err(
+                "The automatic continuation was cancelled before delivery.",
+            ));
+        }
+    }
     let message_id = format!("resume-{command_id}");
     let starting_ev = out_event(
         "thread.session-set",
@@ -12999,29 +13053,93 @@ pub(crate) fn has_thread_stop_after(
 }
 
 /// Opaque, non-secret fingerprint for the launch scope that owns a recovery
-/// wait. Upstream folds native account identity, executable and launch config
-/// into this value; the native engine approximates that identity with the
-/// provider instance and workspace scope (which still invalidates on route or
-/// workspace change). Only providers with usage-limit detection support a
-/// binding, matching upstream's refusal to prove identity for the rest.
+/// wait, ported from upstream `providerUsageRecoveryBindingKey`: native account
+/// identity, resolved executable and launch config/environment feed one hash.
 fn usage_limit_recovery_binding_key(
     provider: &str,
     instance_id: &str,
     working_directory: Option<&str>,
     project_root: Option<&str>,
 ) -> Option<String> {
-    if !matches!(provider, "codex" | "claudeAgent") {
-        return None;
+    crate::usage_limit_binding::usage_limit_recovery_binding_key(
+        provider,
+        instance_id,
+        working_directory,
+        project_root,
+    )
+}
+
+/// Resolve the thread working directory and project root used by the provider
+/// launch identity binding, matching upstream `resolveThreadWorkspaceCwd`.
+fn usage_limit_workspace_scope(
+    conn: &Connection,
+    thread_id: &str,
+) -> (Option<String>, Option<String>) {
+    let full = conn.query_row(
+        "SELECT p.workspace_root, t.working_directory, t.worktree_path, t.env_mode \
+         FROM projection_threads t \
+         JOIN projection_projects p ON p.project_id = t.project_id \
+         WHERE t.thread_id = ?1",
+        params![thread_id],
+        |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        },
+    );
+    if let Ok((workspace_root, working_directory, worktree_path, env_mode)) = full {
+        let project_root = workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let working_directory = working_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let worktree_path = worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let mode = if worktree_path.is_some() {
+            "worktree"
+        } else {
+            env_mode.as_deref().unwrap_or("local")
+        };
+        let working = if mode == "worktree" {
+            if let (Some(worktree), Some(working)) = (&worktree_path, &working_directory) {
+                let has_parent = working.replace('\\', "/").split('/').any(|part| part == "..");
+                if !has_parent && root_within(working, worktree) {
+                    Some(working.clone())
+                } else {
+                    Some(worktree.clone())
+                }
+            } else {
+                worktree_path.clone()
+            }
+        } else {
+            working_directory.or(project_root.clone())
+        };
+        return (working, project_root);
     }
-    let material = json!({
-        "provider": provider,
-        "instanceId": instance_id,
-        "workingDirectory": working_directory,
-        "projectRoot": project_root,
-    })
-    .to_string();
-    let digest = crate::attachments_http::sha256_hex(material.as_bytes());
-    Some(digest.chars().take(18).collect())
+    let workspace_root = conn
+        .query_row(
+            "SELECT p.workspace_root FROM projection_projects p \
+             JOIN projection_threads t ON t.project_id = p.project_id \
+             WHERE t.thread_id = ?1",
+            params![thread_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    (workspace_root.clone(), workspace_root)
 }
 
 /// Dispatch one engine-owned usage-limit lifecycle command on an existing
@@ -13069,27 +13187,42 @@ fn usage_limit_provider_turn_started_inner(
     auto_resume: bool,
     policy_epoch: i64,
 ) -> UsageLimitTurnStart {
+    usage_limit_provider_turn_started_inner_with_binding(
+        conn,
+        thread_id,
+        turn_id,
+        auto_resume,
+        policy_epoch,
+        usage_limit_recovery_binding_key,
+    )
+}
+
+fn usage_limit_provider_turn_started_inner_with_binding<F>(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    auto_resume: bool,
+    policy_epoch: i64,
+    resolve_binding: F,
+) -> UsageLimitTurnStart
+where
+    F: Fn(&str, &str, Option<&str>, Option<&str>) -> Option<String>,
+{
     let mut ctx = match usage_ctx(conn, thread_id) {
         Ok(ctx) => ctx,
         Err(_) => return UsageLimitTurnStart::Continue,
     };
     usage_ctx_session(conn, thread_id, &mut ctx);
-    let (provider_name, runtime_mode, workspace_root): (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = conn
+    let (provider_name, runtime_mode): (Option<String>, Option<String>) = conn
         .query_row(
             "SELECT \
                (SELECT provider_name FROM projection_thread_sessions WHERE thread_id = ?1), \
-               (SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), \
-               (SELECT p.workspace_root FROM projection_projects p \
-                 JOIN projection_threads t ON t.project_id = p.project_id \
-                WHERE t.thread_id = ?1)",
+               (SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1)",
             params![thread_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .unwrap_or((None, None, None));
+        .unwrap_or((None, None));
+    let (working_directory, project_root) = usage_limit_workspace_scope(conn, thread_id);
     let provider = provider_name
         .clone()
         .or_else(|| {
@@ -13208,11 +13341,11 @@ fn usage_limit_provider_turn_started_inner(
                 ),
             ],
         );
-        if let Some(binding_key) = usage_limit_recovery_binding_key(
+        if let Some(binding_key) = resolve_binding(
             &provider,
             &instance_id,
-            workspace_root.as_deref(),
-            workspace_root.as_deref(),
+            working_directory.as_deref(),
+            project_root.as_deref(),
         ) {
             let _ = dispatch_usage_limit_lifecycle(
                 conn,

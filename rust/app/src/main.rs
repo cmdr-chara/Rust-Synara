@@ -157,6 +157,7 @@ mod todo;
 mod turn_format;
 mod units;
 mod usage_limit;
+mod usage_limit_binding;
 mod voice_transcription;
 mod web_static;
 mod workspace_scaffold;

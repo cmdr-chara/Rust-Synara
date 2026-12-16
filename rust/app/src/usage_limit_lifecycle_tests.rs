@@ -232,8 +232,19 @@
         seed_session(&conn, "running", Some("turn-1"), "codex");
         seed_turn(&conn, "turn-1", "error");
 
+        let binding_override =
+            |_: &str, _: &str, _: Option<&str>, _: Option<&str>| {
+                Some("0123456789abcdefgh".to_string())
+            };
         assert!(matches!(
-            usage_limit_provider_turn_started_inner(&conn, "t", "turn-1", true, 0),
+            usage_limit_provider_turn_started_inner_with_binding(
+                &conn,
+                "t",
+                "turn-1",
+                true,
+                0,
+                binding_override,
+            ),
             UsageLimitTurnStart::Continue
         ));
         let frozen = source(&conn);

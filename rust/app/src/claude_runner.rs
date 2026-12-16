@@ -3910,7 +3910,7 @@ fn custom_binary_override(value: Option<&str>) -> Option<String> {
     non_empty_binary_path(value).filter(|path| path != "claude")
 }
 
-fn claude_binary_from_settings(
+pub(crate) fn claude_binary_from_settings(
     settings: &Value,
     instance_id: Option<&str>,
     explicit: Option<&str>,
