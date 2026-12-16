@@ -2405,6 +2405,22 @@ fn resolve_worker_runtime_mode(
     }
 }
 
+/// Upstream `interactionModeForGatewayTarget`: OpenCode's plan agent starts in
+/// plan interaction mode; every other target defaults to normal interaction.
+fn interaction_mode_for_target(target: &Value) -> &'static str {
+    let provider = target.get("provider").and_then(Value::as_str);
+    let agent = target
+        .get("options")
+        .and_then(Value::as_object)
+        .and_then(|options| options.get("agent"))
+        .and_then(Value::as_str);
+    if provider == Some("opencode") && agent == Some("plan") {
+        "plan"
+    } else {
+        "default"
+    }
+}
+
 fn runtime_privilege_rank(runtime_mode: &str) -> u8 {
     match runtime_mode {
         "full-access" => 2,
@@ -2655,6 +2671,7 @@ fn start_worker_on(
         .and_then(|thread_id| source_thread_modes(conn, thread_id));
     let caller_runtime_mode = source_modes.as_ref().map(|(mode, _)| mode.as_str());
     let runtime_mode = resolve_worker_runtime_mode(&spec, &target_for_mode, caller_runtime_mode);
+    let interaction_mode = interaction_mode_for_target(&target_for_mode);
     if let Some(caller_mode) = caller_runtime_mode.filter(|mode| !mode.is_empty()) {
         if runtime_privilege_rank(&runtime_mode) > runtime_privilege_rank(caller_mode) {
             let message = format!(
@@ -2706,6 +2723,7 @@ fn start_worker_on(
         "title": title,
         "createdAt": created_at,
         "runtimeMode": runtime_mode.clone(),
+        "interactionMode": interaction_mode,
         "envMode": environment,
         "creationSource": "synara_mcp",
         "gatewayOperationId": gateway_operation_id,
@@ -2770,8 +2788,10 @@ fn start_worker_on(
         "dispatchMode": "queue",
         "dispatchOrigin": "agent",
         "runtimeMode": runtime_mode,
+        "interactionMode": interaction_mode,
         "message": {
             "messageId": message_id,
+            "role": "user",
             "text": prompt,
             "attachments": attachments,
         },
@@ -5077,6 +5097,84 @@ mod tests {
             if let Some(target) = &target {
                 assert_eq!(commands[0]["modelSelection"], target.clone());
             }
+        }
+    }
+
+    #[test]
+    fn interaction_mode_derives_from_resolved_target() {
+        assert_eq!(
+            interaction_mode_for_target(&json!({
+                "provider": "opencode",
+                "model": "fixture-model",
+                "options": {"agent": "plan"},
+            })),
+            "plan"
+        );
+        assert_eq!(
+            interaction_mode_for_target(&json!({
+                "provider": "opencode",
+                "model": "fixture-model",
+                "options": {"agent": "build"},
+            })),
+            "default"
+        );
+        assert_eq!(
+            interaction_mode_for_target(&json!({"provider": "codex", "model": "fixture-model"})),
+            "default"
+        );
+        assert_eq!(interaction_mode_for_target(&Value::Null), "default");
+    }
+
+    #[test]
+    fn start_worker_propagates_interaction_mode_and_message_role() {
+        for (tag, target, expected) in [
+            (
+                "plan",
+                json!({
+                    "provider": "opencode",
+                    "model": "fixture-model",
+                    "options": {"agent": "plan"},
+                }),
+                "plan",
+            ),
+            (
+                "build",
+                json!({
+                    "provider": "opencode",
+                    "model": "fixture-model",
+                    "options": {"agent": "build"},
+                }),
+                "default",
+            ),
+            (
+                "codex",
+                json!({"provider": "codex", "model": "fixture-model"}),
+                "default",
+            ),
+        ] {
+            let (fx, record) = worker_with_spec(
+                &format!("interaction-mode-{tag}"),
+                "work-interaction",
+                Some(target),
+                Some("approval-required"),
+                None,
+                "local",
+            );
+            let mut commands = Vec::new();
+            {
+                let mut dispatch = |command: &Value| -> Result<Value, crate::todo::WsErr> {
+                    commands.push(command.clone());
+                    Ok(json!({"sequence": commands.len()}))
+                };
+                start_worker_on("hub", &record, &fx.conn, &fx.root, &mut dispatch).unwrap();
+            }
+            assert_eq!(commands.len(), 2);
+            assert_eq!(commands[0]["type"], json!("thread.create"));
+            assert_eq!(commands[0]["interactionMode"], json!(expected));
+            assert_eq!(commands[1]["type"], json!("thread.turn.start"));
+            assert_eq!(commands[1]["interactionMode"], json!(expected));
+            assert_eq!(commands[1]["message"]["role"], json!("user"));
+            assert_eq!(commands[1]["dispatchOrigin"], json!("agent"));
         }
     }
 
