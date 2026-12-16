@@ -1377,22 +1377,28 @@ fn claude_update_subagent_run(state: &mut ClaudeTaskState, run: ClaudeSubagentRu
 /// One assistant tool-use block observed while streaming, keyed by its
 /// content-block index within the current assistant message (upstream
 /// `inFlightTools`). Tracking it from `content_block_start` keeps task
-/// ownership, command/description matching and subagent launch attribution
-/// working before the complete `assistant` frame arrives.
+/// ownership, command/description matching, subagent launch attribution and
+/// the durable tool-item detail working before the complete `assistant`
+/// frame arrives.
 #[derive(Clone)]
 struct ClaudeStreamingToolUse {
     tool_use_id: String,
     tool_name: String,
+    item_type: &'static str,
+    title: &'static str,
+    detail: String,
     input: Value,
     partial_json: String,
+    last_emitted_input_fingerprint: Option<String>,
 }
 
-type ClaudeStreamingToolKey = (String, u64);
+type ClaudeStreamingToolKey = (String, i64);
 
 #[derive(Default)]
 struct ClaudeStreamedToolDelta {
     parsed: bool,
     todo_payload: Option<Value>,
+    item_updated: Option<(ClaudeStreamingToolKey, ClaudeStreamingToolUse)>,
 }
 
 fn claude_streaming_parent_key(frame: &Value) -> String {
@@ -1404,7 +1410,7 @@ fn claude_streaming_parent_key(frame: &Value) -> String {
         .to_string()
 }
 
-fn claude_streaming_tool_key(frame: &Value, index: u64) -> ClaudeStreamingToolKey {
+fn claude_streaming_tool_key(frame: &Value, index: i64) -> ClaudeStreamingToolKey {
     (claude_streaming_parent_key(frame), index)
 }
 
@@ -1422,6 +1428,459 @@ fn claude_tool_input_fingerprint(input: &Value) -> Option<String> {
         return None;
     }
     serde_json::to_string(input).ok()
+}
+
+fn claude_tool_input_object(value: Option<&Value>) -> Value {
+    value
+        .filter(|input| input.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}))
+}
+
+/// Upstream `classifyToolItemType`.
+fn claude_tool_item_type(tool_name: &str) -> &'static str {
+    if tool_name == "mcp__synara__synara_update_plan" {
+        return "plan";
+    }
+    let normalized = tool_name.to_lowercase();
+    let mcp_separator = tool_name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.find("__"))
+        .map(|offset| 5 + offset)
+        .filter(|separator| *separator > 5);
+    let native_tool_name = mcp_separator
+        .and_then(|separator| tool_name.get(separator + 2..))
+        .unwrap_or(tool_name);
+    if matches!(
+        native_tool_name.trim().to_lowercase().as_str(),
+        "image_gen" | "image_edit" | "generate_image"
+    ) {
+        return "image_generation";
+    }
+    if normalized == "todowrite"
+        || normalized.contains("todo")
+        || matches!(
+            normalized.as_str(),
+            "taskcreate" | "taskupdate" | "taskget" | "tasklist"
+        )
+    {
+        return "plan";
+    }
+    if mcp_separator.is_none() && normalized.contains("agent") {
+        return "collab_agent_tool_call";
+    }
+    if normalized == "task"
+        || normalized == "agent"
+        || normalized.contains("subagent")
+        || normalized.contains("sub-agent")
+    {
+        return "collab_agent_tool_call";
+    }
+    if normalized.contains("bash")
+        || normalized.contains("command")
+        || normalized.contains("shell")
+        || normalized.contains("terminal")
+    {
+        return "command_execution";
+    }
+    if normalized.contains("edit")
+        || normalized.contains("write")
+        || normalized.contains("file")
+        || normalized.contains("patch")
+        || normalized.contains("replace")
+        || normalized.contains("create")
+        || normalized.contains("delete")
+    {
+        return "file_change";
+    }
+    if normalized.contains("mcp") {
+        return "mcp_tool_call";
+    }
+    if normalized.contains("websearch") || normalized.contains("web search") {
+        return "web_search";
+    }
+    if normalized.contains("image") {
+        return "image_view";
+    }
+    "dynamic_tool_call"
+}
+
+fn claude_tool_item_title(item_type: &str) -> &'static str {
+    match item_type {
+        "plan" => "Plan",
+        "command_execution" => "Command run",
+        "file_change" => "File change",
+        "mcp_tool_call" => "MCP tool call",
+        "collab_agent_tool_call" => "Subagent task",
+        "web_search" => "Web search",
+        "image_view" => "Image view",
+        "image_generation" => "Image generation",
+        "dynamic_tool_call" => "Tool call",
+        _ => "Item",
+    }
+}
+
+fn claude_is_tool_lifecycle_item_type(item_type: &str) -> bool {
+    matches!(
+        item_type,
+        "command_execution"
+            | "file_change"
+            | "mcp_tool_call"
+            | "dynamic_tool_call"
+            | "collab_agent_tool_call"
+            | "web_search"
+            | "image_view"
+            | "image_generation"
+    )
+}
+
+fn claude_is_client_surfaced_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "AskUserQuestion" | "ExitPlanMode")
+}
+
+fn claude_tool_emits_item_activity(tool: &ClaudeStreamingToolUse) -> bool {
+    !claude_is_client_surfaced_tool(&tool.tool_name)
+        && claude_is_tool_lifecycle_item_type(tool.item_type)
+}
+
+fn claude_utf16_len(value: &str) -> usize {
+    value.encode_utf16().count()
+}
+
+fn claude_take_utf16(value: &str, limit: usize) -> String {
+    let mut units = 0usize;
+    let mut out = String::new();
+    for ch in value.chars() {
+        let width = ch.len_utf16();
+        if units + width > limit {
+            break;
+        }
+        out.push(ch);
+        units += width;
+    }
+    out
+}
+
+/// Upstream `summarizeToolRequest`.
+fn claude_tool_request_detail(tool_name: &str, input: &Value) -> String {
+    let command_value = input
+        .get("command")
+        .filter(|value| !value.is_null())
+        .or_else(|| input.get("cmd").filter(|value| !value.is_null()));
+    if let Some(command) = command_value.and_then(Value::as_str) {
+        let trimmed = command.trim();
+        if !trimmed.is_empty() {
+            return format!(
+                "{tool_name}: {}",
+                claude_take_utf16(trimmed, 400).trim_end()
+            );
+        }
+    }
+    let serialized = serde_json::to_string(input).unwrap_or_else(|_| "null".to_string());
+    if claude_utf16_len(&serialized) <= 400 {
+        return format!("{tool_name}: {serialized}");
+    }
+    format!("{tool_name}: {}...", claude_take_utf16(&serialized, 397))
+}
+
+fn claude_worker_effort_tier(subagent_type: &str) -> Option<&'static str> {
+    match subagent_type {
+        "worker-low" => Some("low"),
+        "worker-medium" => Some("medium"),
+        "worker-high" => Some("high"),
+        "worker-xhigh" => Some("xhigh"),
+        _ => None,
+    }
+}
+
+fn claude_tool_lifecycle_data(
+    tool: &ClaudeStreamingToolUse,
+    result: Option<&Value>,
+    agent_state: Option<&str>,
+) -> Value {
+    let mut data = serde_json::Map::new();
+    data.insert("toolCallId".to_string(), json!(tool.tool_use_id));
+    data.insert("callId".to_string(), json!(tool.tool_use_id));
+    data.insert("toolName".to_string(), json!(tool.tool_name));
+    data.insert("input".to_string(), tool.input.clone());
+    if tool.tool_name == "Task" || tool.tool_name == "Agent" {
+        data.insert("receiverThreadId".to_string(), json!(tool.tool_use_id));
+        if let Some(subagent_type) = tool.input.get("subagent_type").and_then(Value::as_str) {
+            data.insert("agentType".to_string(), json!(subagent_type));
+            if let Some(effort) = claude_worker_effort_tier(subagent_type) {
+                data.insert("effort".to_string(), json!(effort));
+            }
+        }
+        if let Some(description) = tool.input.get("description").and_then(Value::as_str) {
+            data.insert("nickname".to_string(), json!(description));
+        }
+        if let Some(prompt) = tool.input.get("prompt").and_then(Value::as_str) {
+            data.insert("prompt".to_string(), json!(prompt));
+        }
+        if let Some(model) = tool.input.get("model").and_then(Value::as_str) {
+            data.insert("model".to_string(), json!(model));
+        }
+        if tool.input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+            data.insert("background".to_string(), json!(true));
+        }
+    }
+    if let Some(result) = result {
+        data.insert("result".to_string(), result.clone());
+    }
+    if let Some(state) = agent_state {
+        let mut status = serde_json::Map::new();
+        status.insert("status".to_string(), json!(state));
+        let mut states = serde_json::Map::new();
+        states.insert(tool.tool_use_id.clone(), Value::Object(status));
+        data.insert("agentStates".to_string(), Value::Object(states));
+    }
+    Value::Object(data)
+}
+
+fn claude_tool_activity_target(
+    task_state: &ClaudeTaskState,
+    parent_tool_use_id: &str,
+    root_thread_id: &str,
+    root_turn_id: &str,
+) -> (String, String) {
+    if !parent_tool_use_id.is_empty() {
+        let resolved = claude_resolve_subagent_tool_use_id(task_state, parent_tool_use_id);
+        if let Some(run) = task_state.run_history.get(&resolved) {
+            return (
+                run.child_thread_id.clone(),
+                format!("subagent-{}", run.child_thread_id),
+            );
+        }
+    }
+    (root_thread_id.to_string(), root_turn_id.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_claude_tool_item_activity(
+    conn: &rusqlite::Connection,
+    task_state: &ClaudeTaskState,
+    root_thread_id: &str,
+    root_turn_id: &str,
+    parent_tool_use_id: &str,
+    event_kind: &str,
+    tool: &ClaudeStreamingToolUse,
+    status: &str,
+    data: Value,
+) {
+    if !claude_tool_emits_item_activity(tool) {
+        return;
+    }
+    let (thread_id, turn_id) =
+        claude_tool_activity_target(task_state, parent_tool_use_id, root_thread_id, root_turn_id);
+    let summary = if event_kind == "tool.started" {
+        format!("{} started", tool.title)
+    } else {
+        tool.title.to_string()
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("itemType".to_string(), json!(tool.item_type));
+    payload.insert("status".to_string(), json!(status));
+    payload.insert("title".to_string(), json!(tool.title));
+    if !tool.detail.is_empty() {
+        payload.insert(
+            "detail".to_string(),
+            json!(claude_truncate_activity_detail(&tool.detail, 180)),
+        );
+    }
+    payload.insert("data".to_string(), data);
+    let _ = append_activity(
+        conn,
+        &thread_id,
+        &turn_id,
+        "tool",
+        event_kind,
+        &summary,
+        &Value::Object(payload),
+    );
+}
+
+fn claude_emit_tool_item_started(
+    conn: &rusqlite::Connection,
+    task_state: &ClaudeTaskState,
+    root_thread_id: &str,
+    root_turn_id: &str,
+    parent_tool_use_id: &str,
+    tool: &ClaudeStreamingToolUse,
+) {
+    let data = claude_tool_lifecycle_data(tool, None, None);
+    append_claude_tool_item_activity(
+        conn,
+        task_state,
+        root_thread_id,
+        root_turn_id,
+        parent_tool_use_id,
+        "tool.started",
+        tool,
+        "inProgress",
+        data,
+    );
+}
+
+fn claude_emit_tool_item_updated(
+    conn: &rusqlite::Connection,
+    task_state: &ClaudeTaskState,
+    root_thread_id: &str,
+    root_turn_id: &str,
+    parent_tool_use_id: &str,
+    tool: &ClaudeStreamingToolUse,
+) {
+    let data = claude_tool_lifecycle_data(tool, None, None);
+    append_claude_tool_item_activity(
+        conn,
+        task_state,
+        root_thread_id,
+        root_turn_id,
+        parent_tool_use_id,
+        "tool.updated",
+        tool,
+        "inProgress",
+        data,
+    );
+}
+
+fn claude_new_streaming_tool(
+    tool_use_id: &str,
+    tool_name: &str,
+    input: Value,
+) -> ClaudeStreamingToolUse {
+    let item_type = claude_tool_item_type(tool_name);
+    let title = claude_tool_item_title(item_type);
+    let detail = claude_tool_request_detail(tool_name, &input);
+    let fingerprint = claude_tool_input_fingerprint(&input);
+    ClaudeStreamingToolUse {
+        tool_use_id: tool_use_id.to_string(),
+        tool_name: tool_name.to_string(),
+        item_type,
+        title,
+        detail,
+        input,
+        partial_json: String::new(),
+        last_emitted_input_fingerprint: fingerprint,
+    }
+}
+
+fn claude_complete_frame_tool_key(
+    streaming_tools: &HashMap<ClaudeStreamingToolKey, ClaudeStreamingToolUse>,
+    parent_key: &str,
+) -> ClaudeStreamingToolKey {
+    let index = streaming_tools
+        .keys()
+        .filter(|(parent, _)| parent == parent_key)
+        .map(|(_, index)| *index)
+        .filter(|index| *index <= -1)
+        .min()
+        .map(|index| index - 1)
+        .unwrap_or(-1);
+    (parent_key.to_string(), index)
+}
+
+/// Upstream assistant-frame path: subagent conversations arrive as complete
+/// messages rather than stream events, so their tool uses open in-flight items
+/// here. The main conversation streams and opens from `content_block_start`;
+/// opening here could duplicate a block whose stream start arrives afterwards.
+/// Tool-use ids already open from streaming dedupe any overlap.
+fn claude_track_complete_frame_tool(
+    task_state: &mut ClaudeTaskState,
+    streaming_tools: &mut HashMap<ClaudeStreamingToolKey, ClaudeStreamingToolUse>,
+    frame: &Value,
+    block: &Value,
+) -> Option<(ClaudeStreamingToolKey, ClaudeStreamingToolUse)> {
+    let parent_key = claude_streaming_parent_key(frame);
+    if parent_key.is_empty() {
+        return None;
+    }
+    let block_type = block.get("type").and_then(Value::as_str)?;
+    if !matches!(block_type, "tool_use" | "server_tool_use" | "mcp_tool_use") {
+        return None;
+    }
+    let tool_use_id = block
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let tool_name = block
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())?;
+    if claude_is_client_surfaced_tool(tool_name) {
+        return None;
+    }
+    if streaming_tools
+        .values()
+        .any(|tool| tool.tool_use_id == tool_use_id)
+    {
+        return None;
+    }
+    let input = claude_tool_input_object(block.get("input"));
+    let resolved_parent = claude_resolve_subagent_tool_use_id(task_state, &parent_key);
+    if task_state.run_history.contains_key(&resolved_parent) {
+        task_state
+            .tool_owners
+            .insert(tool_use_id.to_string(), resolved_parent);
+    }
+    let key = claude_complete_frame_tool_key(streaming_tools, &parent_key);
+    let tool = claude_new_streaming_tool(tool_use_id, tool_name, input);
+    streaming_tools.insert(key.clone(), tool.clone());
+    Some((key, tool))
+}
+
+fn claude_take_in_flight_tool(
+    streaming_tools: &mut HashMap<ClaudeStreamingToolKey, ClaudeStreamingToolUse>,
+    tool_use_id: &str,
+) -> Option<(ClaudeStreamingToolKey, ClaudeStreamingToolUse)> {
+    let key = streaming_tools
+        .iter()
+        .find(|(_, tool)| tool.tool_use_id == tool_use_id)
+        .map(|(key, _)| key.clone())?;
+    let tool = streaming_tools.remove(&key)?;
+    Some((key, tool))
+}
+
+fn claude_settle_streaming_tools_at_turn_end(
+    conn: &rusqlite::Connection,
+    task_state: &ClaudeTaskState,
+    root_thread_id: &str,
+    root_turn_id: &str,
+    streaming_tools: &mut HashMap<ClaudeStreamingToolKey, ClaudeStreamingToolUse>,
+    turn_status: &str,
+) {
+    let entries: Vec<(ClaudeStreamingToolKey, ClaudeStreamingToolUse)> =
+        streaming_tools.drain().collect();
+    let completed_status = if turn_status == "completed" {
+        "completed"
+    } else {
+        "failed"
+    };
+    for (key, tool) in entries {
+        let is_subagent_launch = tool.tool_name == "Task" || tool.tool_name == "Agent";
+        let aborted_state = if turn_status != "completed"
+            && is_subagent_launch
+            && task_state
+                .run_history
+                .get(&tool.tool_use_id)
+                .is_some_and(|run| !run.background)
+        {
+            Some(turn_status)
+        } else {
+            None
+        };
+        let data = claude_tool_lifecycle_data(&tool, None, aborted_state);
+        append_claude_tool_item_activity(
+            conn,
+            task_state,
+            root_thread_id,
+            root_turn_id,
+            &key.0,
+            "tool.completed",
+            &tool,
+            completed_status,
+            data,
+        );
+    }
 }
 
 fn claude_todo_tasks_update(
@@ -1500,7 +1959,7 @@ fn claude_track_streamed_tool_start(
     pending_tools: &mut HashMap<String, (String, Value)>,
     root_thread_id: &str,
     frame: &Value,
-    index: u64,
+    index: i64,
     block: &Value,
 ) -> Option<(ClaudeStreamingToolKey, ClaudeStreamingToolUse)> {
     let block_type = block.get("type").and_then(Value::as_str)?;
@@ -1515,11 +1974,7 @@ fn claude_track_streamed_tool_start(
         .get("name")
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty())?;
-    let input = block
-        .get("input")
-        .filter(|input| input.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let input = claude_tool_input_object(block.get("input"));
     if let Some(parent_tool_use_id) = frame
         .get("parent_tool_use_id")
         .and_then(Value::as_str)
@@ -1542,12 +1997,7 @@ fn claude_track_streamed_tool_start(
     );
     Some((
         claude_streaming_tool_key(frame, index),
-        ClaudeStreamingToolUse {
-            tool_use_id: tool_use_id.to_string(),
-            tool_name: tool_name.to_string(),
-            input,
-            partial_json: String::new(),
-        },
+        claude_new_streaming_tool(tool_use_id, tool_name, input),
     ))
 }
 
@@ -1563,7 +2013,7 @@ fn claude_apply_streamed_tool_delta(
     if event.pointer("/delta/type").and_then(Value::as_str) != Some("input_json_delta") {
         return ClaudeStreamedToolDelta::default();
     }
-    let Some(index) = event.get("index").and_then(Value::as_u64) else {
+    let Some(index) = event.get("index").and_then(Value::as_i64) else {
         return ClaudeStreamedToolDelta::default();
     };
     let Some(partial_json) = event
@@ -1573,15 +2023,31 @@ fn claude_apply_streamed_tool_delta(
         return ClaudeStreamedToolDelta::default();
     };
     let key = claude_streaming_tool_key(frame, index);
-    let parsed = streaming_tools.get_mut(&key).and_then(|tool| {
+    let parsed = {
+        let Some(tool) = streaming_tools.get_mut(&key) else {
+            return ClaudeStreamedToolDelta::default();
+        };
         tool.partial_json.push_str(partial_json);
-        let input = claude_try_parse_complete_json_record(&tool.partial_json)?;
+        let Some(input) = claude_try_parse_complete_json_record(&tool.partial_json) else {
+            return ClaudeStreamedToolDelta::default();
+        };
+        tool.detail = claude_tool_request_detail(&tool.tool_name, &input);
         tool.input = input.clone();
-        Some((tool.tool_use_id.clone(), tool.tool_name.clone(), input))
-    });
-    let Some((tool_use_id, tool_name, input)) = parsed else {
-        return ClaudeStreamedToolDelta::default();
+        let fingerprint = claude_tool_input_fingerprint(&input);
+        let changed = fingerprint.as_deref().is_some_and(|next| {
+            tool.last_emitted_input_fingerprint.as_deref() != Some(next)
+        });
+        if changed {
+            tool.last_emitted_input_fingerprint = fingerprint;
+        }
+        (
+            tool.tool_use_id.clone(),
+            tool.tool_name.clone(),
+            input,
+            changed,
+        )
     };
+    let (tool_use_id, tool_name, input, changed) = parsed;
     claude_record_streamed_tool_input(
         task_state,
         pending_tools,
@@ -1592,9 +2058,19 @@ fn claude_apply_streamed_tool_delta(
     );
     let todo_payload =
         claude_todo_tasks_update(&tool_use_id, &tool_name, &input, todo_input_fingerprints);
+    let item_updated = if changed {
+        streaming_tools
+            .get(&key)
+            .filter(|tool| claude_tool_emits_item_activity(tool))
+            .cloned()
+            .map(|tool| (key.clone(), tool))
+    } else {
+        None
+    };
     ClaudeStreamedToolDelta {
         parsed: true,
         todo_payload,
+        item_updated,
     }
 }
 
@@ -7444,7 +7920,7 @@ fn run_turn(
                     }
                 } else if ev_type == "content_block_start" {
                     if let (Some(index), Some(block)) = (
-                        v.pointer("/event/index").and_then(Value::as_u64),
+                        v.pointer("/event/index").and_then(Value::as_i64),
                         v.pointer("/event/content_block"),
                     ) {
                         if let Some((index, tool)) = claude_track_streamed_tool_start(
@@ -7455,6 +7931,14 @@ fn run_turn(
                             index,
                             block,
                         ) {
+                            claude_emit_tool_item_started(
+                                &conn,
+                                &task_state,
+                                thread_id,
+                                &turn_id,
+                                &index.0,
+                                &tool,
+                            );
                             claude_emit_todo_tasks_update(
                                 &conn,
                                 thread_id,
@@ -7479,6 +7963,16 @@ fn run_turn(
                             event,
                         );
                         if update.parsed {
+                            if let Some((key, tool)) = update.item_updated.as_ref() {
+                                claude_emit_tool_item_updated(
+                                    &conn,
+                                    &task_state,
+                                    thread_id,
+                                    &turn_id,
+                                    &key.0,
+                                    tool,
+                                );
+                            }
                             if let Some(payload) = update.todo_payload {
                                 let _ = append_activity(
                                     &conn,
@@ -7921,7 +8415,29 @@ fn run_turn(
                     streamed_text_in_msg = false;
                     if let Some(parts) = parts {
                         for block in parts {
-                            if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                            let block_type =
+                                block.get("type").and_then(Value::as_str).unwrap_or("");
+                            if matches!(
+                                block_type,
+                                "tool_use" | "server_tool_use" | "mcp_tool_use"
+                            ) {
+                                if let Some((key, tool)) = claude_track_complete_frame_tool(
+                                    &mut task_state,
+                                    &mut streaming_tools,
+                                    &v,
+                                    block,
+                                ) {
+                                    claude_emit_tool_item_started(
+                                        &conn,
+                                        &task_state,
+                                        thread_id,
+                                        &turn_id,
+                                        &key.0,
+                                        &tool,
+                                    );
+                                }
+                            }
+                            if block_type != "tool_use" {
                                 continue;
                             }
                             let name = block
@@ -8005,12 +8521,56 @@ fn run_turn(
                             else {
                                 continue;
                             };
-                            let Some((name, input)) = pending_tools.get(use_id).cloned() else {
-                                continue;
-                            };
                             let is_error =
                                 block.get("is_error").and_then(Value::as_bool) == Some(true);
                             let content = block.get("content").cloned().unwrap_or(Value::Null);
+                            if let Some((key, tool)) =
+                                claude_take_in_flight_tool(&mut streaming_tools, use_id)
+                            {
+                                let is_subagent_launch =
+                                    tool.tool_name == "Task" || tool.tool_name == "Agent";
+                                let settled_status = if is_subagent_launch {
+                                    task_state.settled_tool_use_ids.get(use_id).cloned()
+                                } else {
+                                    None
+                                };
+                                let agent_state = settled_status
+                                    .as_deref()
+                                    .filter(|status| *status != "completed");
+                                if claude_tool_emits_item_activity(&tool) {
+                                    let data =
+                                        claude_tool_lifecycle_data(&tool, Some(block), agent_state);
+                                    let updated_status =
+                                        if is_error { "failed" } else { "inProgress" };
+                                    append_claude_tool_item_activity(
+                                        &conn,
+                                        &task_state,
+                                        thread_id,
+                                        &turn_id,
+                                        &key.0,
+                                        "tool.updated",
+                                        &tool,
+                                        updated_status,
+                                        data.clone(),
+                                    );
+                                    let completed_status =
+                                        if is_error { "failed" } else { "completed" };
+                                    append_claude_tool_item_activity(
+                                        &conn,
+                                        &task_state,
+                                        thread_id,
+                                        &turn_id,
+                                        &key.0,
+                                        "tool.completed",
+                                        &tool,
+                                        completed_status,
+                                        data,
+                                    );
+                                }
+                            }
+                            let Some((name, input)) = pending_tools.get(use_id).cloned() else {
+                                continue;
+                            };
                             if name == "Task" || name == "Agent" {
                                 if let Some(run) = task_state.run_history.get(use_id).cloned() {
                                     let launch_status = v
@@ -8525,6 +9085,14 @@ fn run_turn(
     } else {
         "failed"
     };
+    claude_settle_streaming_tools_at_turn_end(
+        &conn,
+        &task_state,
+        thread_id,
+        &turn_id,
+        &mut streaming_tools,
+        turn_end_status,
+    );
     claude_settle_foreground_tasks_at_turn_end(
         &conn,
         thread_id,
@@ -12143,6 +12711,85 @@ try:
                 "result": "done",
                 "session_id": "fake-claude-session",
             })
+        elif "streamtoolitems" in text:
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {"type": "message_start", "message": {"id": "msg-stream-tool-1"}},
+            })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "tool_use", "id": "toolu_stream_bash",
+                                      "name": "Bash", "input": {}},
+                },
+            })
+            for chunk in (
+                '{"command":"echo',
+                ' hi","description":"Print hi"}',
+            ):
+                emit({
+                    "type": "stream_event",
+                    "session_id": "fake-claude-session",
+                    "event": {
+                        "type": "content_block_delta", "index": 0,
+                        "delta": {"type": "input_json_delta", "partial_json": chunk},
+                    },
+                })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {"type": "content_block_stop", "index": 0},
+            })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {
+                    "type": "content_block_start", "index": 1,
+                    "content_block": {"type": "tool_use", "id": "toolu_stream_read",
+                                      "name": "Read", "input": {}},
+                },
+            })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {
+                    "type": "content_block_delta", "index": 1,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": '{"file_path":"C:/tmp/x.txt"}',
+                    },
+                },
+            })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {"type": "content_block_stop", "index": 1},
+            })
+            emit({
+                "type": "assistant",
+                "message": {"id": "msg-stream-tool-2", "model": "claude-opus-5", "content": [
+                    {"type": "tool_use", "id": "toolu_stream_bash", "name": "Bash",
+                     "input": {"command": "echo hi", "description": "Print hi"}},
+                    {"type": "tool_use", "id": "toolu_stream_read", "name": "Read",
+                     "input": {"file_path": "C:/tmp/x.txt"}},
+                ]},
+            })
+            for content in ("hi", "duplicate"):
+                emit({
+                    "type": "user",
+                    "session_id": "fake-claude-session",
+                    "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_stream_bash",
+                         "content": content},
+                    ]},
+                })
+            emit({
+                "type": "result", "subtype": "success", "result": "done",
+                "session_id": "fake-claude-session",
+            })
         elif "streamtodowrite" in text:
             emit({
                 "type": "stream_event",
@@ -13682,6 +14329,364 @@ finally:
             ]})
         );
         harness.wait_parked("thread-stream-todo");
+    }
+
+    #[test]
+    fn claude_streamed_tool_items_classify_details_and_dedupe_updates() {
+        assert_eq!(super::claude_tool_item_type("Bash"), "command_execution");
+        assert_eq!(super::claude_tool_item_type("Write"), "file_change");
+        assert_eq!(super::claude_tool_item_type("Task"), "collab_agent_tool_call");
+        assert_eq!(super::claude_tool_item_type("Grep"), "dynamic_tool_call");
+        assert_eq!(super::claude_tool_item_type("WebSearch"), "web_search");
+        assert_eq!(super::claude_tool_item_type("image_gen"), "image_generation");
+        assert_eq!(super::claude_tool_item_type("mcp__server__tool"), "mcp_tool_call");
+        assert_eq!(
+            super::claude_tool_item_type("mcp__synara__synara_update_plan"),
+            "plan"
+        );
+        assert_eq!(super::claude_tool_item_type("TodoWrite"), "plan");
+        assert_eq!(
+            super::claude_tool_request_detail("Bash", &serde_json::json!({"command": "echo hi"})),
+            "Bash: echo hi"
+        );
+        assert_eq!(
+            super::claude_tool_request_detail("Bash", &serde_json::json!({"cmd": " pwd "})),
+            "Bash: pwd"
+        );
+        assert_eq!(
+            super::claude_tool_request_detail(
+                "Bash",
+                &serde_json::json!({"command": "x".repeat(500)})
+            ),
+            format!("Bash: {}", "x".repeat(400))
+        );
+        let serialized = format!("{{\"file_path\":\"{}\"}}", "a".repeat(500));
+        assert_eq!(
+            super::claude_tool_request_detail("Read", &serde_json::json!({"file_path": "a".repeat(500)})),
+            format!("Read: {}...", &serialized[..397])
+        );
+
+        let mut state = super::ClaudeTaskState::default();
+        let mut pending_tools = std::collections::HashMap::new();
+        let mut streaming_tools = std::collections::HashMap::new();
+        let mut fingerprints = std::collections::HashMap::new();
+        let frame = serde_json::json!({"type": "stream_event"});
+        let block = serde_json::json!({
+            "type": "tool_use", "id": "toolu_stream_bash", "name": "Bash", "input": {},
+        });
+        let (index, tool) = super::claude_track_streamed_tool_start(
+            &mut state,
+            &mut pending_tools,
+            "root-thread",
+            &frame,
+            0,
+            &block,
+        )
+        .expect("streamed tool use");
+        assert_eq!(tool.item_type, "command_execution");
+        assert_eq!(tool.title, "Command run");
+        assert_eq!(tool.detail, "Bash: {}");
+        streaming_tools.insert(index, tool);
+
+        let incomplete = super::claude_apply_streamed_tool_delta(
+            &mut streaming_tools,
+            &mut state,
+            &mut pending_tools,
+            &mut fingerprints,
+            "root-thread",
+            &frame,
+            &serde_json::json!({
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": r#"{"command":"echo"#},
+            }),
+        );
+        assert!(!incomplete.parsed);
+        assert!(incomplete.item_updated.is_none());
+
+        let complete = super::claude_apply_streamed_tool_delta(
+            &mut streaming_tools,
+            &mut state,
+            &mut pending_tools,
+            &mut fingerprints,
+            "root-thread",
+            &frame,
+            &serde_json::json!({
+                "index": 0,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": r#" hi","description":"Print hi"}"#,
+                },
+            }),
+        );
+        assert!(complete.parsed);
+        let (key, updated) = complete.item_updated.expect("tool.updated candidate");
+        assert_eq!(key, (String::new(), 0));
+        assert_eq!(updated.detail, "Bash: echo hi");
+        assert_eq!(updated.input["description"], serde_json::json!("Print hi"));
+
+        let duplicate = super::claude_apply_streamed_tool_delta(
+            &mut streaming_tools,
+            &mut state,
+            &mut pending_tools,
+            &mut fingerprints,
+            "root-thread",
+            &frame,
+            &serde_json::json!({
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "\n"},
+            }),
+        );
+        assert!(duplicate.parsed);
+        assert!(duplicate.item_updated.is_none());
+
+        let (removed_key, removed) =
+            super::claude_take_in_flight_tool(&mut streaming_tools, "toolu_stream_bash")
+                .expect("matching tool result removes the in-flight tool");
+        assert_eq!(removed_key, (String::new(), 0));
+        assert_eq!(removed.tool_use_id, "toolu_stream_bash");
+        assert!(
+            super::claude_take_in_flight_tool(&mut streaming_tools, "toolu_stream_bash").is_none()
+        );
+    }
+
+    #[test]
+    fn claude_complete_frame_tool_open_dedupes_and_skips_main_thread() {
+        let mut state = super::ClaudeTaskState::default();
+        state.run_history.insert(
+            "toolu_outer".to_string(),
+            super::ClaudeSubagentRun {
+                tool_use_id: "toolu_outer".to_string(),
+                task_id: Some("task-outer".to_string()),
+                child_thread_id: "child-outer".to_string(),
+                child_message_id: "child-msg".to_string(),
+                owner_tool_use_id: None,
+                background: true,
+                title: Some("Outer worker".to_string()),
+            },
+        );
+        let mut streaming_tools = std::collections::HashMap::new();
+        let block = serde_json::json!({
+            "type": "tool_use", "id": "toolu_child_bash", "name": "Bash", "input": {},
+        });
+        assert!(super::claude_track_complete_frame_tool(
+            &mut state,
+            &mut streaming_tools,
+            &serde_json::json!({"type": "assistant"}),
+            &block,
+        )
+        .is_none());
+
+        let sub_frame = serde_json::json!({
+            "type": "assistant", "parent_tool_use_id": "toolu_outer",
+        });
+        let (key, tool) = super::claude_track_complete_frame_tool(
+            &mut state,
+            &mut streaming_tools,
+            &sub_frame,
+            &block,
+        )
+        .expect("subagent complete-frame tool opens an in-flight item");
+        assert_eq!(key, ("toolu_outer".to_string(), -1));
+        assert_eq!(tool.item_type, "command_execution");
+        assert_eq!(tool.detail, "Bash: {}");
+        assert_eq!(
+            state.tool_owners.get("toolu_child_bash").map(String::as_str),
+            Some("toolu_outer")
+        );
+        assert!(
+            super::claude_track_complete_frame_tool(
+                &mut state,
+                &mut streaming_tools,
+                &sub_frame,
+                &block,
+            )
+            .is_none(),
+            "already-open tool-use id must not duplicate the complete-frame item"
+        );
+
+        let next_block = serde_json::json!({
+            "type": "tool_use", "id": "toolu_child_read", "name": "Read", "input": {},
+        });
+        let (next_key, _) =
+            super::claude_track_complete_frame_tool(&mut state, &mut streaming_tools, &sub_frame, &next_block)
+                .expect("second synthetic key");
+        assert_eq!(next_key, ("toolu_outer".to_string(), -2));
+        assert!(super::claude_track_complete_frame_tool(
+            &mut state,
+            &mut streaming_tools,
+            &sub_frame,
+            &serde_json::json!({
+                "type": "tool_use", "id": "toolu_ask", "name": "AskUserQuestion", "input": {},
+            }),
+        )
+        .is_none());
+        assert!(super::claude_track_complete_frame_tool(
+            &mut state,
+            &mut streaming_tools,
+            &sub_frame,
+            &serde_json::json!({"type": "text", "text": "not a tool"}),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn claude_streamed_tool_items_follow_start_update_result_and_turn_end_lifecycle() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK.lock().unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-stream-tool-items") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+        harness.create_thread("thread-stream-tool-items");
+        harness.start_turn(
+            "thread-stream-tool-items",
+            "turn-stream-tool-items",
+            "streamtoolitems",
+        );
+        assert_eq!(
+            harness.wait_turn_state("thread-stream-tool-items", "turn-stream-tool-items"),
+            "completed"
+        );
+        let rows =
+            claude_turn_activity_rows("thread-stream-tool-items", "turn-stream-tool-items");
+        let tool_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind.starts_with("tool."))
+            .collect();
+        assert_eq!(
+            tool_rows.len(),
+            7,
+            "two started, two input updates, one result update, and two completions"
+        );
+        assert!(tool_rows.iter().all(|row| row.tone == "tool"));
+
+        let tool_starts = |tool_call_id: &str| -> Vec<_> {
+            tool_rows
+                .iter()
+                .filter(|row| {
+                    row.kind == "tool.started"
+                        && row.payload["data"]["toolCallId"] == serde_json::json!(tool_call_id)
+                })
+                .collect()
+        };
+        let bash_started = tool_starts("toolu_stream_bash");
+        assert_eq!(
+            bash_started.len(),
+            1,
+            "complete assistant frame must not duplicate a streamed tool item"
+        );
+        assert_eq!(bash_started[0].summary, "Command run started");
+        assert_eq!(
+            bash_started[0].payload["itemType"],
+            serde_json::json!("command_execution")
+        );
+        assert_eq!(
+            bash_started[0].payload["status"],
+            serde_json::json!("inProgress")
+        );
+        assert_eq!(
+            bash_started[0].payload["title"],
+            serde_json::json!("Command run")
+        );
+        assert_eq!(bash_started[0].payload["detail"], serde_json::json!("Bash: {}"));
+        assert_eq!(
+            bash_started[0].payload["data"]["callId"],
+            serde_json::json!("toolu_stream_bash")
+        );
+        assert_eq!(
+            bash_started[0].payload["data"]["toolName"],
+            serde_json::json!("Bash")
+        );
+        assert_eq!(bash_started[0].payload["data"]["input"], serde_json::json!({}));
+
+        let bash_updates: Vec<_> = tool_rows
+            .iter()
+            .filter(|row| {
+                row.kind == "tool.updated"
+                    && row.payload["data"]["toolCallId"] == serde_json::json!("toolu_stream_bash")
+            })
+            .collect();
+        assert_eq!(bash_updates.len(), 2);
+        assert_eq!(bash_updates[0].payload["detail"], serde_json::json!("Bash: echo hi"));
+        assert_eq!(
+            bash_updates[0].payload["status"],
+            serde_json::json!("inProgress")
+        );
+        assert_eq!(
+            bash_updates[0].payload["data"]["input"],
+            serde_json::json!({"command": "echo hi", "description": "Print hi"})
+        );
+        assert_eq!(bash_updates[1].payload["detail"], serde_json::json!("Bash: echo hi"));
+        assert_eq!(
+            bash_updates[1].payload["data"]["result"]["tool_use_id"],
+            serde_json::json!("toolu_stream_bash")
+        );
+        assert_eq!(
+            bash_updates[1].payload["data"]["result"]["content"],
+            serde_json::json!("hi")
+        );
+
+        let bash_completed: Vec<_> = tool_rows
+            .iter()
+            .filter(|row| {
+                row.kind == "tool.completed"
+                    && row.payload["data"]["toolCallId"] == serde_json::json!("toolu_stream_bash")
+            })
+            .collect();
+        assert_eq!(
+            bash_completed.len(),
+            1,
+            "duplicate tool_result must not emit duplicate completion"
+        );
+        assert_eq!(bash_completed[0].summary, "Command run");
+        assert_eq!(
+            bash_completed[0].payload["status"],
+            serde_json::json!("completed")
+        );
+        assert_eq!(
+            bash_completed[0].payload["data"]["result"]["content"],
+            serde_json::json!("hi")
+        );
+
+        let read_started = tool_starts("toolu_stream_read");
+        assert_eq!(read_started.len(), 1);
+        assert_eq!(read_started[0].summary, "Tool call started");
+        assert_eq!(
+            read_started[0].payload["itemType"],
+            serde_json::json!("dynamic_tool_call")
+        );
+        assert_eq!(
+            read_started[0].payload["title"],
+            serde_json::json!("Tool call")
+        );
+        assert_eq!(
+            read_started[0].payload["detail"],
+            serde_json::json!("Read: {}")
+        );
+        let read_update = tool_rows
+            .iter()
+            .find(|row| {
+                row.kind == "tool.updated"
+                    && row.payload["data"]["toolCallId"] == serde_json::json!("toolu_stream_read")
+            })
+            .expect("read input update");
+        assert_eq!(
+            read_update.payload["detail"],
+            serde_json::json!("Read: {\"file_path\":\"C:/tmp/x.txt\"}")
+        );
+        let read_completed = tool_rows
+            .iter()
+            .find(|row| {
+                row.kind == "tool.completed"
+                    && row.payload["data"]["toolCallId"] == serde_json::json!("toolu_stream_read")
+            })
+            .expect("in-flight tool completes at turn end");
+        assert_eq!(
+            read_completed.payload["status"],
+            serde_json::json!("completed")
+        );
+        assert!(read_completed.sequence > bash_completed[0].sequence);
+        assert!(read_completed.payload["data"].get("result").is_none());
+        harness.wait_parked("thread-stream-tool-items");
     }
 
     #[test]
