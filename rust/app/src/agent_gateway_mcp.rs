@@ -920,20 +920,14 @@ async fn call_tool(
         let Some(thread_id) = thread else {
             return Err("Computer action requires a thread-scoped caller.".into());
         };
-        if !authorize_computer_task(thread_id, approval_name).await {
+        if !authorize_computer_task(thread_id, approval_name, args).await? {
             return Err("Computer action was denied or cancelled; no input was sent.".into());
         }
-        if computer_tool_requires_foreground(approval_name, args)
-            && !authorize_foreground_activation(
-                thread_id,
-                approval_name,
-                "Use the computer in the foreground for this action",
-            )
-            .await
-        {
-            return Err(
-                "Foreground computer use was denied or cancelled; no input was sent.".into(),
-            );
+        if computer_tool_requires_foreground(approval_name, args) {
+            let consent = authorize_foreground_activation(thread_id, approval_name, args).await?;
+            if consent != ForegroundConsent::Authorized {
+                return Err(foreground_not_requested_result(consent).into());
+            }
         }
     }
     if name == "computer_run" || name == "computer_batch" {
@@ -1065,174 +1059,320 @@ fn computer_tool_requires_approval(name: &str) -> bool {
     )
 }
 
-/// One routine Computer task approval per turn, shared by every ordinary
-/// computer action in that turn. The approval row and activity use the same
-/// projection path as provider approvals; `thread.approval.respond` settles
-/// the in-memory gate as well as the durable row.
-async fn authorize_computer_task(thread_id: &str, tool_name: &str) -> bool {
-    let Some(turn_id) = active_turn_id(thread_id) else {
-        return false;
-    };
-    let publish_thread = thread_id.to_string();
-    let publish_turn = turn_id.clone();
-    let publish_tool = tool_name.to_string();
-    let published_request = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
-    let published_request_in_closure = std::sync::Arc::clone(&published_request);
-    let outcome = crate::computer_approval::gate()
-        .request_task(thread_id, &turn_id, false, move |request_id| {
-            if let Ok(mut slot) = published_request_in_closure.lock() {
-                *slot = Some(request_id.clone());
-            }
-            let thread = publish_thread.clone();
-            let turn = publish_turn.clone();
-            let tool = publish_tool.clone();
-            Box::pin(async move {
-                let Ok(conn) = crate::orchestration_engine::open_state_rw() else {
-                    return;
-                };
-                let now = crate::todo::iso_now_ms();
-                let lifecycle_generation =
-                    crate::orchestration_engine::current_provider_lifecycle_generation(
-                        &conn, &thread,
-                    );
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO projection_pending_interactions                      (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, decision,                       response_command_id, response_requested_at, created_at, resolved_at)                      VALUES ('approval', ?1, ?2, ?3, ?4, 'pending', NULL, NULL, NULL, ?5, NULL)",
-                    rusqlite::params![request_id, thread, turn, lifecycle_generation, now],
-                );
-                let mut activity_payload = json!({
-                    "requestId": request_id,
-                    "approvalScope": "computer-task",
-                    "toolName": tool,
-                    "detail": "Use the computer for this task",
-                    "sessionApprovalAvailable": false,
-                });
-                if let Some(generation) = lifecycle_generation.as_deref() {
-                    activity_payload["lifecycleGeneration"] = json!(generation);
+const APPROVAL_DISPLAY_REDACTED_KEYS: &[&str] = &[
+    "text",
+    "value",
+    "prompt_text",
+    "headers",
+    "authorization",
+    "cookie",
+    "password",
+    "token",
+    "secret",
+];
+
+/// Port of upstream `computerApprovalDisplayArgs`: show an action's shape on
+/// a durable approval card without persisting input payloads or credentials.
+fn computer_approval_display_args(args: &Value) -> String {
+    let summary = crate::computer_audit::summarize_args(args);
+    let filtered = match summary {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, value) in map {
+                if !APPROVAL_DISPLAY_REDACTED_KEYS
+                    .iter()
+                    .any(|redacted| key.eq_ignore_ascii_case(redacted))
+                {
+                    out.insert(key, value);
                 }
-                let _ = crate::acp_runner::append_activity(
-                    &conn,
-                    &thread,
-                    &turn,
-                    "warn",
-                    "approval.requested",
-                    "Computer approval",
-                    &activity_payload,
-                );
-            }) as futures_util::future::BoxFuture<'static, ()>
-        })
-        .await;
-    let decision = match outcome {
-        crate::computer_approval::Outcome::Accept => "accept",
-        crate::computer_approval::Outcome::Decline => "decline",
-        crate::computer_approval::Outcome::Expired => "expired",
-        crate::computer_approval::Outcome::Cancel => "cancel",
+            }
+            Value::Object(out)
+        }
+        other => other,
     };
-    if let Ok(conn) = crate::orchestration_engine::open_state_rw()
-        && let Some(request_id) = published_request.lock().ok().and_then(|slot| slot.clone())
-    {
-        let _ = crate::acp_runner::append_activity(
-            &conn,
-            thread_id,
-            &turn_id,
-            "info",
-            "approval.resolved",
-            "Computer approval",
-            &json!({
-                "requestId": request_id,
-                "approvalScope": "computer-task",
-                "toolName": tool_name,
-                "decision": decision,
-            }),
-        );
-    }
-    outcome == crate::computer_approval::Outcome::Accept
+    serde_json::to_string(&filtered).unwrap_or_else(|_| "{}".to_string())
 }
 
-async fn authorize_foreground_activation(thread_id: &str, tool_name: &str, detail: &str) -> bool {
-    if user_requested_visible_use(thread_id) {
-        return true;
-    }
-    let Some(turn_id) = active_turn_id(thread_id) else {
-        return false;
+struct ComputerApprovalActivity {
+    id: String,
+    tone: &'static str,
+    kind: &'static str,
+    summary: &'static str,
+    payload: Value,
+}
+
+/// Port of upstream `publishComputerApproval`'s activity shape. The open card
+/// and its resolution share the canonical request id, request kind/type, and
+/// redacted tool-params display; session-wide approval is never offered.
+fn computer_approval_activity(
+    tool_name: &str,
+    args: &Value,
+    approval_scope: Option<&str>,
+    request_id: &str,
+    decision: Option<&str>,
+) -> ComputerApprovalActivity {
+    let device_tool = tool_name.starts_with("device_");
+    let summary = if decision.is_some() {
+        if device_tool {
+            "Device approval resolved"
+        } else {
+            "Computer approval resolved"
+        }
+    } else if approval_scope == Some("computer-foreground") {
+        "Show Computer on screen for this task"
+    } else if approval_scope == Some("device-task") {
+        "Allow Device for this task"
+    } else if approval_scope == Some("computer-task") {
+        "Allow Computer for this task"
+    } else if device_tool {
+        "Device action needs approval"
+    } else {
+        "Computer action needs approval"
     };
-    if crate::computer_approval::gate().has_foreground_grant(thread_id, &turn_id) {
-        return true;
+    let mut payload = serde_json::Map::new();
+    payload.insert("requestId".into(), json!(request_id));
+    payload.insert("requestKind".into(), json!("tool"));
+    payload.insert("requestType".into(), json!("tool"));
+    payload.insert("toolName".into(), json!(tool_name));
+    payload.insert(
+        "toolParamsDisplay".into(),
+        json!(computer_approval_display_args(args)),
+    );
+    payload.insert("sessionApprovalAvailable".into(), json!(false));
+    if let Some(scope) = approval_scope {
+        payload.insert("approvalScope".into(), json!(scope));
     }
+    if let Some(decision) = decision {
+        payload.insert("decision".into(), json!(decision));
+    }
+    ComputerApprovalActivity {
+        id: format!(
+            "{request_id}:{}",
+            if decision.is_none() { "open" } else { "resolved" }
+        ),
+        tone: "info",
+        kind: if decision.is_none() {
+            "approval.requested"
+        } else {
+            "approval.resolved"
+        },
+        summary,
+        payload: Value::Object(payload),
+    }
+}
+
+fn write_computer_approval_activity(
+    thread_id: &str,
+    turn_id: &str,
+    tool_name: &str,
+    args: &Value,
+    approval_scope: Option<&str>,
+    request_id: &str,
+    decision: Option<&str>,
+) {
+    let Ok(conn) = crate::orchestration_engine::open_state_rw() else {
+        return;
+    };
+    let activity = computer_approval_activity(tool_name, args, approval_scope, request_id, decision);
+    let _ = crate::acp_runner::upsert_activity(
+        &conn,
+        &activity.id,
+        thread_id,
+        turn_id,
+        activity.tone,
+        activity.kind,
+        activity.summary,
+        &activity.payload,
+    );
+}
+
+fn approval_expired_result() -> String {
+    json!({
+        "error": {
+            "code": crate::computer_approval::COMPUTER_APPROVAL_EXPIRED_CODE,
+            "effect": crate::computer_approval::COMPUTER_APPROVAL_EXPIRED_EFFECT,
+            "retryable": true,
+            "message": crate::computer_approval::COMPUTER_APPROVAL_EXPIRED_MESSAGE,
+        }
+    })
+    .to_string()
+}
+
+fn queue_full_result(scope: crate::computer_approval::QueueScope) -> String {
+    scope.message().to_string()
+}
+
+fn gate_error_result(error: crate::computer_approval::GateError) -> String {
+    match error {
+        crate::computer_approval::GateError::Expired => approval_expired_result(),
+        crate::computer_approval::GateError::QueueFull(scope) => queue_full_result(scope),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ForegroundConsent {
+    Authorized,
+    Declined,
+    Cancelled,
+}
+
+fn foreground_not_requested_result(consent: ForegroundConsent) -> String {
+    let message = if consent == ForegroundConsent::Cancelled {
+        "The approval prompt for showing windows on screen closed before the user answered, so no window was raised and no input was sent. Nothing was declined: you may show a fresh prompt once more if this step still needs the foreground, otherwise continue with background input or report what cannot be done without it."
+    } else {
+        "Showing windows on screen was declined or cancelled for this task, so no window was raised and no input was sent. Do not ask again in this turn: continue with background input, or report what cannot be done without the foreground."
+    };
+    json!({"error": "foreground_not_requested", "message": message}).to_string()
+}
+
+fn approval_activity_decision(outcome: &Result<crate::computer_approval::Outcome, crate::computer_approval::GateError>) -> Option<&'static str> {
+    match outcome {
+        Ok(crate::computer_approval::Outcome::Accept) => Some("accept"),
+        Ok(crate::computer_approval::Outcome::Decline) => Some("decline"),
+        Ok(crate::computer_approval::Outcome::Cancel) => Some("cancel"),
+        // An unanswered expiry is not a user decision: upstream still
+        // publishes its dismissal as a cancel resolution.
+        Err(crate::computer_approval::GateError::Expired) => Some("cancel"),
+        Err(crate::computer_approval::GateError::QueueFull(_)) => None,
+    }
+}
+
+/// One routine Computer task approval per turn, shared by every ordinary
+/// computer action in that turn. Clipboard reads instead take a separate
+/// per-call consent. The approval row and activity use the same projection
+/// path as provider approvals; `thread.approval.respond` settles the
+/// in-memory gate as well as the durable row.
+async fn authorize_computer_task(
+    thread_id: &str,
+    tool_name: &str,
+    args: &Value,
+) -> Result<bool, String> {
+    let Some(turn_id) = active_turn_id(thread_id) else {
+        return Ok(false);
+    };
+    let approval_scope = if tool_name == "computer_read_clipboard" {
+        None
+    } else {
+        Some("computer-task")
+    };
     let publish_thread = thread_id.to_string();
     let publish_turn = turn_id.clone();
     let publish_tool = tool_name.to_string();
-    let publish_detail = detail.to_string();
+    let publish_args = args.clone();
     let published_request = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let published_request_in_closure = std::sync::Arc::clone(&published_request);
-    let outcome = crate::computer_approval::gate()
-        .request_task(thread_id, &turn_id, true, move |request_id| {
-            if let Ok(mut slot) = published_request_in_closure.lock() {
-                *slot = Some(request_id.clone());
-            }
-            let thread = publish_thread.clone();
-            let turn = publish_turn.clone();
-            let tool = publish_tool.clone();
-            let detail = publish_detail.clone();
-            Box::pin(async move {
-                let Ok(conn) = crate::orchestration_engine::open_state_rw() else {
-                    return;
-                };
-                let now = crate::todo::iso_now_ms();
-                let lifecycle_generation =
-                    crate::orchestration_engine::current_provider_lifecycle_generation(
-                        &conn, &thread,
-                    );
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO projection_pending_interactions                      (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, decision,                       response_command_id, response_requested_at, created_at, resolved_at)                      VALUES ('approval', ?1, ?2, ?3, ?4, 'pending', NULL, NULL, NULL, ?5, NULL)",
-                    rusqlite::params![request_id, thread, turn, lifecycle_generation, now],
-                );
-                let mut activity_payload = json!({
-                    "requestId": request_id,
-                    "approvalScope": "computer-foreground",
-                    "toolName": tool,
-                    "detail": detail,
-                    "sessionApprovalAvailable": false,
-                });
-                if let Some(generation) = lifecycle_generation.as_deref() {
-                    activity_payload["lifecycleGeneration"] = json!(generation);
-                }
-                let _ = crate::acp_runner::append_activity(
-                    &conn,
-                    &thread,
-                    &turn,
-                    "warn",
-                    "approval.requested",
-                    "Computer approval",
-                    &activity_payload,
-                );
-            }) as futures_util::future::BoxFuture<'static, ()>
-        })
-        .await;
-    let decision = match outcome {
-        crate::computer_approval::Outcome::Accept => "accept",
-        crate::computer_approval::Outcome::Decline => "decline",
-        crate::computer_approval::Outcome::Expired => "expired",
-        crate::computer_approval::Outcome::Cancel => "cancel",
+    let publish = move |request_id: String| {
+        if let Ok(mut slot) = published_request_in_closure.lock() {
+            *slot = Some(request_id.clone());
+        }
+        let thread = publish_thread.clone();
+        let turn = publish_turn.clone();
+        let tool = publish_tool.clone();
+        let args = publish_args.clone();
+        Box::pin(async move {
+            write_computer_approval_activity(
+                &thread,
+                &turn,
+                &tool,
+                &args,
+                approval_scope,
+                &request_id,
+                None,
+            );
+        }) as futures_util::future::BoxFuture<'static, ()>
     };
-    if let Ok(conn) = crate::orchestration_engine::open_state_rw() {
-        if let Some(request_id) = published_request.lock().ok().and_then(|slot| slot.clone()) {
-            let _ = crate::acp_runner::append_activity(
-                &conn,
+    let outcome = if tool_name == "computer_read_clipboard" {
+        crate::computer_approval::gate()
+            .request(thread_id, Some(&turn_id), publish)
+            .await
+    } else {
+        crate::computer_approval::gate()
+            .request_task(thread_id, &turn_id, false, publish)
+            .await
+    };
+    if let Some(request_id) = published_request.lock().ok().and_then(|slot| slot.clone()) {
+        if let Some(decision) = approval_activity_decision(&outcome) {
+            write_computer_approval_activity(
                 thread_id,
                 &turn_id,
-                "info",
-                "approval.resolved",
-                "Computer approval",
-                &json!({
-                    "requestId": request_id,
-                    "approvalScope": "computer-foreground",
-                    "toolName": tool_name,
-                    "decision": decision,
-                }),
+                tool_name,
+                args,
+                approval_scope,
+                &request_id,
+                Some(decision),
             );
         }
     }
-    outcome == crate::computer_approval::Outcome::Accept
+    match outcome {
+        Ok(crate::computer_approval::Outcome::Accept) => Ok(true),
+        Ok(crate::computer_approval::Outcome::Decline)
+        | Ok(crate::computer_approval::Outcome::Cancel) => Ok(false),
+        Err(error) => Err(gate_error_result(error)),
+    }
+}
+
+async fn authorize_foreground_activation(
+    thread_id: &str,
+    tool_name: &str,
+    args: &Value,
+) -> Result<ForegroundConsent, String> {
+    if user_requested_visible_use(thread_id) {
+        return Ok(ForegroundConsent::Authorized);
+    }
+    let Some(turn_id) = active_turn_id(thread_id) else {
+        return Ok(ForegroundConsent::Cancelled);
+    };
+    if crate::computer_approval::gate().has_foreground_grant(thread_id, &turn_id) {
+        return Ok(ForegroundConsent::Authorized);
+    }
+    let publish_thread = thread_id.to_string();
+    let publish_turn = turn_id.clone();
+    let publish_tool = tool_name.to_string();
+    let publish_args = args.clone();
+    let published_request = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let published_request_in_closure = std::sync::Arc::clone(&published_request);
+    let publish = move |request_id: String| {
+        if let Ok(mut slot) = published_request_in_closure.lock() {
+            *slot = Some(request_id.clone());
+        }
+        let thread = publish_thread.clone();
+        let turn = publish_turn.clone();
+        let tool = publish_tool.clone();
+        let args = publish_args.clone();
+        Box::pin(async move {
+            write_computer_approval_activity(
+                &thread,
+                &turn,
+                &tool,
+                &args,
+                Some("computer-foreground"),
+                &request_id,
+                None,
+            );
+        }) as futures_util::future::BoxFuture<'static, ()>
+    };
+    let outcome = crate::computer_approval::gate()
+        .request_task(thread_id, &turn_id, true, publish)
+        .await;
+    if let Some(request_id) = published_request.lock().ok().and_then(|slot| slot.clone()) {
+        if let Some(decision) = approval_activity_decision(&outcome) {
+            write_computer_approval_activity(
+                thread_id,
+                &turn_id,
+                tool_name,
+                args,
+                Some("computer-foreground"),
+                &request_id,
+                Some(decision),
+            );
+        }
+    }
+    match outcome {
+        Ok(crate::computer_approval::Outcome::Accept) => Ok(ForegroundConsent::Authorized),
+        Ok(crate::computer_approval::Outcome::Decline) => Ok(ForegroundConsent::Declined),
+        Ok(crate::computer_approval::Outcome::Cancel) => Ok(ForegroundConsent::Cancelled),
+        Err(error) => Err(gate_error_result(error)),
+    }
 }
 
 async fn computer_activate_window(args: &Value, thread: Option<&str>) -> Result<Value, String> {
@@ -1240,17 +1380,9 @@ async fn computer_activate_window(args: &Value, thread: Option<&str>) -> Result<
     let Some(thread) = thread else {
         return Err("computer_activate_window requires a thread-scoped caller.".into());
     };
-    if !authorize_foreground_activation(
-        thread,
-        "computer_activate_window",
-        "Show a window on screen",
-    )
-    .await
-    {
-        return Err(
-            "Showing windows on screen was declined or cancelled for this task, so no window was raised and no input was sent. Do not ask again in this turn: continue with background input, or report what cannot be done without the foreground."
-                .into(),
-        );
+    let consent = authorize_foreground_activation(thread, "computer_activate_window", args).await?;
+    if consent != ForegroundConsent::Authorized {
+        return Err(foreground_not_requested_result(consent));
     }
     native_call_scoped(
         "computer.activateWindow",
@@ -1728,17 +1860,11 @@ async fn call_simple_tool(name: &str, args: &Value, thread: Option<&str>) -> Res
             let Some(thread_id) = thread else {
                 return Err("computer_invoke_menu requires a thread-scoped caller.".into());
             };
-            if !authorize_foreground_activation(
-                thread_id,
-                "computer_invoke_menu",
-                "Invoke a menu item on screen",
-            )
-            .await
-            {
-                return Err(
-                    "Showing windows on screen was declined or cancelled for this task, so the menu was not invoked. Do not ask again in this turn."
-                        .into(),
-                );
+            let consent =
+                authorize_foreground_activation(thread_id, "computer_invoke_menu", args)
+                    .await?;
+            if consent != ForegroundConsent::Authorized {
+                return Err(foreground_not_requested_result(consent));
             }
             native_call_scoped(
                 "computer.invokeMenu",
@@ -1959,17 +2085,12 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
             };
             computer_tool_requires_foreground(tool_name, step)
         });
-        if needs_foreground
-            && !authorize_foreground_activation(
-                thread_id,
-                "computer_batch",
-                "Use the computer in the foreground for this batch",
-            )
-            .await
-        {
-            return Err(
-                "Foreground computer use was denied or cancelled; no input was sent.".into(),
-            );
+        if needs_foreground {
+            let consent =
+                authorize_foreground_activation(thread_id, "computer_run", args).await?;
+            if consent != ForegroundConsent::Authorized {
+                return Err(foreground_not_requested_result(consent));
+            }
         }
     }
     let mut results = Vec::new();
@@ -2743,5 +2864,155 @@ mod attach_tests {
         let err = inspect_attachment_files(&base, &[json!("missing.txt")]).unwrap_err();
         assert!(err.contains("exist"), "{err}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod computer_approval_tests {
+    use super::*;
+
+    #[test]
+    fn approval_display_shows_step_types_without_sensitive_payloads() {
+        let display = computer_approval_display_args(&json!({
+            "app": "Safari",
+            "steps": [
+                { "type": "type_text", "text": "private typed text" },
+                { "type": "set_value", "value": "private value" },
+                { "type": "click", "x": 8, "y": 12 }
+            ],
+            "headers": { "Authorization": "Bearer private-token" },
+            "prompt_text": "private prompt"
+        }));
+        let parsed: Value = serde_json::from_str(&display).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "app": "Safari",
+                "steps": {
+                    "count": 3,
+                    "types": ["type_text", "set_value", "click"]
+                }
+            })
+        );
+        assert!(!display.contains("private"));
+        assert!(!display.contains("Bearer"));
+        assert!(!display.contains("Authorization"));
+    }
+
+    #[test]
+    fn computer_approval_activity_matches_upstream_card_shape() {
+        let args = json!({
+            "window_id": "w1",
+            "x": 10,
+            "y": 20,
+            "text": "secret"
+        });
+        let open = computer_approval_activity(
+            "computer_click",
+            &args,
+            Some("computer-task"),
+            "computer:req-1",
+            None,
+        );
+        assert_eq!(open.id, "computer:req-1:open");
+        assert_eq!(open.tone, "info");
+        assert_eq!(open.kind, "approval.requested");
+        assert_eq!(open.summary, "Allow Computer for this task");
+        assert_eq!(open.payload["requestId"], json!("computer:req-1"));
+        assert_eq!(open.payload["requestKind"], json!("tool"));
+        assert_eq!(open.payload["requestType"], json!("tool"));
+        assert_eq!(open.payload["toolName"], json!("computer_click"));
+        assert_eq!(open.payload["sessionApprovalAvailable"], json!(false));
+        assert_eq!(open.payload["approvalScope"], json!("computer-task"));
+        assert!(open.payload.get("detail").is_none());
+        assert!(open.payload.get("lifecycleGeneration").is_none());
+        assert!(open.payload.get("decision").is_none());
+        let display = open.payload["toolParamsDisplay"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(display).unwrap();
+        assert_eq!(
+            parsed,
+            json!({"window_id": "w1", "x": 10, "y": 20})
+        );
+
+        let resolved = computer_approval_activity(
+            "computer_click",
+            &args,
+            Some("computer-task"),
+            "computer:req-1",
+            Some("cancel"),
+        );
+        assert_eq!(resolved.id, "computer:req-1:resolved");
+        assert_eq!(resolved.tone, "info");
+        assert_eq!(resolved.kind, "approval.resolved");
+        assert_eq!(resolved.summary, "Computer approval resolved");
+        assert_eq!(resolved.payload["decision"], json!("cancel"));
+        assert_eq!(resolved.payload["approvalScope"], json!("computer-task"));
+
+        let foreground = computer_approval_activity(
+            "computer_click",
+            &args,
+            Some("computer-foreground"),
+            "computer:req-2",
+            None,
+        );
+        assert_eq!(foreground.summary, "Show Computer on screen for this task");
+
+        let clipboard = computer_approval_activity(
+            "computer_read_clipboard",
+            &json!({}),
+            None,
+            "computer:req-3",
+            None,
+        );
+        assert_eq!(clipboard.summary, "Computer action needs approval");
+        assert!(clipboard.payload.get("approvalScope").is_none());
+
+        let device = computer_approval_activity(
+            "device_click",
+            &json!({}),
+            Some("device-task"),
+            "computer:req-4",
+            None,
+        );
+        assert_eq!(device.summary, "Allow Device for this task");
+    }
+
+    #[test]
+    fn approval_failures_render_upstream_codes_and_text() {
+        let expired: Value = serde_json::from_str(&approval_expired_result()).unwrap();
+        assert_eq!(expired["error"]["code"], json!("approval_expired"));
+        assert_eq!(expired["error"]["effect"], json!("not-dispatched"));
+        assert_eq!(expired["error"]["retryable"], json!(true));
+        assert_eq!(
+            expired["error"]["message"],
+            json!(crate::computer_approval::COMPUTER_APPROVAL_EXPIRED_MESSAGE)
+        );
+        assert_eq!(
+            queue_full_result(crate::computer_approval::QueueScope::Thread),
+            "Too many computer approvals are waiting for this chat; try again once an earlier prompt settles."
+        );
+        assert_eq!(
+            queue_full_result(crate::computer_approval::QueueScope::Global),
+            "Too many computer approvals are waiting."
+        );
+        let declined: Value =
+            serde_json::from_str(&foreground_not_requested_result(ForegroundConsent::Declined))
+                .unwrap();
+        assert_eq!(declined["error"], json!("foreground_not_requested"));
+        assert!(
+            declined["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Showing windows on screen was declined or cancelled")
+        );
+        let cancelled: Value =
+            serde_json::from_str(&foreground_not_requested_result(ForegroundConsent::Cancelled))
+                .unwrap();
+        assert!(
+            cancelled["message"]
+                .as_str()
+                .unwrap()
+                .contains("Nothing was declined")
+        );
     }
 }

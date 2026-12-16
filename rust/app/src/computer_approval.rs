@@ -2,42 +2,99 @@
 //! computer/ComputerApprovalGate.ts. Consent is scoped to one live turn,
 //! never a provider-wide grant: acceptForSession is deliberately declined.
 //! Routine and foreground (visible-use) consent are separate — background
-//! input authorization never lets a task take the user's screen. A desktop
-//! interruption revokes standing grants but declines and pending prompts
-//! survive: an answer that arrives after the interruption IS the re-auth.
+//! input authorization never lets a task take the user's screen. Clipboard
+//! reads take a separate one-call consent instead of the turn's task grant.
+//! A desktop interruption revokes standing grants but declines and pending
+//! prompts survive: an answer that arrives after the interruption IS the
+//! re-auth.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub const COMPUTER_APPROVAL_QUEUE_FULL_CODE: &str = "approval_queue_full";
 pub const COMPUTER_APPROVAL_QUEUE_GLOBAL_LIMIT: usize = 128;
 pub const COMPUTER_APPROVAL_QUEUE_THREAD_LIMIT: usize = 8;
+pub const COMPUTER_APPROVAL_EXPIRED_CODE: &str = "approval_expired";
+pub const COMPUTER_APPROVAL_EXPIRED_EFFECT: &str = "not-dispatched";
+pub const COMPUTER_APPROVAL_EXPIRED_MESSAGE: &str = "The computer approval expired without an answer; no input was sent. Request approval again only if the action is still needed.";
+const COMPUTER_APPROVAL_QUEUE_FULL_THREAD_MESSAGE: &str = "Too many computer approvals are waiting for this chat; try again once an earlier prompt settles.";
+const COMPUTER_APPROVAL_QUEUE_FULL_GLOBAL_MESSAGE: &str = "Too many computer approvals are waiting.";
 const PROMPT_EXPIRY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outcome {
     Accept,
     Decline,
-    /// The prompt died before anyone answered — nothing was decided and a
-    /// fresh prompt may be shown. Never report this as a user refusal.
+    /// The prompt died before anyone answered — a newer turn replaced it, the
+    /// thread ended, or the caller went away. Nothing was decided and a fresh
+    /// prompt may be shown. Never report this as a user refusal.
     Cancel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueueScope {
+    Thread,
+    Global,
+}
+
+impl QueueScope {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Thread => COMPUTER_APPROVAL_QUEUE_FULL_THREAD_MESSAGE,
+            Self::Global => COMPUTER_APPROVAL_QUEUE_FULL_GLOBAL_MESSAGE,
+        }
+    }
+}
+
+/// Typed refusals from the gate: neither is a user decision and neither may
+/// become a turn-long denial.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GateError {
+    /// The published prompt sat unanswered for the full window. Retryable
+    /// with nothing dispatched.
     Expired,
+    /// The consent queue is full — a retryable refusal, never implicit denial.
+    QueueFull(QueueScope),
+}
+
+impl GateError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Expired => COMPUTER_APPROVAL_EXPIRED_CODE,
+            Self::QueueFull(_) => COMPUTER_APPROVAL_QUEUE_FULL_CODE,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Expired => COMPUTER_APPROVAL_EXPIRED_MESSAGE,
+            Self::QueueFull(scope) => scope.message(),
+        }
+    }
 }
 
 struct PendingApproval {
     thread_id: String,
     turn_id: Option<String>,
-    foreground: bool,
     settle: tokio::sync::oneshot::Sender<Outcome>,
+}
+
+type SharedOutcome = Result<Outcome, GateError>;
+
+fn next_task_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Clone)]
 struct TaskApproval {
+    id: u64,
     turn_id: String,
     granted: Option<bool>,
     /// The in-flight prompt is shared by every concurrent caller of the same
     /// turn — the first publishes, followers await the same decision.
-    pending: Option<tokio::sync::watch::Receiver<Option<Outcome>>>,
+    pending: Option<tokio::sync::watch::Receiver<Option<SharedOutcome>>>,
 }
 
 pub struct ComputerApprovalGate {
@@ -68,6 +125,36 @@ fn cancel_map_entries(
     };
     if remove {
         guard.remove(thread_id);
+    }
+}
+
+async fn await_prompt(
+    mut settle_rx: tokio::sync::oneshot::Receiver<Outcome>,
+    publish: futures_util::future::BoxFuture<'static, ()>,
+) -> Result<Outcome, GateError> {
+    let mut publish = publish;
+    let mut publish_pending = true;
+    let expiry = tokio::time::sleep(PROMPT_EXPIRY);
+    tokio::pin!(expiry);
+    loop {
+        tokio::select! {
+            settled = &mut settle_rx => {
+                return Ok(snap_outcome(settled));
+            }
+            _ = &mut expiry => {
+                return Err(GateError::Expired);
+            }
+            _ = &mut publish, if publish_pending => {
+                publish_pending = false;
+            }
+        }
+    }
+}
+
+fn snap_outcome(settled: Result<Outcome, tokio::sync::oneshot::error::RecvError>) -> Outcome {
+    match settled {
+        Ok(outcome) => outcome,
+        Err(_) => Outcome::Cancel,
     }
 }
 
@@ -131,21 +218,46 @@ impl ComputerApprovalGate {
             _ => Outcome::Decline,
         };
         let _ = entry.settle.send(outcome);
-        // Wake shared waiters only in the consent scope this prompt belongs to.
-        let tasks = if entry.foreground {
-            &self.foreground_tasks
-        } else {
-            &self.tasks
-        };
-        let mut guard = tasks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(task) = guard.get_mut(thread_id) {
-            if task.turn_id == entry.turn_id.clone().unwrap_or_default() || entry.turn_id.is_none()
-            {
-                task.granted = Some(outcome == Outcome::Accept);
-                task.pending = None;
-            }
-        }
         true
+    }
+
+    fn reserve_pending(
+        &self,
+        thread_id: &str,
+        turn_id: Option<String>,
+    ) -> Result<(String, tokio::sync::oneshot::Receiver<Outcome>), GateError> {
+        // A stuck turn must not starve every other chat: each thread gets a
+        // small cap inside the shared one, and both refuse retryably so the
+        // model waits instead of treating a full queue as a denial.
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let thread_pending = pending
+            .values()
+            .filter(|p| p.thread_id == thread_id)
+            .count();
+        if thread_pending >= COMPUTER_APPROVAL_QUEUE_THREAD_LIMIT {
+            return Err(GateError::QueueFull(QueueScope::Thread));
+        }
+        if pending.len() >= COMPUTER_APPROVAL_QUEUE_GLOBAL_LIMIT {
+            return Err(GateError::QueueFull(QueueScope::Global));
+        }
+        let request_id = format!("computer:{}", crate::orchestration_engine::uuid_v4());
+        let (settle_tx, settle_rx) = tokio::sync::oneshot::channel::<Outcome>();
+        pending.insert(
+            request_id.clone(),
+            PendingApproval {
+                thread_id: thread_id.to_string(),
+                turn_id,
+                settle: settle_tx,
+            },
+        );
+        Ok((request_id, settle_rx))
+    }
+
+    fn release_pending(&self, request_id: &str) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id);
     }
 
     /// One consent for the exact active turn. Grants stick for the turn;
@@ -157,16 +269,15 @@ impl ComputerApprovalGate {
         turn_id: &str,
         foreground: bool,
         publish: impl Fn(String) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync,
-    ) -> Outcome {
+    ) -> SharedOutcome {
         let tasks_map = if foreground {
             &self.foreground_tasks
         } else {
             &self.tasks
         };
-        // Resolve or establish the turn-scoped task entry.
         enum Action {
             Decided(Outcome),
-            Wait(tokio::sync::watch::Receiver<Option<Outcome>>),
+            Wait(tokio::sync::watch::Receiver<Option<SharedOutcome>>),
             Publish,
         }
         let action = {
@@ -193,6 +304,7 @@ impl ComputerApprovalGate {
                     guard.insert(
                         thread_id.to_string(),
                         TaskApproval {
+                            id: next_task_id(),
                             turn_id: turn_id.to_string(),
                             granted: None,
                             pending: None,
@@ -203,20 +315,20 @@ impl ComputerApprovalGate {
             }
         };
         match action {
-            Action::Decided(outcome) => outcome,
+            Action::Decided(outcome) => Ok(outcome),
             Action::Wait(mut rx) => {
                 // Followers await the shared prompt's decision.
                 loop {
-                    if let Some(outcome) = *rx.borrow() {
-                        return outcome;
+                    if let Some(result) = *rx.borrow() {
+                        return result;
                     }
                     if rx.changed().await.is_err() {
-                        return Outcome::Cancel;
+                        return Ok(Outcome::Cancel);
                     }
                 }
             }
             Action::Publish => {
-                self.publish_prompt(tasks_map, thread_id, turn_id, foreground, publish)
+                self.publish_prompt(tasks_map, thread_id, turn_id, publish)
                     .await
             }
         }
@@ -227,67 +339,78 @@ impl ComputerApprovalGate {
         tasks_map: &Mutex<HashMap<String, TaskApproval>>,
         thread_id: &str,
         turn_id: &str,
-        foreground: bool,
         publish: impl Fn(String) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync,
-    ) -> Outcome {
-        // Queue limits: a stuck turn must not starve every other chat, and a
-        // full queue is a retryable refusal — never implicit denial.
-        {
-            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let thread_pending = pending
-                .values()
-                .filter(|p| p.thread_id == thread_id)
-                .count();
-            if thread_pending >= COMPUTER_APPROVAL_QUEUE_THREAD_LIMIT
-                || pending.len() >= COMPUTER_APPROVAL_QUEUE_GLOBAL_LIMIT
-            {
-                return Outcome::Cancel;
-            }
-        }
-        let request_id = format!("computer:{}", crate::orchestration_engine::uuid_v4());
-        let (settle_tx, settle_rx) = tokio::sync::oneshot::channel::<Outcome>();
-        let (watch_tx, watch_rx) = tokio::sync::watch::channel::<Option<Outcome>>(None);
-        {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    request_id.clone(),
-                    PendingApproval {
-                        thread_id: thread_id.to_string(),
-                        turn_id: Some(turn_id.to_string()),
-                        foreground,
-                        settle: settle_tx,
-                    },
-                );
+    ) -> SharedOutcome {
+        let (request_id, settle_rx) = self.reserve_pending(thread_id, Some(turn_id.to_string()))?;
+        let (watch_tx, watch_rx) =
+            tokio::sync::watch::channel::<Option<SharedOutcome>>(None);
+        let task_id = {
             let mut guard = tasks_map.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(task) = guard.get_mut(thread_id) {
-                task.pending = Some(watch_rx);
+            match guard.get_mut(thread_id) {
+                Some(task) if task.turn_id == turn_id => {
+                    task.pending = Some(watch_rx);
+                    Some(task.id)
+                }
+                _ => None,
             }
-        }
-        publish(request_id.clone()).await;
-        let outcome = match tokio::time::timeout(PROMPT_EXPIRY, settle_rx).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(_)) => Outcome::Cancel,
-            Err(_) => Outcome::Expired,
         };
-        {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&request_id);
+        let Some(task_id) = task_id else {
+            self.release_pending(&request_id);
+            let _ = watch_tx.send(Some(Ok(Outcome::Cancel)));
+            return Ok(Outcome::Cancel);
+        };
+        let result = await_prompt(settle_rx, publish(request_id.clone())).await;
+        self.release_pending(&request_id);
+        let final_result = {
             let mut guard = tasks_map.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(task) = guard.get_mut(thread_id) {
-                if task.turn_id == turn_id && task.granted.is_none() {
-                    if matches!(outcome, Outcome::Accept | Outcome::Decline) {
-                        task.granted = Some(outcome == Outcome::Accept);
+            match result {
+                Ok(outcome) => {
+                    let current = guard
+                        .get_mut(thread_id)
+                        .filter(|task| task.id == task_id && task.turn_id == turn_id);
+                    match current {
+                        Some(task) => {
+                            if matches!(outcome, Outcome::Accept | Outcome::Decline) {
+                                task.granted = Some(outcome == Outcome::Accept);
+                            }
+                            task.pending = None;
+                            Ok(outcome)
+                        }
+                        // Stop, a newer turn, or a thread end removed the
+                        // lease while the answer was in flight: the late
+                        // decision cannot re-grant consent.
+                        None => Ok(Outcome::Cancel),
                     }
-                    task.pending = None;
+                }
+                Err(error) => {
+                    if let Some(task) = guard
+                        .get_mut(thread_id)
+                        .filter(|task| task.id == task_id && task.turn_id == turn_id)
+                    {
+                        task.pending = None;
+                    }
+                    Err(error)
                 }
             }
-            let _ = watch_tx.send(Some(outcome));
-        }
-        outcome
+        };
+        let _ = watch_tx.send(Some(final_result));
+        final_result
+    }
+
+    /// One consent for a single call (clipboard read): no turn-long grant, no
+    /// interaction with the routine task lease, and the same queue/expiry
+    /// contract as a task prompt.
+    pub async fn request(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        publish: impl Fn(String) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync,
+    ) -> SharedOutcome {
+        let (request_id, settle_rx) =
+            self.reserve_pending(thread_id, turn_id.map(str::to_string))?;
+        let result = await_prompt(settle_rx, publish(request_id.clone())).await;
+        self.release_pending(&request_id);
+        result
     }
 
     fn cancel_stale_turns(&self, thread_id: &str, turn_id: &str) {
@@ -314,12 +437,24 @@ impl ComputerApprovalGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn fresh_gate() -> ComputerApprovalGate {
         ComputerApprovalGate {
             pending: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()),
             foreground_tasks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn pending_publish() -> impl Fn(String) -> futures_util::future::BoxFuture<'static, ()>
+        + Send
+        + Sync
+    {
+        |_id: String| {
+            Box::pin(async {
+                futures_util::future::pending::<()>().await;
+            }) as futures_util::future::BoxFuture<'static, ()>
         }
     }
 
@@ -345,14 +480,14 @@ mod tests {
             .unwrap();
         assert!(gate.respond("t1", &request_id, "accept"));
         let outcome = request.await;
-        assert_eq!(outcome, Outcome::Accept);
+        assert_eq!(outcome, Ok(Outcome::Accept));
         // Same turn, decided without prompting again.
         let outcome2 = gate
             .request_task("t1", "turn1", false, |_id| {
                 Box::pin(async move {}) as futures_util::future::BoxFuture<'static, ()>
             })
             .await;
-        assert_eq!(outcome2, Outcome::Accept);
+        assert_eq!(outcome2, Ok(Outcome::Accept));
     }
 
     #[tokio::test]
@@ -375,7 +510,7 @@ mod tests {
             .cloned()
             .unwrap();
         assert!(gate.respond("t2", &request_id, "acceptForSession"));
-        assert_eq!(request.await, Outcome::Decline);
+        assert_eq!(request.await, Ok(Outcome::Decline));
     }
 
     #[test]
@@ -384,6 +519,7 @@ mod tests {
         gate.tasks.lock().unwrap_or_else(|e| e.into_inner()).insert(
             "t3".to_string(),
             TaskApproval {
+                id: 1,
                 turn_id: "turn1".to_string(),
                 granted: Some(true),
                 pending: None,
@@ -392,6 +528,7 @@ mod tests {
         gate.tasks.lock().unwrap_or_else(|e| e.into_inner()).insert(
             "t4".to_string(),
             TaskApproval {
+                id: 2,
                 turn_id: "turn1".to_string(),
                 granted: Some(false),
                 pending: None,
@@ -416,5 +553,121 @@ mod tests {
                 .granted,
             Some(false)
         );
+    }
+
+    #[tokio::test]
+    async fn stop_racing_accept_cannot_retain_consent() {
+        let gate = fresh_gate();
+        let outcome = gate
+            .request_task("a", "turn", false, |id| {
+                assert!(gate.respond("a", &id, "accept"));
+                gate.cancel_thread("a", None);
+                Box::pin(async move {}) as futures_util::future::BoxFuture<'static, ()>
+            })
+            .await;
+        assert_eq!(outcome, Ok(Outcome::Cancel));
+        assert!(!gate.has_foreground_grant("a", "turn"));
+    }
+
+    #[tokio::test]
+    async fn per_thread_cap_is_retryable_and_other_threads_prompt() {
+        let gate = Arc::new(fresh_gate());
+        let mut tasks = Vec::new();
+        for _ in 0..COMPUTER_APPROVAL_QUEUE_THREAD_LIMIT {
+            let gate = Arc::clone(&gate);
+            tasks.push(tokio::spawn(async move {
+                gate.request("busy", Some("turn"), pending_publish())
+                    .await
+            }));
+        }
+        for _ in 0..100 {
+            if gate
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                == COMPUTER_APPROVAL_QUEUE_THREAD_LIMIT
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let refused = gate
+            .request("busy", Some("turn"), pending_publish())
+            .await;
+        assert_eq!(
+            refused,
+            Err(GateError::QueueFull(QueueScope::Thread))
+        );
+        assert_eq!(
+            GateError::QueueFull(QueueScope::Thread).message(),
+            "Too many computer approvals are waiting for this chat; try again once an earlier prompt settles."
+        );
+        let other_gate = Arc::clone(&gate);
+        let other = gate
+            .request("other", Some("turn"), move |id| {
+                let gate = Arc::clone(&other_gate);
+                Box::pin(async move {
+                    let _ = gate.respond("other", &id, "accept");
+                }) as futures_util::future::BoxFuture<'static, ()>
+            })
+            .await;
+        assert_eq!(other, Ok(Outcome::Accept));
+        gate.cancel_thread("busy", None);
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn clipboard_consent_is_per_call_not_the_task_grant() {
+        let gate = fresh_gate();
+        let task = gate
+            .request_task("a", "turn-1", false, |id| {
+                assert!(gate.respond("a", &id, "decline"));
+                Box::pin(async move {}) as futures_util::future::BoxFuture<'static, ()>
+            })
+            .await;
+        assert_eq!(task, Ok(Outcome::Decline));
+        // A task decline does not suppress the clipboard prompt.
+        let clipboard = gate
+            .request("a", Some("turn-1"), |id| {
+                assert!(gate.respond("a", &id, "accept"));
+                Box::pin(async move {}) as futures_util::future::BoxFuture<'static, ()>
+            })
+            .await;
+        assert_eq!(clipboard, Ok(Outcome::Accept));
+        // And the task remains declined without another prompt.
+        let task_again = gate
+            .request_task("a", "turn-1", false, |_id| {
+                Box::pin(async move {}) as futures_util::future::BoxFuture<'static, ()>
+            })
+            .await;
+        assert_eq!(task_again, Ok(Outcome::Decline));
+    }
+
+    #[tokio::test]
+    async fn cancel_releases_consent_whose_publish_never_resolves() {
+        let gate = fresh_gate();
+        let request = gate.request("stuck", Some("turn"), pending_publish());
+        tokio::pin!(request);
+        tokio::select! {
+            _ = &mut request => panic!("resolved before cancellation"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+        gate.cancel_thread("stuck", None);
+        assert_eq!(request.await, Ok(Outcome::Cancel));
+        // The slot was released: the thread can prompt again.
+        let next = gate
+            .request("stuck", Some("turn"), |_id| {
+                Box::pin(async move {}) as futures_util::future::BoxFuture<'static, ()>
+            });
+        tokio::pin!(next);
+        tokio::select! {
+            _ = &mut next => panic!("resolved before cancellation"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+        gate.cancel_thread("stuck", None);
+        assert_eq!(next.await, Ok(Outcome::Cancel));
     }
 }
