@@ -323,6 +323,30 @@ fn provision_checkout(
     provisioning_result
 }
 
+fn canonicalize_project_workspace_root(workspace_root: &str) -> Result<String, WsErr> {
+    let expanded = expand_home(workspace_root.trim());
+    let resolved = resolve_upstream_path(&expanded);
+    let normalized = resolved.to_string_lossy().to_string();
+    if !resolved.exists() {
+        return Err(WsErr(
+            format!("Project directory does not exist: {normalized}"),
+            None,
+        ));
+    }
+    if !resolved.is_dir() {
+        return Err(WsErr(
+            format!("Project path is not a directory: {normalized}"),
+            None,
+        ));
+    }
+    Ok(resolved
+        .canonicalize()
+        .map(normalize_real_path)
+        .unwrap_or(resolved)
+        .to_string_lossy()
+        .to_string())
+}
+
 fn register_checkout(
     input: &ProvisionInput,
     checkout: &Checkout,
@@ -336,7 +360,8 @@ fn register_checkout(
     );
     let mut registration_committed = false;
     let registration = (|| {
-        let existing = find_registered_project_id(&checkout.workspace_root)?;
+        let workspace_root = canonicalize_project_workspace_root(&checkout.workspace_root)?;
+        let existing = find_registered_project_id(&workspace_root)?;
         let project_id = if let Some(existing) = existing {
             existing
         } else {
@@ -350,7 +375,7 @@ fn register_checkout(
             command.insert("projectId".to_string(), json!(input.project_id));
             command.insert("kind".to_string(), json!("project"));
             command.insert("title".to_string(), json!(title));
-            command.insert("workspaceRoot".to_string(), json!(checkout.workspace_root));
+            command.insert("workspaceRoot".to_string(), json!(workspace_root.clone()));
             command.insert("createWorkspaceRootIfMissing".to_string(), json!(false));
             command.insert(
                 "defaultModelSelection".to_string(),
@@ -370,7 +395,7 @@ fn register_checkout(
                     input.project_id.clone()
                 }
                 Err(error) => {
-                    if let Some(raced) = find_registered_project_id(&checkout.workspace_root)? {
+                    if let Some(raced) = find_registered_project_id(&workspace_root)? {
                         raced
                     } else {
                         return Err(error);
@@ -378,11 +403,11 @@ fn register_checkout(
                 }
             }
         };
-        Ok(project_id)
+        Ok((project_id, workspace_root))
     })();
 
-    let project_id = match registration {
-        Ok(project_id) => project_id,
+    let (project_id, workspace_root) = match registration {
+        Ok(registration) => registration,
         Err(error) => {
             recover_unregistered_checkout(checkout, registration_committed);
             return Err(error);
@@ -391,7 +416,7 @@ fn register_checkout(
     Ok(json!({
         "operationId": input.operation_id,
         "repository": checkout.repository,
-        "workspaceRoot": checkout.workspace_root,
+        "workspaceRoot": workspace_root,
         "projectId": project_id,
         "checkout": checkout.checkout,
     }))
