@@ -166,6 +166,16 @@ pub(crate) fn resolve_provider_dispatch_attachments(
             resolved.push(attachment.clone());
             continue;
         }
+        // A path resolved once at the dispatch boundary is authoritative, the
+        // Rust equivalent of upstream's non-enumerable storage marker.
+        if let Some(marked) = attachment.get(RESOLVED_PATH_KEY).and_then(Value::as_str) {
+            if !marked.is_empty() && std::path::Path::new(marked).is_file() {
+                resolved.push(attachment.clone());
+                continue;
+            }
+            let id = attachment.get("id").and_then(Value::as_str).unwrap_or("");
+            return Err(unavailable_attachment(id));
+        }
         let id = attachment.get("id").and_then(Value::as_str).unwrap_or("");
         if id.is_empty() {
             return Err(unavailable_attachment(id));
@@ -647,5 +657,43 @@ mod tests {
             "relativePath": "objects/01/att_v2_0123456789abcdef0123456789abcdef.png",
         });
         assert!(resolve_attachment_path(&attachment).is_none());
+    }
+
+    #[test]
+    fn marked_storage_path_is_authoritative_and_requires_regular_file() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let root = test_root("marked");
+        let path = root.join("resolved.png");
+        std::fs::write(&path, "data").unwrap();
+        let path = path.canonicalize().unwrap();
+        let attachment = json!({
+            "type": "image",
+            "id": "att_v2_0123456789abcdef0123456789abcdef",
+            "name": "photo.png",
+            "mimeType": "image/png",
+            "sizeBytes": 4,
+            RESOLVED_PATH_KEY: path.to_string_lossy(),
+        });
+        let resolved = resolve_provider_dispatch_attachments(
+            &conn,
+            &root,
+            "thread-1",
+            "message-1",
+            &[attachment.clone()],
+        )
+        .expect("marked path resolves");
+        assert_eq!(resolved[0], attachment);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(resolve_provider_dispatch_attachments(
+            &conn,
+            &root,
+            "thread-1",
+            "message-1",
+            &[attachment]
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

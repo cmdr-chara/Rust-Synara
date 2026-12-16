@@ -494,18 +494,36 @@ fn with_thumbnail_lock<T>(attachment_id: &str, operation: impl FnOnce() -> T) ->
     operation()
 }
 
-fn find_server_owned(
+pub(crate) struct ServerOwnedAttachment {
+    pub kind: String,
+    pub original_name: String,
+    pub mime_type: String,
+    pub size_bytes: Option<i64>,
+    pub relative_path: String,
+    pub thumbnail_bytes: i64,
+}
+
+pub(crate) fn find_server_owned(
     conn: &rusqlite::Connection,
     attachment_id: &str,
     thread_id: &str,
     owner_kind: &str,
     owner_id: &str,
     now: &str,
-) -> Option<(String, String, i64)> {
+) -> Option<ServerOwnedAttachment> {
     conn.query_row(
-        "SELECT kind, relative_path, thumbnail_bytes FROM managed_attachment_blobs WHERE attachment_id=?1 AND owner_thread_id=?2 AND owner_kind=?3 AND owner_id=?4 AND (state='claimed' OR (state='staged' AND staging_expires_at IS NOT NULL AND staging_expires_at > ?5))",
+        "SELECT kind, original_name, mime_type, size_bytes, relative_path, thumbnail_bytes FROM managed_attachment_blobs WHERE attachment_id=?1 AND owner_thread_id=?2 AND owner_kind=?3 AND owner_id=?4 AND (state='claimed' OR (state='staged' AND staging_expires_at IS NOT NULL AND staging_expires_at > ?5))",
         params![attachment_id, thread_id, owner_kind, owner_id, now],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+        |row| {
+            Ok(ServerOwnedAttachment {
+                kind: row.get(0)?,
+                original_name: row.get(1)?,
+                mime_type: row.get(2)?,
+                size_bytes: row.get(3)?,
+                relative_path: row.get(4)?,
+                thumbnail_bytes: row.get(5)?,
+            })
+        },
     )
     .optional()
     .ok()
@@ -634,11 +652,14 @@ pub(crate) fn persist_managed_attachment_thumbnail(
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
     let now = crate::todo::iso_now_ms();
-    let Some((kind, relative_path, thumbnail_bytes)) =
+    let Some(owned) =
         find_server_owned(conn, attachment_id, thread_id, owner_kind, owner_id, &now)
     else {
         return Err((404, "Attachment not found."));
     };
+    let kind = owned.kind;
+    let relative_path = owned.relative_path;
+    let thumbnail_bytes = owned.thumbnail_bytes;
     if kind != "image" {
         return Err((404, "Attachment not found."));
     }

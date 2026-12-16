@@ -156,6 +156,87 @@ fn command_attachment_claim(command: &Map<String, Value>) -> Option<(Vec<String>
     Some((requested_ids, thread_id, message_id))
 }
 
+/// Resolve managed attachments from their owned lifecycle row before command
+/// acceptance, mirroring upstream OrchestrationEngine's pre-commit
+/// normalization: server metadata is authoritative, assistant completion
+/// accepts images only and keeps the client source path, and unsupported or
+/// unavailable rows reject before any claim transition.
+fn normalize_command_attachments(
+    conn: &Connection,
+    command: &Map<String, Value>,
+    thread_id: &str,
+) -> Result<Option<Value>, WsErr> {
+    let command_type = s(command, "type").unwrap_or_default();
+    let attachments: &[Value] = if command_type == "thread.turn.start" {
+        let Some(message) = command.get("message").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        let Some(attachments) = message.get("attachments").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        attachments
+    } else if command_type == "thread.message.assistant.complete"
+        || command_type == "thread.message.assistant.delta"
+    {
+        let Some(attachments) = command.get("attachments").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        attachments
+    } else {
+        return Ok(None);
+    };
+    if attachments.is_empty() {
+        return Ok(Some(Value::Array(Vec::new())));
+    }
+    crate::attachments_http::ensure_managed_schema(conn);
+    let now = iso_now_ms();
+    let mut normalized = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let kind = attachment.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "assistant-selection" || (kind != "image" && kind != "file") {
+            normalized.push(attachment.clone());
+            continue;
+        }
+        let id = attachment.get("id").and_then(Value::as_str).unwrap_or("");
+        let Some(blob) = crate::attachments_http::find_server_owned(
+            conn,
+            id,
+            thread_id,
+            "local-loopback",
+            "local-loopback",
+            &now,
+        ) else {
+            return Err(err(format!(
+                "Managed attachment {id} is unavailable, expired, or owned by another session/thread."
+            )));
+        };
+        if (blob.kind != "image" && blob.kind != "file")
+            || (command_type != "thread.turn.start" && blob.kind != "image")
+        {
+            return Err(err(format!(
+                "Managed attachment {id} has unsupported kind '{}'.",
+                blob.kind
+            )));
+        }
+        let mut object = Map::new();
+        object.insert("type".into(), json!(blob.kind));
+        object.insert("id".into(), json!(id));
+        object.insert("name".into(), json!(blob.original_name));
+        object.insert("mimeType".into(), json!(blob.mime_type));
+        object.insert("sizeBytes".into(), json!(blob.size_bytes.unwrap_or(0)));
+        if command_type != "thread.turn.start" && kind == "image" {
+            if let Some(source_path) = attachment.get("sourcePath") {
+                object.insert("sourcePath".into(), source_path.clone());
+            }
+        }
+        normalized.push(Value::Object(object));
+    }
+    if command_type != "thread.turn.start" {
+        normalized.retain(|item| item.get("type").and_then(Value::as_str) == Some("image"));
+    }
+    Ok(Some(Value::Array(normalized)))
+}
+
 fn validate_accepted_attachment_retry(
     conn: &Connection,
     command: &Map<String, Value>,
@@ -1308,6 +1389,157 @@ mod command_fingerprint_tests {
             )
         );
         claim_attachments_for_accepted_command(&conn, command.as_object().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn command_attachment_normalization_uses_owned_blob_metadata() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::attachments_http::ensure_managed_schema(&conn);
+        let sha = "0".repeat(64);
+        let insert = |id: &str, thread: &str, kind: &str, name: &str, mime: &str, state: &str, expires: Option<&str>, message: Option<&str>| {
+            conn.execute(
+                "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, size_bytes, sha256, relative_path, state, staging_expires_at, claim_command_id, claim_message_id, claimed_at, created_at, updated_at) VALUES (?1,?2,'local-loopback','local-loopback',?3,?4,?5,4,4,?6,?7,?8,?9,?10,?11,?12,'now','now')",
+                params![
+                    id,
+                    thread,
+                    kind,
+                    name,
+                    mime,
+                    sha,
+                    format!("objects/aa/{id}.bin"),
+                    state,
+                    expires,
+                    if state == "claimed" { Some("command-a") } else { None },
+                    if state == "claimed" { message } else { None },
+                    if state == "claimed" { Some("now") } else { None },
+                ],
+            )
+            .unwrap();
+        };
+        insert(
+            "att_v2_img",
+            "thread-a",
+            "image",
+            "server-image.png",
+            "image/png",
+            "staged",
+            Some("2999-01-01T00:00:00.000Z"),
+            None,
+        );
+        insert(
+            "att_v2_file",
+            "thread-a",
+            "file",
+            "server-notes.txt",
+            "text/plain",
+            "staged",
+            Some("2999-01-01T00:00:00.000Z"),
+            None,
+        );
+        insert(
+            "att_v2_claimed",
+            "thread-a",
+            "image",
+            "already.png",
+            "image/png",
+            "claimed",
+            None,
+            Some("message-other"),
+        );
+
+        let turn_start = json!({
+            "type": "thread.turn.start",
+            "threadId": "thread-a",
+            "message": {
+                "messageId": "message-a",
+                "attachments": [
+                    {"type": "assistant-selection", "id": "keep", "assistantMessageId": "assistant-a", "text": "selection"},
+                    {"type": "image", "id": "att_v2_img", "name": "client.png", "mimeType": "image/jpeg", "sizeBytes": 999, "sourcePath": "/client/path.png"},
+                    {"type": "file", "id": "att_v2_file", "name": "client.txt", "mimeType": "application/octet-stream", "sizeBytes": 1}
+                ]
+            }
+        });
+        let normalized = normalize_command_attachments(
+            &conn,
+            turn_start.as_object().unwrap(),
+            "thread-a",
+        )
+        .unwrap()
+        .unwrap();
+        let items = normalized.as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["type"], "assistant-selection");
+        assert_eq!(items[0]["id"], "keep");
+        assert_eq!(items[1]["name"], "server-image.png");
+        assert_eq!(items[1]["mimeType"], "image/png");
+        assert_eq!(items[1]["sizeBytes"], 4);
+        assert!(items[1].get("sourcePath").is_none());
+        assert_eq!(items[2]["type"], "file");
+        assert_eq!(items[2]["name"], "server-notes.txt");
+        assert_eq!(items[2]["mimeType"], "text/plain");
+        assert_eq!(items[2]["sizeBytes"], 4);
+
+        let assistant_complete = json!({
+            "type": "thread.message.assistant.complete",
+            "threadId": "thread-a",
+            "messageId": "message-a",
+            "attachments": [
+                {"type": "assistant-selection", "id": "drop", "assistantMessageId": "assistant-a", "text": "selection"},
+                {"type": "image", "id": "att_v2_img", "name": "client.png", "mimeType": "image/jpeg", "sizeBytes": 999, "sourcePath": "./first image.png"},
+                {"type": "image", "id": "att_v2_claimed"}
+            ]
+        });
+        let normalized = normalize_command_attachments(
+            &conn,
+            assistant_complete.as_object().unwrap(),
+            "thread-a",
+        )
+        .unwrap()
+        .unwrap();
+        let items = normalized.as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "image");
+        assert_eq!(items[0]["name"], "server-image.png");
+        assert_eq!(items[0]["sourcePath"], "./first image.png");
+        assert_eq!(items[1]["id"], "att_v2_claimed");
+
+        let assistant_file = json!({
+            "type": "thread.message.assistant.complete",
+            "threadId": "thread-a",
+            "messageId": "message-a",
+            "attachments": [{"type": "file", "id": "att_v2_file"}]
+        });
+        assert_eq!(
+            normalize_command_attachments(
+                &conn,
+                assistant_file.as_object().unwrap(),
+                "thread-a"
+            )
+            .unwrap_err()
+            .0,
+            "Managed attachment att_v2_file has unsupported kind 'file'."
+        );
+
+        let missing = json!({
+            "type": "thread.turn.start",
+            "threadId": "thread-a",
+            "message": {
+                "messageId": "message-a",
+                "attachments": [{"type": "image", "id": "att_v2_missing"}]
+            }
+        });
+        assert_eq!(
+            normalize_command_attachments(&conn, missing.as_object().unwrap(), "thread-a")
+                .unwrap_err()
+                .0,
+            "Managed attachment att_v2_missing is unavailable, expired, or owned by another session/thread."
+        );
+        assert_eq!(
+            normalize_command_attachments(&conn, turn_start.as_object().unwrap(), "thread-b")
+                .unwrap_err()
+                .0,
+            "Managed attachment att_v2_img is unavailable, expired, or owned by another session/thread."
+        );
     }
 }
 
@@ -4097,6 +4329,10 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
     let row = require_thread(&conn, &thread_id)?;
+    let normalized_attachments = match normalize_command_attachments(&conn, command, &thread_id) {
+        Ok(value) => value,
+        Err(error) => return Err(reject_attachment_invariant_with_receipt(&conn, command, error)),
+    };
     if let Err(error) = validate_attachment_claim_available(&conn, command) {
         return Err(reject_attachment_invariant_with_receipt(&conn, command, error));
     }
@@ -4255,10 +4491,9 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     mp.insert("messageId".into(), json!(message_id));
     mp.insert("role".into(), json!("user"));
     mp.insert("text".into(), json!(text));
-    mp.insert(
-        "attachments".into(),
-        message.get("attachments").cloned().unwrap_or(json!([])),
-    );
+    let message_attachments = normalized_attachments
+        .unwrap_or_else(|| message.get("attachments").cloned().unwrap_or(json!([])));
+    mp.insert("attachments".into(), message_attachments.clone());
     if let Some(v) = message.get("skills") {
         mp.insert("skills".into(), v.clone());
     }
@@ -4446,7 +4681,6 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     }
 
     // --- projection: message row + thread shell fields ---------------------
-    let attachments = message.get("attachments").cloned().unwrap_or(json!([]));
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_messages \
          (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
@@ -4458,7 +4692,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
             thread_id,
             text,
             created_at,
-            attachments.to_string(),
+            message_attachments.to_string(),
             message.get("skills").map(|v| v.to_string()),
             message.get("mentions").map(|v| v.to_string()),
             dispatch_mode,
@@ -11507,6 +11741,10 @@ fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
     require_thread(&conn, &thread_id)?;
+    let normalized_attachments = match normalize_command_attachments(&conn, command, &thread_id) {
+        Ok(value) => value,
+        Err(error) => return Err(reject_attachment_invariant_with_receipt(&conn, command, error)),
+    };
     if let Err(error) = validate_attachment_claim_available(&conn, command) {
         return Err(reject_attachment_invariant_with_receipt(&conn, command, error));
     }
@@ -11561,7 +11799,7 @@ fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<
             payload.insert("asyncUserInput".into(), aui);
         }
     }
-    if let Some(v) = command.get("attachments") {
+    if let Some(v) = normalized_attachments.as_ref() {
         payload.insert("attachments".into(), v.clone());
     }
     if delta {
