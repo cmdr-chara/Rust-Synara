@@ -303,11 +303,352 @@ fn strip_json_comments(input: &str) -> String {
     String::from_utf8(result).unwrap_or_else(|_| input.to_string())
 }
 
+fn is_number(value: &Value) -> bool {
+    value.as_f64().is_some_and(f64::is_finite)
+}
+
+fn is_positive_number(value: &Value) -> bool {
+    value
+        .as_f64()
+        .is_some_and(|number| number.is_finite() && number > 0.0)
+}
+
+fn is_integer_in_range(value: &Value, minimum: f64, maximum: f64) -> bool {
+    value.as_f64().is_some_and(|number| {
+        number.is_finite() && number.fract() == 0.0 && number >= minimum && number <= maximum
+    })
+}
+
+fn is_non_empty_string(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| !text.is_empty())
+}
+
+fn optional_min_string_fields(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter().all(|key| match obj.get(*key) {
+        None => true,
+        Some(value) => is_non_empty_string(value),
+    })
+}
+
+fn optional_boolean_fields(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter().all(|key| match obj.get(*key) {
+        None => true,
+        Some(value) => value.is_boolean(),
+    })
+}
+
+fn validate_headers(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|headers| headers.values().all(Value::is_string))
+}
+
+fn validate_input_modalities(value: &Value) -> bool {
+    value.as_array().is_some_and(|items| {
+        items
+            .iter()
+            .all(|item| matches!(item.as_str(), Some("text") | Some("image")))
+    })
+}
+
+fn validate_output_modalities(value: &Value) -> bool {
+    validate_input_modalities(value)
+        && value
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item.as_str() == Some("image")))
+}
+
+fn validate_optional_positive_fields(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter().all(|key| match obj.get(*key) {
+        None => true,
+        Some(value) => is_positive_number(value),
+    })
+}
+
+fn validate_thinking_level_map(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        [
+            "off", "minimal", "low", "medium", "high", "xhigh", "max",
+        ]
+        .iter()
+        .all(|key| match map.get(*key) {
+            None => true,
+            Some(value) => value.is_null() || value.is_string(),
+        })
+    })
+}
+
+fn validate_prompt_cache(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        validate_optional_positive_fields(obj, &["short", "long"])
+    })
+}
+
+fn validate_sampling_params(value: &Value) -> bool {
+    value.is_object()
+}
+
+fn validate_sampling_params_by_thinking_level(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        [
+            "off", "minimal", "low", "medium", "high", "xhigh", "max",
+        ]
+        .iter()
+        .all(|key| match obj.get(*key) {
+            None => true,
+            Some(value) => validate_sampling_params(value),
+        })
+    })
+}
+
+fn validate_cost_rates(obj: &serde_json::Map<String, Value>) -> bool {
+    ["input", "output", "cacheRead", "cacheWrite"]
+        .iter()
+        .all(|key| obj.get(*key).is_some_and(is_number))
+}
+
+fn validate_cost_tiers(obj: &serde_json::Map<String, Value>) -> bool {
+    match obj.get("tiers") {
+        None => true,
+        Some(tiers) => tiers.as_array().is_some_and(|items| {
+            items.iter().all(|tier| {
+                tier.as_object().is_some_and(|tier_obj| {
+                    validate_cost_rates(tier_obj)
+                        && tier_obj.get("inputTokensAbove").is_some_and(is_number)
+                })
+            })
+        }),
+    }
+}
+
+fn validate_model_cost(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        validate_cost_rates(obj)
+            && obj.get("imageOutput").is_none_or(is_number)
+            && validate_cost_tiers(obj)
+    })
+}
+
+fn validate_partial_model_cost(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        ["input", "output", "cacheRead", "cacheWrite", "imageOutput"]
+            .iter()
+            .all(|key| obj.get(*key).is_none_or(is_number))
+            && validate_cost_tiers(obj)
+    })
+}
+
+fn validate_input_limits(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if let Some(max_request_bytes) = obj.get("maxRequestBytes") {
+        if !is_integer_in_range(max_request_bytes, 1.0, f64::INFINITY) {
+            return false;
+        }
+    }
+    let Some(images) = obj.get("images") else {
+        return true;
+    };
+    let Some(images_obj) = images.as_object() else {
+        return false;
+    };
+    for key in ["maxPerMessage", "maxPerRequest"] {
+        if let Some(value) = images_obj.get(key) {
+            if !is_integer_in_range(value, 1.0, f64::INFINITY) {
+                return false;
+            }
+        }
+    }
+    let Some(resize) = images_obj.get("resize") else {
+        return true;
+    };
+    let Some(resize_obj) = resize.as_object() else {
+        return false;
+    };
+    for key in ["maxWidth", "maxHeight", "maxBytes"] {
+        if let Some(value) = resize_obj.get(key) {
+            if !is_integer_in_range(value, 1.0, f64::INFINITY) {
+                return false;
+            }
+        }
+    }
+    resize_obj
+        .get("jpegQuality")
+        .is_none_or(|value| is_integer_in_range(value, 1.0, 100.0))
+}
+
+fn validate_model_definition_fields(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("id").is_some_and(is_non_empty_string)
+        && optional_min_string_fields(obj, &["name", "baseUrl", "api"])
+        && obj
+            .get("input")
+            .is_none_or(validate_input_modalities)
+        && obj.get("inputLimits").is_none_or(validate_input_limits)
+        && obj.get("cost").is_none_or(validate_model_cost)
+        && obj.get("headers").is_none_or(validate_headers)
+}
+
+fn validate_model_definition(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if !validate_model_definition_fields(obj) {
+        return false;
+    }
+    let kind = match obj.get("type") {
+        None => "chat",
+        Some(value) => match value.as_str() {
+            Some("chat") => "chat",
+            Some("image") => "image",
+            Some("classifier") => "classifier",
+            _ => return false,
+        },
+    };
+    match kind {
+        "chat" => {
+            optional_boolean_fields(obj, &["reasoning"])
+                && obj
+                    .get("thinkingLevelMap")
+                    .is_none_or(validate_thinking_level_map)
+                && obj.get("promptCache").is_none_or(validate_prompt_cache)
+                && validate_optional_positive_fields(obj, &["contextWindow", "maxTokens"])
+                && obj
+                    .get("samplingParams")
+                    .is_none_or(validate_sampling_params)
+                && obj
+                    .get("samplingParamsByThinkingLevel")
+                    .is_none_or(validate_sampling_params_by_thinking_level)
+                && obj.get("compat").is_none_or(Value::is_object)
+        }
+        "image" => obj
+            .get("output")
+            .is_none_or(validate_output_modalities),
+        "classifier" => {
+            obj.get("contextWindow").is_some_and(is_positive_number)
+                && obj.get("compat").is_none_or(Value::is_object)
+        }
+        _ => false,
+    }
+}
+
+fn validate_override_common(obj: &serde_json::Map<String, Value>) -> bool {
+    optional_min_string_fields(obj, &["name"])
+        && obj
+            .get("input")
+            .is_none_or(validate_input_modalities)
+        && obj.get("inputLimits").is_none_or(validate_input_limits)
+        && obj
+            .get("cost")
+            .is_none_or(validate_partial_model_cost)
+        && obj.get("headers").is_none_or(validate_headers)
+}
+
+fn validate_model_override(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    validate_override_common(obj)
+        && optional_boolean_fields(obj, &["reasoning"])
+        && obj
+            .get("thinkingLevelMap")
+            .is_none_or(validate_thinking_level_map)
+        && obj.get("promptCache").is_none_or(validate_prompt_cache)
+        && validate_optional_positive_fields(obj, &["contextWindow", "maxTokens"])
+        && obj
+            .get("samplingParams")
+            .is_none_or(validate_sampling_params)
+        && obj
+            .get("samplingParamsByThinkingLevel")
+            .is_none_or(validate_sampling_params_by_thinking_level)
+        && obj.get("compat").is_none_or(Value::is_object)
+}
+
+fn validate_image_model_override(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|obj| {
+            validate_override_common(obj) && obj.get("output").is_none_or(validate_output_modalities)
+        })
+}
+
+fn validate_classifier_model_override(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        validate_override_common(obj)
+            && validate_optional_positive_fields(obj, &["contextWindow"])
+            && obj.get("compat").is_none_or(Value::is_object)
+    })
+}
+
+fn validate_override_map(value: &Value, validate: fn(&Value) -> bool) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.values().all(validate))
+}
+
+fn validate_provider_config(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if !optional_min_string_fields(obj, &["name", "baseUrl", "apiKey", "api"]) {
+        return false;
+    }
+    if let Some(oauth) = obj.get("oauth") {
+        if oauth.as_str() != Some("radius") {
+            return false;
+        }
+    }
+    if !optional_boolean_fields(obj, &["authHeader"]) {
+        return false;
+    }
+    if !obj.get("headers").is_none_or(validate_headers)
+        || !obj.get("compat").is_none_or(Value::is_object)
+    {
+        return false;
+    }
+    if let Some(models) = obj.get("models") {
+        if !models
+            .as_array()
+            .is_some_and(|entries| entries.iter().all(validate_model_definition))
+        {
+            return false;
+        }
+    }
+    obj.get("modelOverrides")
+        .is_none_or(|overrides| validate_override_map(overrides, validate_model_override))
+        && obj
+            .get("imageModelOverrides")
+            .is_none_or(|overrides| validate_override_map(overrides, validate_image_model_override))
+        && obj
+            .get("classifierModelOverrides")
+            .is_none_or(|overrides| {
+                validate_override_map(overrides, validate_classifier_model_override)
+            })
+}
+
+/// Upstream `ModelConfig.load` validates the entire parsed document against
+/// its schema and fails closed to an empty provider map on any error, so a
+/// malformed sibling or field cannot partially count as configured or merge.
+fn validate_models_config(value: &Value) -> bool {
+    let Some(root) = value.as_object() else {
+        return false;
+    };
+    if let Some(schema) = root.get("$schema") {
+        if !schema.is_string() {
+            return false;
+        }
+    }
+    root.get("providers")
+        .and_then(Value::as_object)
+        .is_some_and(|providers| providers.values().all(validate_provider_config))
+}
+
 /// Upstream `ModelConfig.load` parses models.json as BOM-prefixed JSON with
-/// line comments and trailing commas; malformed content fails closed to an
-/// empty config.
+/// line comments and trailing commas, then validates it against the schema;
+/// malformed or invalid content fails closed to an empty config.
 fn parse_models_json(text: &str) -> Option<Value> {
-    serde_json::from_str(&strip_json_comments(strip_bom(text))).ok()
+    let value: Value = serde_json::from_str(&strip_json_comments(strip_bom(text))).ok()?;
+    validate_models_config(&value).then_some(value)
 }
 
 fn read_models_json(agent_dir: &std::path::Path) -> Value {
@@ -1514,5 +1855,200 @@ mod tests {
                 .is_some_and(|models| !models.is_empty())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_models_json_schema_fails_closed_for_auth_and_merge() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-schema-auth-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let invalid =
+            r#"{"providers":{"opencode":{"apiKey":"synthetic-key","models":[{"name":"missing-id"}]}}}"#;
+        std::fs::write(dir.join("models.json"), invalid).unwrap();
+        assert!(!models_provider_api_key_configured(&dir, &|_| None));
+        refresh_pi_opencode_catalog_for_environment(&dir, &[]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models.json")).unwrap(),
+            invalid
+        );
+
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        refresh_pi_opencode_catalog_for_environment(
+            &dir,
+            &[("OPENCODE_API_KEY".to_string(), "synthetic".to_string())],
+        );
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                .unwrap();
+        assert!(
+            written
+                .pointer("/providers/opencode/models")
+                .and_then(Value::as_array)
+                .is_some_and(|models| !models.is_empty())
+        );
+        assert!(written.pointer("/providers/opencode/apiKey").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_sibling_provider_invalidates_whole_models_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-schema-sibling-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let invalid = r#"{"providers":{"opencode":{"apiKey":"synthetic-key","models":[{"id":"invalid-shape-model","api":"openai-responses","baseUrl":"https://opencode.ai/zen/v1"}]},"broken":[]}}"#;
+        std::fs::write(dir.join("models.json"), invalid).unwrap();
+        assert!(!models_provider_api_key_configured(&dir, &|_| None));
+        refresh_pi_opencode_catalog_for_environment(&dir, &[]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models.json")).unwrap(),
+            invalid
+        );
+
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        refresh_pi_opencode_catalog_for_environment(
+            &dir,
+            &[("OPENCODE_API_KEY".to_string(), "synthetic".to_string())],
+        );
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                .unwrap();
+        let ids: Vec<&str> = written
+            .pointer("/providers/opencode/models")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|model| model.get("id").and_then(Value::as_str))
+            .collect();
+        assert!(ids.contains(&"catalog-model"));
+        assert!(!ids.contains(&"invalid-shape-model"));
+        assert!(written.pointer("/providers/opencode/apiKey").is_none());
+        assert!(written.pointer("/providers/broken").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_rejects_wrong_shaped_models_config() {
+        let invalid_cases = [
+            r#"[]"#,
+            r#"null"#,
+            r#"{}"#,
+            r#"{"providers":[]}"#,
+            r#"{"providers":{"opencode":[]}}"#,
+            r#"{"providers":{"opencode":{"apiKey":123}}}"#,
+            r#"{"providers":{"opencode":{"apiKey":""}}}"#,
+            r#"{"providers":{"opencode":{"apiKey":true}}}"#,
+            r#"{"providers":{"opencode":{"baseUrl":42}}}"#,
+            r#"{"providers":{"opencode":{"api":""}}}"#,
+            r#"{"providers":{"opencode":{"oauth":"other"}}}"#,
+            r#"{"providers":{"opencode":{"authHeader":"yes"}}}"#,
+            r#"{"providers":{"opencode":{"headers":{"X-Key":1}}}}"#,
+            r#"{"providers":{"opencode":{"compat":[]}}}"#,
+            r#"{"providers":{"opencode":{"models":{}}}}"#,
+            r#"{"providers":{"opencode":{"models":[1]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":""}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":5}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","input":["audio"]}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","input":"text"}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","contextWindow":0}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","maxTokens":"100"}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","reasoning":1}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","cost":{"input":1,"output":1,"cacheRead":1}}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","cost":{"input":"1","output":1,"cacheRead":1,"cacheWrite":1}}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","cost":{"input":1,"output":1,"cacheRead":1,"cacheWrite":1,"tiers":[{}]}}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","headers":{"X-Key":1}}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","type":"unknown"}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","type":"image","output":["text"]}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","type":"classifier"}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","inputLimits":{"maxRequestBytes":0}}]}}}"#,
+            r#"{"providers":{"opencode":{"modelOverrides":[]}}}"#,
+            r#"{"providers":{"opencode":{"modelOverrides":{"m":1}}}}"#,
+            r#"{"providers":{"opencode":{"modelOverrides":{"m":{"contextWindow":0}}}}}"#,
+            r#"{"providers":{"opencode":{"modelOverrides":{"m":{"headers":{"X":1}}}}}}"#,
+            r#"{"providers":{"opencode":{"imageModelOverrides":{"m":{"output":["text"]}}}}}"#,
+            r#"{"providers":{"opencode":{"classifierModelOverrides":{"m":{"contextWindow":"1"}}}}}"#,
+        ];
+        for case in invalid_cases {
+            assert!(
+                parse_models_json(case).is_none(),
+                "expected schema rejection for {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_accepts_valid_catalog_and_extension_fields() {
+        let valid = r#"{
+            "$schema": "https://pi.dev/schemas/models.schema.json",
+            "providers": {
+                "opencode": {
+                    "name": "OpenCode",
+                    "baseUrl": "https://opencode.ai/zen/v1",
+                    "apiKey": "${OPENCODE_KEY}",
+                    "api": "openai-responses",
+                    "headers": {"X-Test": "$VALUE"},
+                    "authHeader": true,
+                    "compat": {"supportsStore": false},
+                    "models": [
+                        {
+                            "id": "chat-model",
+                            "name": "Chat",
+                            "reasoning": true,
+                            "input": ["text", "image"],
+                            "contextWindow": 128000,
+                            "maxTokens": 8192,
+                            "cost": {
+                                "input": 1,
+                                "output": 2,
+                                "cacheRead": 0.5,
+                                "cacheWrite": 1.5,
+                                "tiers": [{"inputTokensAbove": 1000, "input": 1, "output": 2, "cacheRead": 0.5, "cacheWrite": 1.5}]
+                            },
+                            "inputLimits": {
+                                "maxRequestBytes": 100000,
+                                "images": {"maxPerMessage": 4, "resize": {"maxWidth": 2000, "jpegQuality": 80}}
+                            },
+                            "thinkingLevelMap": {"off": null, "high": "high"},
+                            "promptCache": {"short": 300, "long": 3600},
+                            "samplingParams": {"temperature": 1},
+                            "samplingParamsByThinkingLevel": {"high": {"top_k": 20}},
+                            "compat": {"supportsStore": false}
+                        },
+                        {"id": "image-model", "type": "image", "api": "openrouter-images", "output": ["image", "text"]},
+                        {"id": "classifier-model", "type": "classifier", "api": "typesafe-system-one", "contextWindow": 32768}
+                    ],
+                    "modelOverrides": {
+                        "m": {
+                            "contextWindow": 8192,
+                            "baseUrl": "https://opencode.ai/zen/v1",
+                            "cost": {"input": 1},
+                            "headers": {"X-Test": "value"}
+                        }
+                    },
+                    "imageModelOverrides": {"i": {"output": ["image"]}},
+                    "classifierModelOverrides": {"c": {"contextWindow": 8192}}
+                },
+                "radius": {"oauth": "radius", "baseUrl": "https://radius.example"}
+            }
+        }"#;
+        let parsed = parse_models_json(valid).expect("valid models config");
+        assert_eq!(
+            parsed.pointer("/providers/opencode/modelOverrides/m/baseUrl"),
+            Some(&json!("https://opencode.ai/zen/v1"))
+        );
     }
 }
