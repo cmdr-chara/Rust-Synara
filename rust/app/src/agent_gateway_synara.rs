@@ -2173,8 +2173,6 @@ fn upsert_document(
     Ok(())
 }
 
-const MEMORY_INDEX_PATH: &str = "memory/MEMORY.md";
-
 fn update_memory_index(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -2182,61 +2180,8 @@ fn update_memory_index(
     title: &str,
     summary: Option<&str>,
 ) -> Result<(), String> {
-    let current = doc_head(conn, project_id, MEMORY_INDEX_PATH)
-        .map(|(c, _)| c)
-        .unwrap_or_else(|| "# Memory\n".into());
-    let mut lines: Vec<String> = current.split('\n').map(str::to_string).collect();
-    let target_suffix = format!("]({logical_path})");
-    let matches_path = |line: &str| -> bool {
-        if !line.starts_with("- [") {
-            return false;
-        }
-        let link_segment = line.split(" \u{2014} ").next().unwrap_or(line);
-        let link_segment = line.split('\u{2014}').next().unwrap_or(link_segment);
-        link_segment.trim_end().ends_with(&target_suffix)
-    };
-    let index = lines.iter().position(|l| matches_path(l));
-    match summary {
-        None => {
-            if let Some(i) = index {
-                lines.remove(i);
-            }
-        }
-        Some(summary) => {
-            let entry = format!("- [{title}]({logical_path}) \u{2014} {summary}");
-            match index {
-                Some(i) => {
-                    lines[i] = entry;
-                }
-                None => {
-                    if !lines.last().map(|l| l.trim().is_empty()).unwrap_or(true) {
-                        lines.push(String::new());
-                    }
-                    lines.push(entry);
-                }
-            }
-            // Cap the index at 256 entries, dropping the oldest that is not
-            // the one just written.
-            while lines.iter().filter(|l| l.starts_with("- [")).count() > 256 {
-                if let Some(oldest) = lines
-                    .iter()
-                    .position(|l| l.starts_with("- [") && !matches_path(l))
-                {
-                    lines.remove(oldest);
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-    let mut next = lines.join("\n");
-    while next.contains("\n\n\n") {
-        next = next.replace("\n\n\n", "\n\n");
-    }
-    if !next.ends_with('\n') {
-        next.push('\n');
-    }
-    upsert_document(conn, project_id, MEMORY_INDEX_PATH, &next, None)
+    crate::project_agent::update_memory_index(conn, project_id, logical_path, title, summary)
+        .map_err(|error| error.0)
 }
 
 fn project_remember(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
@@ -4297,55 +4242,8 @@ fn project_read_document(args: &Value) -> Result<Value, String> {
 }
 
 fn project_write_document(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
-    let project_id = arg_str(args, "projectId").ok_or("Missing required argument: projectId")?;
-    let logical_path =
-        arg_str(args, "logicalPath").ok_or("Missing required argument: logicalPath")?;
-    let content = arg_str(args, "content").ok_or("Missing required argument: content")?;
-    if logical_path.contains("..") || logical_path.starts_with('/') {
-        return Err("logicalPath must be a project-relative path without traversal.".into());
-    }
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
-    let next_revision: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(revision), 0) + 1 FROM project_agent_documents \
-             WHERE project_id = ?1 AND logical_path = ?2",
-            rusqlite::params![project_id, logical_path],
-            |r| r.get(0),
-        )
-        .unwrap_or(1);
-    let revision_id = crate::orchestration_engine::uuid_v4();
-    let hash = {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        content.hash(&mut h);
-        format!("{:x}", h.finish())
-    };
-    conn.execute(
-        "INSERT INTO project_agent_documents \
-         (revision_id, project_id, logical_path, revision, content, content_hash, \
-          author_kind, author_thread_id, sources_json, created_at) \
-         VALUES (?1,?2,?3,?4,?5,?6,'thread',?7,'[]',?8)",
-        rusqlite::params![
-            revision_id,
-            project_id,
-            logical_path,
-            next_revision,
-            content,
-            hash,
-            caller_thread,
-            crate::todo::iso_now_ms(),
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    mirror_document(&project_id, &logical_path, &content);
-    Ok(json!({
-        "logicalPath": logical_path,
-        "revision": next_revision,
-        "written": true,
-    }))
+    let caller = caller_thread.ok_or("This tool requires a calling thread.")?;
+    crate::project_agent::write_document_for_thread(args, caller).map_err(|error| error.0)
 }
 
 fn project_id_is_safe(project_id: &str) -> bool {
@@ -4947,8 +4845,11 @@ pub(crate) fn call_synara_tool(
     args: &Value,
     caller_thread: Option<&str>,
 ) -> Result<Value, String> {
-    if matches!(name, "synara_project_library_add" | "synara_project_library_list") {
-        // Linked-repository workers may use their hub library despite living in a
+    if matches!(
+        name,
+        "synara_project_library_add" | "synara_project_library_list" | "synara_project_write_document"
+    ) {
+        // Linked-repository workers may use hub resources despite living in a
         // different project; the service resolves hub membership itself.
         let conn = state_conn()?;
         validate_project_inputs(args, &conn)?;

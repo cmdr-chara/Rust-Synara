@@ -3066,7 +3066,250 @@ fn link_project(payload: &Value, unlink: bool) -> Result<Value, WsErr> {
     Ok(overview)
 }
 
-fn write_document(payload: &Value) -> Result<Value, WsErr> {
+const MEMORY_AUTO_DOCUMENT_PATH: &str = "memory/MEMORY.md";
+const MEMORY_THREAD_DOCUMENT_PREFIX: &str = "memory/threads/";
+const MEMORY_NOTES_DOCUMENT_PREFIX: &str = "memory/notes/";
+const MEMORY_INDEX_MAX_ENTRIES: usize = 256;
+
+fn is_inbox_document_path(logical_path: &str) -> bool {
+    logical_path.starts_with("inbox/")
+}
+
+fn is_user_owned_document_path(logical_path: &str) -> bool {
+    logical_path == "instructions.md" || logical_path == "notes.md"
+}
+
+fn is_coordinator_curated_document_path(logical_path: &str) -> bool {
+    logical_path == "decisions.md" || logical_path.starts_with("docs/")
+}
+
+fn is_generated_document_path(logical_path: &str) -> bool {
+    logical_path == "overview.md" || logical_path == "archived.md"
+}
+
+fn is_memory_document_path(logical_path: &str) -> bool {
+    logical_path.starts_with("memory/")
+}
+
+fn memory_thread_id_from_document_path(logical_path: &str) -> Option<&str> {
+    if !logical_path.starts_with(MEMORY_THREAD_DOCUMENT_PREFIX) || !logical_path.ends_with(".md") {
+        return None;
+    }
+    let end = logical_path.len().saturating_sub(3);
+    if end < MEMORY_THREAD_DOCUMENT_PREFIX.len() {
+        return None;
+    }
+    let thread_id = &logical_path[MEMORY_THREAD_DOCUMENT_PREFIX.len()..end];
+    if thread_id.contains('/') {
+        None
+    } else {
+        Some(thread_id)
+    }
+}
+
+fn is_memory_note_document_path(logical_path: &str) -> bool {
+    if !logical_path.starts_with(MEMORY_NOTES_DOCUMENT_PREFIX) || !logical_path.ends_with(".md") {
+        return false;
+    }
+    let end = logical_path.len().saturating_sub(3);
+    end >= MEMORY_NOTES_DOCUMENT_PREFIX.len()
+        && !logical_path[MEMORY_NOTES_DOCUMENT_PREFIX.len()..end].contains('/')
+}
+
+fn can_write_memory_document(
+    logical_path: &str,
+    principal_kind: &str,
+    principal_thread_id: Option<&str>,
+) -> bool {
+    if logical_path == MEMORY_AUTO_DOCUMENT_PATH {
+        return principal_kind == "user" || principal_kind == "coordinator";
+    }
+    if is_memory_note_document_path(logical_path) {
+        return principal_kind == "user";
+    }
+    let Some(thread_id) = memory_thread_id_from_document_path(logical_path) else {
+        return false;
+    };
+    if !matches!(principal_kind, "worker" | "coordinator" | "group-member") {
+        return false;
+    }
+    principal_thread_id == Some(thread_id)
+}
+
+fn enforce_write_document_acl(
+    logical_path: &str,
+    principal_kind: &str,
+    principal_thread_id: Option<&str>,
+    expected_revision_present: bool,
+) -> Result<(), WsErr> {
+    if is_memory_document_path(logical_path) {
+        if !can_write_memory_document(logical_path, principal_kind, principal_thread_id) {
+            return Err(err("This principal cannot write that memory document."));
+        }
+        if logical_path == MEMORY_AUTO_DOCUMENT_PATH
+            && principal_kind != "user"
+            && !expected_revision_present
+        {
+            return Err(err("Coordinator memory writes require the latest revision."));
+        }
+    } else if is_generated_document_path(logical_path) && principal_kind != "user" {
+        return Err(err("Generated views cannot be overwritten directly."));
+    }
+    if is_user_owned_document_path(logical_path) && principal_kind != "user" {
+        return Err(err("Only the user can edit project instructions and notes."));
+    }
+    if is_inbox_document_path(logical_path) {
+        let own_inbox = principal_kind == "worker"
+            && principal_thread_id.is_some_and(|thread_id| {
+                logical_path.starts_with(&format!("inbox/{thread_id}/"))
+            });
+        if !(principal_kind == "user" || principal_kind == "coordinator" || own_inbox) {
+            return Err(err("Workers can only write their own inbox entries."));
+        }
+    }
+    if is_coordinator_curated_document_path(logical_path)
+        && principal_kind != "user"
+        && principal_kind != "coordinator"
+    {
+        return Err(err(
+            "Only the user or the coordinator can rewrite curated project knowledge.",
+        ));
+    }
+    if matches!(principal_kind, "group-member" | "unmanaged")
+        && !is_memory_document_path(logical_path)
+    {
+        return Err(err("This thread has no write access to project documents."));
+    }
+    Ok(())
+}
+
+fn sanitize_memory_title(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn memory_note_summary(note: &str) -> String {
+    if let Some(line) = note.lines().find(|line| !line.trim().is_empty()) {
+        line.trim().chars().take(140).collect()
+    } else {
+        note.chars().take(140).collect()
+    }
+}
+
+fn memory_note_content_without_heading(content: &str) -> &str {
+    if !content.starts_with('#') {
+        return content;
+    }
+    match content.find('\n') {
+        Some(index) => &content[index + 1..],
+        None => content,
+    }
+}
+
+fn upsert_system_document(
+    conn: &Connection,
+    project_id: &str,
+    logical_path: &str,
+    content: &str,
+) -> Result<(), WsErr> {
+    let content_hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+    let head = conn
+        .query_row(
+            "SELECT revision, content_hash FROM project_agent_document_heads \
+             WHERE project_id = ?1 AND logical_path = ?2",
+            rusqlite::params![project_id, logical_path],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|error| err(error.to_string()))?;
+    if head.as_ref().is_some_and(|(_, hash)| hash == &content_hash) {
+        return Ok(());
+    }
+    let revision = head.map(|(revision, _)| revision + 1).unwrap_or(1);
+    write_system_document_at_revision(
+        conn,
+        project_id,
+        logical_path,
+        revision,
+        content,
+        &crate::todo::iso_now_ms(),
+    )
+}
+
+fn memory_index_line_targets_path(line: &str, logical_path: &str) -> bool {
+    if !line.starts_with("- [") {
+        return false;
+    }
+    let link_segment = line.split(" \u{2014} ").next().unwrap_or(line);
+    link_segment.ends_with(&format!("]({logical_path})"))
+}
+
+pub(crate) fn update_memory_index(
+    conn: &Connection,
+    project_id: &str,
+    logical_path: &str,
+    title: &str,
+    summary: Option<&str>,
+) -> Result<(), WsErr> {
+    let current = conn
+        .query_row(
+            "SELECT content FROM project_agent_documents \
+             WHERE project_id = ?1 AND logical_path = ?2 ORDER BY revision DESC LIMIT 1",
+            rusqlite::params![project_id, MEMORY_AUTO_DOCUMENT_PATH],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| err("Failed to load the memory index."))?
+        .unwrap_or_else(|| "# Memory\n".to_string());
+    let mut lines: Vec<String> = current.split('\n').map(str::to_string).collect();
+    let index = lines
+        .iter()
+        .position(|line| memory_index_line_targets_path(line, logical_path));
+    match summary {
+        None => {
+            if let Some(index) = index {
+                lines.remove(index);
+            }
+        }
+        Some(summary) => {
+            let entry = format!("- [{title}]({logical_path}) \u{2014} {summary}");
+            if let Some(index) = index {
+                lines[index] = entry;
+            } else {
+                lines.push(entry);
+            }
+            while lines.iter().filter(|line| line.starts_with("- [")).count()
+                > MEMORY_INDEX_MAX_ENTRIES
+            {
+                let Some(oldest) = lines.iter().position(|line| {
+                    line.starts_with("- [")
+                        && !memory_index_line_targets_path(line, logical_path)
+                }) else {
+                    break;
+                };
+                lines.remove(oldest);
+            }
+        }
+    }
+    let mut next = lines.join("\n");
+    while next.contains("\n\n\n") {
+        next = next.replace("\n\n\n", "\n\n");
+    }
+    if !next.ends_with('\n') {
+        next.push('\n');
+    }
+    upsert_system_document(conn, project_id, MEMORY_AUTO_DOCUMENT_PATH, &next)
+}
+
+fn write_document_with_principal(
+    conn: &Connection,
+    payload: &Value,
+    principal_kind: &str,
+    principal_thread_id: Option<&str>,
+) -> Result<Value, WsErr> {
     let project_id = payload["projectId"]
         .as_str()
         .unwrap_or_default()
@@ -3075,14 +3318,18 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
         .as_str()
         .unwrap_or_default()
         .to_string();
-    let conn = crate::orchestration_engine::open_state_rw()
-        .map_err(|_| err("Failed to write project document."))?;
-    require_hub_project(&conn, &project_id)?;
-    if let Some(r) = replay_receipt(&conn, &request_id, &project_id) {
-        return Ok(r);
+    require_hub_project(conn, &project_id)?;
+    if let Some(existing) = replay_receipt(conn, &request_id, &project_id) {
+        return Ok(existing);
     }
     let logical_path = normalize_doc_path(payload["logicalPath"].as_str().unwrap_or(""))?;
-    let content = payload["content"].as_str().unwrap_or_default().to_string();
+    let expected_revision = payload["expectedRevision"].as_i64();
+    enforce_write_document_acl(
+        &logical_path,
+        principal_kind,
+        principal_thread_id,
+        expected_revision.is_some(),
+    )?;
     let head = conn
         .query_row(
             "SELECT revision, disk_hash, content_hash FROM project_agent_document_heads \
@@ -3102,8 +3349,8 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
     let (current_revision, head_disk, head_content_hash) = head
         .map(|(revision, disk_hash, content_hash)| (revision, disk_hash, content_hash))
         .unwrap_or((0, None, String::new()));
-    if let Some(exp) = payload["expectedRevision"].as_i64() {
-        if exp != current_revision {
+    if let Some(expected) = expected_revision {
+        if expected != current_revision {
             return Err(err(
                 "Document changed. Reload and retry with the latest revision.",
             ));
@@ -3122,7 +3369,7 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
             ));
         }
     }
-    let requested_content = content;
+    let requested_content = payload["content"].as_str().unwrap_or_default().to_string();
     let content = if import_external {
         disk.clone().unwrap_or(requested_content)
     } else {
@@ -3131,6 +3378,16 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
     let now = crate::todo::iso_now_ms();
     let content_hash = format!("{:x}", Sha256::digest(content.as_bytes()));
     let revision_no = current_revision + 1;
+    let author_kind = match principal_kind {
+        "user" => "user",
+        "coordinator" => "coordinator",
+        _ => "worker",
+    };
+    let author_thread_id = if principal_kind == "user" {
+        None
+    } else {
+        principal_thread_id
+    };
     let rev = json!({
         "id": crate::orchestration_engine::uuid_v4(),
         "projectId": project_id,
@@ -3138,8 +3395,8 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
         "revision": revision_no,
         "content": content,
         "contentHash": content_hash,
-        "authorKind": "user",
-        "authorThreadId": null,
+        "authorKind": author_kind,
+        "authorThreadId": author_thread_id,
         "sources": payload["sources"].as_array().cloned().unwrap_or_default(),
         "createdAt": now,
     });
@@ -3155,14 +3412,15 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
             revision_no,
             content,
             content_hash,
-            "user",
-            Option::<String>::None,
+            author_kind,
+            author_thread_id,
             rev["sources"].to_string(),
             now,
         ],
     )
     .map_err(|e| err(e.to_string()))?;
-    // head upsert keeps the old disk marker until the mirror write confirms
+    // Keep the previous disk marker until the mirror write confirms; a failed
+    // materialize then leaves head.diskHash equal to the real file state.
     conn.execute(
         "INSERT INTO project_agent_document_heads \
          (project_id, logical_path, revision, content_hash, disk_hash, conflict_pending, updated_at) \
@@ -3176,10 +3434,10 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
         ],
     )
     .map_err(|e| err(e.to_string()))?;
-    // materialize mirror then mark synced
     let mirror = doc_context_path(&project_id, &logical_path);
     if let Some(parent) = mirror.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|_| err("Failed to materialize project document."))?;
     }
     crate::projects_fileops::atomic_write(&mirror, content.as_bytes())
         .map_err(|_| err("Failed to materialize project document."))?;
@@ -3190,19 +3448,106 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
     )
     .map_err(|e| err(e.to_string()))?;
     append_activity_with_source(
-        &conn,
+        conn,
         &project_id,
         "document-written",
-        "user",
-        None,
+        author_kind,
+        author_thread_id,
         None,
         None,
         Some(json!({"path": logical_path})),
         &format!("Wrote {logical_path}"),
         &now,
     )?;
-    store_receipt(&conn, &request_id, &project_id, "writeDocument", &rev);
+    // User quick notes are user-owned writes, but group threads read them
+    // through MEMORY.md, so keep that index in sync like remember-tool notes.
+    if is_memory_note_document_path(&logical_path) {
+        let first_line = content
+            .split('\n')
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default();
+        let headingless = if first_line.starts_with('#') {
+            first_line.trim_start_matches('#').trim_start()
+        } else {
+            first_line
+        };
+        let title: String = sanitize_memory_title(headingless).chars().take(60).collect();
+        let title = if title.is_empty() { "Note".to_string() } else { title };
+        let summary = memory_note_summary(memory_note_content_without_heading(&content));
+        update_memory_index(conn, &project_id, &logical_path, &title, Some(&summary))?;
+    }
+    store_receipt(conn, &request_id, &project_id, "writeDocument", &rev);
     Ok(rev)
+}
+
+fn write_document(payload: &Value) -> Result<Value, WsErr> {
+    let conn = crate::orchestration_engine::open_state_rw()
+        .map_err(|_| err("Failed to write project document."))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|error| err(error.to_string()))?;
+    write_document_with_principal(&conn, payload, "user", None)
+}
+
+pub(crate) fn write_document_for_thread(args: &Value, caller_thread: &str) -> Result<Value, WsErr> {
+    let request_id = trimmed_tool_input(args, "requestId", 256, false)?
+        .unwrap_or_else(crate::orchestration_engine::uuid_v4);
+    let project_id = trimmed_tool_input(args, "projectId", usize::MAX, true)?
+        .unwrap_or_default();
+    let logical_path = trimmed_tool_input(args, "logicalPath", 512, true)?
+        .unwrap_or_default();
+    let Some(content) = args.get("content").and_then(Value::as_str) else {
+        return Err(err("Missing required argument: content"));
+    };
+    if content.chars().count() > 256 * 1024 {
+        return Err(err("Invalid tool input: content"));
+    }
+    let expected_revision = match args.get("expectedRevision") {
+        None => None,
+        Some(value) => {
+            let Some(number) = value.as_u64() else {
+                return Err(err("Invalid tool input: expectedRevision"));
+            };
+            if number > i64::MAX as u64 {
+                return Err(err("Invalid tool input: expectedRevision"));
+            }
+            Some(number as i64)
+        }
+    };
+    if let Some(sources) = args.get("sources") {
+        if !sources.is_array() {
+            return Err(err("Invalid tool input: sources"));
+        }
+    }
+    if let Some(import_external) = args.get("importExternal") {
+        if !import_external.is_boolean() {
+            return Err(err("Invalid tool input: importExternal"));
+        }
+    }
+    let payload = json!({
+        "requestId": request_id,
+        "projectId": project_id,
+        "logicalPath": logical_path,
+        "content": content,
+        "sources": args.get("sources").cloned().unwrap_or_else(|| json!([])),
+        "importExternal": args.get("importExternal").and_then(Value::as_bool).unwrap_or(false),
+        "expectedRevision": expected_revision,
+    });
+    let conn = crate::orchestration_engine::open_state_rw()
+        .map_err(|_| err("Failed to load project coordinator."))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|error| err(error.to_string()))?;
+    let principal = resolve_project_agent_thread_principal(&conn, caller_thread)?;
+    if principal.project_id != project_id {
+        return Err(err(
+            "This thread cannot access another project's coordinator.",
+        ));
+    }
+    write_document_with_principal(
+        &conn,
+        &payload,
+        &principal.kind,
+        Some(caller_thread),
+    )
 }
 
 fn configure(payload: &Value) -> Result<Value, WsErr> {
@@ -6803,6 +7148,97 @@ mod seed_document_tests {
         assert!(!root.join("createonly").exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_document_memory_acl_matches_upstream_rules() {
+        assert!(can_write_memory_document(
+            MEMORY_AUTO_DOCUMENT_PATH,
+            "coordinator",
+            Some("coord"),
+        ));
+        assert!(!can_write_memory_document(
+            MEMORY_AUTO_DOCUMENT_PATH,
+            "worker",
+            Some("worker"),
+        ));
+        assert!(can_write_memory_document(
+            "memory/notes/quick.md",
+            "user",
+            None,
+        ));
+        assert!(!can_write_memory_document(
+            "memory/notes/quick.md",
+            "coordinator",
+            Some("coord"),
+        ));
+        assert!(can_write_memory_document(
+            "memory/threads/worker.md",
+            "worker",
+            Some("worker"),
+        ));
+        assert!(can_write_memory_document(
+            "memory/threads/member.md",
+            "group-member",
+            Some("member"),
+        ));
+        assert!(!can_write_memory_document(
+            "memory/threads/member.md",
+            "unmanaged",
+            Some("member"),
+        ));
+        assert!(!can_write_memory_document(
+            "memory/threads/other.md",
+            "worker",
+            Some("worker"),
+        ));
+        assert!(!can_write_memory_document(
+            "memory/random.md",
+            "coordinator",
+            Some("coord"),
+        ));
+    }
+
+    #[test]
+    fn write_document_acl_errors_follow_upstream_precedence() {
+        let generated = enforce_write_document_acl("overview.md", "worker", Some("worker"), false)
+            .unwrap_err()
+            .0;
+        assert_eq!(generated, "Generated views cannot be overwritten directly.");
+        let instructions = enforce_write_document_acl("instructions.md", "coordinator", Some("coord"), false)
+            .unwrap_err()
+            .0;
+        assert_eq!(
+            instructions,
+            "Only the user can edit project instructions and notes."
+        );
+        let inbox = enforce_write_document_acl("inbox/other/result.md", "worker", Some("worker"), false)
+            .unwrap_err()
+            .0;
+        assert_eq!(inbox, "Workers can only write their own inbox entries.");
+        let curated = enforce_write_document_acl("docs/plan.md", "group-member", Some("member"), false)
+            .unwrap_err()
+            .0;
+        assert_eq!(
+            curated,
+            "Only the user or the coordinator can rewrite curated project knowledge."
+        );
+        let freeform = enforce_write_document_acl("freeform.md", "unmanaged", Some("member"), false)
+            .unwrap_err()
+            .0;
+        assert_eq!(freeform, "This thread has no write access to project documents.");
+        let memory_revision = enforce_write_document_acl(
+            MEMORY_AUTO_DOCUMENT_PATH,
+            "coordinator",
+            Some("coord"),
+            false,
+        )
+        .unwrap_err()
+        .0;
+        assert_eq!(
+            memory_revision,
+            "Coordinator memory writes require the latest revision."
+        );
     }
 
     #[test]
