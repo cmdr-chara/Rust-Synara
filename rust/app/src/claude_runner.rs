@@ -2563,16 +2563,543 @@ fn initialize_cli(
     initialize_cli_response(stdin, reader)
 }
 
-fn claude_reasoning_efforts(model: &Value) -> Vec<Value> {
-    model
-        .get("supportedEffortLevels")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaudeEffortControlSource {
+    ApiEffort,
+    ProviderSetting,
+    PromptPrefix,
+}
+
+#[derive(Clone, Copy)]
+struct ClaudeStaticEffort {
+    value: &'static str,
+    label: &'static str,
+    is_default: bool,
+    control_source: ClaudeEffortControlSource,
+    api_effort_value: Option<&'static str>,
+    description: Option<&'static str>,
+}
+
+const fn claude_api_effort(
+    value: &'static str,
+    label: &'static str,
+    is_default: bool,
+) -> ClaudeStaticEffort {
+    ClaudeStaticEffort {
+        value,
+        label,
+        is_default,
+        control_source: ClaudeEffortControlSource::ApiEffort,
+        api_effort_value: None,
+        description: None,
+    }
+}
+
+const fn claude_prompt_effort(
+    value: &'static str,
+    label: &'static str,
+) -> ClaudeStaticEffort {
+    ClaudeStaticEffort {
+        value,
+        label,
+        is_default: false,
+        control_source: ClaudeEffortControlSource::PromptPrefix,
+        api_effort_value: None,
+        description: None,
+    }
+}
+
+const fn claude_code_mode_effort(
+    value: &'static str,
+    label: &'static str,
+    api_effort_value: &'static str,
+    description: &'static str,
+) -> ClaudeStaticEffort {
+    ClaudeStaticEffort {
+        value,
+        label,
+        is_default: false,
+        control_source: ClaudeEffortControlSource::ProviderSetting,
+        api_effort_value: Some(api_effort_value),
+        description: Some(description),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClaudeContextOption {
+    value: &'static str,
+    label: &'static str,
+    is_default: bool,
+}
+
+struct ClaudeStaticCapabilities {
+    efforts: &'static [ClaudeStaticEffort],
+    supports_fast_mode: bool,
+    supports_thinking_toggle: bool,
+    auto_compact_window_options: &'static [ClaudeContextOption],
+}
+
+const CLAUDE_NO_FAST_XHIGH: [ClaudeStaticEffort; 6] = [
+    claude_api_effort("low", "Low", false),
+    claude_api_effort("medium", "Medium", false),
+    claude_api_effort("high", "High", true),
+    claude_api_effort("xhigh", "Extra High", false),
+    claude_api_effort("max", "Max", false),
+    claude_code_mode_effort("ultracode", "Ultracode", "xhigh", "xhigh + workflows"),
+];
+const CLAUDE_FLAGSHIP: [ClaudeStaticEffort; 7] = [
+    claude_api_effort("low", "Low", false),
+    claude_api_effort("medium", "Medium", false),
+    claude_api_effort("high", "High", true),
+    claude_api_effort("xhigh", "Extra High", false),
+    claude_api_effort("max", "Max", false),
+    claude_prompt_effort("ultrathink", "Ultrathink"),
+    claude_code_mode_effort("ultracode", "Ultracode", "xhigh", "xhigh + workflows"),
+];
+const CLAUDE_EXTENDED: [ClaudeStaticEffort; 5] = [
+    claude_api_effort("low", "Low", false),
+    claude_api_effort("medium", "Medium", false),
+    claude_api_effort("high", "High", true),
+    claude_api_effort("max", "Max", false),
+    claude_prompt_effort("ultrathink", "Ultrathink"),
+];
+const CLAUDE_OPUS_45: [ClaudeStaticEffort; 3] = [
+    claude_api_effort("low", "Low", false),
+    claude_api_effort("medium", "Medium", false),
+    claude_api_effort("high", "High", true),
+];
+const CLAUDE_AUTO_COMPACT_WINDOWS: [ClaudeContextOption; 4] = [
+    ClaudeContextOption {
+        value: "auto",
+        label: "Auto (Claude Code)",
+        is_default: true,
+    },
+    ClaudeContextOption {
+        value: "200k",
+        label: "200k",
+        is_default: false,
+    },
+    ClaudeContextOption {
+        value: "400k",
+        label: "400k",
+        is_default: false,
+    },
+    ClaudeContextOption {
+        value: "1m",
+        label: "1M",
+        is_default: false,
+    },
+];
+
+const CLAUDE_NO_FAST_XHIGH_CAPS: ClaudeStaticCapabilities = ClaudeStaticCapabilities {
+    efforts: &CLAUDE_NO_FAST_XHIGH,
+    supports_fast_mode: false,
+    supports_thinking_toggle: false,
+    auto_compact_window_options: &CLAUDE_AUTO_COMPACT_WINDOWS,
+};
+const CLAUDE_FABLE_52_CAPS: ClaudeStaticCapabilities = ClaudeStaticCapabilities {
+    efforts: &CLAUDE_NO_FAST_XHIGH,
+    supports_fast_mode: true,
+    supports_thinking_toggle: false,
+    auto_compact_window_options: &CLAUDE_AUTO_COMPACT_WINDOWS,
+};
+const CLAUDE_OPUS_5_CAPS: ClaudeStaticCapabilities = ClaudeStaticCapabilities {
+    efforts: &CLAUDE_NO_FAST_XHIGH,
+    supports_fast_mode: true,
+    supports_thinking_toggle: false,
+    auto_compact_window_options: &CLAUDE_AUTO_COMPACT_WINDOWS,
+};
+const CLAUDE_FLAGSHIP_CAPS: ClaudeStaticCapabilities = ClaudeStaticCapabilities {
+    efforts: &CLAUDE_FLAGSHIP,
+    supports_fast_mode: true,
+    supports_thinking_toggle: false,
+    auto_compact_window_options: &CLAUDE_AUTO_COMPACT_WINDOWS,
+};
+const CLAUDE_EXTENDED_CAPS: ClaudeStaticCapabilities = ClaudeStaticCapabilities {
+    efforts: &CLAUDE_EXTENDED,
+    supports_fast_mode: true,
+    supports_thinking_toggle: false,
+    auto_compact_window_options: &CLAUDE_AUTO_COMPACT_WINDOWS,
+};
+const CLAUDE_EXTENDED_NOFAST_CAPS: ClaudeStaticCapabilities = ClaudeStaticCapabilities {
+    efforts: &CLAUDE_EXTENDED,
+    supports_fast_mode: false,
+    supports_thinking_toggle: false,
+    auto_compact_window_options: &CLAUDE_AUTO_COMPACT_WINDOWS,
+};
+const CLAUDE_OPUS_45_CAPS: ClaudeStaticCapabilities = ClaudeStaticCapabilities {
+    efforts: &CLAUDE_OPUS_45,
+    supports_fast_mode: false,
+    supports_thinking_toggle: false,
+    auto_compact_window_options: &[],
+};
+const CLAUDE_HAIKU_45_CAPS: ClaudeStaticCapabilities = ClaudeStaticCapabilities {
+    efforts: &[],
+    supports_fast_mode: false,
+    supports_thinking_toggle: true,
+    auto_compact_window_options: &[],
+};
+const CLAUDE_EMPTY_CAPS: ClaudeStaticCapabilities = ClaudeStaticCapabilities {
+    efforts: &[],
+    supports_fast_mode: false,
+    supports_thinking_toggle: false,
+    auto_compact_window_options: &[],
+};
+
+fn strip_claude_context_suffix(value: &str) -> &str {
+    let trimmed = value.trim();
+    if let Some(body) = trimmed.strip_suffix(']') {
+        if let Some(start) = body.rfind('[') {
+            return body[..start].trim();
+        }
+    }
+    trimmed
+}
+
+fn claude_alias_slug(key: &str) -> Option<&'static str> {
+    match key {
+        "fable" | "fable-5.2" | "claude-fable-5.2" | "claude-fable-5-2" => {
+            Some("claude-fable-5-2")
+        }
+        "fable-5.1" | "claude-fable-5.1" | "claude-fable-5-1" => Some("claude-fable-5-1"),
+        "fable-5" | "claude-fable-5" => Some("claude-fable-5"),
+        "opus" | "opus-5.5" | "claude-opus-5.5" | "claude-opus-5-5" => Some("claude-opus-5-5"),
+        "opus-5" | "claude-opus-5" => Some("claude-opus-5"),
+        "opus-4.8" | "claude-opus-4.8" | "claude-opus-4-8-20260528" => Some("claude-opus-4-8"),
+        "opus-4.7" | "claude-opus-4.7" | "claude-opus-4-7-20260416" => Some("claude-opus-4-7"),
+        "opus-4.6" | "claude-opus-4.6" | "claude-opus-4-6-20251117" => Some("claude-opus-4-6"),
+        "opus-4.5" | "claude-opus-4.5" | "claude-opus-4-5-20250120" => Some("claude-opus-4-5"),
+        "sonnet" | "sonnet-5.5" | "claude-sonnet-5.5" | "claude-sonnet-5-5" => {
+            Some("claude-sonnet-5-5")
+        }
+        "sonnet-5" | "claude-sonnet-5" => Some("claude-sonnet-5"),
+        "sonnet-4.6" | "claude-sonnet-4.6" | "claude-sonnet-4-6-20251117" => {
+            Some("claude-sonnet-4-6")
+        }
+        "haiku" | "haiku-5.5" | "claude-haiku-5.5" | "claude-haiku-5-5" => {
+            Some("claude-haiku-5-5")
+        }
+        "haiku-4.5" | "claude-haiku-4.5" | "claude-haiku-4-5-20251001" => Some("claude-haiku-4-5"),
+        _ => None,
+    }
+}
+
+fn claude_normalized_model_key(model: &str) -> String {
+    let base = strip_claude_context_suffix(model);
+    let lower = base.to_lowercase();
+    claude_alias_slug(&lower)
+        .map(str::to_string)
+        .unwrap_or(lower)
+}
+
+fn exact_claude_static_capabilities(slug: &str) -> &'static ClaudeStaticCapabilities {
+    match slug {
+        "claude-fable-5-2" => &CLAUDE_FABLE_52_CAPS,
+        "claude-fable-5-1" | "claude-fable-5" => &CLAUDE_NO_FAST_XHIGH_CAPS,
+        "claude-opus-5-5" | "claude-opus-5" => &CLAUDE_OPUS_5_CAPS,
+        "claude-opus-4-8" | "claude-opus-4-7" => &CLAUDE_FLAGSHIP_CAPS,
+        "claude-opus-4-6" => &CLAUDE_EXTENDED_CAPS,
+        "claude-opus-4-5" => &CLAUDE_OPUS_45_CAPS,
+        "claude-sonnet-5-5" | "claude-sonnet-5" | "claude-haiku-5-5" => {
+            &CLAUDE_NO_FAST_XHIGH_CAPS
+        }
+        "claude-sonnet-4-6" => &CLAUDE_EXTENDED_NOFAST_CAPS,
+        "claude-haiku-4-5" => &CLAUDE_HAIKU_45_CAPS,
+        _ => &CLAUDE_EMPTY_CAPS,
+    }
+}
+
+fn newest_known_claude_family_model(
+    slug: &str,
+) -> Option<(&'static str, u32, u32, &'static ClaudeStaticCapabilities)> {
+    static PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^claude-(fable|opus|sonnet|haiku)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$")
+            .expect("claude family model pattern")
+    });
+    let captures = PATTERN.captures(slug)?;
+    let family = captures.get(1)?.as_str();
+    let major = captures.get(2)?.as_str().parse::<u32>().ok()?;
+    let minor = captures
+        .get(3)
+        .and_then(|value| value.as_str().parse::<u32>().ok())
+        .unwrap_or(0);
+    let (newest_slug, newest_major, newest_minor) = match family {
+        "fable" => ("claude-fable-5-2", 5, 2),
+        "opus" => ("claude-opus-5-5", 5, 5),
+        "sonnet" => ("claude-sonnet-5-5", 5, 5),
+        "haiku" => ("claude-haiku-5-5", 5, 5),
+        _ => return None,
+    };
+    ((major, minor) > (newest_major, newest_minor)).then(|| {
+        (
+            newest_slug,
+            newest_major,
+            newest_minor,
+            exact_claude_static_capabilities(newest_slug),
+        )
+    })
+}
+
+/// Static startup capability fallback for a Claude model id, mirroring
+/// upstream `getModelCapabilities(PROVIDER, model)`: exact catalog entries win,
+/// and only ids newer than every catalog release of a known family borrow that
+/// family's newest capabilities.
+fn claude_static_capabilities(model: &str) -> &'static ClaudeStaticCapabilities {
+    let normalized = claude_normalized_model_key(model);
+    let exact = exact_claude_static_capabilities(&normalized);
+    if !std::ptr::eq(exact, &CLAUDE_EMPTY_CAPS) {
+        return exact;
+    }
+    newest_known_claude_family_model(&normalized)
+        .map(|(_, _, _, capabilities)| capabilities)
+        .unwrap_or(&CLAUDE_EMPTY_CAPS)
+}
+
+#[derive(Clone)]
+struct ClaudeEffortLevel {
+    value: String,
+    label: String,
+    is_default: bool,
+    control_source: ClaudeEffortControlSource,
+    api_effort_value: Option<String>,
+    description: Option<String>,
+}
+
+struct ClaudeDiscoveredModelCapabilities {
+    efforts: Vec<ClaudeEffortLevel>,
+    prompt_injected_efforts: Vec<String>,
+    supports_fast_mode: bool,
+    supports_thinking_toggle: bool,
+    auto_compact_window_options: &'static [ClaudeContextOption],
+}
+
+fn claude_effort_fallback_label(value: &str) -> String {
+    if value == "xhigh" {
+        return "Extra High".to_string();
+    }
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn claude_static_effort_levels(
+    base: &'static ClaudeStaticCapabilities,
+) -> Vec<ClaudeEffortLevel> {
+    base.efforts
         .iter()
-        .filter_map(Value::as_str)
-        .map(|value| json!({"value": value, "label": value}))
+        .map(|level| ClaudeEffortLevel {
+            value: level.value.to_string(),
+            label: level.label.to_string(),
+            is_default: level.is_default,
+            control_source: level.control_source,
+            api_effort_value: level.api_effort_value.map(str::to_string),
+            description: level.description.map(str::to_string),
+        })
         .collect()
+}
+
+/// Port of upstream `claudeModelCapabilities`: the CLI's live effort metadata
+/// overrides the static ladder, while the static provider-setting and
+/// prompt-prefix modes survive the merge under their upstream conditions.
+fn claude_discovered_model_capabilities(model: &Value) -> ClaudeDiscoveredModelCapabilities {
+    let resolved = model
+        .get("resolvedModel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let value = model.get("value").and_then(Value::as_str).unwrap_or("");
+    let base = claude_static_capabilities(resolved.unwrap_or(value));
+    let base_levels = claude_static_effort_levels(base);
+    let default_effort = base_levels
+        .iter()
+        .find(|level| level.is_default)
+        .map(|level| level.value.clone());
+    let adaptive_thinking =
+        model.get("supportsAdaptiveThinking").and_then(Value::as_bool) == Some(true);
+    let api_efforts = if model.get("supportsEffort").and_then(Value::as_bool) == Some(false) {
+        Some(Vec::new())
+    } else {
+        model
+            .get("supportedEffortLevels")
+            .and_then(Value::as_array)
+            .map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+    };
+
+    let (efforts, prompt_injected_efforts) = match api_efforts {
+        None => (
+            base_levels.clone(),
+            base_levels
+                .iter()
+                .filter(|level| level.control_source == ClaudeEffortControlSource::PromptPrefix)
+                .map(|level| level.value.clone())
+                .collect(),
+        ),
+        Some(api_efforts) => {
+            let native_efforts = api_efforts
+                .iter()
+                .map(|effort| {
+                    let label = base_levels
+                        .iter()
+                        .find(|level| level.value == *effort)
+                        .map(|level| level.label.clone())
+                        .unwrap_or_else(|| claude_effort_fallback_label(effort));
+                    ClaudeEffortLevel {
+                        value: effort.clone(),
+                        label,
+                        is_default: default_effort.as_deref() == Some(effort.as_str()),
+                        control_source: ClaudeEffortControlSource::ApiEffort,
+                        api_effort_value: None,
+                        description: None,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let modes = if native_efforts.is_empty() {
+                Vec::new()
+            } else {
+                base_levels
+                    .iter()
+                    .filter(|level| match level.control_source {
+                        ClaudeEffortControlSource::ProviderSetting => level
+                            .api_effort_value
+                            .as_ref()
+                            .is_some_and(|api_value| api_efforts.contains(api_value)),
+                        ClaudeEffortControlSource::PromptPrefix => !adaptive_thinking,
+                        ClaudeEffortControlSource::ApiEffort => false,
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let prompt_injected_efforts = modes
+                .iter()
+                .filter(|level| level.control_source == ClaudeEffortControlSource::PromptPrefix)
+                .map(|level| level.value.clone())
+                .collect();
+            let mut merged = native_efforts;
+            merged.extend(modes);
+            (merged, prompt_injected_efforts)
+        }
+    };
+    let supports_fast_mode = model
+        .get("supportsFastMode")
+        .and_then(Value::as_bool)
+        .unwrap_or(base.supports_fast_mode);
+    let supports_thinking_toggle = if adaptive_thinking {
+        false
+    } else {
+        base.supports_thinking_toggle
+    };
+    ClaudeDiscoveredModelCapabilities {
+        efforts,
+        prompt_injected_efforts,
+        supports_fast_mode,
+        supports_thinking_toggle,
+        auto_compact_window_options: base.auto_compact_window_options,
+    }
+}
+
+fn claude_option_descriptors(caps: &ClaudeDiscoveredModelCapabilities) -> Vec<Value> {
+    let mut descriptors = Vec::new();
+    if !caps.efforts.is_empty() {
+        let options = caps
+            .efforts
+            .iter()
+            .filter(|level| level.value != "default")
+            .map(|level| {
+                let mut row = serde_json::Map::new();
+                row.insert("id".to_string(), json!(level.value));
+                row.insert("label".to_string(), json!(level.label));
+                if let Some(description) = level
+                    .description
+                    .as_deref()
+                    .filter(|description| !description.is_empty())
+                {
+                    row.insert("description".to_string(), json!(description));
+                }
+                if level.is_default {
+                    row.insert("isDefault".to_string(), json!(true));
+                }
+                Value::Object(row)
+            })
+            .collect::<Vec<_>>();
+        let default_value = caps
+            .efforts
+            .iter()
+            .find(|level| level.is_default && level.value != "default")
+            .map(|level| level.value.clone())
+            .filter(|value| {
+                options
+                    .iter()
+                    .any(|row| row.get("id").and_then(Value::as_str) == Some(value.as_str()))
+            });
+        let mut descriptor = serde_json::Map::new();
+        descriptor.insert("id".to_string(), json!("effort"));
+        descriptor.insert("label".to_string(), json!("Reasoning"));
+        descriptor.insert("type".to_string(), json!("select"));
+        descriptor.insert("options".to_string(), Value::Array(options));
+        if let Some(value) = default_value {
+            descriptor.insert("currentValue".to_string(), json!(value));
+        }
+        if !caps.prompt_injected_efforts.is_empty() {
+            descriptor.insert(
+                "promptInjectedValues".to_string(),
+                json!(caps.prompt_injected_efforts),
+            );
+        }
+        descriptors.push(Value::Object(descriptor));
+    }
+    if !caps.auto_compact_window_options.is_empty() {
+        let options = caps
+            .auto_compact_window_options
+            .iter()
+            .map(|option| {
+                let mut row = serde_json::Map::new();
+                row.insert("id".to_string(), json!(option.value));
+                row.insert("label".to_string(), json!(option.label));
+                if option.is_default {
+                    row.insert("isDefault".to_string(), json!(true));
+                }
+                Value::Object(row)
+            })
+            .collect::<Vec<_>>();
+        let default_value = caps
+            .auto_compact_window_options
+            .iter()
+            .find(|option| option.is_default)
+            .map(|option| option.value);
+        let mut descriptor = serde_json::Map::new();
+        descriptor.insert("id".to_string(), json!("autoCompactWindow"));
+        descriptor.insert("label".to_string(), json!("Auto-compact"));
+        descriptor.insert("type".to_string(), json!("select"));
+        descriptor.insert("options".to_string(), Value::Array(options));
+        if let Some(value) = default_value {
+            descriptor.insert("currentValue".to_string(), json!(value));
+        }
+        descriptors.push(Value::Object(descriptor));
+    }
+    if caps.supports_fast_mode {
+        descriptors.push(json!({
+            "id": "fastMode",
+            "label": "Fast Mode",
+            "type": "boolean",
+        }));
+    }
+    if caps.supports_thinking_toggle {
+        descriptors.push(json!({
+            "id": "thinking",
+            "label": "Thinking",
+            "type": "boolean",
+            "currentValue": true,
+        }));
+    }
+    descriptors
 }
 
 fn normalize_claude_commands(commands: &[Value]) -> Vec<Value> {
@@ -2646,33 +3173,50 @@ fn claude_catalog_from_initialize(init: &Value) -> Value {
             if value.is_empty() {
                 return None;
             }
-            let efforts = claude_reasoning_efforts(model);
-            let mut object = json!({
-                "slug": value,
-                "name": model.get("displayName").and_then(Value::as_str).unwrap_or(""),
-            });
-            if let Some(resolved) = model.get("resolvedModel").and_then(Value::as_str) {
-                object["resolvedModel"] = json!(resolved);
-            }
-            if !efforts.is_empty()
-                || model.get("supportsEffort").and_then(Value::as_bool) == Some(false)
+            let caps = claude_discovered_model_capabilities(model);
+            let option_descriptors = claude_option_descriptors(&caps);
+            let has_native_efforts = model.get("supportsEffort").and_then(Value::as_bool)
+                == Some(false)
+                || model.get("supportedEffortLevels").is_some_and(Value::is_array);
+            let mut object = serde_json::Map::new();
+            object.insert("slug".to_string(), json!(value));
+            if let Some(resolved) = model
+                .get("resolvedModel")
+                .and_then(Value::as_str)
+                .filter(|resolved| !resolved.is_empty())
             {
-                object["supportedReasoningEfforts"] = json!(efforts);
+                object.insert("resolvedModel".to_string(), json!(resolved));
+            }
+            object.insert(
+                "name".to_string(),
+                json!(model.get("displayName").and_then(Value::as_str).unwrap_or("")),
+            );
+            if !option_descriptors.is_empty() {
+                object.insert(
+                    "optionDescriptors".to_string(),
+                    Value::Array(option_descriptors),
+                );
+            }
+            if has_native_efforts {
+                object.insert(
+                    "supportedReasoningEfforts".to_string(),
+                    json!(caps
+                        .efforts
+                        .iter()
+                        .map(|level| json!({"value": level.value, "label": level.label}))
+                        .collect::<Vec<_>>()),
+                );
             }
             if let Some(fast) = model.get("supportsFastMode").and_then(Value::as_bool) {
-                object["supportsFastMode"] = json!(fast);
+                object.insert("supportsFastMode".to_string(), json!(fast));
             }
-            if model
-                .get("supportsAdaptiveThinking")
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                object["supportsThinkingToggle"] = json!(false);
+            if model.get("supportsAdaptiveThinking").and_then(Value::as_bool) == Some(true) {
+                object.insert("supportsThinkingToggle".to_string(), json!(false));
             }
             if let Some(auto) = model.get("supportsAutoMode").and_then(Value::as_bool) {
-                object["supportsAutoMode"] = json!(auto);
+                object.insert("supportsAutoMode".to_string(), json!(auto));
             }
-            Some(object)
+            Some(Value::Object(object))
         })
         .collect::<Vec<_>>();
     let agents = normalize_claude_agents(
@@ -4610,6 +5154,222 @@ mod subagent_tests {
         assert_ne!(key_for(opus_four.clone()), key_for(windowed));
         let max_effort = serde_json::json!({"model":"claude-opus-4-8","options":{"effort":"max"}});
         assert_ne!(key_for(opus_four), key_for(max_effort));
+    }
+
+    #[test]
+    fn claude_catalog_merges_live_effort_labels_for_unknown_model() {
+        let catalog = super::claude_catalog_from_initialize(&serde_json::json!({
+            "models": [{
+                "value": "runtime-fixture-model",
+                "displayName": "Runtime fixture",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["low", "xhigh", "max"],
+                "supportsAdaptiveThinking": true,
+                "supportsFastMode": false,
+            }]
+        }));
+        let model = &catalog["models"][0];
+        assert_eq!(
+            model["supportedReasoningEfforts"],
+            serde_json::json!([
+                {"value": "low", "label": "Low"},
+                {"value": "xhigh", "label": "Extra High"},
+                {"value": "max", "label": "Max"}
+            ])
+        );
+        assert_eq!(model["supportsThinkingToggle"], serde_json::json!(false));
+        assert_eq!(model["supportsFastMode"], serde_json::json!(false));
+        assert!(model.get("defaultReasoningEffort").is_none());
+        let descriptors = model["optionDescriptors"].as_array().expect("option descriptors");
+        assert_eq!(descriptors.len(), 1);
+        let effort = &descriptors[0];
+        assert_eq!(effort["id"], serde_json::json!("effort"));
+        assert_eq!(effort["label"], serde_json::json!("Reasoning"));
+        assert_eq!(effort["type"], serde_json::json!("select"));
+        assert!(effort.get("currentValue").is_none());
+        assert_eq!(
+            effort["options"],
+            serde_json::json!([
+                {"id": "low", "label": "Low"},
+                {"id": "xhigh", "label": "Extra High"},
+                {"id": "max", "label": "Max"}
+            ])
+        );
+    }
+
+    #[test]
+    fn claude_catalog_keeps_static_default_and_modes_on_native_cli_ladder() {
+        let catalog = super::claude_catalog_from_initialize(&serde_json::json!({
+            "models": [{
+                "value": "claude-fable-5-1",
+                "displayName": "Claude Fable 5.1",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+                "supportsAdaptiveThinking": true,
+                "supportsFastMode": false,
+            }]
+        }));
+        let model = &catalog["models"][0];
+        assert_eq!(
+            model["supportedReasoningEfforts"],
+            serde_json::json!([
+                {"value": "low", "label": "Low"},
+                {"value": "medium", "label": "Medium"},
+                {"value": "high", "label": "High"},
+                {"value": "xhigh", "label": "Extra High"},
+                {"value": "max", "label": "Max"},
+                {"value": "ultracode", "label": "Ultracode"}
+            ])
+        );
+        let descriptors = model["optionDescriptors"].as_array().expect("option descriptors");
+        let effort = descriptors
+            .iter()
+            .find(|descriptor| descriptor["id"] == serde_json::json!("effort"))
+            .expect("effort descriptor");
+        assert_eq!(effort["currentValue"], serde_json::json!("high"));
+        let default_options = effort["options"]
+            .as_array()
+            .expect("effort options")
+            .iter()
+            .filter(|option| option.get("isDefault") == Some(&serde_json::json!(true)))
+            .filter_map(|option| option["id"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(default_options, vec!["high"]);
+        let ultracode = effort["options"]
+            .as_array()
+            .expect("effort options")
+            .iter()
+            .find(|option| option["id"] == serde_json::json!("ultracode"))
+            .expect("ultracode option");
+        assert_eq!(ultracode["description"], serde_json::json!("xhigh + workflows"));
+        let auto_compact = descriptors
+            .iter()
+            .find(|descriptor| descriptor["id"] == serde_json::json!("autoCompactWindow"))
+            .expect("auto compact descriptor");
+        assert_eq!(auto_compact["currentValue"], serde_json::json!("auto"));
+    }
+
+    #[test]
+    fn claude_catalog_matches_upstream_descriptor_shape_without_effort_metadata() {
+        let catalog = super::claude_catalog_from_initialize(&serde_json::json!({
+            "models": [{
+                "value": "claude-fable-5[1m]",
+                "resolvedModel": "claude-fable-5[1m]",
+                "displayName": "Fable",
+                "description": "Claude Fable 5",
+                "supportsAutoMode": true,
+            }]
+        }));
+        let model = &catalog["models"][0];
+        let mut top_level = model.as_object().expect("model object").clone();
+        top_level.remove("optionDescriptors");
+        assert_eq!(
+            serde_json::Value::Object(top_level),
+            serde_json::json!({
+                "slug": "claude-fable-5[1m]",
+                "resolvedModel": "claude-fable-5[1m]",
+                "name": "Fable",
+                "supportsAutoMode": true,
+            })
+        );
+        let descriptors = model["optionDescriptors"].as_array().expect("option descriptors");
+        let ids = descriptors
+            .iter()
+            .filter_map(|descriptor| descriptor["id"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["effort", "autoCompactWindow"]);
+        let auto_compact = descriptors
+            .iter()
+            .find(|descriptor| descriptor["id"] == serde_json::json!("autoCompactWindow"))
+            .expect("auto compact descriptor");
+        assert_eq!(
+            auto_compact,
+            &serde_json::json!({
+                "id": "autoCompactWindow",
+                "label": "Auto-compact",
+                "type": "select",
+                "currentValue": "auto",
+                "options": [
+                    {"id": "auto", "label": "Auto (Claude Code)", "isDefault": true},
+                    {"id": "200k", "label": "200k"},
+                    {"id": "400k", "label": "400k"},
+                    {"id": "1m", "label": "1M"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn claude_catalog_honors_supports_effort_false_and_thinking_base_capability() {
+        let catalog = super::claude_catalog_from_initialize(&serde_json::json!({
+            "models": [
+                {
+                    "value": "claude-opus-4-8",
+                    "displayName": "Claude Opus 4.8",
+                    "supportsEffort": false,
+                    "supportsAdaptiveThinking": false,
+                    "supportsFastMode": true,
+                },
+                {
+                    "value": "claude-haiku-4-5",
+                    "displayName": "Claude Haiku 4.5",
+                    "supportsEffort": false,
+                    "supportsFastMode": false,
+                }
+            ]
+        }));
+        let opus = &catalog["models"][0];
+        assert_eq!(opus["supportedReasoningEfforts"], serde_json::json!([]));
+        let opus_descriptors = opus["optionDescriptors"].as_array().expect("opus descriptors");
+        assert!(opus_descriptors
+            .iter()
+            .all(|descriptor| descriptor["id"] != serde_json::json!("effort")));
+        assert!(opus_descriptors
+            .iter()
+            .any(|descriptor| descriptor["id"] == serde_json::json!("fastMode")));
+        assert!(opus_descriptors
+            .iter()
+            .any(|descriptor| descriptor["id"] == serde_json::json!("autoCompactWindow")));
+
+        let haiku = &catalog["models"][1];
+        let haiku_descriptors = haiku["optionDescriptors"].as_array().expect("haiku descriptors");
+        let thinking = haiku_descriptors
+            .iter()
+            .find(|descriptor| descriptor["id"] == serde_json::json!("thinking"))
+            .expect("thinking descriptor");
+        assert_eq!(
+            thinking,
+            &serde_json::json!({
+                "id": "thinking",
+                "label": "Thinking",
+                "type": "boolean",
+                "currentValue": true
+            })
+        );
+    }
+
+    #[test]
+    fn claude_catalog_resolves_aliases_and_newer_family_fallbacks() {
+        let catalog = super::claude_catalog_from_initialize(&serde_json::json!({
+            "models": [
+                {"value": "opus", "displayName": "Opus"},
+                {"value": "claude-opus-6", "displayName": "Future Opus"},
+                {"value": "claude-opus-4.8[1m]", "displayName": "Opus 4.8"}
+            ]
+        }));
+        let default_effort = |index: usize| -> String {
+            let descriptors = catalog["models"][index]["optionDescriptors"]
+                .as_array()
+                .expect("descriptors");
+            let effort = descriptors
+                .iter()
+                .find(|descriptor| descriptor["id"] == serde_json::json!("effort"))
+                .expect("effort descriptor");
+            effort["currentValue"].as_str().unwrap_or("").to_string()
+        };
+        assert_eq!(default_effort(0), "high");
+        assert_eq!(default_effort(1), "high");
+        assert_eq!(default_effort(2), "high");
     }
 
     #[test]
