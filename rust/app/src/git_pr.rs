@@ -1698,40 +1698,41 @@ fn prepare_commit_context(
     file_paths: &[String],
 ) -> Result<Option<(String, String)>, WsErr> {
     if file_paths.is_empty() {
-        let output = run(cwd, &["add", "-A"])
+        let output = git_mutation_output(cwd, &["add", "-A"])
             .map_err(|e| err(format!("git add failed: {}", e.0)))?;
-        if !output.status.success() {
-            return Err(err(format!(
-                "git add failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+        if !output.succeeded() {
+            return Err(err(format!("git add failed: {}", output.stderr.trim())));
         }
     } else {
         if file_paths.iter().any(|path| path.contains('\0')) {
             return Err(err("Selected file paths cannot contain NUL characters."));
         }
-        let _ = run(cwd, &["reset"]);
+        let _ = git_mutation_output(cwd, &["reset"]);
         let mut args = vec!["add", "-A", "--"];
         args.extend(file_paths.iter().map(String::as_str));
-        let output = run(cwd, &args).map_err(|e| err(format!("git add failed: {}", e.0)))?;
-        if !output.status.success() {
-            return Err(err(format!(
-                "git add failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+        let output = git_mutation_output(cwd, &args)
+            .map_err(|e| err(format!("git add failed: {}", e.0)))?;
+        if !output.succeeded() {
+            return Err(err(format!("git add failed: {}", output.stderr.trim())));
         }
     }
-    let staged_summary = stdout(
-        cwd,
-        &["diff", "--cached", "--name-status"],
-        "git diff",
-    )?
-    .trim()
-    .to_string();
+    let summary_output = git_mutation_output(cwd, &["diff", "--cached", "--name-status"])?;
+    if !summary_output.succeeded() {
+        return Err(err(format!(
+            "git diff: {}",
+            summary_output
+                .stderr
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("git failed")
+        )));
+    }
+    let staged_summary = summary_output.stdout.trim().to_string();
     if staged_summary.is_empty() {
         return Ok(None);
     }
-    let staged_patch = stdout(
+    let patch_output = git_mutation_output(
         cwd,
         &[
             "diff",
@@ -1741,9 +1742,19 @@ fn prepare_commit_context(
             "--no-ext-diff",
             "--no-textconv",
         ],
-        "git diff",
     )?;
-    Ok(Some((staged_summary, staged_patch)))
+    if !patch_output.succeeded() {
+        return Err(err(format!(
+            "git diff: {}",
+            patch_output
+                .stderr
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("git failed")
+        )));
+    }
+    Ok(Some((staged_summary, patch_output.stdout)))
 }
 
 pub(crate) fn configured_git_textgen_payload(payload: &Value) -> Value {
@@ -5294,6 +5305,53 @@ a
             resolve_committed_head_restore_ref(cwd, Some("feature"), Some("origin/feature")).unwrap(),
             Some("origin/feature".to_string())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_commit_context_uses_mutation_capture_for_staging_and_diffs() {
+        let dir = init_template_repo("commit-context");
+        let cwd = dir.to_str().unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+
+        let (summary, patch) = prepare_commit_context(cwd, &[]).unwrap().unwrap();
+        assert!(summary.contains("a.txt"), "{summary}");
+        assert!(summary.contains("b.txt"), "{summary}");
+        assert!(patch.contains("+one"), "{patch}");
+
+        let selected = vec!["b.txt".to_string()];
+        let (summary, patch) = prepare_commit_context(cwd, &selected).unwrap().unwrap();
+        assert_eq!(summary, "A\tb.txt");
+        assert!(!patch.contains("a.txt"), "{patch}");
+        assert!(patch.contains("+two"), "{patch}");
+
+        let error = prepare_commit_context(cwd, &["bad\0path".to_string()]).unwrap_err();
+        assert!(error.0.contains("NUL"), "{}", error.0);
+
+        let missing = std::env::temp_dir().join(format!(
+            "synara-commit-context-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        let error = prepare_commit_context(missing.to_str().unwrap(), &[]).unwrap_err();
+        assert!(error.0.contains("git add failed"), "{}", error.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_commit_context_truncates_large_staged_patch() {
+        let dir = init_template_repo("commit-context-truncate");
+        let cwd = dir.to_str().unwrap();
+        let big = format!("{}\n", "x".repeat(DEFAULT_MAX_OUTPUT_BYTES + 1_000));
+        std::fs::write(dir.join("big.txt"), big).unwrap();
+
+        let (summary, patch) = prepare_commit_context(cwd, &[]).unwrap().unwrap();
+        assert_eq!(summary, "A\tbig.txt");
+        assert_eq!(patch.len(), DEFAULT_MAX_OUTPUT_BYTES);
+        assert!(patch.starts_with("diff --git a/big.txt b/big.txt"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
