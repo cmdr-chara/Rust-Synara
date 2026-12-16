@@ -3278,9 +3278,12 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
         };
         let existing_library_path = existing.as_ref().and_then(|e| cfg_get(e, 18));
         if input_value.is_null() || input_library_path != existing_library_path {
+            let previous_root = resolve_library_root(&project_id, existing_library_path.clone())?;
             let next_root = resolve_library_root(&project_id, input_library_path)?;
             validate_project_library_root(&next_root, &project_id, true)
                 .map_err(|_| err("Failed to validate the new library path."))?;
+            move_library_root(&previous_root, &next_root, &project_id)
+                .map_err(|error| err(format!("Could not move the hub library: {}", error.0)))?;
         }
     }
     save_config(
@@ -4032,6 +4035,107 @@ fn library_root(conn: &Connection, project_id: &str) -> Result<PathBuf, WsErr> {
     validate_project_library_root(&root, project_id, is_custom)
         .map_err(|_| err("Failed to resolve the hub library."))?;
     Ok(root)
+}
+
+fn copy_library_entry(source: &Path, target: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        let link_target = std::fs::read_link(source)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        #[cfg(windows)]
+        {
+            let target_is_directory = std::fs::metadata(source)
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false);
+            if target_is_directory {
+                std::os::windows::fs::symlink_dir(&link_target, target)?;
+            } else {
+                std::os::windows::fs::symlink_file(&link_target, target)?;
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&link_target, target)?;
+        }
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        std::fs::create_dir_all(target)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_library_entry(&entry.path(), &target.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if metadata.is_file() {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(source, target)?;
+    }
+    Ok(())
+}
+
+fn move_library_root(
+    from_root: &Path,
+    to_root: &Path,
+    project_id: &str,
+) -> Result<bool, WsErr> {
+    let from_root = lexically_normalize_path(from_root);
+    let to_root = lexically_normalize_path(to_root);
+    if same_library_path(&from_root, &to_root) {
+        return Ok(false);
+    }
+    let from_real = canonicalize_library_location(&from_root);
+    let to_real = canonicalize_library_location(&to_root);
+    if same_library_path(&from_real, &to_real) {
+        return Ok(false);
+    }
+    if library_path_contains(&from_root, &to_root) {
+        return Err(err(format!(
+            "Library destination \"{}\" is nested inside the current library.",
+            to_root.display()
+        )));
+    }
+    if to_root.exists() {
+        if to_root.join(".git").exists() {
+            if let Some(owner) = read_library_marker_owner(&to_root) {
+                if owner.as_deref().is_some_and(|owner| owner != project_id) {
+                    return Err(err(format!(
+                        "Library destination \"{}\" already belongs to another hub.",
+                        to_root.display()
+                    )));
+                }
+                return Ok(true);
+            }
+            return Err(err(format!(
+                "Library destination \"{}\" is a git repository that was not created by Synara.",
+                to_root.display()
+            )));
+        }
+        let mut entries = std::fs::read_dir(&to_root)
+            .map_err(|_| err("Failed to inspect the destination library."))?;
+        if entries.next().is_some() {
+            return Err(err(format!(
+                "Library destination \"{}\" already exists and is not empty.",
+                to_root.display()
+            )));
+        }
+    }
+    if !from_root.exists() {
+        return Ok(false);
+    }
+    copy_library_entry(&from_root, &to_root)
+        .map_err(|_| err(format!("Failed to copy the library to \"{}\".", to_root.display())))?;
+    if from_root.join(".git").exists() && !to_root.join(".git").exists() {
+        return Err(err(format!(
+            "Library copy at \"{}\" is missing its git metadata; the move was not applied.",
+            to_root.display()
+        )));
+    }
+    Ok(true)
 }
 
 fn move_library_to_trash(root: &PathBuf) -> bool {
@@ -5481,6 +5585,87 @@ mod seed_document_tests {
         let empty = base.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(validate(&empty, true, "project-a").is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn library_root_move_matches_upstream_copy_and_retry_semantics() {
+        let temp = crate::server_lifecycle::normalize_real_path(
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir()),
+        );
+        let base = temp.join(format!(
+            "synara-library-move-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let source = base.join("source");
+        let destination = base.join("destination");
+        assert_eq!(
+            move_library_root(&source, &destination, "project-a").unwrap(),
+            false,
+            "a missing source is a no-op"
+        );
+
+        std::fs::create_dir_all(source.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::write(source.join("nested").join("artifact.txt"), "artifact").unwrap();
+        std::fs::write(source.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            source.join(".synara-library"),
+            "synara-library\nproject-a\n",
+        )
+        .unwrap();
+        assert_eq!(
+            move_library_root(&source, &destination, "project-a").unwrap(),
+            true
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("nested").join("artifact.txt")).unwrap(),
+            "artifact"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join(".git").join("HEAD")).unwrap(),
+            "ref: refs/heads/main\n"
+        );
+        assert!(
+            source.join("nested").join("artifact.txt").exists(),
+            "the source tree is left behind as a usable copy"
+        );
+        assert_eq!(
+            move_library_root(&source, &destination, "project-a").unwrap(),
+            true,
+            "a marker-bearing destination is an idempotent completed move"
+        );
+        let foreign = base.join("foreign-destination");
+        std::fs::create_dir_all(foreign.join(".git")).unwrap();
+        std::fs::write(
+            foreign.join(".synara-library"),
+            "synara-library\nproject-b\n",
+        )
+        .unwrap();
+        let message = move_library_root(&source, &foreign, "project-a")
+            .map_err(|error| error.0)
+            .unwrap_err();
+        assert!(message.contains("already belongs to another hub"));
+
+        let occupied = base.join("occupied-destination");
+        std::fs::create_dir_all(&occupied).unwrap();
+        std::fs::write(occupied.join("user.txt"), "user").unwrap();
+        let message = move_library_root(&source, &occupied, "project-a")
+            .map_err(|error| error.0)
+            .unwrap_err();
+        assert!(message.contains("already exists and is not empty"));
+
+        let nested = source.join("nested-destination");
+        let message = move_library_root(&source, &nested, "project-a")
+            .map_err(|error| error.0)
+            .unwrap_err();
+        assert!(message.contains("nested inside the current library"));
+        assert_eq!(
+            move_library_root(&source, &source, "project-a").unwrap(),
+            false
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
