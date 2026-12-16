@@ -36,12 +36,12 @@ fn base_urls(api: &str) -> Option<&'static [&'static str]> {
         ]),
         "openai-responses" => Some(&[
             "https://opencode.ai/inference/openai/v1",
-            "https://opencode.ai/inference",
+            "https://opencode.ai/inference/v1",
             "https://opencode.ai/zen/v1",
         ]),
         "openai-completions" => Some(&[
             "https://opencode.ai/inference/openai/v1",
-            "https://opencode.ai/inference",
+            "https://opencode.ai/inference/v1",
             "https://opencode.ai/zen/v1",
         ]),
         _ => None,
@@ -937,98 +937,115 @@ fn opencode_configured_auth_present(
         || models_provider_api_key_configured(agent_dir, env_value)
 }
 
-/// Match upstream's `runtime.getModels("opencode")` guard: a configured
-/// protocol route outside the pinned allowlist owns the user's endpoint and
-/// must not be replaced by the public catalog. Provider-level `api` and
-/// `baseUrl` act as defaults for model entries that omit them.
-fn model_route_outside_allowlist(
-    model: &Value,
-    provider_api: Option<&str>,
-    provider_base_url: Option<&str>,
-) -> bool {
-    let Some(api) = model
-        .get("api")
-        .and_then(Value::as_str)
-        .or(provider_api)
-    else {
-        return false;
-    };
-    let Some(allowed) = base_urls(api) else {
-        return true;
-    };
-    match model
-        .get("baseUrl")
-        .and_then(Value::as_str)
-        .or(provider_base_url)
-    {
-        Some(base_url) => !allowed.contains(&base_url),
-        None => false,
+const BUILTIN_OPENCODE_CHAT_APIS: [&str; 4] = [
+    "anthropic-messages",
+    "google-generative-ai",
+    "openai-responses",
+    "openai-completions",
+];
+
+/// Pi 1.4.0 built-in OpenCode chat models span all four protocol flavors with
+/// these base URLs. `findModelDefaults` falls back to an openai-completions
+/// chat model when no id/api match exists.
+fn builtin_chat_default_base_url(api: &str) -> &'static str {
+    if api == "anthropic-messages" {
+        "https://opencode.ai/inference"
+    } else {
+        "https://opencode.ai/inference/v1"
     }
 }
 
-/// Reconstruct the composed chat model view upstream's `runtime.getModels("opencode")`
-/// exposes for `providers.opencode`: `models` entries (same-id entries replace
-/// earlier ones) with `modelOverrides` entries merged onto their matching model,
-/// and unmatched override entries kept as configured models.
-fn composed_opencode_models(provider: Option<&Value>) -> Vec<Value> {
+fn route_outside_allowlist(api: &str, base_url: &str) -> bool {
+    match base_urls(api) {
+        Some(allowed) => !allowed.contains(&base_url),
+        None => true,
+    }
+}
+
+/// Match upstream's `runtime.getModels("opencode")` guard with the exact Pi
+/// 1.4.0 composition semantics:
+/// - provider `baseUrl` applies to every built-in chat model, which together
+///   cover all four protocol flavors;
+/// - provider `api` is only a default for custom `models` entries, never for
+///   the built-in models;
+/// - custom models resolve missing `api`/`baseUrl` through earlier custom
+///   models and built-in chat defaults;
+/// - `modelOverrides` entries cannot change `api`/`baseUrl` in 1.4.0 and
+///   unmatched override ids do not create models.
+fn provider_route_outside_allowlist(provider: Option<&Value>) -> bool {
     let Some(provider) = provider.and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut models: Vec<Value> = Vec::new();
-    if let Some(entries) = provider.get("models").and_then(Value::as_array) {
-        for entry in entries {
-            let Some(entry_obj) = entry.as_object() else {
-                continue;
-            };
-            let id = entry_obj.get("id").and_then(Value::as_str);
-            if let Some(id) = id {
-                if let Some(existing) = models
-                    .iter_mut()
-                    .find(|model| model.get("id").and_then(Value::as_str) == Some(id))
-                {
-                    *existing = entry.clone();
-                    continue;
-                }
-            }
-            models.push(entry.clone());
-        }
-    }
-    if let Some(overrides) = provider.get("modelOverrides").and_then(Value::as_object) {
-        for (id, override_value) in overrides {
-            let Some(override_obj) = override_value.as_object() else {
-                continue;
-            };
-            if let Some(existing) = models
-                .iter_mut()
-                .find(|model| model.get("id").and_then(Value::as_str) == Some(id.as_str()))
-                .and_then(Value::as_object_mut)
-            {
-                for (key, value) in override_obj {
-                    if key != "id" {
-                        existing.insert(key.clone(), value.clone());
-                    }
-                }
-            } else {
-                let mut composed = override_obj.clone();
-                composed.insert("id".to_string(), Value::String(id.clone()));
-                models.push(Value::Object(composed));
-            }
-        }
-    }
-    models
-}
-
-fn provider_route_outside_allowlist(
-    provider_api: Option<&str>,
-    provider_base_url: Option<&str>,
-) -> bool {
-    let Some(api) = provider_api else {
         return false;
     };
-    let Some(allowed) = base_urls(api) else {
-        return true;
+    let provider_api = provider.get("api").and_then(Value::as_str);
+    let provider_base_url = provider.get("baseUrl").and_then(Value::as_str);
+    let radius_oauth = provider.get("oauth").and_then(Value::as_str) == Some("radius");
+    // `applyModelsJson` rejects oauth without baseUrl; `composeProvider` then
+    // falls back to the built-in provider, whose chat routes are all allowed.
+    if radius_oauth && provider_base_url.is_none() {
+        return false;
+    }
+    if !radius_oauth {
+        if let Some(base_url) = provider_base_url {
+            if BUILTIN_OPENCODE_CHAT_APIS
+                .iter()
+                .any(|api| route_outside_allowlist(api, base_url))
+            {
+                return true;
+            }
+        }
+    }
+    let Some(definitions) = provider.get("models").and_then(Value::as_array) else {
+        return false;
     };
-    provider_base_url.is_some_and(|base_url| !allowed.contains(&base_url))
+    let mut custom_routes: Vec<(String, String, String)> = Vec::new();
+    for definition in definitions {
+        let Some(definition) = definition.as_object() else {
+            continue;
+        };
+        let Some(id) = definition.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let definition_api = definition.get("api").and_then(Value::as_str);
+        let definition_base_url = definition.get("baseUrl").and_then(Value::as_str);
+        let wanted_api = definition_api.or(provider_api);
+        let (default_api, default_base_url) = custom_routes
+            .iter()
+            .find(|(existing_id, _, _)| existing_id == id)
+            .map(|(_, api, base_url)| (api.clone(), base_url.clone()))
+            .unwrap_or_else(|| {
+                let api = wanted_api
+                    .filter(|api| base_urls(api).is_some())
+                    .unwrap_or("openai-completions");
+                (
+                    api.to_string(),
+                    builtin_chat_default_base_url(api).to_string(),
+                )
+            });
+        let effective_api = wanted_api.unwrap_or(default_api.as_str());
+        let effective_base_url = definition_base_url
+            .or(provider_base_url)
+            .unwrap_or(default_base_url.as_str());
+        if route_outside_allowlist(effective_api, effective_base_url) {
+            return true;
+        }
+        if let Some(existing) = custom_routes
+            .iter_mut()
+            .find(|(existing_id, _, _)| existing_id == id)
+        {
+            *existing = (
+                id.to_string(),
+                effective_api.to_string(),
+                effective_base_url.to_string(),
+            );
+        } else {
+            custom_routes.push((
+                id.to_string(),
+                effective_api.to_string(),
+                effective_base_url.to_string(),
+            ));
+        }
+    }
+    false
 }
 
 fn write_atomic(path: &std::path::Path, content: &str) -> Result<(), WsErr> {
@@ -1171,18 +1188,7 @@ fn refresh_pi_opencode_catalog_with_auth(agent_dir: &std::path::Path, auth_prese
     // customization wins outright.
     let existing = read_models_json(agent_dir);
     let provider = existing.pointer("/providers/opencode");
-    let provider_api = provider
-        .and_then(|p| p.get("api"))
-        .and_then(Value::as_str);
-    let provider_base_url = provider
-        .and_then(|p| p.get("baseUrl"))
-        .and_then(Value::as_str);
-    let foreign_provider =
-        provider_route_outside_allowlist(provider_api, provider_base_url);
-    let foreign_models = composed_opencode_models(provider)
-        .iter()
-        .any(|m| model_route_outside_allowlist(m, provider_api, provider_base_url));
-    if foreign_provider || foreign_models {
+    if provider_route_outside_allowlist(provider) {
         return;
     }
 
@@ -1344,6 +1350,28 @@ mod tests {
     }
 
     #[test]
+    fn openai_base_url_allowlist_matches_pi_1_4_0() {
+        let inventory = json!({"data": [{"id": "m"}]});
+        for api in ["openai-responses", "openai-completions"] {
+            let mut model = valid_model("m");
+            model["api"] = json!(api);
+            model["baseUrl"] = json!("https://opencode.ai/inference/v1");
+            let catalog = json!({"m": model.clone()});
+            assert!(parse_pi_opencode_catalog(&catalog, &inventory).is_ok());
+
+            model["baseUrl"] = json!("https://opencode.ai/inference");
+            let catalog = json!({"m": model});
+            assert!(parse_pi_opencode_catalog(&catalog, &inventory).is_err());
+        }
+        let mut anthropic = valid_model("m");
+        anthropic["api"] = json!("anthropic-messages");
+        anthropic["baseUrl"] = json!("https://opencode.ai/inference");
+        assert!(
+            parse_pi_opencode_catalog(&json!({"m": anthropic}), &inventory).is_ok()
+        );
+    }
+
+    #[test]
     fn headers_are_stripped_and_foreign_baseurls_rejected() {
         let mut with_headers = valid_model("m-x");
         with_headers["headers"] = json!({"Authorization": "Bearer evil"});
@@ -1424,10 +1452,14 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_provider_scoped_foreign_routes_skip_refresh() {
+    fn foreign_provider_and_custom_routes_skip_refresh() {
         let cases = [
             r#"{"providers": {"opencode": {"models": [{"id": "custom", "api": "unsupported-protocol", "baseUrl": "https://opencode.ai/zen/v1"}]}}}"#,
+            r#"{"providers": {"opencode": {"models": [{"id": "custom", "api": "unsupported-protocol"}]}}}"#,
+            r#"{"providers": {"opencode": {"models": [{"id": "custom", "baseUrl": "https://custom.example/v1"}]}}}"#,
+            r#"{"providers": {"opencode": {"baseUrl": "https://custom.example/v1"}}}"#,
             r#"{"providers": {"opencode": {"api": "openai-completions", "baseUrl": "https://custom.example/v1", "models": [{"id": "custom", "name": "Custom", "reasoning": false, "input": ["text"], "contextWindow": 8000, "maxTokens": 1000}]}}}"#,
+            r#"{"providers": {"opencode": {"api": "openai-responses", "baseUrl": "https://opencode.ai/inference/openai/v1", "models": [{"id": "user-model", "name": "Custom", "reasoning": false, "input": ["text"], "contextWindow": 8000, "maxTokens": 1000}]}}}"#,
         ];
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-effective-foreign-{}",
@@ -1453,14 +1485,43 @@ mod tests {
     }
 
     #[test]
-    fn allowed_provider_default_route_still_merges_catalog() {
+    fn provider_baseurl_overrides_builtin_routes_even_without_an_api() {
+        let cases = [
+            r#"{"providers": {"opencode": {"baseUrl": "https://custom.example/v1"}}}"#,
+            r#"{"providers": {"opencode": {"baseUrl": "https://opencode.ai/zen/v1"}}}"#,
+        ];
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-provider-baseurl-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        for original in cases {
+            std::fs::write(dir.join("models.json"), original).unwrap();
+            refresh_pi_opencode_catalog(&dir);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("models.json")).unwrap(),
+                original
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowed_provider_api_default_still_merges_catalog() {
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-effective-allowed-{}",
             crate::orchestration_engine::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
-        let original = r#"{"providers": {"opencode": {"api": "openai-responses", "baseUrl": "https://opencode.ai/inference/openai/v1", "models": [{"id": "user-model", "name": "Custom", "reasoning": false, "input": ["text"], "contextWindow": 8000, "maxTokens": 1000}]}}}"#;
+        let original = r#"{"providers": {"opencode": {"api": "openai-responses", "models": [{"id": "user-model", "name": "Custom", "reasoning": false, "input": ["text"], "contextWindow": 8000, "maxTokens": 1000}]}}}"#;
         std::fs::write(dir.join("models.json"), original).unwrap();
         if let Ok(mut c) = PUBLIC_CATALOG.lock() {
             *c = Some(Cache {
@@ -1481,18 +1542,93 @@ mod tests {
             .collect();
         assert_eq!(ids.iter().filter(|id| **id == "user-model").count(), 1);
         assert!(ids.contains(&"catalog-model"));
+        assert_eq!(
+            written.pointer("/providers/opencode/api"),
+            Some(&json!("openai-responses"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn model_overrides_compose_into_foreign_endpoint_guard() {
+    fn provider_api_alone_does_not_skip_refresh() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-provider-api-only-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers": {"opencode": {"api": "unsupported-protocol"}}}"#,
+        )
+        .unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        refresh_pi_opencode_catalog(&dir);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                .unwrap();
+        assert!(
+            written
+                .pointer("/providers/opencode/models")
+                .and_then(Value::as_array)
+                .is_some_and(|models| models
+                    .iter()
+                    .any(|model| model.get("id").and_then(Value::as_str) == Some("catalog-model")))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_model_without_api_uses_builtin_route_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-custom-defaults-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        let allowed_cases = [
+            r#"{"providers": {"opencode": {"models": [{"id": "custom", "baseUrl": "https://opencode.ai/zen/v1"}]}}}"#,
+            r#"{"providers": {"opencode": {"models": [{"id": "custom"}]}}}"#,
+        ];
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        for original in allowed_cases {
+            std::fs::write(dir.join("models.json"), original).unwrap();
+            refresh_pi_opencode_catalog(&dir);
+            let written: Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                    .unwrap();
+            let ids: Vec<&str> = written
+                .pointer("/providers/opencode/models")
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str))
+                .collect();
+            assert_eq!(ids.iter().filter(|id| **id == "custom").count(), 1);
+            assert!(ids.contains(&"catalog-model"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_overrides_cannot_change_effective_routes() {
         let cases = [
             r#"{"providers": {"opencode": {"modelOverrides": {"custom": {"api": "unsupported-protocol", "baseUrl": "https://opencode.ai/zen/v1"}}}}}"#,
             r#"{"providers": {"opencode": {"modelOverrides": {"custom": {"api": "openai-responses", "baseUrl": "https://custom.example/v1"}}}}}"#,
             r#"{"providers": {"opencode": {"models": [{"id": "user-model", "name": "Custom", "api": "openai-responses", "baseUrl": "https://opencode.ai/inference/openai/v1", "reasoning": false, "input": ["text"], "contextWindow": 8000, "maxTokens": 1000}], "modelOverrides": {"user-model": {"baseUrl": "https://custom.example/v1"}}}}}"#,
         ];
         let dir = std::env::temp_dir().join(format!(
-            "pi-catalog-override-foreign-{}",
+            "pi-catalog-override-routes-{}",
             crate::orchestration_engine::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1506,9 +1642,21 @@ mod tests {
         for original in cases {
             std::fs::write(dir.join("models.json"), original).unwrap();
             refresh_pi_opencode_catalog(&dir);
-            assert_eq!(
-                std::fs::read_to_string(dir.join("models.json")).unwrap(),
-                original
+            let written: Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                    .unwrap();
+            let ids: Vec<&str> = written
+                .pointer("/providers/opencode/models")
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str))
+                .collect();
+            assert!(ids.contains(&"catalog-model"));
+            assert!(
+                written
+                    .pointer("/providers/opencode/modelOverrides")
+                    .is_some()
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
