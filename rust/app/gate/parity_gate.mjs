@@ -500,14 +500,14 @@ await scenario("heartbeat automation defers while target thread is busy", async 
     `insert into projection_thread_sessions (thread_id, status, provider_name, active_turn_id, updated_at) values ('${targetThread}', 'running', 'omp', 'fake-busy-turn', '2026-01-01T00:00:00.000Z')`,
   );
   sql(
-    `insert into automation_definitions (automation_id, project_id, source_thread_id, name, prompt, schedule_json, enabled, next_run_at, model_selection_json, provider_options_json, runtime_mode, interaction_mode, worktree_mode, mode, target_thread_id, max_iterations, stop_on_error, minimum_interval_seconds, retry_policy_json, misfire_policy, acknowledged_risks_json, iteration_count, created_at, updated_at) values ('${aid}', '${projectId}', NULL, 'HB Test', 'hello', '{\"type\":\"interval\",\"everySeconds\":3600}', 1, '2020-01-01T00:00:00.000Z', '{\"provider\":\"omp\",\"model\":\"openai/gpt-5\"}', '{}', 'worktree', 'autonomous', 'reuse', 'heartbeat', '${targetThread}', NULL, 0, 60, '{}', 'fire-if-due', '{}', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+    `insert into automation_definitions (automation_id, project_id, source_thread_id, name, prompt, schedule_json, enabled, next_run_at, model_selection_json, provider_options_json, runtime_mode, interaction_mode, worktree_mode, mode, target_thread_id, max_iterations, stop_on_error, minimum_interval_seconds, retry_policy_json, misfire_policy, acknowledged_risks_json, iteration_count, created_at, updated_at) values ('${aid}', '${projectId}', NULL, 'HB Test', 'hello', '{\"type\":\"interval\",\"everySeconds\":3600}', 1, '${now()}', '{\"provider\":\"omp\",\"model\":\"openai/gpt-5\"}', '{}', 'worktree', 'autonomous', 'reuse', 'heartbeat', '${targetThread}', NULL, 0, 60, '{}', 'fire-if-due', '{}', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
   );
   // First tick fires the occurrence; the busy target must defer it.
   await sleep(7000);
   const deferred = sql(
-    `select status, deferred_until IS NOT NULL from automation_runs where automation_id='${aid}' limit 1`,
+    `select status || '|' || (deferred_until IS NOT NULL) from automation_runs where automation_id='${aid}' limit 1`,
   );
-  assert(deferred.includes("deferred"), `run was not deferred while target busy: ${deferred}`);
+  assert(deferred === "pending|1", `run was not deferred while target busy: ${deferred}`);
   // Free the target: the next deferred pass must dispatch and complete it.
   sql(
     `update projection_thread_sessions set active_turn_id = NULL, status = 'idle' where thread_id = '${targetThread}'`,
