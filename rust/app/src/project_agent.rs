@@ -2870,7 +2870,7 @@ fn require_hub_project(conn: &Connection, project_id: &str) -> Result<(), WsErr>
             |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
         )
         .optional()
-        .map_err(|e| err(e.to_string()))?;
+        .map_err(|_| WsErr("Failed to load project.".into(), Some("invalid")))?;
     let Some((kind, wroot)) = shell else {
         return Err(WsErr(
             format!("Project \"{project_id}\" was not found."),
@@ -3774,87 +3774,195 @@ fn update_goal(payload: &Value) -> Result<Value, WsErr> {
     update_goal_with_principal(&conn, &input, &principal)
 }
 
+struct GoalControlInput {
+    project_id: String,
+    goal_id: String,
+    expected_revision: i64,
+}
+
+fn parse_goal_control_input(payload: &Value) -> Result<GoalControlInput, WsErr> {
+    let _request_id = create_task_required_string(payload, "requestId", Some(256))?;
+    let project_id = create_task_required_string(payload, "projectId", None)?;
+    let goal_id = create_task_required_string(payload, "goalId", None)?;
+    let expected_revision = update_goal_required_int(payload, "expectedRevision", 0)?;
+    Ok(GoalControlInput {
+        project_id,
+        goal_id,
+        expected_revision,
+    })
+}
+
+fn mapped_service_error(message: &str, error: WsErr) -> WsErr {
+    if is_revision_mismatch(&error) {
+        revision_conflict_error()
+    } else {
+        WsErr(message.to_string(), Some("invalid"))
+    }
+}
+
+fn dispatch_goal_interrupt(thread_id: &str) {
+    let _ = crate::orchestration_engine::handle(
+        "orchestration.dispatchCommand",
+        &json!({
+            "type": "thread.turn.interrupt",
+            "commandId": crate::orchestration_engine::uuid_v4(),
+            "threadId": thread_id,
+            "createdAt": crate::todo::iso_now_ms(),
+        }),
+    );
+}
+
+fn update_goal_status_with_principal(
+    conn: &Connection,
+    input: &GoalControlInput,
+    status: &str,
+    kind: &str,
+    summary: &str,
+    principal: &ProjectAgentThreadPrincipal,
+    principal_thread_id: Option<&str>,
+) -> Result<Value, WsErr> {
+    update_goal_status_with_interrupt(
+        conn,
+        input,
+        status,
+        kind,
+        summary,
+        principal,
+        principal_thread_id,
+        dispatch_goal_interrupt,
+    )
+}
+
+fn update_goal_status_with_interrupt(
+    conn: &Connection,
+    input: &GoalControlInput,
+    status: &str,
+    kind: &str,
+    summary: &str,
+    principal: &ProjectAgentThreadPrincipal,
+    principal_thread_id: Option<&str>,
+    mut interrupt: impl FnMut(&str),
+) -> Result<Value, WsErr> {
+    if !(principal.kind == "user"
+        || (principal.kind == "coordinator" && principal.project_id == input.project_id))
+    {
+        return Err(WsErr(
+            "Goal controls require the user or coordinator.".into(),
+            Some("forbidden"),
+        ));
+    }
+    if status == "stopped" && principal.kind != "user" {
+        return Err(WsErr(
+            "Stopping a goal is a user action.".into(),
+            Some("forbidden"),
+        ));
+    }
+    require_hub_project(conn, &input.project_id)?;
+    let current = get_goal(conn, &input.goal_id)
+        .map_err(|error| mapped_service_error("Failed to load project goal.", error))?
+        .ok_or_else(|| WsErr("Goal was not found.".into(), Some("not-found")))?;
+    if current["projectId"].as_str() != Some(input.project_id.as_str()) {
+        return Err(WsErr(
+            "Goal does not belong to this project.".into(),
+            Some("forbidden"),
+        ));
+    }
+    if status == "active" && current["status"].as_str() == Some("stopped") {
+        return Err(WsErr(
+            "A stopped goal cannot be resumed.".into(),
+            Some("invalid"),
+        ));
+    }
+    let now = crate::todo::iso_now_ms();
+    let mut updated = current.clone();
+    {
+        let object = updated.as_object_mut().unwrap();
+        object.insert("status".into(), Value::String(status.to_string()));
+        object.insert(
+            "revision".into(),
+            json!(current["revision"].as_i64().unwrap_or(0) + 1),
+        );
+        object.insert("updatedAt".into(), Value::String(now));
+    }
+    save_goal(conn, &updated, Some(input.expected_revision))
+        .map_err(|error| mapped_service_error("Failed to update project goal.", error))?;
+    let saved = updated;
+    if status == "stopped" && current["status"].as_str() != Some("stopped") {
+        let cfg = config_row(conn, &input.project_id)
+            .map_err(|error| mapped_service_error("Failed to load project coordinator.", error))?
+            .ok_or_else(|| {
+                WsErr(
+                    "Project Coordinator is not configured.".into(),
+                    Some("unconfigured"),
+                )
+            })?;
+        let coordinator_thread_id = cfg_get(&cfg, 0).ok_or_else(|| {
+            WsErr(
+                "Failed to load project coordinator.".into(),
+                Some("invalid"),
+            )
+        })?;
+        interrupt(&coordinator_thread_id);
+        let tasks = query_tasks(
+            conn,
+            &input.project_id,
+            saved["id"].as_str(),
+            false,
+            100,
+            None,
+        )
+        .map_err(|error| mapped_service_error("Failed to list managed workers.", error))?;
+        for task in &tasks {
+            let Some(thread_id) = task["assignedThreadId"].as_str() else {
+                continue;
+            };
+            let task_status = task["status"].as_str().unwrap_or_default();
+            if task_status == "done" || task_status == "cancelled" {
+                continue;
+            }
+            interrupt(thread_id);
+        }
+    }
+    let actor_kind = if principal.kind == "user" {
+        "user"
+    } else {
+        "coordinator"
+    };
+    let actor_thread_id = if principal.kind == "user" {
+        None
+    } else {
+        principal_thread_id
+    };
+    append_activity(
+        conn,
+        &input.project_id,
+        kind,
+        actor_kind,
+        actor_thread_id,
+        Some(&input.goal_id),
+        None,
+        summary,
+        saved["updatedAt"].as_str().unwrap_or_default(),
+    )
+    .map_err(|error| mapped_service_error("Failed to record project activity.", error))?;
+    Ok(saved)
+}
+
 fn update_goal_status(
     payload: &Value,
     status: &str,
     kind: &str,
     summary: &str,
 ) -> Result<Value, WsErr> {
-    let project_id = payload["projectId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let goal_id = payload["goalId"].as_str().unwrap_or_default().to_string();
+    let input = parse_goal_control_input(payload)?;
     let conn = crate::orchestration_engine::open_state_rw()
         .map_err(|_| err("Failed to update project goal."))?;
-    require_hub_project(&conn, &project_id)?;
-    let current = get_goal(&conn, &goal_id)
-        .map_err(|_| err("Failed to load project goal."))?
-        .ok_or_else(|| err("Goal was not found."))?;
-    if current["projectId"].as_str() != Some(project_id.as_str()) {
-        return Err(err("Goal does not belong to this project."));
-    }
-    if status == "active" && current["status"].as_str() == Some("stopped") {
-        return Err(err("A stopped goal cannot be resumed."));
-    }
-    let now = crate::todo::iso_now_ms();
-    let mut updated = current.clone();
-    let o = updated.as_object_mut().unwrap();
-    o.insert("status".into(), Value::String(status.to_string()));
-    o.insert(
-        "revision".into(),
-        json!(current["revision"].as_i64().unwrap_or(0) + 1),
-    );
-    o.insert("updatedAt".into(), Value::String(now.clone()));
-    let expected = payload["expectedRevision"].as_i64();
-    save_goal(&conn, &updated, expected).map_err(|_| err("Failed to update project goal."))?;
-    if status == "stopped" && current["status"].as_str() != Some("stopped") {
-        // interrupt coordinator + running worker turns (best effort)
-        if let Some(ct) = conn
-            .query_row(
-                "SELECT coordinator_thread_id FROM project_agent_configs WHERE project_id = ?1",
-                [&project_id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-        {
-            let _ = crate::orchestration_engine::handle(
-                "orchestration.dispatchCommand",
-                &json!({"type":"thread.turn.interrupt","commandId":crate::orchestration_engine::uuid_v4(),"threadId":ct,"createdAt":now}),
-            );
-        }
-        let tasks =
-            query_tasks(&conn, &project_id, Some(&goal_id), false, 100, None).unwrap_or_default();
-        for task in &tasks {
-            let st = task["status"].as_str().unwrap_or_default();
-            if st == "done" || st == "cancelled" {
-                continue;
-            }
-            if let Some(tid) = task["assignedThreadId"].as_str() {
-                let _ = crate::orchestration_engine::handle(
-                    "orchestration.dispatchCommand",
-                    &json!({"type":"thread.turn.interrupt","commandId":crate::orchestration_engine::uuid_v4(),"threadId":tid,"createdAt":now}),
-                );
-            }
-        }
-    }
-    append_activity(
-        &conn,
-        &project_id,
-        kind,
-        "user",
-        None,
-        Some(&goal_id),
-        None,
-        summary,
-        &updated["updatedAt"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-    )?;
-    Ok(updated)
+    let principal = ProjectAgentThreadPrincipal {
+        kind: "user".to_string(),
+        project_id: String::new(),
+        task_id: None,
+    };
+    update_goal_status_with_principal(&conn, &input, status, kind, summary, &principal, None)
 }
 
 fn exclude_thread(payload: &Value) -> Result<Value, WsErr> {
@@ -12163,5 +12271,852 @@ mod update_goal_tests {
             )
         );
         assert_eq!(count_rows(&conn, "project_agent_activity"), 0);
+    }
+
+    #[test]
+    fn update_goal_remains_user_only_while_coordinator_can_pause_goal() {
+        let (conn, hub_id) = update_goal_test_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        let coordinator = non_user_principal("coordinator", &hub_id);
+        assert_eq!(
+            error_of(update_goal_with_principal(
+                &conn,
+                &update_goal_input(&hub_id, "goal-1", "req-update-coordinator"),
+                &coordinator
+            )),
+            (
+                "Changing authorized goal scope is a user action.".to_string(),
+                Some("forbidden")
+            )
+        );
+        let control = GoalControlInput {
+            project_id: hub_id.clone(),
+            goal_id: "goal-1".to_string(),
+            expected_revision: 1,
+        };
+        let paused = update_goal_status_with_principal(
+            &conn,
+            &control,
+            "paused",
+            "goal-paused",
+            "Paused the project goal. Current tasks may settle.",
+            &coordinator,
+            Some("coordinator-thread"),
+        )
+        .unwrap();
+        assert_eq!(paused["status"], json!("paused"));
+        assert_eq!(paused["revision"], json!(2));
+        assert_eq!(paused["objective"], json!("Old objective"));
+        assert_eq!(
+            get_goal(&conn, "goal-1").unwrap().unwrap()["status"],
+            json!("paused")
+        );
+    }
+}
+
+#[cfg(test)]
+mod goal_control_tests {
+    use super::*;
+
+    fn goal_control_conn() -> (Connection, String) {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY, kind TEXT, title TEXT,
+                workspace_root TEXT, deleted_at TEXT
+            );
+            CREATE TABLE project_agent_configs (
+                project_id TEXT PRIMARY KEY,
+                coordinator_thread_id TEXT,
+                coordinator_name TEXT,
+                coordinator_model_selection_json TEXT,
+                coordinator_provider_options_json TEXT,
+                worker_routing_json TEXT,
+                limits_json TEXT,
+                capture_enabled INTEGER,
+                enabled INTEGER,
+                automation_id TEXT,
+                revision INTEGER,
+                created_at TEXT,
+                updated_at TEXT,
+                disabled_at TEXT,
+                goal TEXT,
+                icon TEXT,
+                coordinator_icon TEXT,
+                coordinator_color TEXT,
+                auto_memory_enabled INTEGER,
+                library_path TEXT,
+                library_remote_url TEXT,
+                library_push_on_change INTEGER,
+                paused_at TEXT,
+                archived_at TEXT,
+                paused_automation_ids TEXT
+            );
+            CREATE TABLE project_agent_goals (
+                goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
+                authorization_source TEXT NOT NULL, scope_version INTEGER NOT NULL,
+                acceptance_criteria TEXT, limits_json TEXT NOT NULL, status TEXT NOT NULL,
+                continuation_count INTEGER NOT NULL, worker_creation_count INTEGER NOT NULL,
+                authorized_at TEXT NOT NULL, revision INTEGER NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_activity (
+                activity_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+                kind TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_thread_id TEXT,
+                goal_id TEXT, task_id TEXT, source_json TEXT, summary TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_receipts (
+                request_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, operation TEXT NOT NULL,
+                result_json TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_tasks (
+                task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, goal_id TEXT,
+                title TEXT, description TEXT, acceptance_criteria TEXT, status TEXT,
+                assigned_thread_id TEXT, repair_count INTEGER, archived_at TEXT,
+                revision INTEGER, created_at TEXT, updated_at TEXT
+            );
+            CREATE TABLE project_agent_task_dependencies (
+                task_id TEXT NOT NULL, depends_on_task_id TEXT NOT NULL,
+                project_id TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let (_, _, _, groups) = crate::server_lifecycle::canonical_workspace_roots();
+        let hub_id = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        let hub_root = groups.join(&hub_id);
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'group','Hub',?2,NULL)",
+            rusqlite::params![hub_id, hub_root.to_string_lossy()],
+        )
+        .unwrap();
+        (conn, hub_id)
+    }
+
+    fn insert_goal(conn: &Connection, id: &str, project_id: &str, status: &str) {
+        conn.execute(
+            "INSERT INTO project_agent_goals
+                (goal_id, project_id, objective, authorization_source, scope_version,
+                 acceptance_criteria, limits_json, status, continuation_count,
+                 worker_creation_count, authorized_at, revision, created_at, updated_at)
+             VALUES (?1, ?2, 'Old objective', 'user', 1, 'Old criteria',
+                     '{}', ?3, 0, 0, '2026-01-01T00:00:00.000Z', 1,
+                     '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            rusqlite::params![id, project_id, status],
+        )
+        .unwrap();
+    }
+
+    fn insert_config(conn: &Connection, project_id: &str, coordinator_thread_id: &str) {
+        conn.execute(
+            "INSERT INTO project_agent_configs (project_id, coordinator_thread_id, \
+             coordinator_name, coordinator_model_selection_json, limits_json, capture_enabled, \
+             enabled, revision, created_at, updated_at) \
+             VALUES (?1, ?2, 'Coord', '{}', '{}', 0, 1, 1, '2026-01-01', '2026-01-01')",
+            rusqlite::params![project_id, coordinator_thread_id],
+        )
+        .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_task(
+        conn: &Connection,
+        task_id: &str,
+        project_id: &str,
+        goal_id: &str,
+        status: &str,
+        assigned_thread_id: Option<&str>,
+        archived_at: Option<&str>,
+        created_at: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO project_agent_tasks (task_id, project_id, goal_id, title, description, \
+             acceptance_criteria, status, assigned_thread_id, repair_count, archived_at, revision, \
+             created_at, updated_at) VALUES (?1,?2,?3,'Task',NULL,NULL,?4,?5,0,?6,1,?7,?7)",
+            rusqlite::params![
+                task_id,
+                project_id,
+                goal_id,
+                status,
+                assigned_thread_id,
+                archived_at,
+                created_at
+            ],
+        )
+        .unwrap();
+    }
+
+    fn control_input(project_id: &str, goal_id: &str, expected_revision: i64) -> GoalControlInput {
+        GoalControlInput {
+            project_id: project_id.to_string(),
+            goal_id: goal_id.to_string(),
+            expected_revision,
+        }
+    }
+
+    fn user_principal() -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: "user".to_string(),
+            project_id: String::new(),
+            task_id: None,
+        }
+    }
+
+    fn principal(kind: &str, project_id: &str) -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: kind.to_string(),
+            project_id: project_id.to_string(),
+            task_id: None,
+        }
+    }
+
+    fn pause(
+        conn: &Connection,
+        input: &GoalControlInput,
+        principal: &ProjectAgentThreadPrincipal,
+        principal_thread_id: Option<&str>,
+    ) -> Result<Value, WsErr> {
+        update_goal_status_with_principal(
+            conn,
+            input,
+            "paused",
+            "goal-paused",
+            "Paused the project goal. Current tasks may settle.",
+            principal,
+            principal_thread_id,
+        )
+    }
+
+    fn resume(
+        conn: &Connection,
+        input: &GoalControlInput,
+        principal: &ProjectAgentThreadPrincipal,
+        principal_thread_id: Option<&str>,
+    ) -> Result<Value, WsErr> {
+        update_goal_status_with_principal(
+            conn,
+            input,
+            "active",
+            "goal-resumed",
+            "Resumed the project goal.",
+            principal,
+            principal_thread_id,
+        )
+    }
+
+    fn stop_with_interrupts(
+        conn: &Connection,
+        input: &GoalControlInput,
+        principal: &ProjectAgentThreadPrincipal,
+        principal_thread_id: Option<&str>,
+        interrupts: &mut Vec<String>,
+    ) -> Result<Value, WsErr> {
+        update_goal_status_with_interrupt(
+            conn,
+            input,
+            "stopped",
+            "goal-stopped",
+            "Stopped the project goal. Pending continuations were cancelled.",
+            principal,
+            principal_thread_id,
+            |thread_id| interrupts.push(thread_id.to_string()),
+        )
+    }
+
+    fn error_of(result: Result<Value, WsErr>) -> (String, Option<&'static str>) {
+        match result {
+            Ok(value) => panic!("expected an error, got {value}"),
+            Err(WsErr(message, code)) => (message, code),
+        }
+    }
+
+    fn count_rows(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn activity_rows(conn: &Connection, project_id: &str) -> Vec<Value> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT kind, actor_kind, actor_thread_id, goal_id, task_id, source_json, \
+                 summary, created_at FROM project_agent_activity \
+                 WHERE project_id = ?1 ORDER BY sequence ASC",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([project_id], |r| {
+                Ok(json!({
+                    "kind": r.get::<_, String>(0)?,
+                    "actorKind": r.get::<_, String>(1)?,
+                    "actorThreadId": r.get::<_, Option<String>>(2)?,
+                    "goalId": r.get::<_, Option<String>>(3)?,
+                    "taskId": r.get::<_, Option<String>>(4)?,
+                    "source": r.get::<_, Option<String>>(5)?,
+                    "summary": r.get::<_, String>(6)?,
+                    "createdAt": r.get::<_, String>(7)?,
+                }))
+            })
+            .unwrap();
+        rows.map(|row| row.unwrap()).collect()
+    }
+
+    #[test]
+    fn parse_goal_control_input_matches_contract_validation() {
+        let parsed = parse_goal_control_input(&json!({
+            "requestId": " req-1 ",
+            "projectId": " hub-1 ",
+            "goalId": " goal-1 ",
+            "expectedRevision": 3
+        }))
+        .unwrap();
+        assert_eq!(parsed.project_id, "hub-1");
+        assert_eq!(parsed.goal_id, "goal-1");
+        assert_eq!(parsed.expected_revision, 3);
+
+        let zero = parse_goal_control_input(&json!({
+            "requestId": "req-2",
+            "projectId": "hub-1",
+            "goalId": "goal-1",
+            "expectedRevision": 0
+        }))
+        .unwrap();
+        assert_eq!(zero.expected_revision, 0);
+    }
+
+    #[test]
+    fn parse_goal_control_input_rejects_invalid_payloads() {
+        let base = json!({
+            "requestId": "req-1",
+            "projectId": "hub-1",
+            "goalId": "goal-1",
+            "expectedRevision": 1
+        });
+        for key in ["requestId", "projectId", "goalId", "expectedRevision"] {
+            let mut missing = base.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(
+                parse_goal_control_input(&missing).is_err(),
+                "expected missing {key} rejection"
+            );
+        }
+        let invalid_cases = vec![
+            json!({"requestId": "   "}),
+            json!({"requestId": "x".repeat(257)}),
+            json!({"requestId": 5}),
+            json!({"projectId": "   "}),
+            json!({"projectId": 5}),
+            json!({"goalId": "   "}),
+            json!({"goalId": 5}),
+            json!({"expectedRevision": -1}),
+            json!({"expectedRevision": 1.5}),
+            json!({"expectedRevision": "1"}),
+            json!({"expectedRevision": null}),
+        ];
+        for patch in invalid_cases {
+            let mut payload = base.clone();
+            let object = payload.as_object_mut().unwrap();
+            for (key, value) in patch.as_object().unwrap() {
+                object.insert(key.clone(), value.clone());
+            }
+            assert!(
+                parse_goal_control_input(&payload).is_err(),
+                "expected rejection for {patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn goal_status_transitions_record_activity_without_receipts() {
+        let (conn, hub_id) = goal_control_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        insert_config(&conn, &hub_id, "coord-thread");
+
+        let paused = pause(
+            &conn,
+            &control_input(&hub_id, "goal-1", 1),
+            &user_principal(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(paused["id"], json!("goal-1"));
+        assert_eq!(paused["status"], json!("paused"));
+        assert_eq!(paused["revision"], json!(2));
+        assert_ne!(paused["updatedAt"], json!("2026-01-01T00:00:00.000Z"));
+        assert_eq!(get_goal(&conn, "goal-1").unwrap().unwrap(), paused);
+        let activity = activity_rows(&conn, &hub_id);
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0]["kind"], json!("goal-paused"));
+        assert_eq!(activity[0]["actorKind"], json!("user"));
+        assert_eq!(activity[0]["actorThreadId"], json!(null));
+        assert_eq!(activity[0]["goalId"], json!("goal-1"));
+        assert_eq!(activity[0]["taskId"], json!(null));
+        assert_eq!(activity[0]["source"], json!("null"));
+        assert_eq!(
+            activity[0]["summary"],
+            json!("Paused the project goal. Current tasks may settle.")
+        );
+        assert_eq!(activity[0]["createdAt"], paused["updatedAt"]);
+
+        let resumed = resume(
+            &conn,
+            &control_input(&hub_id, "goal-1", 2),
+            &user_principal(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resumed["status"], json!("active"));
+        assert_eq!(resumed["revision"], json!(3));
+        let activity = activity_rows(&conn, &hub_id);
+        assert_eq!(activity.len(), 2);
+        assert_eq!(activity[1]["kind"], json!("goal-resumed"));
+        assert_eq!(activity[1]["summary"], json!("Resumed the project goal."));
+        assert_eq!(activity[1]["createdAt"], resumed["updatedAt"]);
+
+        let mut interrupts = Vec::new();
+        let stopped = stop_with_interrupts(
+            &conn,
+            &control_input(&hub_id, "goal-1", 3),
+            &user_principal(),
+            None,
+            &mut interrupts,
+        )
+        .unwrap();
+        assert_eq!(stopped["status"], json!("stopped"));
+        assert_eq!(stopped["revision"], json!(4));
+        assert_eq!(interrupts, vec!["coord-thread".to_string()]);
+        let activity = activity_rows(&conn, &hub_id);
+        assert_eq!(activity.len(), 3);
+        assert_eq!(activity[2]["kind"], json!("goal-stopped"));
+        assert_eq!(
+            activity[2]["summary"],
+            json!("Stopped the project goal. Pending continuations were cancelled.")
+        );
+        assert_eq!(activity[2]["createdAt"], stopped["updatedAt"]);
+        assert_eq!(count_rows(&conn, "project_agent_receipts"), 0);
+    }
+
+    #[test]
+    fn goal_controls_enforce_principal_and_actor_attribution() {
+        let (conn, hub_id) = goal_control_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+
+        for kind in ["worker", "group-member", "unmanaged"] {
+            let caller = principal(kind, &hub_id);
+            assert_eq!(
+                error_of(pause(
+                    &conn,
+                    &control_input(&hub_id, "goal-1", 1),
+                    &caller,
+                    Some("t-1"),
+                )),
+                (
+                    "Goal controls require the user or coordinator.".to_string(),
+                    Some("forbidden")
+                ),
+                "expected rejection for {kind}"
+            );
+        }
+        let foreign_coordinator = principal("coordinator", "other-hub");
+        assert_eq!(
+            error_of(pause(
+                &conn,
+                &control_input(&hub_id, "goal-1", 1),
+                &foreign_coordinator,
+                Some("coord-thread"),
+            )),
+            (
+                "Goal controls require the user or coordinator.".to_string(),
+                Some("forbidden")
+            )
+        );
+
+        let coordinator = principal("coordinator", &hub_id);
+        let paused = pause(
+            &conn,
+            &control_input(&hub_id, "goal-1", 1),
+            &coordinator,
+            Some("coord-thread"),
+        )
+        .unwrap();
+        assert_eq!(paused["status"], json!("paused"));
+        let resumed = resume(
+            &conn,
+            &control_input(&hub_id, "goal-1", 2),
+            &coordinator,
+            Some("coord-thread"),
+        )
+        .unwrap();
+        assert_eq!(resumed["status"], json!("active"));
+        let activity = activity_rows(&conn, &hub_id);
+        assert_eq!(activity.len(), 2);
+        for row in &activity {
+            assert_eq!(row["actorKind"], json!("coordinator"));
+            assert_eq!(row["actorThreadId"], json!("coord-thread"));
+        }
+
+        assert_eq!(
+            error_of(update_goal_status_with_principal(
+                &conn,
+                &control_input(&hub_id, "goal-1", 3),
+                "stopped",
+                "goal-stopped",
+                "Stopped the project goal. Pending continuations were cancelled.",
+                &coordinator,
+                Some("coord-thread"),
+            )),
+            (
+                "Stopping a goal is a user action.".to_string(),
+                Some("forbidden")
+            )
+        );
+        assert_eq!(
+            get_goal(&conn, "goal-1").unwrap().unwrap()["status"],
+            json!("active")
+        );
+
+        let missing = control_input("no-such-hub", "missing-goal", 1);
+        assert_eq!(
+            error_of(pause(
+                &conn,
+                &missing,
+                &principal("worker", "whatever"),
+                Some("t-1"),
+            )),
+            (
+                "Goal controls require the user or coordinator.".to_string(),
+                Some("forbidden")
+            )
+        );
+        assert_eq!(
+            error_of(pause(
+                &conn,
+                &missing,
+                &principal("coordinator", "no-such-hub"),
+                Some("coord-thread"),
+            )),
+            (
+                "Project \"no-such-hub\" was not found.".to_string(),
+                Some("not-found")
+            )
+        );
+    }
+
+    #[test]
+    fn goal_controls_report_missing_cross_project_non_hub_and_resume_stopped_errors() {
+        let (conn, hub_id) = goal_control_conn();
+        let caller = user_principal();
+
+        assert_eq!(
+            error_of(pause(
+                &conn,
+                &control_input(&hub_id, "missing-goal", 1),
+                &caller,
+                None,
+            )),
+            ("Goal was not found.".to_string(), Some("not-found"))
+        );
+
+        insert_goal(&conn, "foreign-goal", "other-hub", "active");
+        assert_eq!(
+            error_of(pause(
+                &conn,
+                &control_input(&hub_id, "foreign-goal", 1),
+                &caller,
+                None,
+            )),
+            (
+                "Goal does not belong to this project.".to_string(),
+                Some("forbidden")
+            )
+        );
+
+        let ordinary = "ordinary-project".to_string();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'project','Ordinary',?2,NULL)",
+            rusqlite::params![ordinary, std::env::temp_dir().to_string_lossy()],
+        )
+        .unwrap();
+        insert_goal(&conn, "ordinary-goal", &ordinary, "active");
+        assert_eq!(
+            error_of(pause(
+                &conn,
+                &control_input(&ordinary, "ordinary-goal", 1),
+                &caller,
+                None,
+            )),
+            (
+                "The coordinator is only available on hubs.".to_string(),
+                Some("forbidden")
+            )
+        );
+
+        assert_eq!(
+            error_of(pause(
+                &conn,
+                &control_input("no-such-hub", "goal-1", 1),
+                &caller,
+                None,
+            )),
+            (
+                "Project \"no-such-hub\" was not found.".to_string(),
+                Some("not-found")
+            )
+        );
+
+        insert_goal(&conn, "stopped-goal", &hub_id, "stopped");
+        assert_eq!(
+            error_of(resume(
+                &conn,
+                &control_input(&hub_id, "stopped-goal", 1),
+                &caller,
+                None,
+            )),
+            (
+                "A stopped goal cannot be resumed.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(
+            get_goal(&conn, "stopped-goal").unwrap().unwrap()["status"],
+            json!("stopped")
+        );
+    }
+
+    #[test]
+    fn goal_controls_revision_conflict_leaves_state_untouched() {
+        let (conn, hub_id) = goal_control_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        for expected in [0, 2] {
+            assert_eq!(
+                error_of(pause(
+                    &conn,
+                    &control_input(&hub_id, "goal-1", expected),
+                    &user_principal(),
+                    None,
+                )),
+                (
+                    "This project record changed. Reload and retry with the latest revision."
+                        .to_string(),
+                    Some("conflict")
+                )
+            );
+        }
+        let stored = get_goal(&conn, "goal-1").unwrap().unwrap();
+        assert_eq!(stored["status"], json!("active"));
+        assert_eq!(stored["revision"], json!(1));
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 0);
+        assert_eq!(count_rows(&conn, "project_agent_receipts"), 0);
+    }
+
+    #[test]
+    fn stop_goal_interrupts_coordinator_and_open_goal_tasks_in_order() {
+        let (conn, hub_id) = goal_control_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        insert_config(&conn, &hub_id, "coord-thread");
+        insert_task(
+            &conn,
+            "t-running",
+            &hub_id,
+            "goal-1",
+            "running",
+            Some("thread-running"),
+            None,
+            "2026-01-03T00:00:00.000Z",
+        );
+        insert_task(
+            &conn,
+            "t-done",
+            &hub_id,
+            "goal-1",
+            "done",
+            Some("thread-done"),
+            None,
+            "2026-01-05T00:00:00.000Z",
+        );
+        insert_task(
+            &conn,
+            "t-cancelled",
+            &hub_id,
+            "goal-1",
+            "cancelled",
+            Some("thread-cancelled"),
+            None,
+            "2026-01-04T00:00:00.000Z",
+        );
+        insert_task(
+            &conn,
+            "t-unassigned",
+            &hub_id,
+            "goal-1",
+            "ready",
+            None,
+            None,
+            "2026-01-06T00:00:00.000Z",
+        );
+        insert_task(
+            &conn,
+            "t-archived",
+            &hub_id,
+            "goal-1",
+            "ready",
+            Some("thread-archived"),
+            Some("2026-01-02T00:00:00.000Z"),
+            "2026-01-07T00:00:00.000Z",
+        );
+        insert_task(
+            &conn,
+            "t-other-goal",
+            &hub_id,
+            "goal-2",
+            "ready",
+            Some("thread-other-goal"),
+            None,
+            "2026-01-08T00:00:00.000Z",
+        );
+        insert_task(
+            &conn,
+            "t-blocked",
+            &hub_id,
+            "goal-1",
+            "blocked",
+            Some("thread-blocked"),
+            None,
+            "2026-01-01T00:00:00.000Z",
+        );
+
+        let mut interrupts = Vec::new();
+        let stopped = stop_with_interrupts(
+            &conn,
+            &control_input(&hub_id, "goal-1", 1),
+            &user_principal(),
+            None,
+            &mut interrupts,
+        )
+        .unwrap();
+        assert_eq!(stopped["status"], json!("stopped"));
+        assert_eq!(stopped["revision"], json!(2));
+        assert_eq!(
+            interrupts,
+            vec![
+                "coord-thread".to_string(),
+                "thread-running".to_string(),
+                "thread-blocked".to_string(),
+            ]
+        );
+        let activity = activity_rows(&conn, &hub_id);
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0]["kind"], json!("goal-stopped"));
+        assert_eq!(activity[0]["actorThreadId"], json!(null));
+    }
+
+    #[test]
+    fn stop_goal_requires_config_after_saving_and_reports_task_list_failure() {
+        let (conn, hub_id) = goal_control_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        let mut interrupts = Vec::new();
+        assert_eq!(
+            error_of(stop_with_interrupts(
+                &conn,
+                &control_input(&hub_id, "goal-1", 1),
+                &user_principal(),
+                None,
+                &mut interrupts,
+            )),
+            (
+                "Project Coordinator is not configured.".to_string(),
+                Some("unconfigured")
+            )
+        );
+        assert!(interrupts.is_empty());
+        let stored = get_goal(&conn, "goal-1").unwrap().unwrap();
+        assert_eq!(stored["status"], json!("stopped"));
+        assert_eq!(stored["revision"], json!(2));
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 0);
+
+        let stopped_again = stop_with_interrupts(
+            &conn,
+            &control_input(&hub_id, "goal-1", 2),
+            &user_principal(),
+            None,
+            &mut interrupts,
+        )
+        .unwrap();
+        assert_eq!(stopped_again["revision"], json!(3));
+        assert!(interrupts.is_empty());
+        let activity = activity_rows(&conn, &hub_id);
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0]["kind"], json!("goal-stopped"));
+
+        let (conn, hub_id) = goal_control_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        insert_config(&conn, &hub_id, "coord-thread");
+        conn.execute("DROP TABLE project_agent_configs", []).unwrap();
+        let mut interrupts = Vec::new();
+        assert_eq!(
+            error_of(stop_with_interrupts(
+                &conn,
+                &control_input(&hub_id, "goal-1", 1),
+                &user_principal(),
+                None,
+                &mut interrupts,
+            )),
+            (
+                "Failed to load project coordinator.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert!(interrupts.is_empty());
+        assert_eq!(
+            get_goal(&conn, "goal-1").unwrap().unwrap()["status"],
+            json!("stopped")
+        );
+
+        let (conn, hub_id) = goal_control_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        insert_config(&conn, &hub_id, "coord-thread");
+        conn.execute("DROP TABLE project_agent_tasks", []).unwrap();
+        let mut interrupts = Vec::new();
+        assert_eq!(
+            error_of(stop_with_interrupts(
+                &conn,
+                &control_input(&hub_id, "goal-1", 1),
+                &user_principal(),
+                None,
+                &mut interrupts,
+            )),
+            (
+                "Failed to list managed workers.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(interrupts, vec!["coord-thread".to_string()]);
+        assert_eq!(
+            get_goal(&conn, "goal-1").unwrap().unwrap()["status"],
+            json!("stopped")
+        );
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 0);
+    }
+
+    #[test]
+    fn goal_controls_report_activity_persist_failure() {
+        let (conn, hub_id) = goal_control_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        conn.execute("DROP TABLE project_agent_activity", []).unwrap();
+        assert_eq!(
+            error_of(pause(
+                &conn,
+                &control_input(&hub_id, "goal-1", 1),
+                &user_principal(),
+                None,
+            )),
+            (
+                "Failed to record project activity.".to_string(),
+                Some("invalid")
+            )
+        );
+        let stored = get_goal(&conn, "goal-1").unwrap().unwrap();
+        assert_eq!(stored["status"], json!("paused"));
+        assert_eq!(stored["revision"], json!(2));
+        assert_eq!(count_rows(&conn, "project_agent_receipts"), 0);
     }
 }
