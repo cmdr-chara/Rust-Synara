@@ -659,7 +659,7 @@ fn root_within(candidate: &str, ancestor: &str) -> bool {
 }
 
 fn home_dir() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| "/Users/devin".to_string())
+    crate::server_lifecycle::user_home_dir()
 }
 
 /// Live thread state the coordinator-status resolver needs.
@@ -809,11 +809,10 @@ fn is_group_coordinator_host(kind: Option<&str>, workspace_root: Option<&str>) -
     let (Some(k), Some(w)) = (kind, workspace_root) else {
         return false;
     };
-    let home = home_dir();
-    let chat_root = format!("{home}/Documents/Synara");
+    let (_, _, studio_root, groups_root) = crate::server_lifecycle::canonical_workspace_roots();
     match k {
-        "studio" => root_within(w, &format!("{chat_root}/Studio")),
-        "group" => root_within(w, &format!("{chat_root}/Groups")),
+        "studio" => root_within(w, &studio_root.to_string_lossy()),
+        "group" => root_within(w, &groups_root.to_string_lossy()),
         _ => false,
     }
 }

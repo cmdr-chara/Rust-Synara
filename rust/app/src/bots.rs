@@ -227,20 +227,12 @@ fn slugify(name: &str) -> String {
 }
 
 fn groups_root() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/devin".to_string());
-    format!("{home}/Documents/Synara/Groups")
+    let (_, _, _, groups_root) = crate::server_lifecycle::canonical_workspace_roots();
+    groups_root.to_string_lossy().to_string()
 }
 
 fn prepare_workspace(path: &str) -> Result<(), WsErr> {
-    std::fs::create_dir_all(path).map_err(|e| err(format!("create bot workspace: {e}")))?;
-    let instructions = "# Hub workspace\n\nThis folder is the coordinator's scratch space for this Synara Hub.\n\nThe hub's instructions live in Synara Hub settings. Do not treat this folder as the source of those instructions.\n";
-    for file in ["AGENTS.md", "CLAUDE.md"] {
-        let p = std::path::Path::new(path).join(file);
-        if !p.exists() {
-            let _ = std::fs::write(p, instructions);
-        }
-    }
-    Ok(())
+    crate::workspace_scaffold::prepare_group_workspace_root(path)
 }
 
 fn provider_binary_available(provider: &str) -> bool {
@@ -515,21 +507,28 @@ fn create_bot_record(payload: &Value, kind: &str) -> Result<Value, WsErr> {
     let project_id = format!("bot-{}", uuid_v4());
     let slug = slugify(name);
     let suffix = &project_id.replace("bot-", "")[..8];
-    let root = format!("{}/{}-{}", groups_root(), slug, suffix);
+    let root = std::path::Path::new(&groups_root())
+        .join(format!("{slug}-{suffix}"))
+        .to_string_lossy()
+        .to_string();
     prepare_workspace(&root)?;
     let stamp = now();
-    crate::orchestration_engine::handle(
-        "orchestration.dispatchCommand",
-        &json!({
-            "type":"project.create",
-            "commandId": uuid_v4(),
-            "projectId": project_id,
-            "title": name,
-            "workspaceRoot": root,
-            "kind": "group",
-            "createdAt": stamp,
-            "defaultModelSelection": model,
-        }),
+    let create_project = json!({
+        "type":"project.create",
+        "commandId": uuid_v4(),
+        "projectId": project_id,
+        "title": name,
+        "workspaceRoot": root,
+        "kind": "group",
+        "createWorkspaceRootIfMissing": true,
+        "createdAt": stamp,
+        "defaultModelSelection": model,
+    });
+    // Bot creation is server-internal like upstream MateService: entering through
+    // the public dispatch normalizer would rederive the group folder and orphan
+    // the workspace prepared above.
+    crate::orchestration_engine::project_create(
+        create_project.as_object().expect("bot project command is an object"),
     )?;
     let goal = if instructions.is_empty() { role.to_string() } else { instructions.clone() };
     crate::project_agent::handle(
