@@ -413,6 +413,42 @@ fn validate_mascot(mascot: &Value) -> Result<(), WsErr> {
     Ok(())
 }
 
+fn normalized_create_mascot(kind: &str, input: Option<&Value>) -> Result<Value, WsErr> {
+    let Some(input) = input.filter(|value| !value.is_null()) else {
+        return Ok(if kind == "main" {
+            json!({"shape":"synara","color":"#1a80fa"})
+        } else {
+            json!({"shape":"circle","color":"#ff6b0d"})
+        });
+    };
+    validate_mascot(input)?;
+    let fallback_color = if kind == "main" { "#1a80fa" } else { "#ff6b0d" };
+    let color = input.get("color").and_then(Value::as_str).unwrap_or(fallback_color);
+    let shape = if kind == "main" {
+        "synara"
+    } else {
+        match input.get("shape").and_then(Value::as_str).unwrap_or("circle") {
+            "synara" => "circle",
+            other => other,
+        }
+    };
+    Ok(json!({"shape": shape, "color": color}))
+}
+
+fn normalized_update_scope(kind: &str, existing: &Value, input: Option<&Value>) -> Value {
+    let existing_scope = existing
+        .get("scope")
+        .cloned()
+        .unwrap_or_else(|| json!({"projects":"all","paths":[]}));
+    if kind == "main" {
+        return existing_scope;
+    }
+    input
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or(existing_scope)
+}
+
 fn normalized_update_mascot(kind: &str, existing: &Value, input: Option<&Value>) -> Result<Value, WsErr> {
     let Some(input) = input.filter(|value| !value.is_null()) else {
         return existing
@@ -715,15 +751,8 @@ fn create_bot_record(payload: &Value, kind: &str) -> Result<Value, WsErr> {
     let scope = payload.get("scope").cloned().unwrap_or_else(|| {
         json!({"projects":"all","paths":[]})
     });
-    let mascot = payload.get("mascot").cloned().unwrap_or_else(|| {
-        if kind == "main" {
-            json!({"shape":"synara","color":"#1a80fa"})
-        } else {
-            json!({"shape":"circle","color":"#ff6b0d"})
-        }
-    });
+    let mascot = normalized_create_mascot(kind, payload.get("mascot"))?;
     validate_scope(&scope)?;
-    validate_mascot(&mascot)?;
     validate_pinned_skills(&payload.get("pinnedSkills").cloned().unwrap_or(json!([])))?;
     let autonomy = payload
         .get("autonomy")
@@ -817,9 +846,19 @@ fn ensure_main(payload: &Value) -> Result<Value, WsErr> {
         return Ok(row);
     }
     drop(conn);
-    let mut input = payload.clone();
-    input["name"] = json!("SynBot");
-    input["role"] = json!("Routes work to the right bot");
+    let mut input = json!({
+        "name": "SynBot",
+        "role": "Routes work to the right bot",
+        "mascot": {"shape":"synara","color":"#1a80fa"},
+        "instructions": "",
+        "scope": {"projects":"all","paths":[]},
+        "autonomy": "auto",
+        "pinnedSkills": [],
+        "pinned": true,
+    });
+    if let Some(model) = payload.get("modelSelection").cloned() {
+        input["modelSelection"] = model;
+    }
     create_bot_record(&input, "main")
 }
 
@@ -863,7 +902,7 @@ fn update_bot(payload: &Value) -> Result<Value, WsErr> {
     let name = payload.get("name").and_then(Value::as_str).unwrap_or(&config_name);
     let role = payload.get("role").and_then(Value::as_str).unwrap_or_else(|| existing.get("role").and_then(Value::as_str).unwrap_or(""));
     let autonomy = payload.get("autonomy").and_then(Value::as_str).unwrap_or_else(|| existing.get("autonomy").and_then(Value::as_str).unwrap_or("auto"));
-    let scope = payload.get("scope").cloned().unwrap_or_else(|| existing.get("scope").cloned().unwrap_or(json!({"projects":"all","paths":[]})));
+    let scope = normalized_update_scope(&kind, &existing, payload.get("scope"));
     let mascot = normalized_update_mascot(&kind, &existing, payload.get("mascot"))?;
     let skills = payload.get("pinnedSkills").cloned().unwrap_or_else(|| existing.get("pinnedSkills").cloned().unwrap_or(json!([])));
     let pinned = payload.get("pinned").and_then(Value::as_bool).unwrap_or_else(|| existing.get("pinned").and_then(Value::as_bool).unwrap_or(false));
@@ -935,7 +974,9 @@ fn update_bot(payload: &Value) -> Result<Value, WsErr> {
         "UPDATE bot_profiles SET role=?2,mascot_shape=?3,mascot_color=?4,scope_json=?5,autonomy=?6,pinned_skills_json=?7,pinned=?8,task_model_selection_json=?10,revision=revision+1,updated_at=?9 WHERE project_id=?1",
         params![id,role,mascot.get("shape").and_then(Value::as_str).unwrap_or("circle"),mascot.get("color").and_then(Value::as_str).unwrap_or("#ff6b0d"),scope.to_string(),autonomy,skills.to_string(),if pinned{1}else{0},now(),task_model.as_ref().map(Value::to_string)],
     ).map_err(|e| err(format!("update bot profile: {e}")))?;
-    sync_scope_links(&conn, id, &scope)?;
+    if kind != "main" && payload.get("scope").is_some_and(|value| !value.is_null()) {
+        sync_scope_links(&conn, id, &scope)?;
+    }
     bump_shell_sequence(&conn);
     load_bot(&conn, id)
 }
@@ -3210,6 +3251,63 @@ mod tests {
         assert_eq!(drafts[0].get("name").and_then(Value::as_str),Some("Solo"));
         assert!(found.is_empty());
         assert!(message.contains("one project"));
+    }
+
+    #[test]
+    fn create_mascot_normalizes_synara_for_non_main_and_locks_main_shape() {
+        let circle = normalized_create_mascot(
+            "bot",
+            Some(&json!({"shape":"synara","color":"#ff6b0d"})),
+        )
+        .unwrap();
+        assert_eq!(circle, json!({"shape":"circle","color":"#ff6b0d"}));
+        let star = normalized_create_mascot(
+            "bot",
+            Some(&json!({"shape":"star","color":"#d9a400"})),
+        )
+        .unwrap();
+        assert_eq!(star, json!({"shape":"star","color":"#d9a400"}));
+        let main = normalized_create_mascot(
+            "main",
+            Some(&json!({"shape":"square","color":"#2fb36b"})),
+        )
+        .unwrap();
+        assert_eq!(main, json!({"shape":"synara","color":"#2fb36b"}));
+        assert_eq!(
+            normalized_create_mascot("bot", None).unwrap(),
+            json!({"shape":"circle","color":"#ff6b0d"})
+        );
+        assert_eq!(
+            normalized_create_mascot("main", None).unwrap(),
+            json!({"shape":"synara","color":"#1a80fa"})
+        );
+        assert!(normalized_create_mascot(
+            "bot",
+            Some(&json!({"shape":"robot","color":"#ff6b0d"})),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn update_scope_locks_main_and_uses_input_for_other_bots() {
+        let existing = json!({"scope":{"projects":"all","paths":[]}});
+        let requested = json!({"projects":["p1"],"paths":["src/**"]});
+        assert_eq!(
+            normalized_update_scope("main", &existing, Some(&requested)),
+            existing["scope"]
+        );
+        assert_eq!(
+            normalized_update_scope("main", &existing, None),
+            existing["scope"]
+        );
+        assert_eq!(
+            normalized_update_scope("bot", &existing, Some(&requested)),
+            requested
+        );
+        assert_eq!(
+            normalized_update_scope("bot", &existing, None),
+            existing["scope"]
+        );
     }
 
     #[test]
