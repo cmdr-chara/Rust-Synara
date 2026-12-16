@@ -291,16 +291,83 @@ fn command_label(command: &std::process::Command) -> String {
     }
 }
 
-fn decode_output(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_string(),
-        Err(error) if error.error_len().is_none() => {
-            // Node's StringDecoder holds an incomplete trailing sequence instead
-            // of turning it into U+FFFD when capture stops at the limit.
-            String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+/// Mirrors Node's `StringDecoder("utf8")`: incomplete trailing sequences are
+/// held across chunks and emitted as U+FFFD only when the stream ends.
+#[derive(Default)]
+struct StreamUtf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl StreamUtf8Decoder {
+    fn decode_chunk(&mut self, input: &[u8], flush: bool) -> String {
+        let mut bytes = std::mem::take(&mut self.pending);
+        bytes.extend_from_slice(input);
+        let mut output = String::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            match std::str::from_utf8(&bytes[offset..]) {
+                Ok(text) => {
+                    output.push_str(text);
+                    break;
+                }
+                Err(error) => {
+                    let valid_up_to = error.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(text) =
+                            std::str::from_utf8(&bytes[offset..offset + valid_up_to])
+                        {
+                            output.push_str(text);
+                        }
+                        offset += valid_up_to;
+                    }
+                    match error.error_len() {
+                        Some(length) => {
+                            output.push('\u{FFFD}');
+                            offset += length;
+                        }
+                        None => {
+                            if flush {
+                                output.push('\u{FFFD}');
+                            } else {
+                                self.pending.extend_from_slice(&bytes[offset..]);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+        output
     }
+
+    fn write(&mut self, input: &[u8]) -> String {
+        self.decode_chunk(input, false)
+    }
+
+    fn end(&mut self) -> String {
+        self.decode_chunk(&[], true)
+    }
+}
+
+fn decode_output(bytes: &[u8], truncated: bool) -> String {
+    let mut decoder = StreamUtf8Decoder::default();
+    let mut text = decoder.write(bytes);
+    // Node skips `decoder.end()` when capture stopped at the byte limit so a
+    // split trailing code point never turns into a replacement character.
+    if !truncated {
+        text.push_str(&decoder.end());
+    }
+    text
+}
+
+fn invoke_output_callback(callback: &CliOutputCallback, text: &str, is_stderr: bool) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut callback = match callback.lock() {
+            Ok(callback) => callback,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        callback(text, is_stderr);
+    }));
 }
 
 #[derive(Default)]
@@ -373,6 +440,8 @@ fn spawn_capture_reader<R: std::io::Read + Send + 'static>(
     output_callback: Option<CliOutputCallback>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        let is_stderr = matches!(stream, CaptureStream::Stderr);
+        let mut observer_decoder = StreamUtf8Decoder::default();
         let mut buffer = [0_u8; 8192];
         loop {
             match pipe.read(&mut buffer) {
@@ -393,10 +462,9 @@ fn spawn_capture_reader<R: std::io::Read + Send + 'static>(
                         )
                     };
                     if let Some(callback) = &output_callback {
-                        let text = decode_output(&buffer[..read]);
-                        let is_stderr = matches!(stream, CaptureStream::Stderr);
-                        if let Ok(mut callback) = callback.lock() {
-                            callback(&text, is_stderr);
+                        let text = observer_decoder.write(&buffer[..read]);
+                        if !text.is_empty() {
+                            invoke_output_callback(callback, &text, is_stderr);
                         }
                     }
                     if should_kill {
@@ -404,6 +472,12 @@ fn spawn_capture_reader<R: std::io::Read + Send + 'static>(
                     }
                 }
                 Err(_) => break,
+            }
+        }
+        if let Some(callback) = &output_callback {
+            let text = observer_decoder.end();
+            if !text.is_empty() {
+                invoke_output_callback(callback, &text, is_stderr);
             }
         }
     })
@@ -450,6 +524,14 @@ pub(crate) fn run_command_capture_with_timeout_output_and_cancellation(
     }
 
     let label = command_label(&command);
+    if cancellation
+        .as_ref()
+        .is_some_and(|token| token.load(std::sync::atomic::Ordering::SeqCst))
+    {
+        return Err(CliCommandError::Run(format!(
+            "Command cancelled before completion: {label}"
+        )));
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_cancel = cancel.clone();
@@ -527,8 +609,14 @@ pub(crate) fn run_command_capture_with_timeout_output_and_cancellation(
                             } else {
                                 Ok(CliCommandCapture {
                                     code: status.code().unwrap_or(-1),
-                                    stdout: decode_output(&capture.stdout),
-                                    stderr: decode_output(&capture.stderr),
+                                    stdout: decode_output(
+                                        &capture.stdout,
+                                        capture.stdout_truncated,
+                                    ),
+                                    stderr: decode_output(
+                                        &capture.stderr,
+                                        capture.stderr_truncated,
+                                    ),
                                     timed_out: false,
                                     stdout_truncated: capture.stdout_truncated,
                                     stderr_truncated: capture.stderr_truncated,
@@ -849,5 +937,110 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, CliCommandError::Run(_)));
         assert!(error.message().contains("exceeded stdout buffer limit (5 bytes)"));
+    }
+
+    #[test]
+    fn streaming_decoder_matches_node_string_decoder_across_chunks() {
+        let mut split = StreamUtf8Decoder::default();
+        assert_eq!(split.write(&[0xe2]), "");
+        assert_eq!(split.write(&[0x82, 0xac]), "€");
+        assert_eq!(split.end(), "");
+
+        let mut partial = StreamUtf8Decoder::default();
+        assert_eq!(partial.write(&[0xe2, 0x82]), "");
+        assert_eq!(partial.end(), "\u{FFFD}");
+
+        let mut invalid = StreamUtf8Decoder::default();
+        assert_eq!(invalid.write(&[0xe2, 0x82, 0xff]), "��");
+        assert_eq!(invalid.end(), "");
+    }
+
+    #[test]
+    fn captured_output_drops_only_truncated_trailing_sequences() {
+        // Mirrors upstream: truncation at a byte cap never emits a replacement
+        // character, while an intact stream ending mid-codepoint does.
+        assert_eq!(decode_output(&[b'a', b'b', 0xe2, 0x82], true), "ab");
+        assert_eq!(decode_output(&[0xe2], false), "\u{FFFD}");
+        assert_eq!(decode_output(&[0xe2, 0x82, 0xac], false), "€");
+    }
+
+    #[test]
+    fn output_observer_panics_do_not_break_capture() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("cmd.exe");
+            command.args(["/C", "echo observer-ok"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "echo observer-ok"]);
+            command
+        };
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let callback: CliOutputCallback =
+            std::sync::Arc::new(std::sync::Mutex::new(|_chunk: &str, _stderr: bool| {
+                panic!("observer failed");
+            }));
+        let output = run_command_capture_with_timeout_and_output_callback(
+            command,
+            std::time::Duration::from_secs(3),
+            None,
+            CliCommandOptions::default(),
+            Some(callback),
+        )
+        .unwrap();
+        assert_eq!(output.code, 0);
+        assert!(output.stdout.contains("observer-ok"), "{}", output.stdout);
+    }
+
+    #[test]
+    fn pre_cancelled_token_rejects_without_spawning() {
+        let root = std::env::temp_dir().join(format!(
+            "synara-process-cancel-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = root.join("spawned");
+        let marker_arg = marker.to_string_lossy().to_string();
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("cmd.exe");
+            command.args(["/C", &format!("echo ran> \"{marker_arg}\"")]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", &format!("echo ran > \"{marker_arg}\"")]);
+            command
+        };
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let cancellation: CliCancellationToken =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let error = run_command_capture_with_timeout_output_and_cancellation(
+            command,
+            std::time::Duration::from_secs(3),
+            None,
+            CliCommandOptions::default(),
+            None,
+            Some(cancellation),
+        )
+        .unwrap_err();
+        assert!(matches!(error, CliCommandError::Run(_)));
+        assert!(error.message().contains("cancelled"));
+        assert!(!marker.exists(), "cancelled command must not spawn");
+        let _ = std::fs::remove_dir_all(root);
     }
 }
