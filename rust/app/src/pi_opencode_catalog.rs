@@ -2,10 +2,12 @@
 //!
 //! Upstream registers the validated catalog into the in-process SDK runtime.
 //! The Rust backend drives the official `pi` CLI as a subprocess instead, so
-//! the same outcome is reached through the SDK's native composition point:
-//! `<agentDir>/models.json`, which the official CLI merges over its built-in
-//! provider base on every start. User-defined entries always win collisions,
-//! matching upstream's "user registrations still win" ordering.
+//! the same outcome is reached through the SDK's native composition points:
+//! `<agentDir>/models-store.json` persists the refreshed catalog exactly like
+//! Pi 1.4.0 `FileModelsStore` (the CLI restores that provider overlay on
+//! start), and `<agentDir>/models.json` carries the same entries over its
+//! built-in provider base. User-defined `models.json` entries always win
+//! collisions, matching upstream's "user registrations still win" ordering.
 //!
 //! Everything fetched is public metadata: no credentials are read, written,
 //! or replayed — `auth.json` credentials are inspected only for the upstream
@@ -1165,11 +1167,67 @@ fn provider_route_outside_allowlist(provider: Option<&Value>) -> bool {
     false
 }
 
-fn write_atomic(path: &std::path::Path, content: &str) -> Result<(), WsErr> {
+fn write_atomic(path: &std::path::Path, content: &str, file: &str) -> Result<(), WsErr> {
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, content).map_err(|e| err(format!("models.json write: {e}")))?;
-    std::fs::rename(&tmp, path).map_err(|e| err(format!("models.json rename: {e}")))?;
+    std::fs::write(&tmp, content).map_err(|e| err(format!("{file} write: {e}")))?;
+    std::fs::rename(&tmp, path).map_err(|e| err(format!("{file} rename: {e}")))?;
     Ok(())
+}
+
+const MODELS_STORE_FILE: &str = "models-store.json";
+
+/// Pi 1.4.0 `FileModelsStore`: a provider-id map of persisted catalog entries.
+/// Malformed content fails closed like the SDK's parse-inside-lock error, so
+/// another writer's file is never rewritten from an empty document.
+fn read_models_store(agent_dir: &std::path::Path) -> Option<Value> {
+    let text = std::fs::read_to_string(agent_dir.join(MODELS_STORE_FILE)).ok()?;
+    let value: Value = serde_json::from_str(strip_bom(&text)).ok()?;
+    value.is_object().then_some(value)
+}
+
+fn published_catalog_entries(store: Option<&Value>) -> Vec<Value> {
+    store
+        .and_then(|store| store.pointer("/opencode/models"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// An entry written by a previous refresh is exactly equal to the catalog entry
+/// published then, so it is replaced wholesale and a retired model disappears.
+/// Anything else is user-authored (including an edited entry that reuses a
+/// catalog id) and stays authoritative across refreshes.
+fn is_published_catalog_entry(model: &Value, published: &[Value]) -> bool {
+    published.iter().any(|entry| entry == model)
+}
+
+/// Publish the refreshed catalog to `<agentDir>/models-store.json` in the exact
+/// Pi 1.4.0 `FileModelsStore` shape: `{ "<provider>": { models, checkedAt,
+/// lastModified } }`. Other providers' entries are preserved, and the file is
+/// the same one the CLI restores its provider overlay from on the next start.
+fn persist_models_store(agent_dir: &std::path::Path, models: &[Value]) {
+    let path = agent_dir.join(MODELS_STORE_FILE);
+    let mut root = match read_models_store(agent_dir) {
+        Some(root) => root,
+        None if path.exists() => return,
+        None => json!({}),
+    };
+    let Some(root) = root.as_object_mut() else {
+        return;
+    };
+    root.insert(
+        "opencode".to_string(),
+        json!({
+            "models": models,
+            "checkedAt": now_ms(),
+            "lastModified": now_ms(),
+        }),
+    );
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let serialized = serde_json::to_string_pretty(&root).unwrap_or_default();
+    let _ = write_atomic(&path, &serialized, MODELS_STORE_FILE);
 }
 
 fn environment_key_matches(key: &str, name: &str) -> bool {
@@ -1333,7 +1391,10 @@ fn refresh_pi_opencode_catalog_with_auth(agent_dir: &std::path::Path, auth_prese
         }
     };
 
-    // Merge: user-defined per-id entries win; catalog fills the rest.
+    // Merge: catalog entries published by the previous refresh are replaced
+    // wholesale, user-defined per-id entries win, and the catalog fills the rest.
+    let models_store = read_models_store(agent_dir);
+    let published = published_catalog_entries(models_store.as_ref());
     let mut root = if existing.is_object() {
         existing.clone()
     } else {
@@ -1356,29 +1417,30 @@ fn refresh_pi_opencode_catalog_with_auth(agent_dir: &std::path::Path, auth_prese
         *opencode = json!({});
     }
     let oc_obj = opencode.as_object_mut().unwrap();
-    let user_ids: std::collections::HashSet<String> = oc_obj
+    // Only entries this harness did not publish are user-authored.
+    let mut merged: Vec<Value> = oc_obj
         .get("models")
         .and_then(Value::as_array)
         .map(|items| {
             items
                 .iter()
-                .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                .filter(|model| !is_published_catalog_entry(model, &published))
+                .cloned()
                 .collect()
         })
         .unwrap_or_default();
-    let mut merged: Vec<Value> = oc_obj
-        .get("models")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    for model in models {
+    let user_ids: std::collections::HashSet<String> = merged
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    for model in &models {
         let dominated = model
             .get("id")
             .and_then(Value::as_str)
             .map(|id| user_ids.contains(id))
             .unwrap_or(false);
         if !dominated {
-            merged.push(model);
+            merged.push(model.clone());
         }
     }
     oc_obj.insert("models".to_string(), Value::Array(merged));
@@ -1386,7 +1448,8 @@ fn refresh_pi_opencode_catalog_with_auth(agent_dir: &std::path::Path, auth_prese
         let _ = std::fs::create_dir_all(parent);
     }
     let serialized = serde_json::to_string_pretty(&root).unwrap_or_default();
-    let _ = write_atomic(&models_path, &serialized);
+    let _ = write_atomic(&models_path, &serialized, "models.json");
+    persist_models_store(agent_dir, &models);
 }
 
 pub fn refresh_pi_opencode_catalog(agent_dir: &std::path::Path) {
@@ -1429,6 +1492,28 @@ pub fn refresh_for_instance(instance_id: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // PUBLIC_CATALOG is process-global; serialize tests that seed it and clear
+    // it afterward so one test's catalog cannot leak into another's refresh.
+    static CATALOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CatalogTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for CatalogTestGuard {
+        fn drop(&mut self) {
+            if let Ok(mut cache) = PUBLIC_CATALOG.lock() {
+                *cache = None;
+            }
+        }
+    }
+
+    fn lock_catalog() -> CatalogTestGuard {
+        CatalogTestGuard {
+            _lock: CATALOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
 
     fn valid_model(id: &str) -> Value {
         json!({
@@ -1515,6 +1600,7 @@ mod tests {
 
     #[test]
     fn user_entries_win_merge() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!("pi-catalog-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1554,6 +1640,7 @@ mod tests {
 
     #[test]
     fn foreign_user_baseurl_skips_refresh() {
+        let _catalog = lock_catalog();
         let dir =
             std::env::temp_dir().join(format!("pi-catalog-test-foreign-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1578,6 +1665,7 @@ mod tests {
 
     #[test]
     fn foreign_provider_and_custom_routes_skip_refresh() {
+        let _catalog = lock_catalog();
         let cases = [
             r#"{"providers": {"opencode": {"models": [{"id": "custom", "api": "unsupported-protocol", "baseUrl": "https://opencode.ai/zen/v1"}]}}}"#,
             r#"{"providers": {"opencode": {"models": [{"id": "custom", "api": "unsupported-protocol"}]}}}"#,
@@ -1615,6 +1703,7 @@ mod tests {
 
     #[test]
     fn provider_baseurl_overrides_builtin_routes_even_without_an_api() {
+        let _catalog = lock_catalog();
         let cases = [
             r#"{"providers": {"opencode": {"baseUrl": "https://custom.example/v1"}}}"#,
             r#"{"providers": {"opencode": {"baseUrl": "https://opencode.ai/zen/v1"}}}"#,
@@ -1648,6 +1737,7 @@ mod tests {
 
     #[test]
     fn allowed_provider_api_default_still_merges_catalog() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-effective-allowed-{}",
             crate::orchestration_engine::uuid_v4()
@@ -1688,6 +1778,7 @@ mod tests {
 
     #[test]
     fn provider_api_alone_does_not_skip_refresh() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-provider-api-only-{}",
             crate::orchestration_engine::uuid_v4()
@@ -1726,6 +1817,7 @@ mod tests {
 
     #[test]
     fn custom_model_without_api_uses_builtin_route_defaults() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-custom-defaults-{}",
             crate::orchestration_engine::uuid_v4()
@@ -1767,6 +1859,7 @@ mod tests {
 
     #[test]
     fn model_overrides_cannot_change_effective_routes() {
+        let _catalog = lock_catalog();
         let cases = [
             r#"{"providers": {"opencode": {"modelOverrides": {"custom": {"api": "unsupported-protocol", "baseUrl": "https://opencode.ai/zen/v1"}}}}}"#,
             r#"{"providers": {"opencode": {"modelOverrides": {"custom": {"api": "openai-responses", "baseUrl": "https://custom.example/v1"}}}}}"#,
@@ -1813,6 +1906,7 @@ mod tests {
 
     #[test]
     fn allowed_model_overrides_still_merge_catalog() {
+        let _catalog = lock_catalog();
         let cases = [
             r#"{"providers": {"opencode": {"models": [{"id": "user-model", "name": "Custom", "api": "openai-responses", "baseUrl": "https://opencode.ai/inference/openai/v1", "reasoning": false, "input": ["text"], "contextWindow": 8000, "maxTokens": 1000}], "modelOverrides": {"user-model": {"contextWindow": 16000}}}}}"#,
             r#"{"providers": {"opencode": {"modelOverrides": {"user-model": {"api": "openai-responses", "baseUrl": "https://opencode.ai/zen/v1"}}}}}"#,
@@ -1964,6 +2058,7 @@ mod tests {
 
     #[test]
     fn instance_environment_controls_offline_and_opencode_env_auth() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-env-{}",
             crate::orchestration_engine::uuid_v4()
@@ -2016,6 +2111,7 @@ mod tests {
 
     #[test]
     fn runtime_config_provider_api_key_grants_catalog_auth() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-config-auth-{}",
             crate::orchestration_engine::uuid_v4()
@@ -2050,6 +2146,7 @@ mod tests {
 
     #[test]
     fn standalone_refresh_accepts_runtime_config_provider_api_key() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-standalone-config-auth-{}",
             crate::orchestration_engine::uuid_v4()
@@ -2080,6 +2177,7 @@ mod tests {
 
     #[test]
     fn runtime_config_provider_api_key_env_template_uses_effective_environment() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-config-template-{}",
             crate::orchestration_engine::uuid_v4()
@@ -2134,6 +2232,7 @@ mod tests {
 
     #[test]
     fn runtime_config_command_key_counts_but_other_provider_key_does_not() {
+        let _catalog = lock_catalog();
         let command_dir = std::env::temp_dir().join(format!(
             "pi-catalog-config-command-{}",
             crate::orchestration_engine::uuid_v4()
@@ -2222,6 +2321,7 @@ mod tests {
 
     #[test]
     fn models_json_comments_and_bom_grant_auth_and_merge_catalog() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-jsonc-auth-{}",
             crate::orchestration_engine::uuid_v4()
@@ -2271,6 +2371,7 @@ mod tests {
 
     #[test]
     fn models_json_comments_preserve_foreign_route_guard() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-jsonc-foreign-{}",
             crate::orchestration_engine::uuid_v4()
@@ -2308,6 +2409,7 @@ mod tests {
 
     #[test]
     fn malformed_models_json_fails_closed_without_panicking() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-malformed-{}",
             crate::orchestration_engine::uuid_v4()
@@ -2349,6 +2451,7 @@ mod tests {
 
     #[test]
     fn invalid_models_json_schema_fails_closed_for_auth_and_merge() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-schema-auth-{}",
             crate::orchestration_engine::uuid_v4()
@@ -2389,6 +2492,7 @@ mod tests {
 
     #[test]
     fn invalid_sibling_provider_invalidates_whole_models_config() {
+        let _catalog = lock_catalog();
         let dir = std::env::temp_dir().join(format!(
             "pi-catalog-schema-sibling-{}",
             crate::orchestration_engine::uuid_v4()
@@ -2967,6 +3071,7 @@ mod tests {
 
     #[test]
     fn presence_only_auth_entry_no_longer_triggers_a_catalog_merge() {
+        let _catalog = lock_catalog();
         let dir = temp_auth_dir("pi-catalog-auth-gate");
         std::fs::write(
             dir.join("auth.json"),
@@ -3009,6 +3114,285 @@ mod tests {
             .pointer("/providers/opencode/models")
             .is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn opencode_model_ids(value: &Value) -> Vec<&str> {
+        value
+            .pointer("/providers/opencode/models")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|model| model.get("id").and_then(Value::as_str))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn store_model_ids(value: &Value) -> Vec<&str> {
+        value
+            .pointer("/opencode/models")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|model| model.get("id").and_then(Value::as_str))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn read_store(dir: &std::path::Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("models-store.json")).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn persisted_catalog_matches_pi_1_4_0_file_models_store() {
+        let _catalog = lock_catalog();
+        let dir = temp_auth_dir("pi-catalog-store-shape");
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models-store.json"),
+            r#"{"other":{"models":[],"checkedAt":1}}"#,
+        )
+        .unwrap();
+        if let Ok(mut cache) = PUBLIC_CATALOG.lock() {
+            *cache = Some(Cache {
+                models: vec![valid_model("catalog-a"), valid_model("catalog-b")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+
+        refresh_pi_opencode_catalog(&dir);
+
+        let store = read_store(&dir);
+        let entry = store.get("opencode").expect("opencode store entry");
+        assert_eq!(store_model_ids(&store), vec!["catalog-a", "catalog-b"]);
+        // Upstream publishes both freshness fields as Date.now() milliseconds.
+        for key in ["checkedAt", "lastModified"] {
+            assert!(
+                entry
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .is_some_and(|value| value > 0.0),
+                "{key}"
+            );
+        }
+        // Another provider's persisted catalog is preserved verbatim.
+        assert_eq!(store.pointer("/other/checkedAt"), Some(&json!(1)));
+
+        // The same entries stay in models.json for CLI composition.
+        let written = read_models_json(&dir);
+        assert_eq!(opencode_model_ids(&written), store_model_ids(&store));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retired_catalog_models_disappear_while_user_models_stay_authoritative() {
+        let _catalog = lock_catalog();
+        let dir = temp_auth_dir("pi-catalog-store-retired");
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
+        let published_a = valid_model("catalog-a");
+        let published_b = valid_model("catalog-b");
+        std::fs::write(
+            dir.join("models-store.json"),
+            json!({"opencode": {"models": [published_a.clone(), published_b.clone()], "checkedAt": 1}})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models.json"),
+            json!({"providers": {
+                "opencode": {"models": [
+                    {"id": "user-model", "api": "openai-responses", "baseUrl": "https://opencode.ai/zen/v1"},
+                    published_a,
+                    published_b,
+                ]},
+                "other": {"models": []},
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        if let Ok(mut cache) = PUBLIC_CATALOG.lock() {
+            *cache = Some(Cache {
+                models: vec![valid_model("catalog-a")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+
+        refresh_pi_opencode_catalog(&dir);
+
+        let written = read_models_json(&dir);
+        // catalog-b is retired, user-model survives, catalog-a is not duplicated.
+        assert_eq!(opencode_model_ids(&written), vec!["user-model", "catalog-a"]);
+        assert!(written.pointer("/providers/other/models").is_some());
+        assert_eq!(
+            store_model_ids(&read_store(&dir)),
+            vec!["catalog-a"],
+            "store is replaced with the refreshed catalog"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edited_entry_sharing_a_catalog_id_stays_user_authored() {
+        let _catalog = lock_catalog();
+        let dir = temp_auth_dir("pi-catalog-store-edited");
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
+        let published = valid_model("catalog-a");
+        let mut edited = published.clone();
+        edited["name"] = json!("My A");
+        std::fs::write(
+            dir.join("models-store.json"),
+            json!({"opencode": {"models": [published], "checkedAt": 1}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models.json"),
+            json!({"providers": {"opencode": {"models": [edited]}}}).to_string(),
+        )
+        .unwrap();
+        if let Ok(mut cache) = PUBLIC_CATALOG.lock() {
+            *cache = Some(Cache {
+                models: vec![valid_model("catalog-b")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+
+        refresh_pi_opencode_catalog(&dir);
+
+        let written = read_models_json(&dir);
+        let ids = opencode_model_ids(&written);
+        assert_eq!(ids, vec!["catalog-a", "catalog-b"]);
+        assert_eq!(
+            written.pointer("/providers/opencode/models/0/name"),
+            Some(&json!("My A")),
+            "a user edit is not replaced by the catalog version"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn republished_catalog_entries_are_replaced_not_duplicated() {
+        let _catalog = lock_catalog();
+        let dir = temp_auth_dir("pi-catalog-store-idempotent");
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
+        let published_a = valid_model("catalog-a");
+        let published_b = valid_model("catalog-b");
+        std::fs::write(
+            dir.join("models-store.json"),
+            json!({"opencode": {"models": [published_a, published_b], "checkedAt": 1}})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models.json"),
+            json!({"providers": {"opencode": {"models": [published_a, published_b]}}})
+                .to_string(),
+        )
+        .unwrap();
+        if let Ok(mut cache) = PUBLIC_CATALOG.lock() {
+            *cache = Some(Cache {
+                models: vec![valid_model("catalog-a"), valid_model("catalog-b")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+
+        refresh_pi_opencode_catalog(&dir);
+
+        assert_eq!(
+            opencode_model_ids(&read_models_json(&dir)),
+            vec!["catalog-a", "catalog-b"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skipped_refreshes_leave_models_store_untouched() {
+        let _catalog = lock_catalog();
+        let offline_dir = temp_auth_dir("pi-catalog-store-offline");
+        std::fs::write(
+            offline_dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
+        if let Ok(mut cache) = PUBLIC_CATALOG.lock() {
+            *cache = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        refresh_pi_opencode_catalog_for_environment(
+            &offline_dir,
+            &[("PI_OFFLINE".to_string(), String::new())],
+        );
+        assert!(!offline_dir.join("models-store.json").exists());
+
+        let foreign_dir = temp_auth_dir("pi-catalog-store-foreign");
+        std::fs::write(
+            foreign_dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
+        let original = r#"{"providers": {"opencode": {"models": [{"id": "custom", "api": "openai-responses", "baseUrl": "https://my-proxy.example.com/v1"}]}}}"#;
+        std::fs::write(foreign_dir.join("models.json"), original).unwrap();
+        refresh_pi_opencode_catalog(&foreign_dir);
+        assert!(!foreign_dir.join("models-store.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(foreign_dir.join("models.json")).unwrap(),
+            original
+        );
+        let _ = std::fs::remove_dir_all(&offline_dir);
+        let _ = std::fs::remove_dir_all(&foreign_dir);
+    }
+
+    #[test]
+    fn malformed_models_store_is_not_clobbered() {
+        let _catalog = lock_catalog();
+        let dir = temp_auth_dir("pi-catalog-store-malformed");
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
+        let malformed = r#"{"opencode": "#;
+        std::fs::write(dir.join("models-store.json"), malformed).unwrap();
+        if let Ok(mut cache) = PUBLIC_CATALOG.lock() {
+            *cache = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+
+        refresh_pi_opencode_catalog(&dir);
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models-store.json")).unwrap(),
+            malformed
+        );
+        // The models.json composition point still carries the refreshed catalog.
+        assert_eq!(
+            opencode_model_ids(&read_models_json(&dir)),
+            vec!["catalog-model"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
