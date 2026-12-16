@@ -465,31 +465,103 @@ pub(crate) fn submit(
     Ok(SubmitOutcome { items, replayed })
 }
 
-/// Claim the next queued work item for admission: FIFO by sequence, atomic
-/// transition into `starting` with the worker slot reserved.
-pub(crate) fn claim_next(project_id: &str) -> Result<Option<Value>, crate::todo::WsErr> {
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| err(e.to_string()))?;
-    let row: Option<(String, String, i64)> = conn
+/// Upstream `availableCapacity`: a slot is free when the project's held slots
+/// plus legacy workers the queue does not track stay under the configured
+/// concurrent-worker cap, and the shared parallel-task cap still has room.
+fn has_available_capacity(conn: &rusqlite::Connection, project_id: &str) -> bool {
+    let cap: i64 = conn
         .query_row(
-            "SELECT work_item_id, record_json, revision FROM project_agent_work_items \
-             WHERE project_id = ?1 AND state = 'queued' ORDER BY sequence LIMIT 1",
+            "SELECT MIN(8, COALESCE(json_extract(limits_json, '$.maxConcurrentWorkers'), 3)) \
+             FROM project_agent_configs WHERE project_id = ?1",
+            [project_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(3)
+        .clamp(1, 8);
+    let held: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM project_agent_work_items \
+             WHERE project_id = ?1 AND slot_held = 1",
+            [project_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    // Workers created before the queue tracked them still occupy real slots.
+    let legacy: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ( \
+               SELECT assigned_thread_id AS thread_id FROM project_agent_tasks \
+                 WHERE project_id = ?1 AND status = 'running' AND archived_at IS NULL \
+                   AND assigned_thread_id IS NOT NULL \
+               UNION \
+               SELECT thread_id FROM project_agent_managed_workers \
+                 WHERE project_id = ?1 AND settled_at IS NULL \
+             ) legacy WHERE NOT EXISTS ( \
+               SELECT 1 FROM project_agent_work_items tracked \
+               WHERE tracked.worker_thread_id = legacy.thread_id)",
+            [project_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    held + legacy < cap && held < max_parallel_tasks(conn)
+}
+
+fn hub_config_active(conn: &rusqlite::Connection, project_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM project_agent_configs WHERE project_id = ?1 \
+         AND enabled = 1 AND paused_at IS NULL AND archived_at IS NULL",
+        [project_id],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+/// Claim the next queued work item for admission. Mirrors upstream
+/// `claimNext`: paused/archived hubs, unlinked target repositories, and a full
+/// worker pool all leave the queue untouched; a successful claim is atomic and
+/// records the admission time while clearing the queue reason.
+fn claim_next_in(
+    conn: &mut rusqlite::Connection,
+    project_id: &str,
+) -> Result<Option<Value>, crate::todo::WsErr> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| err(e.to_string()))?;
+    if !has_available_capacity(&tx, project_id) {
+        tx.commit().map_err(|e| err(e.to_string()))?;
+        return Ok(None);
+    }
+    let row: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT queued.work_item_id, queued.record_json, queued.revision \
+             FROM project_agent_work_items queued \
+             JOIN project_agent_configs config ON config.project_id = queued.project_id \
+             WHERE queued.project_id = ?1 AND queued.state = 'queued' \
+               AND config.enabled = 1 AND config.paused_at IS NULL AND config.archived_at IS NULL \
+               AND (json_extract(queued.record_json, '$.targetProjectId') = queued.project_id \
+                 OR EXISTS (SELECT 1 FROM project_agent_linked_projects linked \
+                   WHERE linked.project_id = queued.project_id \
+                     AND linked.linked_project_id = json_extract(queued.record_json, '$.targetProjectId'))) \
+             ORDER BY queued.sequence LIMIT 1",
             [project_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok();
     let Some((id, raw, revision)) = row else {
+        tx.commit().map_err(|e| err(e.to_string()))?;
         return Ok(None);
     };
+    let now = crate::todo::iso_now_ms();
     let mut record = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
     record.as_object_mut().map(|o| {
         o.insert("state".into(), json!("starting"));
         o.insert("slotHeld".into(), json!(true));
+        o.insert("queueReason".into(), Value::Null);
+        o.insert("admittedAt".into(), json!(now));
         o.insert("revision".into(), json!(revision + 1));
-        o.insert("updatedAt".into(), json!(crate::todo::iso_now_ms()));
+        o.insert("updatedAt".into(), json!(now));
     });
-    let updated = conn
+    let updated = tx
         .execute(
             "UPDATE project_agent_work_items SET state = 'starting', slot_held = 1, \
              revision = revision + 1, record_json = ?1 \
@@ -497,11 +569,19 @@ pub(crate) fn claim_next(project_id: &str) -> Result<Option<Value>, crate::todo:
             rusqlite::params![record.to_string(), id, revision],
         )
         .map_err(|e| err(e.to_string()))?;
+    tx.commit().map_err(|e| err(e.to_string()))?;
     if updated == 0 {
         // Lost the race with another claim — retry reports nothing this round.
         return Ok(None);
     }
     Ok(Some(record))
+}
+
+pub(crate) fn claim_next(project_id: &str) -> Result<Option<Value>, crate::todo::WsErr> {
+    let mut conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    claim_next_in(&mut conn, project_id)
 }
 
 /// Keep queue reasons honest for queued work: paused hubs and unlinked target
@@ -510,14 +590,14 @@ pub(crate) fn reconcile_queue_reasons(project_id: &str) -> Result<(), crate::tod
     let conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
-    let enabled: bool = conn
+    let (enabled, paused, archived): (bool, Option<String>, Option<String>) = conn
         .query_row(
-            "SELECT enabled FROM project_agent_configs WHERE project_id = ?1",
+            "SELECT enabled, paused_at, archived_at FROM project_agent_configs \
+             WHERE project_id = ?1",
             [project_id],
-            |r| r.get::<_, i64>(0),
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?, r.get(2)?)),
         )
-        .map(|v| v != 0)
-        .unwrap_or(false);
+        .unwrap_or((false, None, None));
     let mut stmt = conn
         .prepare(
             "SELECT work_item_id, record_json, revision FROM project_agent_work_items \
@@ -545,7 +625,7 @@ pub(crate) fn reconcile_queue_reasons(project_id: &str) -> Result<(), crate::tod
                     |_| Ok(()),
                 )
                 .is_ok();
-        let reason = if !enabled {
+        let reason = if !enabled || paused.is_some() || archived.is_some() {
             "Resume this hub before starting work"
         } else if !linked {
             "Link this repository before starting"
@@ -640,16 +720,13 @@ pub(crate) fn reconcile_worker_states(project_id: &str) -> Result<(), crate::tod
     Ok(())
 }
 
-/// Admit one queued item into a fresh worker thread: claims the item, creates
-/// the worker thread in the target project with the frozen creation spec,
-/// starts the first turn with the spec prompt, and records the worker mapping.
-/// Admission is exactly-once per item: the worker thread id derives from the
-/// work item id, so a crash before the attach write replays into the same
-/// thread instead of forking a second worker.
-pub(crate) fn admit_next(project_id: &str) -> Result<bool, crate::todo::WsErr> {
-    let Some(record) = claim_next(project_id)? else {
-        return Ok(false);
-    };
+/// Start the worker thread for a claimed item: create it in the target project
+/// with the frozen creation spec, start the first turn with the spec prompt,
+/// and record the worker mapping. Admission is exactly-once per item: the
+/// worker thread id derives from the work item id and both commands carry
+/// stable ids, so a crash before the attach write (or a recovered pending start)
+/// replays into the same thread instead of forking a second worker.
+fn start_worker(project_id: &str, record: &Value) -> Result<(), crate::todo::WsErr> {
     let work_item_id = record
         .get("workItemId")
         .and_then(Value::as_str)
@@ -738,6 +815,7 @@ pub(crate) fn admit_next(project_id: &str) -> Result<bool, crate::todo::WsErr> {
             current.as_object_mut().map(|o| {
                 o.insert("workerThreadId".into(), json!(thread_id));
                 o.insert("state".into(), json!("running"));
+                o.insert("queueReason".into(), Value::Null);
                 o.insert("admittedAt".into(), json!(crate::todo::iso_now_ms()));
                 o.insert("revision".into(), json!(revision + 1));
             });
@@ -748,7 +826,44 @@ pub(crate) fn admit_next(project_id: &str) -> Result<bool, crate::todo::WsErr> {
             );
         }
     }
+    Ok(())
+}
+
+/// Admit one queued item into a fresh worker thread.
+pub(crate) fn admit_next(project_id: &str) -> Result<bool, crate::todo::WsErr> {
+    let Some(record) = claim_next(project_id)? else {
+        return Ok(false);
+    };
+    start_worker(project_id, &record)?;
     Ok(true)
+}
+
+/// Recover claims whose worker was never attached (crash between the claim
+/// commit and the attach write), in queue order before new work is claimed.
+/// Starting is idempotent, so a recovered item replays into its existing thread.
+fn admit_pending_starts(project_id: &str) -> Result<(), crate::todo::WsErr> {
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT record_json FROM project_agent_work_items \
+             WHERE project_id = ?1 AND state = 'starting' AND worker_thread_id IS NULL \
+             ORDER BY sequence",
+        )
+        .map_err(|e| err(e.to_string()))?;
+    let rows: Vec<String> = stmt
+        .query_map([project_id], |r| r.get(0))
+        .map_err(|e| err(e.to_string()))?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+    drop(conn);
+    for raw in rows {
+        let record = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+        let _ = start_worker(project_id, &record);
+    }
+    Ok(())
 }
 
 fn release_failed(work_item_id: &str) {
@@ -762,6 +877,7 @@ fn release_failed(work_item_id: &str) {
             record.as_object_mut().map(|o| {
                 o.insert("state".into(), json!("queued"));
                 o.insert("slotHeld".into(), json!(false));
+                o.insert("admittedAt".into(), Value::Null);
                 o.insert("revision".into(), json!(revision + 1));
             });
             let _ = conn.execute(
@@ -787,10 +903,10 @@ pub(crate) fn spawn_admission_loop() {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
             let Ok(conn) = state_conn() else { continue };
+            // Reconcile every hub, including paused ones: running workers still
+            // settle while admission is closed (upstream processProjectQueue).
             let projects: Vec<String> = {
-                let mut stmt = match conn
-                    .prepare("SELECT project_id FROM project_agent_configs WHERE enabled = 1")
-                {
+                let mut stmt = match conn.prepare("SELECT project_id FROM project_agent_configs") {
                     Ok(s) => s,
                     Err(_) => continue,
                 };
@@ -798,21 +914,21 @@ pub(crate) fn spawn_admission_loop() {
                     .map(|rows| rows.filter_map(|r| r.ok()).collect())
                     .unwrap_or_default()
             };
-            let parallel = max_parallel_tasks(&conn);
             drop(conn);
             for project_id in projects {
                 let _ = reconcile_worker_states(&project_id);
                 let _ = reconcile_queue_reasons(&project_id);
-                let Ok(conn) = state_conn() else { continue };
-                let enabled: bool = conn.query_row(
-                    "SELECT enabled FROM project_agent_configs WHERE project_id=?1",
-                    [&project_id], |r| r.get::<_,i64>(0),
-                ).map(|value| value != 0).unwrap_or(false);
-                drop(conn);
-                if !enabled { continue }
-                // Admit while items claim successfully; each admission spawns a
-                // worker thread so the loop naturally paces itself.
-                for _ in 0..parallel {
+                let active = state_conn()
+                    .map(|conn| hub_config_active(&conn, &project_id))
+                    .unwrap_or(false);
+                if !active {
+                    continue;
+                }
+                // Recover a claim whose worker attach was lost before claiming
+                // new work, so admission order matches the durable queue.
+                let _ = admit_pending_starts(&project_id);
+                // Claim until the durable capacity gate closes the pool.
+                loop {
                     match admit_next(&project_id) {
                         Ok(true) => {}
                         Ok(false) => break,
@@ -906,5 +1022,184 @@ mod tests {
         assert_eq!(logical_task_key(&custom), "my-key");
         let positional = json!({"taskIndex": 3});
         assert_eq!(logical_task_key(&positional), "task:3");
+    }
+
+    fn mem_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_agent_configs (
+               project_id TEXT PRIMARY KEY, limits_json TEXT NOT NULL,
+               enabled INTEGER NOT NULL, paused_at TEXT, archived_at TEXT);
+             CREATE TABLE project_agent_work_items (
+               sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+               work_item_id TEXT NOT NULL UNIQUE, project_id TEXT NOT NULL,
+               scope_key TEXT NOT NULL, task_index INTEGER NOT NULL,
+               state TEXT NOT NULL, worker_thread_id TEXT,
+               slot_held INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL,
+               record_json TEXT NOT NULL);
+             CREATE TABLE project_agent_tasks (
+               project_id TEXT NOT NULL, status TEXT NOT NULL,
+               archived_at TEXT, assigned_thread_id TEXT);
+             CREATE TABLE project_agent_managed_workers (
+               project_id TEXT NOT NULL, thread_id TEXT NOT NULL, settled_at TEXT);
+             CREATE TABLE project_agent_linked_projects (
+               project_id TEXT NOT NULL, linked_project_id TEXT NOT NULL,
+               PRIMARY KEY (project_id, linked_project_id));
+             CREATE TABLE bot_settings (id INTEGER PRIMARY KEY, settings_json TEXT NOT NULL);
+             INSERT INTO bot_settings (id, settings_json)
+               VALUES (1, '{\"maxParallelTasks\":8}');",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn add_config(
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        max_workers: i64,
+        enabled: i64,
+        paused: Option<&str>,
+        archived: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO project_agent_configs \
+             (project_id, limits_json, enabled, paused_at, archived_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                project_id,
+                json!({ "maxConcurrentWorkers": max_workers }).to_string(),
+                enabled,
+                paused,
+                archived
+            ],
+        )
+        .unwrap();
+    }
+
+    fn add_queue_item(
+        conn: &rusqlite::Connection,
+        id: &str,
+        project_id: &str,
+        target: &str,
+        state: &str,
+        slot_held: i64,
+        worker: Option<&str>,
+    ) {
+        let record = json!({
+            "workItemId": id,
+            "projectId": project_id,
+            "targetProjectId": target,
+            "state": state,
+            "slotHeld": slot_held != 0,
+            "queueReason": "Waiting for an available worker slot",
+            "admittedAt": Value::Null,
+            "revision": 0,
+        });
+        conn.execute(
+            "INSERT INTO project_agent_work_items \
+             (work_item_id, project_id, scope_key, task_index, state, worker_thread_id, \
+              slot_held, revision, record_json) \
+             VALUES (?1, ?2, ?1, 0, ?3, ?4, ?5, 0, ?6)",
+            rusqlite::params![id, project_id, state, worker, slot_held, record.to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn claim_skips_disabled_paused_and_archived_hubs() {
+        for (enabled, paused, archived) in [
+            (0, None, None),
+            (1, Some("2024-01-01T00:00:00Z"), None),
+            (1, None, Some("2024-01-01T00:00:00Z")),
+        ] {
+            let mut conn = mem_conn();
+            add_config(&conn, "p", 3, enabled, paused, archived);
+            add_queue_item(&conn, "w1", "p", "p", "queued", 0, None);
+            assert!(
+                claim_next_in(&mut conn, "p").unwrap().is_none(),
+                "inactive hub must not claim (enabled={enabled}, paused={paused:?}, archived={archived:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn claim_reserves_slot_and_clears_queue_reason() {
+        let mut conn = mem_conn();
+        add_config(&conn, "p", 3, 1, None, None);
+        add_queue_item(&conn, "w1", "p", "p", "queued", 0, None);
+
+        let claimed = claim_next_in(&mut conn, "p").unwrap().expect("claim");
+        assert_eq!(claimed["state"].as_str(), Some("starting"));
+        assert_eq!(claimed["slotHeld"].as_bool(), Some(true));
+        assert!(claimed["queueReason"].is_null());
+        assert!(claimed["admittedAt"].is_string());
+        assert_eq!(claimed["revision"].as_i64(), Some(1));
+
+        let (state, slot_held, revision): (String, i64, i64) = conn
+            .query_row(
+                "SELECT state, slot_held, revision FROM project_agent_work_items \
+                 WHERE work_item_id = 'w1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((state.as_str(), slot_held, revision), ("starting", 1, 1));
+        assert!(claim_next_in(&mut conn, "p").unwrap().is_none());
+    }
+
+    #[test]
+    fn claim_respects_worker_capacity() {
+        let mut conn = mem_conn();
+        add_config(&conn, "p", 1, 1, None, None);
+        add_queue_item(&conn, "held", "p", "p", "working", 1, Some("held-worker"));
+        add_queue_item(&conn, "next", "p", "p", "queued", 0, None);
+        assert!(claim_next_in(&mut conn, "p").unwrap().is_none());
+
+        // Legacy workers the queue does not track still occupy a real slot.
+        let mut conn = mem_conn();
+        add_config(&conn, "p", 1, 1, None, None);
+        conn.execute(
+            "INSERT INTO project_agent_managed_workers (project_id, thread_id, settled_at) \
+             VALUES ('p', 'legacy-worker', NULL)",
+            [],
+        )
+        .unwrap();
+        add_queue_item(&conn, "next", "p", "p", "queued", 0, None);
+        assert!(claim_next_in(&mut conn, "p").unwrap().is_none());
+        conn.execute(
+            "UPDATE project_agent_managed_workers SET settled_at = '2024-01-01T00:00:00Z' \
+             WHERE thread_id = 'legacy-worker'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            claim_next_in(&mut conn, "p")
+                .unwrap()
+                .expect("capacity freed")["state"]
+                .as_str(),
+            Some("starting")
+        );
+
+        // A wider pool admits while one slot is still held.
+        let mut conn = mem_conn();
+        add_config(&conn, "p", 2, 1, None, None);
+        add_queue_item(&conn, "held", "p", "p", "working", 1, Some("held-worker"));
+        add_queue_item(&conn, "next", "p", "p", "queued", 0, None);
+        assert!(claim_next_in(&mut conn, "p").unwrap().is_some());
+    }
+
+    #[test]
+    fn claim_requires_linked_target_project() {
+        let mut conn = mem_conn();
+        add_config(&conn, "p", 3, 1, None, None);
+        add_queue_item(&conn, "w1", "p", "other", "queued", 0, None);
+        assert!(claim_next_in(&mut conn, "p").unwrap().is_none());
+        conn.execute(
+            "INSERT INTO project_agent_linked_projects (project_id, linked_project_id) \
+             VALUES ('p', 'other')",
+            [],
+        )
+        .unwrap();
+        assert!(claim_next_in(&mut conn, "p").unwrap().is_some());
     }
 }
