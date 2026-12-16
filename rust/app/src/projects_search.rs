@@ -284,6 +284,7 @@ fn git_entry_list(root: &Path) -> Option<(Vec<IndexEntry>, bool)> {
 }
 
 fn walk_entry_list(root: &Path) -> (Vec<IndexEntry>, bool) {
+    let filter_gitignore = is_inside_git_work_tree(root);
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     let mut truncated = false;
@@ -291,6 +292,7 @@ fn walk_entry_list(root: &Path) -> (Vec<IndexEntry>, bool) {
         let Ok(read) = std::fs::read_dir(&dir) else {
             continue;
         };
+        let mut candidates: Vec<(PathBuf, String, bool)> = Vec::new();
         for child in read.flatten() {
             let path = child.path();
             let name = child.file_name();
@@ -298,22 +300,50 @@ fn walk_entry_list(root: &Path) -> (Vec<IndexEntry>, bool) {
             let Ok(meta) = child.metadata() else {
                 continue;
             };
-            if meta.is_dir() {
-                if name.starts_with('.') || IGNORED_DIRECTORY_NAMES.contains(&name.as_ref()) {
-                    continue;
-                }
-                stack.push(path.clone());
+            if !meta.is_dir() && !meta.is_file() {
+                continue;
+            }
+            if meta.is_dir()
+                && (name.starts_with('.') || IGNORED_DIRECTORY_NAMES.contains(&name.as_ref()))
+            {
+                continue;
             }
             let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
+            let rel = to_posix_path(&rel.to_string_lossy());
+            if is_path_in_ignored_directory(&rel) {
+                continue;
+            }
+            candidates.push((path, rel, meta.is_dir()));
+        }
+        let allowed: Option<HashSet<String>> = if filter_gitignore {
+            let candidate_paths: Vec<String> =
+                candidates.iter().map(|(_, rel, _)| rel.clone()).collect();
+            Some(
+                filter_git_ignored_paths(root, candidate_paths)
+                    .into_iter()
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        for (path, rel, is_dir) in candidates {
+            if let Some(allowed) = &allowed {
+                if !allowed.contains(&rel) {
+                    continue;
+                }
+            }
             entries.push(IndexEntry {
-                rel: to_posix_path(&rel.to_string_lossy()),
-                kind: if meta.is_dir() { "directory" } else { "file" },
+                rel,
+                kind: if is_dir { "directory" } else { "file" },
             });
             if entries.len() >= WORKSPACE_INDEX_MAX_ENTRIES {
                 truncated = true;
                 break 'outer;
+            }
+            if is_dir {
+                stack.push(path);
             }
         }
     }
@@ -685,6 +715,38 @@ mod tests {
         assert!(!truncated);
         assert!(rels.contains(&"src/keep.ts"));
         assert!(!rels.iter().any(|rel| *rel == "dist" || rel.starts_with("dist/")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn git_worktree_walk_filters_gitignore_rules() {
+        let dir = temp_dir("walk-gitignore");
+        std::fs::write(dir.join(".gitignore"), "*.log\nignored-dir/\n").expect("write gitignore");
+        std::fs::create_dir_all(dir.join("src")).expect("create src");
+        std::fs::write(dir.join("src/.gitignore"), "generated.ts\n")
+            .expect("write nested gitignore");
+        write_file(&dir, "src/keep.ts");
+        write_file(&dir, "tracked.log");
+        write_file(&dir, "ignored-dir/data.json");
+        write_file(&dir, "src/generated.ts");
+        write_file(&dir, "docs/readme.md");
+        if !run_git(&dir, &["init", "-q"]) {
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let (entries, truncated) = walk_entry_list(&dir);
+        let rels: Vec<&str> = entries.iter().map(|entry| entry.rel.as_str()).collect();
+        assert!(!truncated);
+        assert!(rels.contains(&".gitignore"));
+        assert!(rels.contains(&"src"));
+        assert!(rels.contains(&"src/.gitignore"));
+        assert!(rels.contains(&"src/keep.ts"));
+        assert!(rels.contains(&"docs/readme.md"));
+        assert!(!rels.contains(&"tracked.log"));
+        assert!(!rels.contains(&"src/generated.ts"));
+        assert!(!rels
+            .iter()
+            .any(|rel| *rel == "ignored-dir" || rel.starts_with("ignored-dir/")));
         std::fs::remove_dir_all(&dir).ok();
     }
 
