@@ -4309,7 +4309,7 @@ fn submit_feedback(handle: &AppHandle<ShellState>, submission: Value) {
     });
 }
 
-fn push_error_toast(s: &mut ShellState, title: &str, body: &str) {
+pub(crate) fn push_error_toast(s: &mut ShellState, title: &str, body: &str) {
     let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
     s.toasts.push(crate::state::ToastRow {
         id,

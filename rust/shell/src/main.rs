@@ -15944,13 +15944,38 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
     let Some((project_id, x, y)) = s.project_menu.clone() else {
         return el().key("project-menu-none");
     };
-    if !s.projects.iter().any(|project| project.id == project_id)
-        || project_bulk_archive_targets(s, &project_id).is_empty()
-    {
+    let Some(project) = s.projects.iter().find(|project| project.id == project_id) else {
         return el().key("project-menu-none");
+    };
+    let root = project.root.clone();
+    let has_archivable_threads = !project_bulk_archive_targets(s, &project_id).is_empty();
+    fn pmenu_row(key: &str, icon: &'static rune::Icon, label: &str, k: &Kit) -> El {
+        row().key(format!("project-menu-{key}"))
+            .role("button")
+            .label(label.to_string())
+            .w_full()
+            .px(8.0)
+            .py(5.0)
+            .gap(8.0)
+            .radius(6.0)
+            .items_center()
+            .hover_fill(k.c.layer_02)
+            .child(rune::icon(icon, 12.0).color(k.c.text_muted))
+            .child(
+                text(label.to_string())
+                    .font(type_::LABEL)
+                    .color(k.c.text_base),
+            )
     }
-    let pid = project_id;
-    let panel = col().key("project-menu")
+    fn pmenu_sep(key: &str, k: &Kit) -> El {
+        el().key(format!("project-menu-{key}"))
+            .h(1.0)
+            .w_full()
+            .my(3.0)
+            .fill(k.c.border_base)
+            .into()
+    }
+    let mut panel = col().key("project-menu")
         .w(200.0)
         .py(4.0)
         .px(4.0)
@@ -15958,29 +15983,63 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
         .radius(10.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
-        .pin(Some(x), Some(y), None, None)
-        .child(
-            row().key("project-menu-archive-threads")
-                .role("button")
-                .label("Archive threads")
-                .w_full()
-                .px(8.0)
-                .py(5.0)
-                .gap(8.0)
-                .radius(6.0)
-                .items_center()
-                .hover_fill(k.c.layer_02)
-                .child(
-                    rune::icon(&crate::central_icons::CI_ARCHIVE, 12.0)
-                        .color(k.c.text_muted),
-                )
-                .child(
-                    text("Archive threads".to_string())
-                        .font(type_::LABEL)
-                        .color(k.c.text_base),
-                )
-                .on_press(move |s: &mut ShellState| begin_project_bulk_archive(s, &pid)),
+        .pin(Some(x), Some(y), None, None);
+    panel = panel.child(
+        pmenu_row(
+            "open-in-finder",
+            &rune_theme_opencode::icons::FOLDER,
+            "Open in Finder",
+            k,
+        )
+        .on_press_tx({
+            let root = root.clone();
+            move |s: &mut ShellState, tx: &mut rune::Tx| {
+                if let Err(error) = tx.reveal_path(&root) {
+                    let description = match error {
+                        rune::OpenPathError::Failed(why) => why,
+                        _ => "An unknown error occurred opening the folder.".to_string(),
+                    };
+                    crate::commands::push_error_toast(s, "Unable to open in Finder", &description);
+                }
+                s.project_menu = None;
+            }
+        }),
+    );
+    panel = panel.child(
+        pmenu_row(
+            "copy-path",
+            &rune_theme_opencode::icons::COPY,
+            "Copy Path",
+            k,
+        )
+        .on_press_tx({
+            let root = root.clone();
+            move |s: &mut ShellState, tx: &mut rune::Tx| {
+                tx.copy(root.clone());
+                let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
+                s.toasts.push(state::ToastRow {
+                    id,
+                    title: "Path copied".into(),
+                    body: root.clone(),
+                    ..Default::default()
+                });
+                s.project_menu = None;
+            }
+        }),
+    );
+    if has_archivable_threads {
+        panel = panel.child(pmenu_sep("sep-threads", k));
+        let pid = project_id;
+        panel = panel.child(
+            pmenu_row(
+                "archive-threads",
+                &crate::central_icons::CI_ARCHIVE,
+                "Archive threads",
+                k,
+            )
+            .on_press(move |s: &mut ShellState| begin_project_bulk_archive(s, &pid)),
         );
+    }
     el().key("project-menu-layer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .on_press(|s: &mut ShellState| {
@@ -22013,6 +22072,7 @@ mod project_bulk_archive_entry_tests {
         s.projects = vec![state::ProjectRow {
             id: "project-1".into(),
             name: "Synara".into(),
+            root: "/repo".into(),
             kind: "project".into(),
             ..Default::default()
         }];
@@ -22134,6 +22194,9 @@ mod project_bulk_archive_entry_tests {
         rt.frame(0.0);
         rt.frame(0.016);
         assert!(rt.presented("project-menu").is_some());
+        assert!(rt.presented("project-menu-open-in-finder").is_some());
+        assert!(rt.presented("project-menu-copy-path").is_some());
+        assert!(rt.presented("project-menu-sep-threads").is_some());
         assert!(rt.presented("project-menu-archive-threads").is_some());
 
         let (x, y) = rt
@@ -22152,7 +22215,7 @@ mod project_bulk_archive_entry_tests {
     }
 
     #[test]
-    fn project_menu_is_hidden_when_project_has_no_archivable_threads() {
+    fn project_menu_keeps_path_actions_without_archivable_threads() {
         let mut archived = thread("thread-archived", "project-1");
         archived.archived_at = "2026-09-01T00:00:00.000Z".into();
         let mut s = state_with_project(vec![archived]);
@@ -22162,8 +22225,91 @@ mod project_bulk_archive_entry_tests {
         let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(0.016);
-        assert!(rt.presented("project-menu").is_none());
+        assert!(rt.presented("project-menu").is_some());
+        assert!(rt.presented("project-menu-open-in-finder").is_some());
+        assert!(rt.presented("project-menu-copy-path").is_some());
+        assert!(rt.presented("project-menu-sep-threads").is_none());
         assert!(rt.presented("project-menu-archive-threads").is_none());
+    }
+
+    #[test]
+    fn project_menu_copy_path_copies_workspace_root_and_toasts() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        let board = rune::clipboard::memory();
+        rt.use_clipboard(&board);
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let (x, y) = rt
+            .find("project-menu-copy-path")
+            .expect("copy path item position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+
+        assert_eq!(board.text().map(|text| text.to_string()), Some("/repo".into()));
+        assert!(rt.state.project_menu.is_none());
+        assert_eq!(rt.state.toasts.len(), 1);
+        assert_eq!(rt.state.toasts[0].title, "Path copied");
+        assert_eq!(rt.state.toasts[0].body, "/repo");
+    }
+
+    #[test]
+    fn project_menu_open_in_finder_reveals_workspace_root() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let (x, y) = rt
+            .find("project-menu-open-in-finder")
+            .expect("open in finder item position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+
+        assert!(rt.state.project_menu.is_none());
+        assert_eq!(
+            rt.take_path_requests(),
+            vec![rune::PathRequest {
+                path: std::path::PathBuf::from("/repo"),
+                action: rune::PathAction::Reveal,
+            }],
+        );
+    }
+
+    #[test]
+    fn project_menu_open_in_finder_without_root_shows_error_toast() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.projects[0].root.clear();
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let (x, y) = rt
+            .find("project-menu-open-in-finder")
+            .expect("open in finder item position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+
+        assert!(rt.state.project_menu.is_none());
+        assert_eq!(rt.state.toasts.len(), 1);
+        assert_eq!(rt.state.toasts[0].title, "Unable to open in Finder");
+        assert_eq!(
+            rt.state.toasts[0].body,
+            "An unknown error occurred opening the folder.",
+        );
     }
 }
 
