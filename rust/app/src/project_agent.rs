@@ -925,13 +925,28 @@ fn list_evidence(payload: &Value) -> Result<Value, WsErr> {
 
 // ---- coordinator status + workspace roots ----
 
-/// packages/shared normalizeWorkspaceRootForComparison (non-Windows path).
+/// packages/shared normalizeWorkspaceRootForComparison.
 fn normalize_root(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return String::new();
     }
+    let windows_like = {
+        let bytes = trimmed.as_bytes();
+        (bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes
+                .get(2)
+                .map_or(true, |byte| matches!(byte, b'/' | b'\\')))
+            || trimmed.starts_with("\\\\")
+            || trimmed.starts_with("//")
+    };
     let slashed = trimmed.replace('\\', "/");
+    let windows_drive_root = slashed.len() >= 3
+        && slashed.as_bytes()[0].is_ascii_alphabetic()
+        && slashed.as_bytes()[1] == b':'
+        && slashed[2..].chars().all(|c| c == '/');
     let (prefix, rest) = if slashed.starts_with("//") {
         ("//", &slashed[2..])
     } else if slashed.starts_with('/') {
@@ -960,16 +975,24 @@ fn normalize_root(value: &str) -> String {
     } else {
         body
     };
+    if windows_drive_root {
+        normalized = format!("{}/", &slashed[..2]);
+    }
     if normalized.is_empty() {
         normalized = prefix.to_string();
     }
-    // macOS /private aliasing (platform is always darwin here).
+    // macOS /private aliasing.
     for p in ["/private/var/", "/private/tmp/"] {
         if let Some(stripped) = normalized.strip_prefix(p) {
-            return format!("/{}/{}", &p[8..], stripped);
+            normalized = format!("/{}/{}", &p[8..], stripped);
+            break;
         }
     }
-    normalized
+    if windows_like {
+        normalized.to_lowercase()
+    } else {
+        normalized
+    }
 }
 
 fn root_within(candidate: &str, ancestor: &str) -> bool {
@@ -981,7 +1004,7 @@ fn root_within(candidate: &str, ancestor: &str) -> bool {
     if c == a {
         return true;
     }
-    let prefix = format!("{a}/");
+    let prefix = if a.ends_with('/') { a } else { format!("{a}/") };
     c.starts_with(&prefix)
 }
 
@@ -4204,7 +4227,7 @@ fn validate_project_library_root(
 }
 
 fn library_root(conn: &Connection, project_id: &str) -> Result<PathBuf, WsErr> {
-    let cfg = config_row(conn, project_id).unwrap_or(None);
+    let cfg = config_row(conn, project_id)?;
     let library_path = cfg.as_ref().and_then(|c| cfg_get(c, 18));
     let is_custom = library_path.is_some();
     let root = resolve_library_root(project_id, library_path)?;
@@ -4847,6 +4870,455 @@ fn resolve_library_write_target(root: &Path, normalized: &str) -> Result<PathBuf
         .map_err(|_| library_could_not_resolve(normalized))?
         .ok_or_else(|| library_escapes_root(normalized))?;
     reject_library_git_metadata(root, &resolved, normalized)
+}
+
+struct LibraryAddPrincipal {
+    kind: String,
+    project_id: String,
+    task_id: Option<String>,
+}
+
+fn library_add_task_for_thread(conn: &Connection, thread_id: &str) -> Option<(String, String)> {
+    conn.query_row(
+        "SELECT task_id, project_id FROM project_agent_tasks WHERE assigned_thread_id = ?1 \
+         ORDER BY updated_at DESC LIMIT 1",
+        [thread_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn resolve_library_add_principal(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<LibraryAddPrincipal, WsErr> {
+    if let Some(project_id) = conn
+        .query_row(
+            "SELECT project_id FROM project_agent_configs WHERE coordinator_thread_id = ?1",
+            [thread_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| err(error.to_string()))?
+    {
+        require_hub_project(conn, &project_id)?;
+        return Ok(LibraryAddPrincipal {
+            kind: "coordinator".to_string(),
+            project_id,
+            task_id: None,
+        });
+    }
+
+    let managed_worker = conn
+        .query_row(
+            "SELECT project_id, task_id FROM project_agent_managed_workers WHERE thread_id = ?1",
+            [thread_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(|error| err(error.to_string()))?;
+    let task = library_add_task_for_thread(conn, thread_id);
+    if let Some((project_id, _worker_task_id)) = managed_worker {
+        require_hub_project(conn, &project_id)?;
+        let task_id = task
+            .as_ref()
+            .filter(|(_, task_project)| task_project == &project_id)
+            .map(|(task_id, _)| task_id.clone());
+        return Ok(LibraryAddPrincipal {
+            kind: "worker".to_string(),
+            project_id,
+            task_id,
+        });
+    }
+    if let Some((task_id, project_id)) = task {
+        require_hub_project(conn, &project_id)?;
+        return Ok(LibraryAddPrincipal {
+            kind: "worker".to_string(),
+            project_id,
+            task_id: Some(task_id),
+        });
+    }
+
+    let shell = conn
+        .query_row(
+            "SELECT project_id, creation_source, source_thread_id FROM projection_threads \
+             WHERE thread_id = ?1",
+            [thread_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| err(error.to_string()))?;
+    let Some((shell_project_id, creation_source, source_thread_id)) = shell else {
+        return Err(err("Thread was not found."));
+    };
+
+    if creation_source.as_deref() == Some("synara_mcp") {
+        if let Some(source_thread_id) = source_thread_id.as_deref() {
+            if let Some(project_id) = conn
+                .query_row(
+                    "SELECT project_id FROM project_agent_configs WHERE coordinator_thread_id = ?1",
+                    [source_thread_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|error| err(error.to_string()))?
+            {
+                require_hub_project(conn, &project_id)?;
+                return Ok(LibraryAddPrincipal {
+                    kind: "worker".to_string(),
+                    project_id,
+                    task_id: None,
+                });
+            }
+        }
+    }
+
+    let host = conn
+        .query_row(
+            "SELECT kind, workspace_root FROM projection_projects WHERE project_id = ?1 AND deleted_at IS NULL",
+            [&shell_project_id],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(|error| err(error.to_string()))?;
+    if host.as_ref().is_some_and(|(kind, root)| {
+        is_group_coordinator_host(kind.as_deref(), root.as_deref())
+    }) {
+        let configured = conn
+            .query_row(
+                "SELECT 1 FROM project_agent_configs WHERE project_id = ?1",
+                [&shell_project_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|error| err(error.to_string()))?
+            .is_some();
+        if configured {
+            return Ok(LibraryAddPrincipal {
+                kind: "group-member".to_string(),
+                project_id: shell_project_id.clone(),
+                task_id: None,
+            });
+        }
+    }
+
+    if let Some(project_id) = conn
+        .query_row(
+            "SELECT c.project_id FROM project_agent_configs c \
+             JOIN project_agent_thread_index i ON i.project_id = c.project_id \
+             WHERE i.thread_id = ?1 LIMIT 1",
+            [thread_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| err(error.to_string()))?
+    {
+        return Ok(LibraryAddPrincipal {
+            kind: "group-member".to_string(),
+            project_id,
+            task_id: None,
+        });
+    }
+
+    Ok(LibraryAddPrincipal {
+        kind: "unmanaged".to_string(),
+        project_id: shell_project_id,
+        task_id: None,
+    })
+}
+
+fn trimmed_tool_input(args: &Value, key: &str, max_chars: usize, required: bool) -> Result<Option<String>, WsErr> {
+    let Some(value) = args.get(key) else {
+        return if required {
+            Err(err(format!("Missing required argument: {key}")))
+        } else {
+            Ok(None)
+        };
+    };
+    let Some(raw) = value.as_str() else {
+        return if required {
+            Err(err(format!("Missing required argument: {key}")))
+        } else {
+            Ok(None)
+        };
+    };
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() || trimmed.chars().count() > max_chars {
+        return Err(err(format!("Invalid tool input: {key}")));
+    }
+    Ok(Some(trimmed))
+}
+
+fn resolve_library_add_workspace(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<(PathBuf, String), WsErr> {
+    let row = conn
+        .query_row(
+            "SELECT t.title, t.env_mode, t.worktree_path, t.working_directory, p.workspace_root \
+             FROM projection_threads t \
+             LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+             WHERE t.thread_id = ?1",
+            [thread_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| err(error.to_string()))?;
+    let Some((title, env_mode, worktree_path, working_directory, project_root)) = row else {
+        return Err(err("Calling thread was not found."));
+    };
+    let worktree_path = worktree_path.filter(|value| !value.trim().is_empty());
+    let worktree_mode = worktree_path.is_some() || env_mode.as_deref() == Some("worktree");
+    let workspace = if worktree_mode {
+        let working_inside_worktree = match (worktree_path.as_deref(), working_directory.as_deref()) {
+            (Some(worktree), Some(working)) => {
+                !working.replace('\\', "/").split('/').any(|segment| segment == "..")
+                    && root_within(working, worktree)
+            }
+            _ => false,
+        };
+        if working_inside_worktree {
+            working_directory.clone()
+        } else {
+            worktree_path.clone()
+        }
+    } else {
+        working_directory.clone().or(project_root.clone())
+    };
+    let Some(workspace) = workspace.filter(|value| !value.trim().is_empty()) else {
+        return Err(err("The calling thread has no workspace yet."));
+    };
+    Ok((PathBuf::from(workspace), title))
+}
+
+fn library_source_path_is_absolute(raw: &str, path: &Path) -> bool {
+    path.is_absolute()
+        || (cfg!(windows) && (raw.starts_with('/') || raw.starts_with('\\')))
+}
+
+fn resolve_library_add_source(
+    conn: &Connection,
+    thread_id: &str,
+    source_path: &str,
+) -> Result<(PathBuf, String), WsErr> {
+    let (workspace_root, thread_title) = resolve_library_add_workspace(conn, thread_id)?;
+    let raw = PathBuf::from(source_path);
+    let candidate = if library_source_path_is_absolute(source_path, &raw) {
+        raw
+    } else {
+        workspace_root.join(raw)
+    };
+    let real_root = realpath_normalized(&workspace_root).map_err(|_| {
+        err(format!(
+            "Library source \"{source_path}\" was not found in the workspace."
+        ))
+    })?;
+    let real_target = realpath_normalized(&candidate).map_err(|_| {
+        err(format!(
+            "Library source \"{source_path}\" was not found in the workspace."
+        ))
+    })?;
+    if !library_path_contains(&real_root, &real_target) {
+        return Err(err(format!(
+            "Library source \"{source_path}\" must stay inside the calling thread's workspace."
+        )));
+    }
+    if same_library_path(&real_root, &real_target) {
+        return Err(err(
+            "Choose a file or folder inside the workspace, not the workspace root.",
+        ));
+    }
+    if library_relative_components(&real_root, &real_target)
+        .unwrap_or_default()
+        .iter()
+        .any(|segment| segment.to_string_lossy().eq_ignore_ascii_case(".git"))
+    {
+        return Err(err(format!(
+            "Library source \"{source_path}\" cannot address repository metadata."
+        )));
+    }
+    Ok((real_target, thread_title))
+}
+
+fn copy_library_add_tree(
+    source: &Path,
+    target: &Path,
+    filter_name: bool,
+    file_count: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(source).map_err(|error| error.to_string())?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        if filter_name {
+            let name = source
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if name.eq_ignore_ascii_case(".git") || name == "node_modules" {
+                return Ok(());
+            }
+        }
+        std::fs::create_dir_all(target).map_err(|error| error.to_string())?;
+        for entry in std::fs::read_dir(source).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            copy_library_add_tree(
+                &entry.path(),
+                &target.join(entry.file_name()),
+                true,
+                file_count,
+                total_bytes,
+            )?;
+        }
+        return Ok(());
+    }
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    *file_count += 1;
+    *total_bytes = total_bytes.saturating_add(metadata.len());
+    if *file_count > 10_000 {
+        return Err("A library add is limited to 10000 files.".to_string());
+    }
+    if *total_bytes > 256 * 1024 * 1024 {
+        return Err("A library add is limited to 256 MB total.".to_string());
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::copy(source, target).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn library_add_for_thread(args: &Value, caller_thread: &str) -> Result<Value, WsErr> {
+    let project_id = trimmed_tool_input(args, "projectId", usize::MAX, true)?
+        .unwrap_or_default();
+    let source_path = trimmed_tool_input(args, "sourcePath", 4_096, true)?
+        .unwrap_or_default();
+    let destination_path = trimmed_tool_input(args, "destinationPath", 4_096, false)?;
+    let request_id = trimmed_tool_input(args, "requestId", 256, false)?
+        .unwrap_or_else(crate::orchestration_engine::uuid_v4);
+    let conn = crate::orchestration_engine::open_state_rw()
+        .map_err(|_| err("Failed to load project coordinator."))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|error| err(error.to_string()))?;
+    let principal = resolve_library_add_principal(&conn, caller_thread)?;
+    if principal.project_id != project_id {
+        return Err(err(
+            "This thread cannot access another project's coordinator.",
+        ));
+    }
+    require_hub_project(&conn, &project_id)?;
+    if let Some(receipt) = replay_receipt(&conn, &request_id, &project_id) {
+        return Ok(receipt);
+    }
+
+    let _root_permit = acquire_library_root_lock(&project_id);
+    let root = library_root(&conn, &project_id)?;
+    let config = config_row(&conn, &project_id)?;
+    let managed = config.as_ref().and_then(|row| cfg_get(row, 18)).is_none();
+    let remote_url = config.as_ref().and_then(|row| cfg_get(row, 19));
+    let push_on_change = config
+        .as_ref()
+        .and_then(|row| cfg_get(row, 20))
+        .is_some_and(|value| value == "1");
+
+    let (result, thread_title) = {
+        let _queue_permit = acquire_library_queue_lock(&root);
+        let (source, thread_title) = resolve_library_add_source(&conn, caller_thread, &source_path)?;
+        ensure_library_repo(&root, managed, &project_id)
+            .map_err(|_| err("Failed to prepare the hub library."))?;
+        std::fs::symlink_metadata(&source).map_err(|_| {
+            err(format!("Library source \"{source_path}\" was not found."))
+        })?;
+        let base_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "library-item".to_string());
+        let requested_raw = destination_path.clone().unwrap_or_else(|| base_name.clone());
+        let requested = normalize_library_path(&requested_raw)
+            .map_err(|_| err("Failed to resolve the library destination."))?;
+        let mut relative_path = requested.clone();
+        let requested_target = library_candidate(&root, &requested);
+        if std::fs::metadata(&requested_target)
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+        {
+            relative_path = format!("{requested}/{base_name}");
+        }
+        let target = resolve_library_write_target(&root, &relative_path)
+            .map_err(|_| err("Failed to resolve the library destination."))?;
+        let mut file_count = 0usize;
+        let mut total_bytes = 0u64;
+        copy_library_add_tree(&source, &target, false, &mut file_count, &mut total_bytes)
+            .map_err(|cause| {
+                if cause.starts_with("A library add is limited") {
+                    err(cause)
+                } else {
+                    err("Failed to copy into the hub library.")
+                }
+            })?;
+        let commit = commit_library_change(
+            &root,
+            &format!("Add {relative_path} from {thread_title}"),
+        )
+        .map_err(|_| err("Failed to commit the hub library."))?;
+        let commit_sha = commit
+            .get("commitSha")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        (
+            json!({
+                "path": relative_path,
+                "commitSha": commit_sha,
+            }),
+            thread_title,
+        )
+    };
+
+    push_library_in_background(&root, remote_url, push_on_change);
+    let path = result
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let source = (path.chars().count() <= 504).then(|| json!({ "path": format!("library/{path}") }));
+    append_activity_with_source(
+        &conn,
+        &project_id,
+        "document-written",
+        if principal.kind == "coordinator" { "coordinator" } else { "worker" },
+        Some(caller_thread),
+        None,
+        if principal.kind == "worker" {
+            principal.task_id.as_deref()
+        } else {
+            None
+        },
+        source,
+        &format!("Added {path} to the library from {thread_title}"),
+        &crate::todo::iso_now_ms(),
+    )?;
+    store_receipt(&conn, &request_id, &project_id, "libraryAdd", &result);
+    Ok(result)
 }
 
 fn library_list(payload: &Value) -> Result<Value, WsErr> {
@@ -6273,6 +6745,80 @@ mod seed_document_tests {
         assert!(create_only.ends_with("file.txt"));
         assert!(!root.join("createonly").exists());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workspace_root_comparison_matches_shared_normalization() {
+        assert_eq!(normalize_root("C:\\Foo\\"), "c:/foo");
+        assert_eq!(normalize_root("C:\\"), "c:/");
+        assert!(root_within("c:/foo/bar", "C:/Foo"));
+        assert!(root_within("/foo", "/"));
+        assert!(!root_within("/a/apple", "/a/app"));
+    }
+
+    #[test]
+    fn library_add_copy_tree_filters_skips_symlinks_and_enforces_bounds() {
+        let base = std::env::temp_dir().join(format!(
+            "synara-library-add-copy-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let source = base.join("source");
+        let target = base.join("target");
+        std::fs::create_dir_all(source.join(".git")).unwrap();
+        std::fs::create_dir_all(source.join("node_modules").join("pkg")).unwrap();
+        std::fs::write(source.join("keep.txt"), "keep").unwrap();
+        std::fs::write(source.join(".git").join("config"), "secret").unwrap();
+        std::fs::write(
+            source.join("node_modules").join("pkg").join("index.js"),
+            "module.exports=1",
+        )
+        .unwrap();
+        std::fs::write(base.join("outside.txt"), "outside").unwrap();
+        #[cfg(windows)]
+        {
+            let _ = std::os::windows::fs::symlink_file(
+                base.join("outside.txt"),
+                source.join("escape.txt"),
+            );
+        }
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        copy_library_add_tree(&source, &target, false, &mut files, &mut bytes).unwrap();
+        assert_eq!(std::fs::read_to_string(target.join("keep.txt")).unwrap(), "keep");
+        assert!(!target.join(".git").exists());
+        assert!(!target.join("node_modules").exists());
+        assert!(!target.join("escape.txt").exists());
+        assert_eq!(files, 1);
+        assert_eq!(bytes, 4);
+
+        let bounded_source = base.join("bounded-source");
+        std::fs::create_dir_all(&bounded_source).unwrap();
+        std::fs::write(bounded_source.join("one.txt"), "1").unwrap();
+        std::fs::write(bounded_source.join("two.txt"), "2").unwrap();
+        let mut files = 9_999usize;
+        let mut bytes = 0u64;
+        let error = copy_library_add_tree(
+            &bounded_source,
+            &base.join("bounded-target"),
+            false,
+            &mut files,
+            &mut bytes,
+        )
+        .unwrap_err();
+        assert_eq!(error, "A library add is limited to 10000 files.");
+
+        let mut files = 0usize;
+        let mut bytes = 256 * 1024 * 1024 - 1;
+        let error = copy_library_add_tree(
+            &bounded_source,
+            &base.join("bytes-target"),
+            false,
+            &mut files,
+            &mut bytes,
+        )
+        .unwrap_err();
+        assert_eq!(error, "A library add is limited to 256 MB total.");
         let _ = std::fs::remove_dir_all(&base);
     }
 

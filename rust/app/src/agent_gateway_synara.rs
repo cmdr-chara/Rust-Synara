@@ -633,9 +633,10 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
         ),
         def(
             "synara_project_library_add",
-            "Copy a file or folder from this thread's own workspace into the hub's Library. sourcePath must resolve inside your workspace; destinationPath defaults to the source name at the library root.",
+            "Copy a file or folder from this thread's own workspace into the hub's Library and commit it. sourcePath must resolve inside your workspace; destinationPath defaults to the source name at the library root.",
             schema(
                 json!({
+                    "requestId": {"type": "string"},
                     "projectId": {"type": "string"},
                     "sourcePath": {"type": "string"},
                     "destinationPath": {"type": "string"},
@@ -3233,139 +3234,9 @@ fn library_list(args: &Value) -> Result<Value, String> {
     }))
 }
 
-fn copy_tree_guarded(
-    source: &std::path::Path,
-    target: &std::path::Path,
-    filter_name: bool,
-    file_count: &mut usize,
-    total_bytes: &mut u64,
-) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(source).map_err(|e| e.to_string())?;
-    if meta.file_type().is_symlink() {
-        return Ok(());
-    }
-    if meta.is_dir() {
-        if filter_name {
-            let name = source
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if name == ".git" || name == "node_modules" {
-                return Ok(());
-            }
-        }
-        std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
-        for entry in std::fs::read_dir(source)
-            .map_err(|e| e.to_string())?
-            .flatten()
-        {
-            copy_tree_guarded(
-                &entry.path(),
-                &target.join(entry.file_name()),
-                true,
-                file_count,
-                total_bytes,
-            )?;
-        }
-        return Ok(());
-    }
-    if !meta.is_file() {
-        return Ok(());
-    }
-    *file_count += 1;
-    *total_bytes += meta.len();
-    if *file_count > 10_000 {
-        return Err("A library add is limited to 10000 files.".into());
-    }
-    if *total_bytes > 256 * 1024 * 1024 {
-        return Err("A library add is limited to 256 MB total.".into());
-    }
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::copy(source, target).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 fn library_add(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
-    let project_id = arg_str(args, "projectId").ok_or("Missing required argument: projectId")?;
-    let source_path = arg_str(args, "sourcePath").ok_or("Missing required argument: sourcePath")?;
     let caller = caller_thread.ok_or("This tool requires a calling thread.")?;
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
-    let workspace: String = conn
-        .query_row(
-            "SELECT COALESCE(t.worktree_path, t.working_directory, (SELECT p.workspace_root FROM projection_projects p WHERE p.project_id = t.project_id)) FROM projection_threads t WHERE t.thread_id = ?1",
-            [caller],
-            |r| r.get(0),
-        )
-        .map_err(|_| "This thread does not belong to a Hub.".to_string())?;
-    let source_raw = std::path::Path::new(&source_path);
-    let source = if source_raw.is_absolute() {
-        source_raw.to_path_buf()
-    } else {
-        std::path::Path::new(&workspace).join(source_raw)
-    };
-    let canonical_source = source
-        .canonicalize()
-        .map_err(|_| format!("Source \"{source_path}\" was not found."))?;
-    let canonical_workspace = std::path::Path::new(&workspace)
-        .canonicalize()
-        .unwrap_or_else(|_| std::path::PathBuf::from(&workspace));
-    if !canonical_source.starts_with(&canonical_workspace) {
-        return Err("sourcePath must resolve inside your workspace.".into());
-    }
-    let default_name = canonical_source
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "library-item".into());
-    let dest_rel = match arg_str(args, "destinationPath") {
-        Some(d) if !d.is_empty() => safe_relative(&d)?,
-        _ => std::path::PathBuf::from(&default_name),
-    };
-    let root = library_root(&project_id);
-    let target = root.join(&dest_rel);
-    if target.strip_prefix(&root).is_err() {
-        return Err("destinationPath escapes the library root.".into());
-    }
-    let mut file_count = 0usize;
-    let mut total_bytes = 0u64;
-    copy_tree_guarded(
-        &canonical_source,
-        &target,
-        false,
-        &mut file_count,
-        &mut total_bytes,
-    )?;
-    // Commit inside the library when it is a git repo, mirroring upstream.
-    if root.join(".git").exists() {
-        let root_str = root.to_string_lossy().to_string();
-        std::thread::spawn(move || {
-            let _ = std::process::Command::new("git")
-                .args(["-C", &root_str, "add", "-A"])
-                .output();
-            let _ = std::process::Command::new("git")
-                .args([
-                    "-C",
-                    &root_str,
-                    "-c",
-                    "user.name=Synara Hub",
-                    "-c",
-                    "user.email=hub@synara.local",
-                    "commit",
-                    "-m",
-                    "library add",
-                    "--no-verify",
-                ])
-                .output();
-        });
-    }
-    Ok(json!({
-        "path": dest_rel.to_string_lossy(),
-        "filesCopied": file_count,
-        "bytesCopied": total_bytes,
-    }))
+    crate::project_agent::library_add_for_thread(args, caller).map_err(|error| error.0)
 }
 
 fn project_get_overview(args: &Value) -> Result<Value, String> {
@@ -5120,7 +4991,14 @@ pub(crate) fn call_synara_tool(
     args: &Value,
     caller_thread: Option<&str>,
 ) -> Result<Value, String> {
-    enforce_thread_scope(args, caller_thread)?;
+    if name == "synara_project_library_add" {
+        // Linked-repository workers may add to their hub despite living in a
+        // different project; the service resolves hub membership itself.
+        let conn = state_conn()?;
+        validate_project_inputs(args, &conn)?;
+    } else {
+        enforce_thread_scope(args, caller_thread)?;
+    }
     match name {
         name if name.starts_with("synara_canvas_") => {
             crate::agent_canvas_tools::call_canvas_tool(name, args, caller_thread)
@@ -5200,29 +5078,6 @@ pub(crate) fn call_synara_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn copy_tree_skips_symlinks_and_git() {
-        let base = std::env::temp_dir().join(format!("synara-libtest-{}", std::process::id()));
-        let source = base.join("src");
-        let target = base.join("dst");
-        std::fs::create_dir_all(source.join(".git")).unwrap();
-        std::fs::create_dir_all(source.join("node_modules")).unwrap();
-        std::fs::write(source.join("keep.txt"), "kept").unwrap();
-        std::fs::write(source.join(".git/config"), "gitdir").unwrap();
-        std::fs::write(source.join("node_modules/pkg.js"), "module").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(source.join("keep.txt"), source.join("link.txt")).unwrap();
-        let mut files = 0usize;
-        let mut bytes = 0u64;
-        copy_tree_guarded(&source, &target, false, &mut files, &mut bytes).unwrap();
-        assert!(target.join("keep.txt").exists());
-        assert!(!target.join(".git/config").exists());
-        assert!(!target.join("node_modules/pkg.js").exists());
-        assert!(!target.join("link.txt").exists());
-        assert_eq!(files, 1);
-        let _ = std::fs::remove_dir_all(&base);
-    }
 
     #[test]
     fn safe_relative_rejects_traversal() {
