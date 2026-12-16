@@ -68,6 +68,8 @@ pub enum ShellCommand {
         disable_future_reviews: bool,
     },
     ArchiveThread(String),
+    #[allow(dead_code)]
+    ArchiveThreads(Vec<String>),
     UnarchiveThread(String),
     ArchiveUndoExpired(String, i64),
     ArchiveCleanupDismissed(String, i64),
@@ -150,9 +152,17 @@ struct ArchiveToastView {
     focused: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ArchiveCleanupTimerMode {
+    #[default]
+    UndoToast,
+    Headless,
+}
+
 #[derive(Clone, Debug)]
 struct ArchiveCleanupTimer {
     sequence: i64,
+    mode: ArchiveCleanupTimerMode,
     remaining: f64,
     running_since: Option<f64>,
     due_notified: bool,
@@ -167,9 +177,10 @@ enum ArchiveCleanupTimerStep {
 }
 
 impl ArchiveCleanupTimer {
-    fn new(sequence: i64) -> Self {
+    fn new(sequence: i64, mode: ArchiveCleanupTimerMode) -> Self {
         Self {
             sequence,
+            mode,
             remaining: ARCHIVE_UNDO_TOAST_DURATION.as_secs_f64(),
             running_since: None,
             due_notified: false,
@@ -217,10 +228,23 @@ struct ArchiveCleanupState {
 
 impl ArchiveCleanupState {
     fn register_sequence(&mut self, thread_id: &str, sequence: i64) {
+        self.register_timed_sequence(thread_id, sequence, ArchiveCleanupTimerMode::UndoToast);
+    }
+
+    fn register_headless_sequence(&mut self, thread_id: &str, sequence: i64) {
+        self.register_timed_sequence(thread_id, sequence, ArchiveCleanupTimerMode::Headless);
+    }
+
+    fn register_timed_sequence(
+        &mut self,
+        thread_id: &str,
+        sequence: i64,
+        mode: ArchiveCleanupTimerMode,
+    ) {
         self.sequences_by_thread_id
             .insert(thread_id.to_string(), sequence);
         self.timers_by_thread_id
-            .insert(thread_id.to_string(), ArchiveCleanupTimer::new(sequence));
+            .insert(thread_id.to_string(), ArchiveCleanupTimer::new(sequence, mode));
     }
 
     fn begin_undo(&mut self, thread_id: &str, clock: f64) {
@@ -267,17 +291,25 @@ impl ArchiveCleanupState {
         thread_ids.sort();
         let mut tick = ArchiveCleanupTick::default();
         for thread_id in thread_ids {
-            let Some(sequence) = self
+            let Some((sequence, mode)) = self
                 .timers_by_thread_id
                 .get(&thread_id)
-                .map(|timer| timer.sequence)
+                .map(|timer| (timer.sequence, timer.mode))
             else {
                 continue;
             };
-            let view = toast_view(&thread_id, sequence);
-            let undo_pending = self.undo_pending_thread_ids.contains(&thread_id);
-            let can_run =
-                !undo_pending && window_visible && window_focused && view.present && !view.focused;
+            let can_run = match mode {
+                ArchiveCleanupTimerMode::UndoToast => {
+                    let view = toast_view(&thread_id, sequence);
+                    let undo_pending = self.undo_pending_thread_ids.contains(&thread_id);
+                    !undo_pending
+                        && window_visible
+                        && window_focused
+                        && view.present
+                        && !view.focused
+                }
+                ArchiveCleanupTimerMode::Headless => true,
+            };
             let step = match self.timers_by_thread_id.get_mut(&thread_id) {
                 Some(timer) => timer.sync(clock, can_run),
                 None => continue,
@@ -308,6 +340,13 @@ fn register_archive_cleanup_sequence(thread_id: &str, sequence: i64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .register_sequence(thread_id, sequence);
+}
+
+fn register_archive_headless_sequence(thread_id: &str, sequence: i64) {
+    archive_cleanup_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .register_headless_sequence(thread_id, sequence);
 }
 
 pub(crate) fn begin_archive_undo(thread_id: &str, clock: f64) {
@@ -344,6 +383,37 @@ fn claim_archive_cleanup_sequence(thread_id: &str, sequence: i64) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .claim_sequence(thread_id, sequence)
+}
+
+static ARCHIVE_PENDING_DISPATCHES: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+fn archive_pending_dispatches() -> &'static Mutex<std::collections::HashSet<String>> {
+    ARCHIVE_PENDING_DISPATCHES.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+struct ArchiveDispatchGuard {
+    thread_id: String,
+}
+
+impl Drop for ArchiveDispatchGuard {
+    fn drop(&mut self) {
+        archive_pending_dispatches()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.thread_id);
+    }
+}
+
+fn begin_archive_dispatch(thread_id: &str) -> Option<ArchiveDispatchGuard> {
+    let mut pending = archive_pending_dispatches()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !pending.insert(thread_id.to_string()) {
+        return None;
+    }
+    Some(ArchiveDispatchGuard {
+        thread_id: thread_id.to_string(),
+    })
 }
 
 pub(crate) fn signal_sidebar_palette_query_changed() {
@@ -1351,6 +1421,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     let _ = client.call_result("orchestration.dispatchCommand", cmd);
                 }
                 ShellCommand::ArchiveThread(tid) => archive_thread(&client, &handle, tid),
+                ShellCommand::ArchiveThreads(tids) => archive_threads(&client, &handle, tids),
                 ShellCommand::UnarchiveThread(tid) => unarchive_thread(&client, &handle, tid),
                 ShellCommand::ArchiveUndoExpired(tid, sequence) => {
                     finish_archive_undo_cleanup(&client, &handle, &tid, sequence)
@@ -3395,7 +3466,198 @@ fn dispatch_thread_command(
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ArchiveThreadBatchItem {
+    Archived {
+        thread_id: String,
+        sequence: Option<i64>,
+    },
+    Failed {
+        thread_id: String,
+        error: String,
+    },
+}
+
+fn bulk_archive_target_ids(
+    threads: &[crate::state::ThreadRow],
+    requested: &[String],
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = Vec::new();
+    for thread_id in requested {
+        if thread_id.trim().is_empty() || !seen.insert(thread_id.as_str()) {
+            continue;
+        }
+        let Some(thread) = threads.iter().find(|thread| thread.id == *thread_id) else {
+            continue;
+        };
+        if !thread.parent_thread_id.trim().is_empty()
+            || !thread.archived_at.trim().is_empty()
+            || !thread.deleted_at.trim().is_empty()
+        {
+            continue;
+        }
+        targets.push(thread_id.clone());
+    }
+    targets
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ArchiveThreadBatchOutcome {
+    archived_count: usize,
+    failure_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BulkArchiveToast {
+    Info { title: String, body: String },
+    Success { title: String, body: String },
+    Warning { title: String, body: String },
+    Error { title: String, body: String },
+}
+
+fn archive_thread_plural(count: usize) -> &'static str {
+    if count == 1 {
+        "thread"
+    } else {
+        "threads"
+    }
+}
+
+fn run_archive_thread_batch<F>(
+    targets: &[String],
+    mut dispatch: F,
+) -> Vec<ArchiveThreadBatchItem>
+where
+    F: FnMut(&str) -> Result<Option<Value>, String>,
+{
+    let mut items = Vec::with_capacity(targets.len());
+    for thread_id in targets {
+        let item = match begin_archive_dispatch(thread_id) {
+            None => ArchiveThreadBatchItem::Failed {
+                thread_id: thread_id.clone(),
+                error: "Thread archive is already in progress.".to_string(),
+            },
+            Some(_guard) => match dispatch(thread_id) {
+                Ok(Some(receipt)) => {
+                    let sequence = receipt.get("sequence").and_then(Value::as_i64);
+                    if let Some(sequence) = sequence {
+                        register_archive_headless_sequence(thread_id, sequence);
+                    }
+                    ArchiveThreadBatchItem::Archived {
+                        thread_id: thread_id.clone(),
+                        sequence,
+                    }
+                }
+                Ok(None) => ArchiveThreadBatchItem::Failed {
+                    thread_id: thread_id.clone(),
+                    error: "The backend returned an empty reply.".to_string(),
+                },
+                Err(error) => ArchiveThreadBatchItem::Failed {
+                    thread_id: thread_id.clone(),
+                    error,
+                },
+            },
+        };
+        items.push(item);
+    }
+    items
+}
+
+fn archive_thread_batch_outcome(items: &[ArchiveThreadBatchItem]) -> ArchiveThreadBatchOutcome {
+    let mut outcome = ArchiveThreadBatchOutcome::default();
+    for item in items {
+        match item {
+            ArchiveThreadBatchItem::Archived { .. } => outcome.archived_count += 1,
+            ArchiveThreadBatchItem::Failed { .. } => outcome.failure_count += 1,
+        }
+    }
+    outcome
+}
+
+fn bulk_archive_aggregate_toast(
+    project_name: &str,
+    outcome: ArchiveThreadBatchOutcome,
+) -> Option<BulkArchiveToast> {
+    if outcome.archived_count > 0 {
+        let title = if outcome.archived_count == 1 {
+            "Thread archived".to_string()
+        } else {
+            format!("Archived {} threads", outcome.archived_count)
+        };
+        let body = if outcome.failure_count > 0 {
+            format!(
+                "Failed to archive {} {}.",
+                outcome.failure_count,
+                archive_thread_plural(outcome.failure_count)
+            )
+        } else {
+            format!("\"{project_name}\" cleared.")
+        };
+        let toast = if outcome.failure_count > 0 {
+            BulkArchiveToast::Warning { title, body }
+        } else {
+            BulkArchiveToast::Success { title, body }
+        };
+        Some(toast)
+    } else if outcome.failure_count > 0 {
+        Some(BulkArchiveToast::Error {
+            title: "Failed to archive threads".to_string(),
+            body: format!(
+                "Could not archive {} {} in \"{project_name}\".",
+                outcome.failure_count,
+                archive_thread_plural(outcome.failure_count)
+            ),
+        })
+    } else {
+        None
+    }
+}
+
+fn bulk_archive_empty_toast(project_name: &str) -> BulkArchiveToast {
+    BulkArchiveToast::Info {
+        title: "Nothing to archive".to_string(),
+        body: format!("\"{project_name}\" has no threads to archive."),
+    }
+}
+
+fn bulk_archive_project_name(s: &ShellState, requested: &[String]) -> String {
+    for thread_id in requested {
+        if let Some(thread) = s.threads.iter().find(|thread| thread.id == *thread_id) {
+            if let Some(project) = s
+                .projects
+                .iter()
+                .find(|project| project.id == thread.project_id)
+            {
+                if !project.name.trim().is_empty() {
+                    return project.name.clone();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn push_bulk_archive_toast(s: &mut ShellState, toast: BulkArchiveToast) {
+    let (title, body) = match toast {
+        BulkArchiveToast::Info { title, body }
+        | BulkArchiveToast::Success { title, body }
+        | BulkArchiveToast::Warning { title, body }
+        | BulkArchiveToast::Error { title, body } => (title, body),
+    };
+    let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
+    s.toasts.push(crate::state::ToastRow {
+        id,
+        title,
+        body,
+        ..Default::default()
+    });
+}
+
 fn archive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
+    let Some(_guard) = begin_archive_dispatch(&tid) else {
+        return;
+    };
     match dispatch_thread_command(client, "thread.archive", &tid) {
         Ok(Some(receipt)) => {
             let sequence = receipt.get("sequence").and_then(Value::as_i64);
@@ -3420,11 +3682,52 @@ fn archive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Str
             });
         }
         Ok(None) => {
-            handle.update(|s, _tx| push_error_toast(s, "Thread not archived", "The backend returned an empty reply."));
+            handle.update(|s, _tx| {
+                push_error_toast(s, "Thread not archived", "The backend returned an empty reply.")
+            });
         }
         Err(error) => {
             handle.update(move |s, _tx| push_error_toast(s, "Thread not archived", &error));
         }
+    }
+}
+
+fn archive_threads(client: &Arc<Client>, handle: &AppHandle<ShellState>, tids: Vec<String>) {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        let targets = bulk_archive_target_ids(&s.threads, &tids);
+        let project_name = bulk_archive_project_name(s, &tids);
+        let _ = tx.send((targets, project_name));
+    });
+    let (targets, project_name) = rx.recv().unwrap_or_default();
+    if targets.is_empty() {
+        let toast = bulk_archive_empty_toast(&project_name);
+        handle.update(move |s, tx| {
+            push_bulk_archive_toast(s, toast);
+            tx.request_poll();
+        });
+        return;
+    }
+    let items = run_archive_thread_batch(&targets, |thread_id| {
+        dispatch_thread_command(client, "thread.archive", thread_id)
+    });
+    let outcome = archive_thread_batch_outcome(&items);
+    for item in &items {
+        if let ArchiveThreadBatchItem::Failed { thread_id, error } = item {
+            eprintln!(
+                "Failed to archive thread during bulk archive: project=\"{}\" threadId={} error={}",
+                project_name, thread_id, error
+            );
+        }
+    }
+    if outcome.archived_count > 0 {
+        refresh_shell_snapshot(client, handle);
+    }
+    if let Some(toast) = bulk_archive_aggregate_toast(&project_name, outcome) {
+        handle.update(move |s, tx| {
+            push_bulk_archive_toast(s, toast);
+            tx.request_poll();
+        });
     }
 }
 
@@ -3613,6 +3916,23 @@ fn finish_archive_undo_cleanup(
     release_archived_worktree(client, handle, thread_id, sequence);
 }
 
+fn archive_cleanup_payload(
+    thread_id: &str,
+    sequence: i64,
+    target: &ArchiveCleanupTarget,
+) -> Value {
+    json!({
+        "cwd": target.cwd,
+        "path": target.path,
+        "force": false,
+        "reclaimTemporaryBranch": false,
+        "archiveCleanup": {
+            "threadId": thread_id,
+            "archiveSequence": sequence,
+        },
+    })
+}
+
 fn release_archived_worktree(
     client: &Arc<Client>,
     handle: &AppHandle<ShellState>,
@@ -3631,16 +3951,7 @@ fn release_archived_worktree(
         return;
     };
     let display_name = format_worktree_path_for_display(&target.path);
-    let payload = json!({
-        "cwd": target.cwd,
-        "path": target.path.clone(),
-        "force": false,
-        "reclaimTemporaryBranch": false,
-        "archiveCleanup": {
-            "threadId": thread_id,
-            "archiveSequence": sequence,
-        },
-    });
+    let payload = archive_cleanup_payload(thread_id, sequence, &target);
     match client.call_result("git.removeWorktree", payload) {
         Ok(_) => {
             let body =
@@ -6532,5 +6843,345 @@ mod archive_cleanup_tests {
             "thread thread-1 not found",
             "thread-1",
         ));
+    }
+
+    #[test]
+    fn bulk_archive_targets_skip_children_unavailable_threads_and_duplicates() {
+        let active = crate::state::ThreadRow {
+            id: "bulk-plan-a".into(),
+            ..Default::default()
+        };
+        let child = crate::state::ThreadRow {
+            id: "bulk-plan-b".into(),
+            parent_thread_id: "bulk-plan-a".into(),
+            ..Default::default()
+        };
+        let archived = crate::state::ThreadRow {
+            id: "bulk-plan-c".into(),
+            archived_at: "2026-09-01T00:00:00.000Z".into(),
+            ..Default::default()
+        };
+        let deleted = crate::state::ThreadRow {
+            id: "bulk-plan-d".into(),
+            deleted_at: "2026-09-01T00:00:00.000Z".into(),
+            ..Default::default()
+        };
+        let second_active = crate::state::ThreadRow {
+            id: "bulk-plan-e".into(),
+            ..Default::default()
+        };
+        let threads = vec![active, child, archived, deleted, second_active];
+        let requested = vec![
+            "bulk-plan-a".to_string(),
+            "bulk-plan-b".to_string(),
+            "bulk-plan-c".to_string(),
+            "bulk-plan-d".to_string(),
+            "bulk-plan-e".to_string(),
+            "bulk-plan-a".to_string(),
+            "bulk-plan-missing".to_string(),
+            " ".to_string(),
+        ];
+
+        assert_eq!(
+            bulk_archive_target_ids(&threads, &requested),
+            vec!["bulk-plan-a".to_string(), "bulk-plan-e".to_string()],
+        );
+    }
+
+    #[test]
+    fn bulk_archive_batch_registers_each_headless_sequence_and_continues_after_failures() {
+        let ids = [
+            "test-bulk-run-a",
+            "test-bulk-run-b",
+            "test-bulk-run-c",
+            "test-bulk-run-d",
+        ];
+        for thread_id in ids {
+            clear_archive_cleanup_state(thread_id);
+        }
+        let targets: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        let mut dispatched = Vec::new();
+
+        let items = run_archive_thread_batch(&targets, |thread_id| {
+            dispatched.push(thread_id.to_string());
+            match thread_id {
+                "test-bulk-run-a" => Ok(Some(json!({"sequence": 101}))),
+                "test-bulk-run-b" => Err("archive rejected".to_string()),
+                "test-bulk-run-c" => Ok(None),
+                "test-bulk-run-d" => Ok(Some(json!({"sequence": 104}))),
+                _ => unreachable!(),
+            }
+        });
+
+        assert_eq!(dispatched, targets);
+        assert_eq!(
+            items,
+            vec![
+                ArchiveThreadBatchItem::Archived {
+                    thread_id: "test-bulk-run-a".into(),
+                    sequence: Some(101),
+                },
+                ArchiveThreadBatchItem::Failed {
+                    thread_id: "test-bulk-run-b".into(),
+                    error: "archive rejected".into(),
+                },
+                ArchiveThreadBatchItem::Failed {
+                    thread_id: "test-bulk-run-c".into(),
+                    error: "The backend returned an empty reply.".into(),
+                },
+                ArchiveThreadBatchItem::Archived {
+                    thread_id: "test-bulk-run-d".into(),
+                    sequence: Some(104),
+                },
+            ],
+        );
+        assert_eq!(
+            archive_thread_batch_outcome(&items),
+            ArchiveThreadBatchOutcome {
+                archived_count: 2,
+                failure_count: 2,
+            },
+        );
+        {
+            let cleanup = archive_cleanup_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                cleanup.timers_by_thread_id["test-bulk-run-a"].mode,
+                ArchiveCleanupTimerMode::Headless,
+            );
+            assert_eq!(
+                cleanup.timers_by_thread_id["test-bulk-run-d"].mode,
+                ArchiveCleanupTimerMode::Headless,
+            );
+            assert!(!cleanup.timers_by_thread_id.contains_key("test-bulk-run-b"));
+        }
+        assert!(claim_archive_cleanup_sequence("test-bulk-run-a", 101));
+        assert!(!claim_archive_cleanup_sequence("test-bulk-run-b", 101));
+        assert!(claim_archive_cleanup_sequence("test-bulk-run-d", 104));
+        assert!(!claim_archive_cleanup_sequence("test-bulk-run-d", 104));
+        for thread_id in ids {
+            clear_archive_cleanup_state(thread_id);
+        }
+    }
+
+    #[test]
+    fn bulk_archive_pending_guard_counts_a_pending_thread_as_failure() {
+        let thread_id = "test-bulk-run-pending";
+        clear_archive_cleanup_state(thread_id);
+        let guard = begin_archive_dispatch(thread_id).expect("first dispatch should be allowed");
+        let items = run_archive_thread_batch(
+            &[thread_id.to_string()],
+            |_| -> Result<Option<Value>, String> {
+                panic!("a pending thread must not dispatch a second archive")
+            },
+        );
+        assert_eq!(
+            items,
+            vec![ArchiveThreadBatchItem::Failed {
+                thread_id: thread_id.into(),
+                error: "Thread archive is already in progress.".into(),
+            }],
+        );
+        assert_eq!(
+            archive_thread_batch_outcome(&items),
+            ArchiveThreadBatchOutcome {
+                archived_count: 0,
+                failure_count: 1,
+            },
+        );
+
+        drop(guard);
+        let items = run_archive_thread_batch(&[thread_id.to_string()], |_| {
+            Ok(Some(json!({"sequence": 207})))
+        });
+        assert_eq!(
+            items,
+            vec![ArchiveThreadBatchItem::Archived {
+                thread_id: thread_id.into(),
+                sequence: Some(207),
+            }],
+        );
+        assert!(claim_archive_cleanup_sequence(thread_id, 207));
+        clear_archive_cleanup_state(thread_id);
+    }
+
+    #[test]
+    fn bulk_archive_headless_timers_ignore_visible_undo_rows_and_window_state() {
+        let mut state = ArchiveCleanupState::default();
+        state.register_headless_sequence("test-bulk-timer-a", 301);
+        state.register_headless_sequence("test-bulk-timer-b", 302);
+
+        let tick = state.sync(0.0, false, false, |_, _| {
+            panic!("headless bulk cleanup must not inspect visible Undo rows")
+        });
+        assert!(tick.due.is_empty());
+        assert_seconds(tick.wake_after, 8.0);
+
+        let tick = state.sync(8.0, false, false, |_, _| {
+            panic!("headless bulk cleanup must not inspect visible Undo rows")
+        });
+        assert_eq!(
+            tick.due,
+            vec![
+                ("test-bulk-timer-a".to_string(), 301),
+                ("test-bulk-timer-b".to_string(), 302),
+            ],
+        );
+        assert!(state.claim_sequence("test-bulk-timer-a", 301));
+        assert!(state.claim_sequence("test-bulk-timer-b", 302));
+        assert!(!state.claim_sequence("test-bulk-timer-a", 301));
+    }
+
+    #[test]
+    fn bulk_archive_cleanup_payload_carries_each_thread_sequence() {
+        let target_a = ArchiveCleanupTarget {
+            cwd: "C:/repo".into(),
+            path: "C:/worktrees/feature-a".into(),
+        };
+        let target_b = ArchiveCleanupTarget {
+            cwd: "C:/repo".into(),
+            path: "C:/worktrees/feature-b".into(),
+        };
+
+        assert_eq!(
+            archive_cleanup_payload("thread-a", 17, &target_a),
+            json!({
+                "cwd": "C:/repo",
+                "path": "C:/worktrees/feature-a",
+                "force": false,
+                "reclaimTemporaryBranch": false,
+                "archiveCleanup": {
+                    "threadId": "thread-a",
+                    "archiveSequence": 17,
+                },
+            }),
+        );
+        assert_eq!(
+            archive_cleanup_payload("thread-b", 18, &target_b),
+            json!({
+                "cwd": "C:/repo",
+                "path": "C:/worktrees/feature-b",
+                "force": false,
+                "reclaimTemporaryBranch": false,
+                "archiveCleanup": {
+                    "threadId": "thread-b",
+                    "archiveSequence": 18,
+                },
+            }),
+        );
+    }
+
+    #[test]
+    fn bulk_archive_aggregate_toast_matches_success_warning_and_error_states() {
+        let success = bulk_archive_aggregate_toast(
+            "Synara",
+            ArchiveThreadBatchOutcome {
+                archived_count: 1,
+                failure_count: 0,
+            },
+        )
+        .expect("successful archive should toast");
+        assert_eq!(
+            success,
+            BulkArchiveToast::Success {
+                title: "Thread archived".into(),
+                body: "\"Synara\" cleared.".into(),
+            },
+        );
+
+        let warning = bulk_archive_aggregate_toast(
+            "Synara",
+            ArchiveThreadBatchOutcome {
+                archived_count: 3,
+                failure_count: 1,
+            },
+        )
+        .expect("partial failure should warn");
+        assert_eq!(
+            warning,
+            BulkArchiveToast::Warning {
+                title: "Archived 3 threads".into(),
+                body: "Failed to archive 1 thread.".into(),
+            },
+        );
+
+        let error = bulk_archive_aggregate_toast(
+            "Synara",
+            ArchiveThreadBatchOutcome {
+                archived_count: 0,
+                failure_count: 2,
+            },
+        )
+        .expect("total failure should error");
+        assert_eq!(
+            error,
+            BulkArchiveToast::Error {
+                title: "Failed to archive threads".into(),
+                body: "Could not archive 2 threads in \"Synara\".".into(),
+            },
+        );
+
+        assert_eq!(
+            bulk_archive_aggregate_toast(
+                "Synara",
+                ArchiveThreadBatchOutcome {
+                    archived_count: 0,
+                    failure_count: 0,
+                },
+            ),
+            None,
+        );
+        assert_eq!(
+            bulk_archive_empty_toast("Synara"),
+            BulkArchiveToast::Info {
+                title: "Nothing to archive".into(),
+                body: "\"Synara\" has no threads to archive.".into(),
+            },
+        );
+    }
+
+    #[test]
+    fn bulk_archive_toast_has_no_undo_action_and_sequences_stay_independent() {
+        let toast = bulk_archive_aggregate_toast(
+            "Synara",
+            ArchiveThreadBatchOutcome {
+                archived_count: 2,
+                failure_count: 0,
+            },
+        )
+        .expect("successful bulk archive should toast");
+        let mut shell_state = crate::state::ShellState::default();
+        push_bulk_archive_toast(&mut shell_state, toast);
+        assert_eq!(shell_state.toasts.len(), 1);
+        assert!(shell_state.toasts[0].action_label.is_empty());
+        assert!(shell_state.toasts[0].action_thread_id.is_empty());
+        assert_eq!(shell_state.toasts[0].archive_cleanup_sequence, None);
+
+        let mut cleanup = ArchiveCleanupState::default();
+        cleanup.register_headless_sequence("thread-a", 17);
+        cleanup.register_headless_sequence("thread-b", 18);
+        cleanup.register_headless_sequence("thread-a", 19);
+        assert!(!cleanup.claim_sequence("thread-a", 17));
+        assert!(cleanup.claim_sequence("thread-b", 18));
+        assert!(cleanup.claim_sequence("thread-a", 19));
+
+        let target = ArchiveCleanupTarget {
+            cwd: "C:/repo".into(),
+            path: "C:/worktrees/feature-a".into(),
+        };
+        assert_eq!(
+            archive_cleanup_payload("thread-a", 19, &target),
+            json!({
+                "cwd": "C:/repo",
+                "path": "C:/worktrees/feature-a",
+                "force": false,
+                "reclaimTemporaryBranch": false,
+                "archiveCleanup": {
+                    "threadId": "thread-a",
+                    "archiveSequence": 19,
+                },
+            }),
+        );
     }
 }
