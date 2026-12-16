@@ -1347,10 +1347,108 @@ fn resolve_pi_project_trusted(cwd: &str, home_dir: &Path, agent_dir: &Path) -> b
     }
 }
 
-fn collect_pi_skill_files_in(dir: &Path, root: &Path, mode: PiSkillMode, out: &mut Vec<PathBuf>) {
+const PI_IGNORE_FILE_NAMES: &[&str] = &[".gitignore", ".ignore", ".fdignore"];
+
+struct PiIgnoreRule {
+    regex: Regex,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+}
+
+fn pi_ignore_rule_from_line(line: &str, prefix: &str) -> Option<PiIgnoreRule> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('#') && !trimmed.starts_with("\\#") {
+        return None;
+    }
+    let mut pattern = line;
+    let mut negated = false;
+    if let Some(rest) = pattern.strip_prefix('!') {
+        negated = true;
+        pattern = rest;
+    } else if let Some(rest) = pattern.strip_prefix("\\!") {
+        pattern = rest;
+    }
+    if let Some(rest) = pattern.strip_prefix('/') {
+        pattern = rest;
+    }
+    let mut pattern = format!("{prefix}{pattern}");
+    let dir_only = pattern.ends_with('/');
+    if dir_only {
+        pattern.pop();
+    }
+    if let Some(rest) = pattern.strip_prefix("\\#") {
+        pattern = format!("#{rest}");
+    }
+    if pattern.is_empty() {
+        return None;
+    }
+    let anchored = pattern.contains('/');
+    let regex = pi_glob_to_regex(&pattern)?;
+    Some(PiIgnoreRule {
+        regex,
+        negated,
+        dir_only,
+        anchored,
+    })
+}
+
+fn pi_add_ignore_rules(dir: &Path, root: &Path, rules: &mut Vec<PiIgnoreRule>) {
+    let relative_dir = pi_relative_posix(root, dir);
+    let prefix = if relative_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{relative_dir}/")
+    };
+    for filename in PI_IGNORE_FILE_NAMES {
+        let Ok(content) = fs::read_to_string(dir.join(filename)) else {
+            continue;
+        };
+        for line in content.lines() {
+            if let Some(rule) = pi_ignore_rule_from_line(line, &prefix) {
+                rules.push(rule);
+            }
+        }
+    }
+}
+
+fn pi_is_ignored(
+    rules: &[PiIgnoreRule],
+    relative_path: &str,
+    name: &str,
+    is_dir: bool,
+) -> bool {
+    let mut ignored = false;
+    for rule in rules {
+        if rule.dir_only && !is_dir {
+            continue;
+        }
+        let matched = if rule.anchored {
+            rule.regex.is_match(relative_path)
+        } else {
+            rule.regex.is_match(name)
+        };
+        if matched {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
+
+fn collect_pi_skill_files_in(
+    dir: &Path,
+    root: &Path,
+    mode: PiSkillMode,
+    ignore_rules: &mut Vec<PiIgnoreRule>,
+    out: &mut Vec<PathBuf>,
+) {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
+    pi_add_ignore_rules(dir, root, ignore_rules);
     let mut entries: Vec<fs::DirEntry> = read_dir.flatten().collect();
     entries.sort_by_key(|entry| entry.file_name());
     for entry in &entries {
@@ -1360,8 +1458,11 @@ fn collect_pi_skill_files_in(dir: &Path, root: &Path, mode: PiSkillMode, out: &m
                 .map(|meta| meta.is_file())
                 .unwrap_or(false)
             {
-                out.push(full);
-                return;
+                let relative = pi_relative_posix(root, &full);
+                if !pi_is_ignored(ignore_rules, &relative, "SKILL.md", false) {
+                    out.push(full);
+                    return;
+                }
             }
         }
     }
@@ -1375,24 +1476,30 @@ fn collect_pi_skill_files_in(dir: &Path, root: &Path, mode: PiSkillMode, out: &m
         let Ok(metadata) = fs::metadata(&full) else {
             continue;
         };
+        let relative = pi_relative_posix(root, &full);
         if metadata.is_file() {
             if name_text.ends_with(".md")
                 && ((mode == PiSkillMode::Pi && dir == root)
                     || (mode == PiSkillMode::Agents && dir != root))
+                && !pi_is_ignored(ignore_rules, &relative, name_text.as_ref(), false)
             {
                 out.push(full);
             }
             continue;
         }
         if metadata.is_dir() {
-            collect_pi_skill_files_in(&full, root, mode, out);
+            if pi_is_ignored(ignore_rules, &relative, name_text.as_ref(), true) {
+                continue;
+            }
+            collect_pi_skill_files_in(&full, root, mode, ignore_rules, out);
         }
     }
 }
 
 fn collect_pi_skill_files(root: &Path, mode: PiSkillMode) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    collect_pi_skill_files_in(root, root, mode, &mut out);
+    let mut ignore_rules = Vec::new();
+    collect_pi_skill_files_in(root, root, mode, &mut ignore_rules, &mut out);
     out
 }
 
@@ -4905,6 +5012,154 @@ mod tests {
         assert!(agents_names.contains(&"direct.md".to_string()));
         assert!(agents_names.contains(&"child.md".to_string()));
         assert!(agents_names.contains(&"SKILL.md".to_string()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_skill_collection_respects_gitignore_ignore_and_fdignore() {
+        let root = test_root("pi-ignore");
+        let write = |relative: &str, body: &str| {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().expect("ignore fixture parent")).expect("mkdir");
+            fs::write(path, body).expect("write ignore fixture");
+        };
+        write(
+            ".gitignore",
+            "# comment\nignored-dir/\nroot-ignored.md\nreinclude.md\n!reinclude.md\nanywhere-skip\nnested/anchored/SKILL.md\n",
+        );
+        write(".ignore", "ignore-file.md\n");
+        write(".fdignore", "fdignore-file.md\n");
+        write("nested/.ignore", "sub-blocked/\n");
+        write("reinclude.md", "---\nname: reinclude\ndescription: R\n---\n");
+        write(
+            "root-ignored.md",
+            "---\nname: root-ignored\ndescription: R\n---\n",
+        );
+        write(
+            "ignore-file.md",
+            "---\nname: ignore-file\ndescription: I\n---\n",
+        );
+        write(
+            "fdignore-file.md",
+            "---\nname: fdignore-file\ndescription: F\n---\n",
+        );
+        write(
+            "ignored-dir/SKILL.md",
+            "---\nname: ignored-dir\ndescription: D\n---\n",
+        );
+        write(
+            "nested/anchored/SKILL.md",
+            "---\nname: anchored\ndescription: A\n---\n",
+        );
+        write(
+            "nested/kept/SKILL.md",
+            "---\nname: kept\ndescription: K\n---\n",
+        );
+        write(
+            "nested/anywhere-skip/SKILL.md",
+            "---\nname: anywhere-skip\ndescription: S\n---\n",
+        );
+        write(
+            "nested/sub-blocked/SKILL.md",
+            "---\nname: sub-blocked\ndescription: B\n---\n",
+        );
+
+        let files = collect_pi_skill_files(&root, PiSkillMode::Pi);
+        let names: Vec<String> = files
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(names.contains(&"reinclude.md".to_string()));
+        assert!(names.contains(&"SKILL.md".to_string()));
+        let relative: Vec<String> = files
+            .iter()
+            .map(|path| pi_relative_posix(&root, path))
+            .collect();
+        assert!(relative.contains(&"reinclude.md".to_string()));
+        assert!(relative.contains(&"nested/kept/SKILL.md".to_string()));
+        assert!(!relative.contains(&"nested/anchored/SKILL.md".to_string()));
+        assert!(!relative.contains(&"ignored-dir/SKILL.md".to_string()));
+        assert!(!relative.contains(&"nested/anywhere-skip/SKILL.md".to_string()));
+        assert!(!relative.contains(&"nested/sub-blocked/SKILL.md".to_string()));
+        assert!(!relative.contains(&"root-ignored.md".to_string()));
+        assert!(!relative.contains(&"ignore-file.md".to_string()));
+        assert!(!relative.contains(&"fdignore-file.md".to_string()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_package_and_auto_skills_honor_directory_ignore_files() {
+        let root = test_root("pi-ignore-package");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let package_root = root.join("local-pkg");
+        fs::create_dir_all(home.join(".agents/skills")).expect("create home agents");
+        fs::create_dir_all(agent_dir.join("skills")).expect("create agent skills");
+        fs::create_dir_all(cwd.join(".pi")).expect("create project pi dir");
+        fs::create_dir_all(package_root.join("skills")).expect("create package skills");
+
+        write_test_skill(
+            &package_root.join("skills/package-kept"),
+            "SKILL.md",
+            "name: package-kept\ndescription: Package kept",
+        );
+        write_test_skill(
+            &package_root.join("skills/package-skipped"),
+            "SKILL.md",
+            "name: package-skipped\ndescription: Package skipped",
+        );
+        fs::write(
+            package_root.join("skills/.gitignore"),
+            "package-skipped/\n",
+        )
+        .expect("write package gitignore");
+
+        write_test_skill(
+            &agent_dir.join("skills/auto-kept"),
+            "SKILL.md",
+            "name: auto-kept\ndescription: Auto kept",
+        );
+        write_test_skill(
+            &agent_dir.join("skills/auto-skipped"),
+            "SKILL.md",
+            "name: auto-skipped\ndescription: Auto skipped",
+        );
+        fs::write(agent_dir.join("skills/.ignore"), "auto-skipped/\n")
+            .expect("write auto ignore");
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "packages": [package_root.to_string_lossy()],
+                "defaultProjectTrust": "always",
+            })
+            .to_string(),
+        )
+        .expect("write agent settings");
+        fs::create_dir_all(cwd.join(".pi")).expect("create project pi");
+        fs::write(cwd.join(".pi").join("settings.json"), "{}")
+            .expect("write project settings");
+
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let environment = pi_test_environment(&fake_bin);
+        let skills = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("discover ignored resources");
+        assert_eq!(
+            pi_skill_names(&skills),
+            vec!["auto-kept", "package-kept"]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
