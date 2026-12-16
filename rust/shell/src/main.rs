@@ -2121,6 +2121,7 @@ mod state {
         pub name: String,
         pub root: String,
         pub kind: String,
+        pub pinned: bool,
         pub default_model_selection: Value,
     }
 
@@ -3368,6 +3369,10 @@ mod state {
                                 .and_then(Value::as_str)
                                 .unwrap_or("project")
                                 .to_string(),
+                            pinned: r
+                                .get("isPinned")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                             default_model_selection: r
                                 .get("defaultModelSelection")
                                 .cloned()
@@ -15948,6 +15953,7 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
         return el().key("project-menu-none");
     };
     let root = project.root.clone();
+    let pinned = project.pinned;
     let has_archivable_threads = !project_bulk_archive_targets(s, &project_id).is_empty();
     fn pmenu_row(key: &str, icon: &'static rune::Icon, label: &str, k: &Kit) -> El {
         row().key(format!("project-menu-{key}"))
@@ -16026,6 +16032,29 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 s.project_menu = None;
             }
         }),
+    );
+    panel = panel.child(pmenu_sep("sep-pin", k));
+    let pid_pin = project_id.clone();
+    let pin_label = if pinned { "Unpin project" } else { "Pin project" };
+    panel = panel.child(
+        pmenu_row("toggle-pin", &crate::central_icons::CI_PIN, pin_label, k)
+            .on_press(move |s: &mut ShellState| {
+                let next = match s.projects.iter_mut().find(|project| project.id == pid_pin) {
+                    Some(project) => {
+                        project.pinned = !project.pinned;
+                        project.pinned
+                    }
+                    None => {
+                        s.project_menu = None;
+                        return;
+                    }
+                };
+                crate::commands::send(crate::commands::ShellCommand::PinProject(
+                    pid_pin.clone(),
+                    next,
+                ));
+                s.project_menu = None;
+            }),
     );
     if has_archivable_threads {
         panel = panel.child(pmenu_sep("sep-threads", k));
@@ -22196,6 +22225,8 @@ mod project_bulk_archive_entry_tests {
         assert!(rt.presented("project-menu").is_some());
         assert!(rt.presented("project-menu-open-in-finder").is_some());
         assert!(rt.presented("project-menu-copy-path").is_some());
+        assert!(rt.presented("project-menu-sep-pin").is_some());
+        assert!(rt.presented("project-menu-toggle-pin").is_some());
         assert!(rt.presented("project-menu-sep-threads").is_some());
         assert!(rt.presented("project-menu-archive-threads").is_some());
 
@@ -22228,8 +22259,68 @@ mod project_bulk_archive_entry_tests {
         assert!(rt.presented("project-menu").is_some());
         assert!(rt.presented("project-menu-open-in-finder").is_some());
         assert!(rt.presented("project-menu-copy-path").is_some());
+        assert!(rt.presented("project-menu-sep-pin").is_some());
+        assert!(rt.presented("project-menu-toggle-pin").is_some());
         assert!(rt.presented("project-menu-sep-threads").is_none());
         assert!(rt.presented("project-menu-archive-threads").is_none());
+    }
+
+    #[test]
+    fn apply_snapshot_reads_project_pinned_state() {
+        let mut s = state::ShellState::default();
+        state::apply_snapshot(
+            &mut s,
+            &serde_json::json!({
+                "projects": [
+                    {"id": "project-1", "title": "Synara", "workspaceRoot": "/repo", "isPinned": true},
+                ],
+            }),
+        );
+        assert_eq!(s.projects.len(), 1);
+        assert!(s.projects[0].pinned);
+    }
+
+    #[test]
+    fn project_menu_toggle_pin_unpins_pinned_project() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.projects[0].pinned = true;
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let (x, y) = rt
+            .find("project-menu-toggle-pin")
+            .expect("toggle pin item position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+
+        assert!(!rt.state.projects[0].pinned);
+        assert!(rt.state.project_menu.is_none());
+    }
+
+    #[test]
+    fn project_menu_toggle_pin_pins_unpinned_project() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let (x, y) = rt
+            .find("project-menu-toggle-pin")
+            .expect("toggle pin item position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+
+        assert!(rt.state.projects[0].pinned);
+        assert!(rt.state.project_menu.is_none());
     }
 
     #[test]

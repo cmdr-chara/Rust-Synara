@@ -85,6 +85,7 @@ pub enum ShellCommand {
     ImportRun(Vec<String>),
     OpenProjectDialog,
     CreateProjectAtPath(String),
+    PinProject(String, bool),
     OpenPathInEditor(String),
     OpenKeybindingsFile(String),
     SubmitFeedback(Value),
@@ -1452,6 +1453,24 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::ImportScan => import_scan(&client, &handle),
                 ShellCommand::ImportRun(keys) => import_run(&client, &handle, keys),
                 ShellCommand::CreateProjectAtPath(path) => create_project_at_path(&client, &handle, path),
+                ShellCommand::PinProject(project_id, pinned) => {
+                    let cmd = project_meta_update_pin_command(&project_id, pinned);
+                    match client.call_result("orchestration.dispatchCommand", cmd) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => handle.update(move |s, _tx| {
+                            revert_project_pin(s, &project_id, pinned);
+                            push_error_toast(
+                                s,
+                                project_pin_error_title(pinned),
+                                "The backend returned an empty reply.",
+                            );
+                        }),
+                        Err(error) => handle.update(move |s, _tx| {
+                            revert_project_pin(s, &project_id, pinned);
+                            push_error_toast(s, project_pin_error_title(pinned), &error);
+                        }),
+                    }
+                }
                 ShellCommand::OpenPathInEditor(target) => open_path_in_editor(&client, &handle, target),
                 ShellCommand::OpenKeybindingsFile(target) => open_keybindings_file(&client, &handle, target),
                 ShellCommand::SubmitFeedback(submission) => submit_feedback(&handle, submission),
@@ -4307,6 +4326,35 @@ fn submit_feedback(handle: &AppHandle<ShellState>, submission: Value) {
             }
         }
     });
+}
+
+pub(crate) fn project_meta_update_pin_command(project_id: &str, pinned: bool) -> Value {
+    json!({
+        "type": "project.meta.update",
+        "commandId": uuid(),
+        "projectId": project_id,
+        "isPinned": pinned,
+    })
+}
+
+fn revert_project_pin(s: &mut ShellState, project_id: &str, pinned: bool) {
+    if let Some(project) = s
+        .projects
+        .iter_mut()
+        .find(|project| project.id == project_id)
+    {
+        if project.pinned == pinned {
+            project.pinned = !pinned;
+        }
+    }
+}
+
+fn project_pin_error_title(pinned: bool) -> &'static str {
+    if pinned {
+        "Unable to pin project"
+    } else {
+        "Unable to unpin project"
+    }
 }
 
 pub(crate) fn push_error_toast(s: &mut ShellState, title: &str, body: &str) {
@@ -7341,5 +7389,42 @@ mod archive_cleanup_tests {
 
         clear_archive_cleanup_state(enabled_id);
         clear_archive_cleanup_state(disabled_id);
+    }
+}
+
+#[cfg(test)]
+mod project_pin_command_tests {
+    use super::*;
+
+    #[test]
+    fn project_pin_command_matches_upstream_meta_update_contract() {
+        let cmd = project_meta_update_pin_command("project-1", true);
+        assert_eq!(cmd["type"], "project.meta.update");
+        assert_eq!(cmd["projectId"], "project-1");
+        assert_eq!(cmd["isPinned"], true);
+        assert!(cmd["commandId"].as_str().is_some_and(|id| !id.is_empty()));
+
+        let unpin = project_meta_update_pin_command("project-1", false);
+        assert_eq!(unpin["type"], "project.meta.update");
+        assert_eq!(unpin["projectId"], "project-1");
+        assert_eq!(unpin["isPinned"], false);
+    }
+
+    #[test]
+    fn failed_project_pin_reverts_only_matching_optimistic_state() {
+        let mut s = crate::state::ShellState::default();
+        s.projects.push(crate::state::ProjectRow {
+            id: "project-1".into(),
+            pinned: true,
+            ..Default::default()
+        });
+        revert_project_pin(&mut s, "project-1", true);
+        assert!(!s.projects[0].pinned);
+
+        s.projects[0].pinned = true;
+        revert_project_pin(&mut s, "project-1", false);
+        assert!(s.projects[0].pinned);
+        assert_eq!(project_pin_error_title(true), "Unable to pin project");
+        assert_eq!(project_pin_error_title(false), "Unable to unpin project");
     }
 }
