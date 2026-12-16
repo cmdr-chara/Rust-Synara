@@ -7264,6 +7264,109 @@ fn resolve_project_agent_thread_principal(
     })
 }
 
+/// Port of `ProjectAgentService.assertCallerMayDriveManagedThread`: workers
+/// may not drive further managed threads, and a coordinator may drive a thread
+/// outside its own project only when that project is linked and the target is
+/// an owned managed worker or task-assigned worker thread.
+pub(crate) fn assert_caller_may_drive_managed_thread(
+    conn: &Connection,
+    caller_thread_id: &str,
+    target_thread_id: &str,
+) -> Result<(), WsErr> {
+    let caller = resolve_project_agent_thread_principal(conn, caller_thread_id)?;
+    if caller.kind == "worker" {
+        return Err(WsErr(
+            "Workers cannot create further workers by default.".into(),
+            Some("forbidden"),
+        ));
+    }
+
+    let target_project: Option<String> = conn
+        .query_row(
+            "SELECT project_id FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
+            [target_thread_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| err("Failed to load target thread."))?;
+    let Some(target_project) = target_project else {
+        return Err(WsErr(
+            "Target thread was not found.".into(),
+            Some("not-found"),
+        ));
+    };
+
+    if caller.kind == "coordinator" && target_project != caller.project_id {
+        let config_exists: bool = conn
+            .query_row(
+                "SELECT COUNT(1) FROM project_agent_configs WHERE project_id = ?1",
+                [&caller.project_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false);
+        if !config_exists {
+            return Err(WsErr(
+                "Project Coordinator is not configured.".into(),
+                Some("unconfigured"),
+            ));
+        }
+
+        let linked: bool = conn
+            .query_row(
+                "SELECT COUNT(1) FROM project_agent_linked_projects \
+                 WHERE project_id = ?1 AND linked_project_id = ?2",
+                rusqlite::params![&caller.project_id, &target_project],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false);
+        if !linked {
+            return Err(WsErr(
+                "Cross-project control is blocked.".into(),
+                Some("forbidden"),
+            ));
+        }
+
+        let worker_project: Option<String> = conn
+            .query_row(
+                "SELECT project_id FROM project_agent_managed_workers WHERE thread_id = ?1",
+                [target_thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| err("Failed to load worker ownership."))?;
+        if let Some(worker_project) = worker_project {
+            if worker_project == caller.project_id {
+                return Ok(());
+            }
+            return Err(WsErr(
+                "Cross-project control is blocked.".into(),
+                Some("forbidden"),
+            ));
+        }
+
+        let task_project: Option<String> = conn
+            .query_row(
+                "SELECT project_id FROM project_agent_tasks WHERE assigned_thread_id = ?1 \
+                 ORDER BY updated_at DESC LIMIT 1",
+                [target_thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| err("Failed to load worker task ownership."))?;
+        if task_project.as_deref() == Some(caller.project_id.as_str()) {
+            return Ok(());
+        }
+        return Err(WsErr(
+            "Cross-project control is blocked.".into(),
+            Some("forbidden"),
+        ));
+    }
+
+    Ok(())
+}
+
 fn trimmed_tool_input(args: &Value, key: &str, max_chars: usize, required: bool) -> Result<Option<String>, WsErr> {
     let Some(value) = args.get(key) else {
         return if required {
@@ -13788,5 +13891,217 @@ mod goal_control_tests {
         assert_eq!(stored["status"], json!("paused"));
         assert_eq!(stored["revision"], json!(2));
         assert_eq!(count_rows(&conn, "project_agent_receipts"), 0);
+    }
+}
+
+#[cfg(test)]
+mod managed_thread_authority_tests {
+    use super::*;
+
+    fn authority_conn() -> (Connection, String, String, String) {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_agent_configs (
+                project_id TEXT PRIMARY KEY, coordinator_thread_id TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_linked_projects (
+                project_id TEXT NOT NULL, linked_project_id TEXT NOT NULL,
+                PRIMARY KEY (project_id, linked_project_id)
+            );
+            CREATE TABLE project_agent_managed_workers (
+                thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT
+            );
+            CREATE TABLE project_agent_tasks (
+                task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+                assigned_thread_id TEXT, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_thread_index (
+                project_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+                PRIMARY KEY (project_id, thread_id)
+            );
+            CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY, kind TEXT, workspace_root TEXT,
+                deleted_at TEXT
+            );
+            CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY, project_id TEXT, deleted_at TEXT,
+                creation_source TEXT, source_thread_id TEXT
+            );",
+        )
+        .unwrap();
+        let hub1 = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        let hub2 = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        let repo = format!("repo-{}", crate::orchestration_engine::uuid_v4());
+        let (_, _, _, groups) = crate::server_lifecycle::canonical_workspace_roots();
+        for hub in [&hub1, &hub2] {
+            conn.execute(
+                "INSERT INTO projection_projects VALUES (?1,'group',?2,NULL)",
+                rusqlite::params![hub, groups.join(hub).to_string_lossy()],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'project',?2,NULL)",
+            rusqlite::params![repo, std::env::temp_dir().join(&repo).to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_configs VALUES (?1,'coord-1')",
+            [&hub1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_configs VALUES (?1,'coord-2')",
+            [&hub2],
+        )
+        .unwrap();
+        (conn, hub1, hub2, repo)
+    }
+
+    fn insert_thread(conn: &Connection, thread_id: &str, project_id: &str) {
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, project_id, deleted_at) \
+             VALUES (?1, ?2, NULL)",
+            rusqlite::params![thread_id, project_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn managed_thread_assertion_enforces_worker_and_cross_project_rules() {
+        let (conn, hub1, hub2, repo) = authority_conn();
+        insert_thread(&conn, "coord-1", &hub1);
+        insert_thread(&conn, "coord-2", &hub2);
+        insert_thread(&conn, "hub1-target", &hub1);
+        insert_thread(&conn, "repo-unrelated", &repo);
+        insert_thread(&conn, "repo-worker", &repo);
+        insert_thread(&conn, "repo-other-worker", &repo);
+        insert_thread(&conn, "repo-task-thread", &repo);
+
+        // Same-project coordinator driving is allowed.
+        assert!(
+            assert_caller_may_drive_managed_thread(&conn, "coord-1", "hub1-target").is_ok()
+        );
+
+        // Unlinked repositories are denied before ownership checks.
+        let blocked =
+            assert_caller_may_drive_managed_thread(&conn, "coord-1", "repo-unrelated")
+                .unwrap_err();
+        assert_eq!(blocked.0, "Cross-project control is blocked.");
+        assert_eq!(blocked.1, Some("forbidden"));
+
+        conn.execute(
+            "INSERT INTO project_agent_linked_projects VALUES (?1, ?2)",
+            [&hub1, &repo],
+        )
+        .unwrap();
+        // Linked is not enough: the target must be an owned worker or task thread.
+        assert_eq!(
+            assert_caller_may_drive_managed_thread(&conn, "coord-1", "repo-unrelated")
+                .unwrap_err()
+                .0,
+            "Cross-project control is blocked."
+        );
+
+        conn.execute(
+            "INSERT INTO project_agent_managed_workers (thread_id, project_id, task_id) \
+             VALUES ('repo-worker', ?1, NULL), ('repo-other-worker', ?2, NULL)",
+            rusqlite::params![hub1, hub2],
+        )
+        .unwrap();
+        assert!(assert_caller_may_drive_managed_thread(&conn, "coord-1", "repo-worker").is_ok());
+        assert_eq!(
+            assert_caller_may_drive_managed_thread(&conn, "coord-1", "repo-other-worker")
+                .unwrap_err()
+                .0,
+            "Cross-project control is blocked."
+        );
+
+        conn.execute(
+            "INSERT INTO project_agent_linked_projects VALUES (?1, ?2)",
+            [&hub2, &repo],
+        )
+        .unwrap();
+        assert!(
+            assert_caller_may_drive_managed_thread(&conn, "coord-2", "repo-other-worker").is_ok()
+        );
+        assert_eq!(
+            assert_caller_may_drive_managed_thread(&conn, "coord-2", "repo-worker")
+                .unwrap_err()
+                .0,
+            "Cross-project control is blocked."
+        );
+
+        // A task assigned to a thread in the coordinator's own project is allowed.
+        conn.execute(
+            "INSERT INTO project_agent_tasks (task_id, project_id, assigned_thread_id, updated_at) \
+             VALUES ('task-1', ?1, 'repo-task-thread', '2026-01-01T00:00:00.000Z')",
+            [&hub1],
+        )
+        .unwrap();
+        assert!(
+            assert_caller_may_drive_managed_thread(&conn, "coord-1", "repo-task-thread").is_ok()
+        );
+        assert_eq!(
+            assert_caller_may_drive_managed_thread(&conn, "coord-2", "repo-task-thread")
+                .unwrap_err()
+                .0,
+            "Cross-project control is blocked."
+        );
+
+        // Unlinking revokes even previously-owned workers.
+        conn.execute(
+            "DELETE FROM project_agent_linked_projects WHERE project_id = ?1 AND linked_project_id = ?2",
+            [&hub1, &repo],
+        )
+        .unwrap();
+        assert_eq!(
+            assert_caller_may_drive_managed_thread(&conn, "coord-1", "repo-worker")
+                .unwrap_err()
+                .0,
+            "Cross-project control is blocked."
+        );
+
+        let missing =
+            assert_caller_may_drive_managed_thread(&conn, "coord-1", "missing-thread")
+                .unwrap_err();
+        assert_eq!(missing.0, "Target thread was not found.");
+        assert_eq!(missing.1, Some("not-found"));
+    }
+
+    #[test]
+    fn worker_callers_are_denied_before_target_lookup() {
+        let (conn, hub1, _hub2, _repo) = authority_conn();
+        insert_thread(&conn, "coord-1", &hub1);
+        insert_thread(&conn, "worker-thread", &hub1);
+        conn.execute(
+            "INSERT INTO project_agent_managed_workers (thread_id, project_id, task_id) \
+             VALUES ('worker-thread', ?1, NULL)",
+            [&hub1],
+        )
+        .unwrap();
+
+        let denied =
+            assert_caller_may_drive_managed_thread(&conn, "worker-thread", "missing-thread")
+                .unwrap_err();
+        assert_eq!(denied.0, "Workers cannot create further workers by default.");
+        assert_eq!(denied.1, Some("forbidden"));
+    }
+
+    #[test]
+    fn non_managed_callers_skip_cross_project_managed_checks() {
+        let (conn, hub1, _hub2, repo) = authority_conn();
+        insert_thread(&conn, "plain-caller", &repo);
+        insert_thread(&conn, "hub1-target", &hub1);
+
+        assert!(
+            assert_caller_may_drive_managed_thread(&conn, "plain-caller", "hub1-target").is_ok()
+        );
+        assert_eq!(
+            assert_caller_may_drive_managed_thread(&conn, "missing-caller", "hub1-target")
+                .unwrap_err()
+                .0,
+            "Thread was not found."
+        );
     }
 }

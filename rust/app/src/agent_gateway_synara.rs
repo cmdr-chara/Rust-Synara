@@ -1677,6 +1677,15 @@ fn create_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
             None
         }
     });
+    if mode == "heartbeat" {
+        if let Some(caller) = caller_thread {
+            if target_thread_id.as_deref() != Some(caller) {
+                if let Some(target) = target_thread_id.as_deref() {
+                    assert_caller_may_drive_thread(&conn, Some(caller), target)?;
+                }
+            }
+        }
+    }
     let project_id = arg_str(args, "projectId")
         .or_else(|| caller_thread.and_then(|t| caller_project_id(&conn, t)))
         .ok_or("Could not resolve a project: pass projectId explicitly.")?;
@@ -1934,10 +1943,11 @@ fn read_kanban_card(args: &Value) -> Result<Value, String> {
     }))
 }
 
-fn move_kanban_card(args: &Value) -> Result<Value, String> {
+fn move_kanban_card(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let thread_id = arg_str(args, "threadId").ok_or("Missing required argument: threadId")?;
     let target = arg_str(args, "target").ok_or("Missing required argument: target")?;
     let conn = state_conn()?;
+    assert_caller_may_drive_thread(&conn, caller_thread, &thread_id)?;
     let (column, flags, archived) = kanban_card_state(&conn, &thread_id)?;
     if archived {
         return Err("Archived threads cannot be moved on the board.".into());
@@ -1998,12 +2008,16 @@ fn move_kanban_card(args: &Value) -> Result<Value, String> {
     }
 }
 
-fn update_kanban_card(args: &Value) -> Result<Value, String> {
+fn update_kanban_card(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let thread_id = arg_str(args, "threadId").ok_or("Missing required argument: threadId")?;
     let title = arg_str(args, "title");
     let description = arg_str(args, "description");
     if title.is_none() && description.is_none() {
         return Err("Provide at least one of title/description.".into());
+    }
+    {
+        let conn = state_conn()?;
+        assert_caller_may_drive_thread(&conn, caller_thread, &thread_id)?;
     }
     let now = crate::todo::iso_now_ms();
     let mut cmd = serde_json::Map::new();
@@ -2028,8 +2042,12 @@ fn update_kanban_card(args: &Value) -> Result<Value, String> {
     read_kanban_card(&json!({"threadId": thread_id}))
 }
 
-fn delete_kanban_card(args: &Value) -> Result<Value, String> {
+fn delete_kanban_card(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let thread_id = arg_str(args, "threadId").ok_or("Missing required argument: threadId")?;
+    {
+        let conn = state_conn()?;
+        assert_caller_may_drive_thread(&conn, caller_thread, &thread_id)?;
+    }
     let now = crate::todo::iso_now_ms();
     let cmd = json!({
         "type": "thread.delete",
@@ -2344,6 +2362,102 @@ fn assert_may_drive_local(
     Ok(())
 }
 
+fn runtime_mode_privilege(mode: &str) -> Option<i8> {
+    match mode {
+        "approval-required" => Some(0),
+        "auto" => Some(1),
+        "full-access" => Some(2),
+        _ => None,
+    }
+}
+
+fn runtime_mode_escalates_privilege(caller_runtime_mode: &str, target_runtime_mode: &str) -> bool {
+    match (
+        runtime_mode_privilege(caller_runtime_mode),
+        runtime_mode_privilege(target_runtime_mode),
+    ) {
+        (Some(caller), Some(target)) => target > caller,
+        _ => false,
+    }
+}
+
+fn load_thread_authority_shell(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Result<(String, Option<String>), String> {
+    conn.query_row(
+        "SELECT runtime_mode, env_mode FROM projection_threads \
+         WHERE thread_id = ?1 AND deleted_at IS NULL",
+        [thread_id],
+        |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?
+                    .unwrap_or_else(|| "full-access".to_string()),
+                row.get::<_, Option<String>>(1)?,
+            ))
+        },
+    )
+    .map_err(|_| format!("Thread \"{thread_id}\" was not found."))
+}
+
+/// Port of the upstream gateway privilege boundary shared by every tool that
+/// drives another thread or mutates its state. Ordering matches upstream:
+/// mate full-control bypass, runtime-mode privilege escalation, worktree
+/// isolation against the shared local checkout, then the managed-thread
+/// ownership assertion. Remote/unscoped callers have no local thread identity
+/// and skip only the managed-thread assertion.
+fn assert_caller_may_drive_thread(
+    conn: &rusqlite::Connection,
+    caller_thread: Option<&str>,
+    target_thread_id: &str,
+) -> Result<(), String> {
+    let (caller_id, caller_runtime_mode, caller_env_mode) = match caller_thread {
+        Some(caller_id) => {
+            let (runtime_mode, env_mode) = load_thread_authority_shell(conn, caller_id)?;
+            (Some(caller_id), runtime_mode, env_mode)
+        }
+        None => (
+            None,
+            "full-access".to_string(),
+            Some("local".to_string()),
+        ),
+    };
+    let (target_runtime_mode, target_env_mode) =
+        load_thread_authority_shell(conn, target_thread_id)?;
+
+    if let Some(caller_id) = caller_id {
+        if caller_id != target_thread_id
+            && crate::bots::full_control_for(caller_id, target_thread_id)
+        {
+            return Ok(());
+        }
+    }
+
+    if runtime_mode_escalates_privilege(&caller_runtime_mode, &target_runtime_mode) {
+        return Err(format!(
+            "Thread \"{target_thread_id}\" runs in \"{target_runtime_mode}\" mode but your thread runs in \"{caller_runtime_mode}\"; you cannot drive higher-privileged threads. Ask the user to do this or to elevate your thread."
+        ));
+    }
+
+    if caller_env_mode.as_deref() == Some("worktree")
+        && target_env_mode.as_deref().unwrap_or("local") == "local"
+    {
+        return Err(format!(
+            "Thread \"{target_thread_id}\" runs on the shared local checkout but your thread is isolated in a worktree; you cannot drive local-checkout threads. Ask the user to do this from a local thread."
+        ));
+    }
+
+    let Some(caller_id) = caller_id else {
+        return Ok(());
+    };
+    crate::project_agent::assert_caller_may_drive_managed_thread(
+        conn,
+        caller_id,
+        target_thread_id,
+    )
+    .map_err(|error| error.0)
+}
+
 fn deterministic_thread_id(request_id: &str) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -2656,18 +2770,18 @@ fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value,
         let conn = state_conn()?;
         conn.execute_batch("PRAGMA busy_timeout = 5000;")
             .map_err(|e| e.to_string())?;
-        let (target_env, runtime_mode, interaction_mode, model_provider) = conn
+        assert_caller_may_drive_thread(&conn, caller_thread, &thread_id)?;
+        let (runtime_mode, interaction_mode, model_provider) = conn
             .query_row(
-                "SELECT env_mode, runtime_mode, interaction_mode, \
+                "SELECT runtime_mode, interaction_mode, \
                  json_extract(model_selection_json, '$.provider') \
                  FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
                 [&thread_id],
                 |r| {
                     Ok((
-                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(2)?,
                     ))
                 },
             )
@@ -2697,12 +2811,6 @@ fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value,
                 ),
                 None => (None, None, None, None),
             };
-        let target_is_local = target_env.as_deref() != Some("worktree");
-        let synbot_control =
-            caller_thread.is_some_and(|caller| crate::bots::full_control_for(caller, &thread_id));
-        if !synbot_control {
-            assert_may_drive_local(&conn, caller_thread, target_is_local)?;
-        }
         (
             runtime_mode,
             interaction_mode,
@@ -2910,18 +3018,7 @@ fn accepted_thread_receipt_time(thread_id: &str, command_id: &str) -> Option<Str
 fn interrupt_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let thread_id = arg_str(args, "threadId").ok_or("Missing required argument: threadId")?;
     let conn = state_conn()?;
-    let target_env: Option<String> = conn
-        .query_row(
-            "SELECT env_mode FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
-            [&thread_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .map_err(|_| format!("Thread \"{thread_id}\" was not found."))?;
-    let target_is_local = target_env.as_deref() != Some("worktree");
-    let synbot_control = caller_thread.is_some_and(|caller| crate::bots::full_control_for(caller, &thread_id));
-    if !synbot_control {
-        assert_may_drive_local(&conn, caller_thread, target_is_local)?;
-    }
+    assert_caller_may_drive_thread(&conn, caller_thread, &thread_id)?;
     let active_turn: Option<String> = conn.query_row(
         "SELECT active_turn_id FROM projection_thread_sessions WHERE thread_id=?1",
         [&thread_id], |r| r.get::<_, Option<String>>(0),
@@ -2939,9 +3036,13 @@ fn interrupt_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Va
     Ok(json!({"threadId": thread_id, "interruptRequested": true, "hadActiveTurn": active_turn.is_some(), "activeTurnId": active_turn}))
 }
 
-fn set_thread_title_tool(args: &Value) -> Result<Value, String> {
+fn set_thread_title_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let thread_id = arg_str(args, "threadId").ok_or("Missing required argument: threadId")?;
     let title = arg_str(args, "title").ok_or("Missing required argument: title")?;
+    {
+        let conn = state_conn()?;
+        assert_caller_may_drive_thread(&conn, caller_thread, &thread_id)?;
+    }
     let title: String = title.trim().chars().take(200).collect();
     if title.is_empty() {
         return Err("title must not be empty.".into());
@@ -2956,12 +3057,16 @@ fn set_thread_title_tool(args: &Value) -> Result<Value, String> {
     Ok(json!({"threadId": thread_id, "title": title}))
 }
 
-fn set_thread_archived_tool(args: &Value) -> Result<Value, String> {
+fn set_thread_archived_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let thread_id = arg_str(args, "threadId").ok_or("Missing required argument: threadId")?;
     let archived = args
         .get("archived")
         .and_then(Value::as_bool)
         .ok_or("Missing required argument: archived")?;
+    {
+        let conn = state_conn()?;
+        assert_caller_may_drive_thread(&conn, caller_thread, &thread_id)?;
+    }
     dispatch_command(json!({
         "type": if archived { "thread.archive" } else { "thread.unarchive" },
         "commandId": format!("gateway-mcp-{}-archive", crate::orchestration_engine::uuid_v4()),
@@ -3346,6 +3451,10 @@ fn set_thread_pull_request(args: &Value, caller_thread: Option<&str>) -> Result<
         .or_else(|| caller_thread.map(str::to_string))
         .ok_or("Missing required argument: threadId")?;
     let url = arg_str(args, "pullRequestUrl").ok_or("Missing required argument: pullRequestUrl")?;
+    {
+        let conn = state_conn()?;
+        assert_caller_may_drive_thread(&conn, caller_thread, &thread_id)?;
+    }
     let url = resolve_thread_pr_url(&url);
     if !url.contains("github.com") && !url.chars().all(|c| c.is_ascii_digit()) {
         return Err("pullRequestUrl must be a GitHub pull request URL or number.".into());
@@ -3366,17 +3475,21 @@ fn unlink_thread_pull_request(args: &Value, caller_thread: Option<&str>) -> Resu
         .or_else(|| caller_thread.map(str::to_string))
         .ok_or("Missing required argument: threadId")?;
     let url = arg_str(args, "pullRequestUrl").ok_or("Missing required argument: pullRequestUrl")?;
+    {
+        let conn = state_conn()?;
+        assert_caller_may_drive_thread(&conn, caller_thread, &thread_id)?;
+    }
     dispatch_command(json!({
         "type": "thread.pull-request.unlink",
         "commandId": format!("gateway-mcp-{}-pr-unlink", crate::orchestration_engine::uuid_v4()),
         "threadId": thread_id,
         "createdAt": crate::todo::iso_now_ms(),
-        "pullRequest": {"url": url.trim()},
+        "url": url.trim(),
     }))?;
     Ok(json!({"threadId": thread_id, "unlinked": true}))
 }
 
-fn set_thread_goal_impl(args: &Value) -> Result<Value, String> {
+fn set_thread_goal_impl(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let thread_id = arg_str(args, "threadId").ok_or("Missing required argument: threadId")?;
     let goal = match args.get("goal") {
         Some(Value::String(g)) if !g.trim().is_empty() => {
@@ -3387,6 +3500,7 @@ fn set_thread_goal_impl(args: &Value) -> Result<Value, String> {
     let conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| e.to_string())?;
+    assert_caller_may_drive_thread(&conn, caller_thread, &thread_id)?;
     let archived: bool = conn
         .query_row(
             "SELECT archived_at IS NOT NULL FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
@@ -4203,7 +4317,23 @@ fn enforce_thread_scope(args: &Value, caller_thread: Option<&str>) -> Result<(),
         let project = thread_project(&conn, thread_id)
             .ok_or_else(|| format!("Thread referenced by {field} was not found."))?;
         if project != caller_project && !crate::bots::full_control_for(caller_thread, thread_id) {
-            return Err(format!("{field} is outside the calling thread's project."));
+            let caller_is_coordinator = conn
+                .query_row(
+                    "SELECT 1 FROM project_agent_configs WHERE coordinator_thread_id = ?1",
+                    [caller_thread],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            let linked_worker_allowed = caller_is_coordinator
+                && crate::project_agent::assert_caller_may_drive_managed_thread(
+                    &conn,
+                    caller_thread,
+                    thread_id,
+                )
+                .is_ok();
+            if !linked_worker_allowed {
+                return Err(format!("{field} is outside the calling thread's project."));
+            }
         }
         Ok(())
     };
@@ -4723,8 +4853,8 @@ pub(crate) fn call_synara_tool(
         "synara_create_thread" => create_thread_tool(args, caller_thread),
         "synara_send_message" => send_message_tool(args, caller_thread),
         "synara_interrupt_thread" => interrupt_thread_tool(args, caller_thread),
-        "synara_set_thread_title" => set_thread_title_tool(args),
-        "synara_set_thread_archived" => set_thread_archived_tool(args),
+        "synara_set_thread_title" => set_thread_title_tool(args, caller_thread),
+        "synara_set_thread_archived" => set_thread_archived_tool(args, caller_thread),
         "synara_read_thread_runtime_events" => read_thread_runtime_events(args),
         "synara_wait_for_threads" => wait_for_threads(args),
         "synara_list_connections" => list_connections(),
@@ -4737,7 +4867,7 @@ pub(crate) fn call_synara_tool(
         "synara_report_automation_result" => report_automation_result(args, caller_thread),
         "synara_set_thread_pull_request" => set_thread_pull_request(args, caller_thread),
         "synara_unlink_thread_pull_request" => unlink_thread_pull_request(args, caller_thread),
-        "synara_set_thread_goal" | "synara_set_kanban_goal" => set_thread_goal_impl(args),
+        "synara_set_thread_goal" | "synara_set_kanban_goal" => set_thread_goal_impl(args, caller_thread),
         "synara_project_link_repository" => link_repository(args),
         "synara_diagnose_thread" => diagnose_thread(args),
         "synara_list_mcp_connectors" => list_mcp_connectors_tool(),
@@ -4755,9 +4885,9 @@ pub(crate) fn call_synara_tool(
         "synara_create_kanban_task" => create_kanban_card(args, true, caller_thread),
         "synara_create_kanban_draft" => create_kanban_card(args, false, caller_thread),
         "synara_read_kanban_card" => read_kanban_card(args),
-        "synara_move_kanban_card" => move_kanban_card(args),
-        "synara_update_kanban_card" => update_kanban_card(args),
-        "synara_delete_kanban_card" => delete_kanban_card(args),
+        "synara_move_kanban_card" => move_kanban_card(args, caller_thread),
+        "synara_update_kanban_card" => update_kanban_card(args, caller_thread),
+        "synara_delete_kanban_card" => delete_kanban_card(args, caller_thread),
         "synara_list_projects" => list_projects(args, caller_thread),
         "synara_list_automations" => list_automations(caller_thread),
         _ => Err(format!("Unknown tool: {name}")),
@@ -4945,12 +5075,30 @@ mod gateway_command_parity_tests {
         runtime_mode: &str,
         interaction_mode: &str,
     ) {
+        insert_thread_with_env(
+            conn,
+            thread_id,
+            project_id,
+            runtime_mode,
+            interaction_mode,
+            "local",
+        );
+    }
+
+    fn insert_thread_with_env(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        project_id: &str,
+        runtime_mode: &str,
+        interaction_mode: &str,
+        env_mode: &str,
+    ) {
         let now = crate::todo::iso_now_ms();
         conn.execute(
             "INSERT INTO projection_threads \
              (thread_id, project_id, title, created_at, updated_at, runtime_mode, \
               interaction_mode, model_selection_json, env_mode) \
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, 'local')",
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8)",
             params![
                 thread_id,
                 project_id,
@@ -4959,6 +5107,7 @@ mod gateway_command_parity_tests {
                 runtime_mode,
                 interaction_mode,
                 json!({"provider": "codex", "model": "fixture-model"}).to_string(),
+                env_mode,
             ],
         )
         .unwrap();
@@ -4971,6 +5120,47 @@ mod gateway_command_parity_tests {
              (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
              VALUES (?1, 'project', ?2, ?3, '[]', ?4, ?4)",
             params![project_id, format!("Project {project_id}"), root, now],
+        )
+        .unwrap();
+    }
+
+    fn insert_hub_project(conn: &rusqlite::Connection, project_id: &str) {
+        let now = crate::todo::iso_now_ms();
+        let (_, _, _, groups) = crate::server_lifecycle::canonical_workspace_roots();
+        conn.execute(
+            "INSERT INTO projection_projects \
+             (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+             VALUES (?1, 'group', ?2, ?3, '[]', ?4, ?4)",
+            params![
+                project_id,
+                format!("Hub {project_id}"),
+                groups.join(project_id).to_string_lossy(),
+                now
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_mate_profile(conn: &rusqlite::Connection, project_id: &str) {
+        let now = crate::todo::iso_now_ms();
+        conn.execute(
+            "INSERT INTO bot_profiles \
+             (project_id, kind, role, mascot_shape, mascot_color, scope_json, autonomy, \
+              pinned_skills_json, pinned, revision, created_at, updated_at) \
+             VALUES (?1, 'bot', 'Mate', 'circle', '#ff6b0d', \
+              '{\"projects\":\"all\",\"paths\":[]}', 'auto', '[]', 0, 0, ?2, ?2)",
+            params![project_id, now],
+        )
+        .unwrap();
+    }
+
+    fn insert_fixture_session(conn: &rusqlite::Connection, thread_id: &str) {
+        let now = crate::todo::iso_now_ms();
+        conn.execute(
+            "INSERT OR REPLACE INTO projection_thread_sessions \
+             (thread_id, status, provider_name, active_turn_id, last_error, updated_at, runtime_mode) \
+             VALUES (?1, 'stopped', 'fixture', NULL, NULL, ?2, 'approval-required')",
+            params![thread_id, now],
         )
         .unwrap();
     }
@@ -5388,7 +5578,9 @@ mod gateway_command_parity_tests {
             "default",
         );
         insert_coordinator_config(&conn, "missing-project", "coordinator");
+        insert_hub_project(&conn, "missing-project");
         insert_source_message(&conn, "coordinator", "source-message", "Original constraints");
+        insert_fixture_session(&conn, "child-thread");
         drop(conn);
 
         let args = json!({
@@ -5519,5 +5711,457 @@ mod gateway_command_parity_tests {
             interaction_mode_for_gateway_target(None, None),
             "default"
         );
+    }
+
+    fn privilege_escalation_error(target: &str, target_mode: &str, caller_mode: &str) -> String {
+        format!(
+            "Thread \"{target}\" runs in \"{target_mode}\" mode but your thread runs in \"{caller_mode}\"; you cannot drive higher-privileged threads. Ask the user to do this or to elevate your thread."
+        )
+    }
+
+    fn worktree_isolation_error(target: &str) -> String {
+        format!(
+            "Thread \"{target}\" runs on the shared local checkout but your thread is isolated in a worktree; you cannot drive local-checkout threads. Ask the user to do this from a local thread."
+        )
+    }
+
+    #[test]
+    fn thread_drive_authority_orders_privilege_worktree_and_mate_bypass() {
+        let state = TestState::new("authority-matrix");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "approval", "p", "approval-required", "default");
+        insert_thread(&conn, "auto", "p", "auto", "default");
+        insert_thread(&conn, "full", "p", "full-access", "default");
+        insert_thread_with_env(
+            &conn,
+            "wt-approval",
+            "p",
+            "approval-required",
+            "default",
+            "worktree",
+        );
+        insert_thread_with_env(
+            &conn,
+            "wt-approval-target",
+            "p",
+            "approval-required",
+            "default",
+            "worktree",
+        );
+        insert_thread_with_env(&conn, "wt-auto", "p", "auto", "default", "worktree");
+
+        assert_eq!(
+            assert_caller_may_drive_thread(&conn, Some("approval"), "auto").unwrap_err(),
+            privilege_escalation_error("auto", "auto", "approval-required")
+        );
+        assert_eq!(
+            assert_caller_may_drive_thread(&conn, Some("approval"), "full").unwrap_err(),
+            privilege_escalation_error("full", "full-access", "approval-required")
+        );
+        assert_eq!(
+            assert_caller_may_drive_thread(&conn, Some("auto"), "full").unwrap_err(),
+            privilege_escalation_error("full", "full-access", "auto")
+        );
+        assert!(assert_caller_may_drive_thread(&conn, Some("auto"), "approval").is_ok());
+        assert!(assert_caller_may_drive_thread(&conn, Some("full"), "auto").is_ok());
+        assert!(assert_caller_may_drive_thread(&conn, Some("full"), "full").is_ok());
+
+        // A worktree caller still cannot drive local checkout threads.
+        assert_eq!(
+            assert_caller_may_drive_thread(&conn, Some("wt-approval"), "approval").unwrap_err(),
+            worktree_isolation_error("approval")
+        );
+        // Worktree targets are allowed from both worktree and local callers.
+        assert!(
+            assert_caller_may_drive_thread(&conn, Some("wt-approval"), "wt-approval-target")
+                .is_ok()
+        );
+        assert!(assert_caller_may_drive_thread(&conn, Some("full"), "wt-approval").is_ok());
+
+        // Runtime escalation wins over worktree isolation, matching upstream order.
+        assert_eq!(
+            assert_caller_may_drive_thread(&conn, Some("wt-approval"), "auto").unwrap_err(),
+            privilege_escalation_error("auto", "auto", "approval-required")
+        );
+
+        assert_eq!(
+            assert_caller_may_drive_thread(&conn, Some("ghost"), "full").unwrap_err(),
+            "Thread \"ghost\" was not found."
+        );
+        assert_eq!(
+            assert_caller_may_drive_thread(&conn, Some("full"), "ghost").unwrap_err(),
+            "Thread \"ghost\" was not found."
+        );
+        // Unscoped callers carry no local identity and skip the managed check.
+        assert!(assert_caller_may_drive_thread(&conn, None, "full").is_ok());
+
+        // Mate full control bypasses every drive check while enabled.
+        insert_project(&conn, "mate-project", "C:\\mate");
+        insert_project(&conn, "other-project", "C:\\other");
+        insert_thread_with_env(
+            &conn,
+            "mate-thread",
+            "mate-project",
+            "approval-required",
+            "default",
+            "worktree",
+        );
+        insert_thread(&conn, "other-target", "other-project", "full-access", "default");
+        assert_eq!(
+            assert_caller_may_drive_thread(&conn, Some("mate-thread"), "other-target")
+                .unwrap_err(),
+            privilege_escalation_error("other-target", "full-access", "approval-required")
+        );
+        insert_coordinator_config(&conn, "mate-project", "mate-thread");
+        insert_mate_profile(&conn, "mate-project");
+        insert_source_message(&conn, "mate-thread", "human-msg", "human root request");
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, state, requested_at, checkpoint_files_json) \
+             VALUES ('mate-thread','mate-turn','human-msg','running',\
+              '2026-01-01T00:00:00.000Z','[]')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            assert_caller_may_drive_thread(&conn, Some("mate-thread"), "other-target").is_ok()
+        );
+        assert!(assert_caller_may_drive_thread(&conn, None, "other-target").is_ok());
+        conn.execute(
+            "INSERT INTO bot_settings (id, settings_json, updated_at) \
+             VALUES (1, '{\"controlWithoutAsking\":false}', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            assert_caller_may_drive_thread(&conn, Some("mate-thread"), "other-target")
+                .unwrap_err(),
+            privilege_escalation_error("other-target", "full-access", "approval-required")
+        );
+    }
+
+    #[test]
+    fn send_message_and_interrupt_enforce_thread_drive_authority() {
+        let state = TestState::new("authority-send");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        insert_thread(&conn, "target", "p", "auto", "default");
+        insert_thread_with_env(
+            &conn,
+            "wt-caller",
+            "p",
+            "approval-required",
+            "default",
+            "worktree",
+        );
+        insert_thread_with_env(
+            &conn,
+            "wt-local-target",
+            "p",
+            "approval-required",
+            "default",
+            "local",
+        );
+        insert_thread(&conn, "full-caller", "p", "full-access", "default");
+        insert_thread(&conn, "allowed-target", "p", "auto", "default");
+        insert_fixture_session(&conn, "allowed-target");
+        drop(conn);
+
+        assert_eq!(
+            send_message_tool(
+                &json!({"threadId": "target", "message": "hello"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            privilege_escalation_error("target", "auto", "approval-required")
+        );
+        assert_eq!(
+            interrupt_thread_tool(&json!({"threadId": "target"}), Some("caller")).unwrap_err(),
+            privilege_escalation_error("target", "auto", "approval-required")
+        );
+        assert_eq!(
+            send_message_tool(
+                &json!({"threadId": "wt-local-target", "message": "hello"}),
+                Some("wt-caller")
+            )
+            .unwrap_err(),
+            worktree_isolation_error("wt-local-target")
+        );
+        assert_eq!(
+            interrupt_thread_tool(&json!({"threadId": "wt-local-target"}), Some("wt-caller"))
+                .unwrap_err(),
+            worktree_isolation_error("wt-local-target")
+        );
+        assert_eq!(
+            send_message_tool(
+                &json!({"threadId": "allowed-target", "message": "hello"}),
+                Some("ghost")
+            )
+            .unwrap_err(),
+            "Thread \"ghost\" was not found."
+        );
+        assert_eq!(
+            send_message_tool(
+                &json!({"threadId": "ghost", "message": "hello"}),
+                Some("full-caller")
+            )
+            .unwrap_err(),
+            "Thread \"ghost\" was not found."
+        );
+
+        let conn = state.conn();
+        assert!(thread_events(&conn, "target").is_empty());
+        assert!(thread_events(&conn, "wt-local-target").is_empty());
+        drop(conn);
+
+        let sent = send_message_tool(
+            &json!({"threadId": "allowed-target", "message": "hello", "mode": "queue"}),
+            Some("full-caller"),
+        )
+        .expect("full-access caller may drive auto target");
+        assert_eq!(sent["dispatched"], json!("queue"));
+        let interrupted = interrupt_thread_tool(
+            &json!({"threadId": "allowed-target"}),
+            Some("full-caller"),
+        )
+        .expect("full-access caller may interrupt auto target");
+        assert_eq!(interrupted["interruptRequested"], json!(true));
+    }
+
+    #[test]
+    fn related_thread_write_tools_enforce_thread_drive_authority() {
+        let state = TestState::new("authority-write-tools");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        insert_thread(&conn, "target", "p", "auto", "default");
+        insert_thread_with_env(
+            &conn,
+            "wt-caller",
+            "p",
+            "approval-required",
+            "default",
+            "worktree",
+        );
+        insert_thread_with_env(
+            &conn,
+            "wt-local-target",
+            "p",
+            "approval-required",
+            "default",
+            "local",
+        );
+        insert_thread(&conn, "full-caller", "p", "full-access", "default");
+        insert_thread(&conn, "allowed-target", "p", "auto", "default");
+        drop(conn);
+
+        let expected = privilege_escalation_error("target", "auto", "approval-required");
+        assert_eq!(
+            set_thread_title_tool(
+                &json!({"threadId": "target", "title": "Renamed"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            set_thread_archived_tool(
+                &json!({"threadId": "target", "archived": true}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            set_thread_pull_request(
+                &json!({
+                    "threadId": "target",
+                    "pullRequestUrl": "https://github.com/acme/repo/pull/1"
+                }),
+                Some("caller")
+            )
+            .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            unlink_thread_pull_request(
+                &json!({
+                    "threadId": "target",
+                    "pullRequestUrl": "https://github.com/acme/repo/pull/1"
+                }),
+                Some("caller")
+            )
+            .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            set_thread_goal_impl(
+                &json!({"threadId": "target", "goal": "Ship"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            create_automation(
+                &json!({
+                    "name": "heartbeat",
+                    "prompt": "check in",
+                    "mode": "heartbeat",
+                    "targetThreadId": "target"
+                }),
+                Some("caller")
+            )
+            .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            move_kanban_card(
+                &json!({"threadId": "target", "target": "inProgress", "message": "go"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            update_kanban_card(
+                &json!({"threadId": "target", "title": "Card"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            delete_kanban_card(&json!({"threadId": "target"}), Some("caller")).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            set_thread_title_tool(
+                &json!({"threadId": "wt-local-target", "title": "Renamed"}),
+                Some("wt-caller")
+            )
+            .unwrap_err(),
+            worktree_isolation_error("wt-local-target")
+        );
+
+        let conn = state.conn();
+        assert!(thread_events(&conn, "target").is_empty());
+        assert!(thread_events(&conn, "wt-local-target").is_empty());
+        drop(conn);
+
+        let allowed = Some("full-caller");
+        set_thread_title_tool(
+            &json!({"threadId": "allowed-target", "title": "Renamed"}),
+            allowed,
+        )
+        .expect("allowed title update");
+        set_thread_goal_impl(
+            &json!({"threadId": "allowed-target", "goal": "Ship"}),
+            allowed,
+        )
+        .expect("allowed goal update");
+        set_thread_pull_request(
+            &json!({
+                "threadId": "allowed-target",
+                "pullRequestUrl": "https://github.com/acme/repo/pull/1"
+            }),
+            allowed,
+        )
+        .expect("allowed PR link");
+        unlink_thread_pull_request(
+            &json!({
+                "threadId": "allowed-target",
+                "pullRequestUrl": "https://github.com/acme/repo/pull/1"
+            }),
+            allowed,
+        )
+        .expect("allowed PR unlink");
+        update_kanban_card(
+            &json!({"threadId": "allowed-target", "title": "Card"}),
+            allowed,
+        )
+        .expect("allowed card update");
+        set_thread_archived_tool(
+            &json!({"threadId": "allowed-target", "archived": true}),
+            allowed,
+        )
+        .expect("allowed archive");
+        delete_kanban_card(&json!({"threadId": "allowed-target"}), allowed)
+            .expect("allowed delete");
+    }
+
+    #[test]
+    fn gateway_coordinator_cross_project_ownership_matches_managed_rule() {
+        let state = TestState::new("authority-linked");
+        let conn = state.conn();
+        insert_hub_project(&conn, "hub");
+        insert_coordinator_config(&conn, "hub", "coord");
+        insert_project(&conn, "repo", "C:\\repo");
+        insert_thread(&conn, "coord", "hub", "full-access", "default");
+        insert_thread(&conn, "repo-thread", "repo", "approval-required", "default");
+        insert_fixture_session(&conn, "repo-thread");
+        insert_source_message(&conn, "coord", "coord-source", "Original constraints");
+        let now = crate::todo::iso_now_ms();
+        conn.execute(
+            "INSERT INTO project_agent_linked_projects (project_id, linked_project_id, created_at) \
+             VALUES ('hub', 'repo', ?1)",
+            params![now],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(
+            send_message_tool(
+                &json!({"threadId": "repo-thread", "message": "hello"}),
+                Some("coord")
+            )
+            .unwrap_err(),
+            "Cross-project control is blocked."
+        );
+        assert_eq!(
+            call_synara_tool(
+                "synara_send_message",
+                &json!({"threadId": "repo-thread", "message": "hello"}),
+                Some("coord")
+            )
+            .unwrap_err(),
+            "threadId is outside the calling thread's project."
+        );
+
+        let conn = state.conn();
+        conn.execute(
+            "INSERT INTO project_agent_managed_workers \
+             (project_id, thread_id, batch_id, request_id, title, created_at, updated_at) \
+             VALUES ('hub', 'repo-thread', 'batch-1', 'req-1', 'Worker', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        drop(conn);
+
+        let sent = send_message_tool(
+            &json!({
+                "threadId": "repo-thread",
+                "message": "go",
+                "mode": "queue",
+                "contextMessageIds": ["coord-source"]
+            }),
+            Some("coord"),
+        )
+        .expect("coordinator drives its linked owned worker");
+        assert_eq!(sent["dispatched"], json!("queue"));
+        let sent_outer = call_synara_tool(
+            "synara_send_message",
+            &json!({
+                "threadId": "repo-thread",
+                "message": "again",
+                "mode": "queue",
+                "contextMessageIds": ["coord-source"]
+            }),
+            Some("coord"),
+        )
+        .expect("outer thread scope allows owned linked worker");
+        assert_eq!(sent_outer["dispatched"], json!("queue"));
     }
 }
