@@ -248,6 +248,18 @@ pub(crate) fn composer_has_context_meter(s: &ShellState) -> bool {
     composer_footer_uses_status_row(s) && composer_context_window_usage(s).is_some()
 }
 
+/// Shared close path for the context meter popover so click, hover-leave, poll and
+/// Escape dismissal clear the same timing state (matching the upstream Popover).
+pub(crate) fn close_context_meter_tooltip(s: &mut ShellState) {
+    s.context_meter_tooltip_open = false;
+    s.context_meter_hover_due_clock = 0.0;
+    s.context_meter_opened_clock = 0.0;
+    s.context_meter_opened_by_hover = false;
+    s.context_meter_cache_refresh_due_clock = 0.0;
+    s.context_meter_tooltip_hovered = false;
+    s.context_meter_close_due_clock = 0.0;
+}
+
 pub(crate) fn composer_footer_controls_plan(s: &ShellState) -> ComposerFooterControlsPlan {
     composer_footer_plan_for_tier(s.composer_footer_tier, composer_has_context_meter(s))
 }
@@ -1240,6 +1252,7 @@ fn effort_bars(s: &ShellState, t: &Synara) -> El {
     el().key("composer-effort-bars")
         .role("slider")
         .label("Reasoning effort")
+        .orientation(rune::Orientation::Horizontal)
         .range_value((active + 1) as f64, 1.0, count as f64)
         .range_step(1.0)
         .a11y_value(active_label)
@@ -1356,6 +1369,11 @@ pub fn effort_ladder_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> E
         rune_kit::Placement::Top,
         6.0,
     )
+    .on_escape(|s: &mut ShellState, _tx: &mut rune::Tx| {
+        s.effort_bars_ladder_open = false;
+        s.effort_bars_hover_due_clock = 0.0;
+        s.effort_bars_preview_index = None;
+    })
 }
 
 pub(crate) fn model_picker_shortcut_label(s: &ShellState) -> String {
@@ -1413,6 +1431,10 @@ pub fn model_chip_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit)
         rune_kit::Placement::Top,
         6.0,
     )
+    .on_escape(|s: &mut ShellState, _tx: &mut rune::Tx| {
+        s.model_chip_tooltip_open = false;
+        s.model_chip_tooltip_due_clock = 0.0;
+    })
 }
 
 /// Native-title equivalent for a refused/paused fast badge. Upstream relies on the
@@ -1442,6 +1464,10 @@ pub fn fast_badge_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit)
         rune_kit::Placement::TopStart,
         6.0,
     )
+    .on_escape(|s: &mut ShellState, _tx: &mut rune::Tx| {
+        s.fast_badge_tooltip_open = false;
+        s.fast_badge_hover_due_clock = 0.0;
+    })
 }
 
 fn model_chip(s: &ShellState, t: &Synara) -> El {
@@ -1651,6 +1677,8 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
     let content = row().key("model-chip")
         .role("button")
         .label("Change model and reasoning")
+        .expanded(s.picker_open)
+        .has_popup(rune::HasPopup::Menu)
         .h(CAPSULE_H)
         .pl(10.0)
         .pr(if footer_plan.show_effort_bars && composer_effort_bars_summary(s).is_some() { 4.0 } else { 10.0 })
@@ -1859,6 +1887,8 @@ fn context_meter(s: &ShellState, t: &Synara) -> El {
     el().key("context-meter")
         .role("button")
         .label(aria_label)
+        .expanded(s.context_meter_tooltip_open)
+        .has_popup(rune::HasPopup::Dialog)
         .size(20.0, 20.0)
         .center()
         .focusable(true)
@@ -1874,12 +1904,7 @@ fn context_meter(s: &ShellState, t: &Synara) -> El {
                 let patient_click = s.context_meter_opened_by_hover
                     && clock - s.context_meter_opened_clock < 0.5;
                 if !patient_click {
-                    s.context_meter_tooltip_open = false;
-                    s.context_meter_opened_clock = 0.0;
-                    s.context_meter_opened_by_hover = false;
-                    s.context_meter_cache_refresh_due_clock = 0.0;
-                    s.context_meter_tooltip_hovered = false;
-                    s.context_meter_close_due_clock = 0.0;
+                    close_context_meter_tooltip(s);
                 }
             } else {
                 s.context_meter_cache_now_ms = crate::context_window::now_ms();
@@ -2286,13 +2311,10 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
         if inside {
             s.context_meter_close_due_clock = 0.0;
         } else if s.context_meter_opened_by_hover && !s.context_meter_trigger_hovered {
-            s.context_meter_tooltip_open = false;
-            s.context_meter_opened_clock = 0.0;
-            s.context_meter_opened_by_hover = false;
-            s.context_meter_cache_refresh_due_clock = 0.0;
-            s.context_meter_close_due_clock = 0.0;
+            close_context_meter_tooltip(s);
         }
     })
+    .on_escape(|s: &mut ShellState, _tx: &mut rune::Tx| close_context_meter_tooltip(s))
 }
 
 fn plus_button(t: &Synara) -> El {

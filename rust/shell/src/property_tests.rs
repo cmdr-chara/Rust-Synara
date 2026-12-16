@@ -5632,6 +5632,51 @@ fn context_meter_keyboard_press_toggles_tooltip() {
     assert!(!rt.state.context_meter_tooltip_open, "pressing Enter again closes it");
 }
 
+fn a11y_item_by_key<'a>(items: &'a [serde_json::Value], key: &str) -> Option<&'a serde_json::Value> {
+    items.iter().find(|item| {
+        item.get("p")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|path| path == key || path.ends_with(&format!("/{key}")))
+    })
+}
+
+#[test]
+fn composer_popover_escape_dismisses_and_exposes_expanded_state() {
+    let state = composer_footer_test_state();
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&rt.a11y_json()).expect("a11y item list");
+    let chip = a11y_item_by_key(&items, "model-chip").expect("model chip a11y node");
+    assert_eq!(chip.get("x"), Some(&json!(false)), "closed model menu is not expanded");
+    assert_eq!(chip.get("hp"), Some(&json!("menu")), "model trigger declares a menu popup");
+    let bars = a11y_item_by_key(&items, "composer-effort-bars").expect("effort slider a11y node");
+    assert_eq!(bars.get("or"), Some(&json!("horizontal")), "effort slider is horizontal");
+    let meter = a11y_item_by_key(&items, "context-meter").expect("context meter a11y node");
+    assert_eq!(meter.get("x"), Some(&json!(false)));
+    assert_eq!(meter.get("hp"), Some(&json!("dialog")), "meter trigger declares a dialog popup");
+
+    rt.update(|_s, tx| tx.focus("context-meter", true));
+    rt.frame(0.016);
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert!(rt.state.context_meter_tooltip_open);
+    assert!(rt.presented("context-meter-tooltip").is_some());
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&rt.a11y_json()).expect("a11y item list");
+    let meter = a11y_item_by_key(&items, "context-meter").expect("context meter a11y node");
+    assert_eq!(meter.get("x"), Some(&json!(true)), "open meter reports expanded");
+
+    rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+    for _ in 0..30 {
+        rt.frame(0.016);
+    }
+    assert!(!rt.state.context_meter_tooltip_open, "Escape light-dismisses the meter popover");
+    assert!(rt.presented("context-meter-tooltip").is_none());
+    assert_eq!(rt.presented_focus_key(), Some("context-meter"), "focus stays on the trigger");
+}
+
 #[test]
 fn thread_detail_context_activities_drive_composer_chip_label() {
     let mut s = crate::state::ShellState::default();
@@ -5980,6 +6025,30 @@ fn effort_bars_keyboard_focus_opens_and_blur_closes_ladder() {
 }
 
 #[test]
+fn composer_effort_ladder_escape_dismisses_and_clears_preview() {
+    let mut state = effort_bars_test_state();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "chat".into();
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("composer-effort-bars", true));
+    rt.frame(0.016);
+    assert!(rt.state.effort_bars_ladder_open);
+    rt.state.effort_bars_preview_index = Some(1);
+
+    rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+    for _ in 0..30 {
+        rt.frame(0.016);
+    }
+    assert!(!rt.state.effort_bars_ladder_open, "Escape closes the effort ladder");
+    assert_eq!(rt.state.effort_bars_preview_index, None);
+    assert_eq!(rt.state.effort_bars_hover_due_clock, 0.0);
+    assert!(rt.presented("composer-effort-ladder").is_none());
+}
+
+#[test]
 fn effort_display_radio_group_uses_roving_focus_and_wrapping_arrows() {
     let mut state = crate::state::ShellState::default();
     state.dark_theme = true;
@@ -6200,6 +6269,21 @@ fn model_chip_shortcut_tooltip_follows_hover_delay_and_leave() {
 }
 
 #[test]
+fn fast_badge_detail_tooltip_escape_dismisses() {
+    let mut state = fast_badge_tooltip_test_state();
+    state.fast_badge_tooltip_open = true;
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("model-chip-fast-tooltip").is_some());
+    rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+    for _ in 0..30 {
+        rt.frame(0.016);
+    }
+    assert!(!rt.state.fast_badge_tooltip_open);
+    assert!(rt.presented("model-chip-fast-tooltip").is_none());
+}
+
+#[test]
 fn model_chip_keyboard_focus_opens_tooltip_and_enter_suppresses_it_while_picker_open() {
     let state = model_chip_tooltip_test_state();
     let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
@@ -6223,6 +6307,33 @@ fn model_chip_keyboard_focus_opens_tooltip_and_enter_suppresses_it_while_picker_
     });
     rt.frame(0.016);
     assert!(!rt.state.model_chip_tooltip_open, "focus leaving the chip keeps the tooltip closed");
+}
+
+#[test]
+fn model_chip_shortcut_tooltip_escape_dismisses_and_reports_menu_state() {
+    let state = model_chip_tooltip_test_state();
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("model-chip", true));
+    rt.frame(0.016);
+    assert!(rt.state.model_chip_tooltip_open);
+    assert!(rt.presented("model-chip-shortcut-tooltip").is_some());
+
+    rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+    for _ in 0..30 {
+        rt.frame(0.016);
+    }
+    assert!(!rt.state.model_chip_tooltip_open, "Escape closes the shortcut tooltip");
+    assert_eq!(rt.state.model_chip_tooltip_due_clock, 0.0);
+    assert!(rt.presented("model-chip-shortcut-tooltip").is_none());
+
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert!(rt.state.picker_open);
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&rt.a11y_json()).expect("a11y item list");
+    let chip = a11y_item_by_key(&items, "model-chip").expect("model chip a11y node");
+    assert_eq!(chip.get("x"), Some(&json!(true)), "open model picker expands the trigger");
 }
 
 #[test]
