@@ -1525,6 +1525,59 @@ fn sanitize_digest_summary(summary: Option<String>) -> Option<String> {
     }
 }
 
+fn query_hub_work_items(conn: &Connection, project_id: &str) -> Result<Vec<Value>, WsErr> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT work_item_id, state, worker_thread_id, revision, record_json \
+             FROM project_agent_work_items WHERE project_id = ?1 ORDER BY sequence",
+        )
+        .map_err(|_| err("Failed to load hub work."))?;
+    let rows = stmt
+        .query_map([project_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|_| err("Failed to load hub work."))?;
+    let mut items = Vec::new();
+    for row in rows {
+        let (work_item_id, state, worker_thread_id, revision, record_json) =
+            row.map_err(|_| err("Failed to load hub work."))?;
+        let record = serde_json::from_str::<Value>(&record_json)
+            .map_err(|_| err("Failed to load hub work."))?;
+        if !record.is_object() {
+            return Err(err("Failed to load hub work."));
+        }
+        let mut item = json!({
+            "id": work_item_id,
+            "sourceThreadId": record.get("sourceThreadId").cloned().unwrap_or(Value::Null),
+            "sourceMessageId": record.get("sourceMessageId").cloned().unwrap_or(Value::Null),
+            "title": record.get("title").cloned().unwrap_or(Value::Null),
+            "workerThreadId": worker_thread_id,
+            "state": state,
+            "queueReason": record.get("queueReason").cloned().unwrap_or(Value::Null),
+            "resultSummary": record.get("resultSummary").cloned().unwrap_or(Value::Null),
+            "progress": record.get("progress").cloned().unwrap_or(Value::Null),
+            "revision": revision,
+            "createdAt": record.get("createdAt").cloned().unwrap_or(Value::Null),
+            "updatedAt": record.get("updatedAt").cloned().unwrap_or(Value::Null),
+        });
+        let obj = item.as_object_mut().unwrap();
+        if let Some(task_key) = record.get("taskKey").filter(|v| !v.is_null()) {
+            obj.insert("taskKey".into(), task_key.clone());
+        }
+        if let Some(reason) = record.get("routingReason").filter(|v| !v.is_null()) {
+            obj.insert("routingReason".into(), reason.clone());
+        }
+        items.push(item);
+    }
+    Ok(items)
+}
+
 fn build_overview(
     conn: &Connection,
     project_id: &str,
@@ -1682,6 +1735,7 @@ fn build_overview(
                 }
             }
         }
+        let hub_work_items = query_hub_work_items(conn, &project_id)?;
         let coord_thread = config["coordinatorThreadId"].as_str().map(str::to_string);
         let goal_status = goal
             .as_ref()
@@ -1698,7 +1752,7 @@ fn build_overview(
             "blockers": blockers,
             "recentOutcomes": activity,
             "workers": workers,
-            "hubWorkItems": [],
+            "hubWorkItems": hub_work_items,
             "coordinatorStatus": coordinator_status(goal_status.as_deref(), ts),
         }))
 }
@@ -8005,6 +8059,19 @@ mod overview_tests {
                 latest_turn_id TEXT
             );
             CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT);
+            CREATE TABLE project_agent_work_items (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                work_item_id TEXT NOT NULL UNIQUE,
+                project_id TEXT NOT NULL,
+                scope_key TEXT NOT NULL,
+                task_index INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                worker_thread_id TEXT,
+                slot_held INTEGER NOT NULL DEFAULT 0,
+                revision INTEGER NOT NULL,
+                record_json TEXT NOT NULL,
+                UNIQUE (project_id, scope_key, task_index)
+            );
             CREATE TABLE projection_turns (
                 turn_id TEXT PRIMARY KEY, thread_id TEXT, state TEXT, started_at TEXT,
                 completed_at TEXT, requested_at TEXT
@@ -8127,5 +8194,100 @@ mod overview_tests {
         assert_eq!(unconfigured["configured"], json!(false));
         assert_eq!(unconfigured["config"], Value::Null);
         assert_eq!(unconfigured["coordinatorStatus"], json!("unconfigured"));
+    }
+
+    #[test]
+    fn build_overview_lists_hub_work_items_in_sequence_order() {
+        let conn = overview_test_conn();
+        let first = json!({
+            "workItemId": "hub-work-1",
+            "sourceThreadId": "coord-1",
+            "sourceMessageId": null,
+            "title": "Fix parity",
+            "workerThreadId": "worker-1",
+            "state": "working",
+            "queueReason": null,
+            "resultSummary": null,
+            "progress": {"revision": 2, "steps": [{"id": "read", "text": "Read", "status": "completed"}]},
+            "revision": 3,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-02T00:00:00.000Z",
+            "taskKey": "fix-parity",
+            "routingReason": "matches worker"
+        });
+        let second = json!({
+            "id": "hub-work-2",
+            "sourceThreadId": "coord-1",
+            "sourceMessageId": "msg-1",
+            "title": "Queued work",
+            "workerThreadId": null,
+            "state": "queued",
+            "queueReason": "Waiting for an available worker slot",
+            "resultSummary": null,
+            "progress": null,
+            "revision": 0,
+            "createdAt": "2026-01-03T00:00:00.000Z",
+            "updatedAt": "2026-01-03T00:00:00.000Z"
+        });
+        conn.execute(
+            "INSERT INTO project_agent_work_items (work_item_id, project_id, scope_key, \
+             task_index, state, worker_thread_id, slot_held, revision, record_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                "hub-work-1",
+                "hub-1",
+                "scope-1",
+                0,
+                "working",
+                Some("worker-1"),
+                1,
+                3,
+                first.to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_work_items (work_item_id, project_id, scope_key, \
+             task_index, state, worker_thread_id, slot_held, revision, record_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                "hub-work-2",
+                "hub-1",
+                "scope-2",
+                0,
+                "queued",
+                Option::<String>::None,
+                0,
+                0,
+                second.to_string(),
+            ],
+        )
+        .unwrap();
+
+        let overview = build_overview(&conn, "hub-1", Some("user")).unwrap();
+        let items = overview["hubWorkItems"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+
+        assert_eq!(items[0]["id"], json!("hub-work-1"));
+        assert_eq!(items[0]["sourceThreadId"], json!("coord-1"));
+        assert_eq!(items[0]["sourceMessageId"], Value::Null);
+        assert_eq!(items[0]["title"], json!("Fix parity"));
+        assert_eq!(items[0]["workerThreadId"], json!("worker-1"));
+        assert_eq!(items[0]["state"], json!("working"));
+        assert_eq!(items[0]["revision"], json!(3));
+        assert_eq!(items[0]["progress"]["revision"], json!(2));
+        assert_eq!(items[0]["taskKey"], json!("fix-parity"));
+        assert_eq!(items[0]["routingReason"], json!("matches worker"));
+
+        assert_eq!(items[1]["id"], json!("hub-work-2"));
+        assert_eq!(items[1]["sourceMessageId"], json!("msg-1"));
+        assert_eq!(items[1]["workerThreadId"], Value::Null);
+        assert_eq!(items[1]["state"], json!("queued"));
+        assert_eq!(
+            items[1]["queueReason"],
+            json!("Waiting for an available worker slot")
+        );
+        assert!(items[1].get("taskKey").is_none());
+        assert!(items[1].get("routingReason").is_none());
     }
 }
