@@ -6844,11 +6844,10 @@ fn run_turn(
                     if let Some(reset_at) =
                         crate::usage_limit::usage_limit_reset_at(&usage_windows, now_ms)
                     {
-                        let epoch = format!("claude-{turn_id}");
                         let binding = json!({
                             "turnId": turn_id,
                             "bindingKey": "detection",
-                            "policyEpoch": epoch,
+                            "policyEpoch": 0,
                         });
                         let model_sel: Value = conn
                             .query_row(
@@ -6876,7 +6875,7 @@ fn run_turn(
                             "id": format!("ul-{turn_id}"),
                             "turnId": turn_id,
                             "bindingKey": "detection",
-                            "policyEpoch": epoch,
+                            "policyEpoch": 0,
                             "resetAt": reset_at,
                             "provider": model_sel.get("provider").cloned().unwrap_or(json!("claudeAgent")),
                             "providerInstanceId": model_sel.get("instanceId").or_else(|| model_sel.get("provider")).cloned().unwrap_or(json!("claudeAgent")),

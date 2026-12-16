@@ -5451,11 +5451,7 @@ pub fn fire_due_usage_limit_recoveries() -> usize {
         let Some(recovery_id) = recovery.get("id").and_then(Value::as_str) else {
             continue;
         };
-        let epoch = recovery
-            .get("policyEpoch")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let policy_epoch = recovery.get("policyEpoch").cloned().unwrap_or(Value::Null);
         let now = iso_now_ms();
         let mut resume_cmd = Map::new();
         resume_cmd.insert("type".into(), json!("thread.usage-limit.resume"));
@@ -5465,7 +5461,7 @@ pub fn fire_due_usage_limit_recoveries() -> usize {
         );
         resume_cmd.insert("threadId".into(), json!(thread_id));
         resume_cmd.insert("recoveryId".into(), json!(recovery_id));
-        resume_cmd.insert("policyEpoch".into(), json!(epoch));
+        resume_cmd.insert("policyEpoch".into(), policy_epoch);
         resume_cmd.insert("createdAt".into(), json!(now));
         if usage_limit_dispatch(&resume_cmd).is_err() {
             continue;
@@ -11647,9 +11643,14 @@ fn usage_ctx_session(conn: &Connection, thread_id: &str, ctx: &mut UsageCtx) {
 }
 
 fn latest_turn(conn: &Connection, thread_id: &str) -> Option<(String, String, String)> {
+    // Upstream `getLatestTurnRowByThread`: newest bound turn by
+    // `(requested_at DESC, turn_id DESC)`. Unbound pending turns (NULL/empty
+    // turn_id) never surface as `latestTurn`.
     conn.query_row(
-        "SELECT turn_id, state, requested_at FROM projection_turns WHERE thread_id = ?1 \
-         ORDER BY requested_at DESC LIMIT 1",
+        "SELECT turn_id, COALESCE(state, ''), COALESCE(requested_at, '') \
+         FROM projection_turns \
+         WHERE thread_id = ?1 AND turn_id IS NOT NULL AND turn_id <> '' \
+         ORDER BY COALESCE(requested_at, '') DESC, turn_id DESC LIMIT 1",
         params![thread_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
@@ -11675,41 +11676,198 @@ fn usage_limit_meta_event(
     )
 }
 
-const USAGE_PATCH_COLS: &[(&str, &str)] = &[
-    ("usageLimitRecovery", "usage_limit_recovery_json"),
-    (
-        "usageLimitRecoverySource",
-        "usage_limit_recovery_source_json",
-    ),
-    (
-        "usageLimitRecoveryCancelledAt",
-        "usage_limit_recovery_cancelled_at",
-    ),
-    (
-        "usageLimitRecoveryCancelledTurnId",
-        "usage_limit_recovery_cancelled_turn_id",
-    ),
-    (
-        "usageLimitRecoveryLastResetAt",
-        "usage_limit_recovery_last_reset_at",
-    ),
-    ("goalPausedAt", "goal_paused_at"),
-    ("goalStartedAt", "goal_started_at"),
-    ("goal", "goal"),
-    ("goalAchievements", "goal_achievements_json"),
-];
+fn usage_required_trimmed_string<'a>(
+    value: Option<&'a Value>,
+    path: &str,
+) -> Result<&'a str, WsErr> {
+    match value {
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(value.trim()),
+        _ => Err(err(format!("{path} must be a non-empty string"))),
+    }
+}
+
+fn usage_optional_trimmed_string<'a>(
+    value: Option<&'a Value>,
+    path: &str,
+) -> Result<Option<&'a str>, WsErr> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.trim())),
+        _ => Err(err(format!("{path} must be a non-empty string"))),
+    }
+}
+
+fn usage_required_string<'a>(value: Option<&'a Value>, path: &str) -> Result<&'a str, WsErr> {
+    match value {
+        Some(Value::String(value)) => Ok(value.as_str()),
+        _ => Err(err(format!("{path} must be a string"))),
+    }
+}
+
+fn usage_optional_string<'a>(
+    value: Option<&'a Value>,
+    path: &str,
+) -> Result<Option<&'a str>, WsErr> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        _ => Err(err(format!("{path} must be a string"))),
+    }
+}
+
+fn usage_nonnegative_int(value: Option<&Value>, path: &str) -> Result<i64, WsErr> {
+    value
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)
+        .ok_or_else(|| err(format!("{path} must be a non-negative integer")))
+}
+
+fn parse_usage_limit_source(value: Option<&Value>, command_type: &str) -> Result<Value, WsErr> {
+    let Some(Value::Object(source)) = value else {
+        return Err(err(format!("{command_type}: source must be an object")));
+    };
+    let path = |field: &str| format!("{command_type}: source.{field}");
+    let turn_id = usage_required_trimmed_string(source.get("turnId"), &path("turnId"))?.to_string();
+    let binding_key =
+        usage_required_trimmed_string(source.get("bindingKey"), &path("bindingKey"))?.to_string();
+    let policy_epoch = usage_nonnegative_int(source.get("policyEpoch"), &path("policyEpoch"))?;
+    let mut normalized = Map::new();
+    normalized.insert("turnId".into(), json!(turn_id));
+    normalized.insert("bindingKey".into(), json!(binding_key));
+    normalized.insert("policyEpoch".into(), json!(policy_epoch));
+    if let Some(sequence) = source.get("admissionSequence") {
+        let sequence = usage_nonnegative_int(Some(sequence), &path("admissionSequence"))?;
+        normalized.insert("admissionSequence".into(), json!(sequence));
+    }
+    Ok(Value::Object(normalized))
+}
+
+enum UsageLimitCommand {
+    Admit {
+        recovery_id: Option<String>,
+        admission_sequence: i64,
+        policy_epoch: i64,
+    },
+    Source {
+        expected_binding_key: Option<String>,
+        source: Value,
+    },
+    Started {
+        recovery_id: String,
+        turn_id: String,
+    },
+    Finish {
+        recovery_id: String,
+        turn_id: String,
+    },
+    CancelTurn {
+        recovery_id: String,
+        source_turn_id: String,
+        turn_id: String,
+    },
+    Other,
+}
+
+fn parse_usage_limit_command(
+    command_type: &str,
+    command: &Map<String, Value>,
+) -> Result<UsageLimitCommand, WsErr> {
+    usage_required_trimmed_string(command.get("commandId"), "commandId")?;
+    usage_required_trimmed_string(command.get("threadId"), "threadId")?;
+    usage_required_string(command.get("createdAt"), "createdAt")?;
+    let field_path = |field: &str| format!("{command_type}: {field}");
+    match command_type {
+        "thread.usage-limit.admit" => Ok(UsageLimitCommand::Admit {
+            recovery_id: usage_optional_trimmed_string(
+                command.get("recoveryId"),
+                &field_path("recoveryId"),
+            )?
+            .map(str::to_string),
+            admission_sequence: usage_nonnegative_int(
+                command.get("admissionSequence"),
+                &field_path("admissionSequence"),
+            )?,
+            policy_epoch: usage_nonnegative_int(
+                command.get("policyEpoch"),
+                &field_path("policyEpoch"),
+            )?,
+        }),
+        "thread.usage-limit.source" => Ok(UsageLimitCommand::Source {
+            expected_binding_key: usage_optional_string(
+                command.get("expectedBindingKey"),
+                &field_path("expectedBindingKey"),
+            )?
+            .map(str::to_string),
+            source: parse_usage_limit_source(command.get("source"), command_type)?,
+        }),
+        "thread.usage-limit.started" => Ok(UsageLimitCommand::Started {
+            recovery_id: usage_required_trimmed_string(
+                command.get("recoveryId"),
+                &field_path("recoveryId"),
+            )?
+            .to_string(),
+            turn_id: usage_required_trimmed_string(command.get("turnId"), &field_path("turnId"))?
+                .to_string(),
+        }),
+        "thread.usage-limit.finish" => Ok(UsageLimitCommand::Finish {
+            recovery_id: usage_required_trimmed_string(
+                command.get("recoveryId"),
+                &field_path("recoveryId"),
+            )?
+            .to_string(),
+            turn_id: usage_required_trimmed_string(command.get("turnId"), &field_path("turnId"))?
+                .to_string(),
+        }),
+        "thread.usage-limit.cancel-turn" => Ok(UsageLimitCommand::CancelTurn {
+            recovery_id: usage_required_trimmed_string(
+                command.get("recoveryId"),
+                &field_path("recoveryId"),
+            )?
+            .to_string(),
+            source_turn_id: usage_required_trimmed_string(
+                command.get("sourceTurnId"),
+                &field_path("sourceTurnId"),
+            )?
+            .to_string(),
+            turn_id: usage_required_trimmed_string(command.get("turnId"), &field_path("turnId"))?
+                .to_string(),
+        }),
+        _ => Ok(UsageLimitCommand::Other),
+    }
+}
+
+fn usage_recovery_matches_resumed_turn(
+    ctx: &UsageCtx,
+    recovery_id: &str,
+    turn_id: &str,
+) -> bool {
+    !ctx.recovery.is_null()
+        && ctx.recovery.get("id").and_then(Value::as_str) == Some(recovery_id)
+        && ctx.recovery.get("state").and_then(Value::as_str) == Some("resuming")
+        && match ctx.recovery.get("resumedTurnId") {
+            None => true,
+            Some(value) => value.as_str() == Some(turn_id),
+        }
+}
 
 fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
-    let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
-    let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
-    let created_at = s(command, "createdAt").unwrap_or_else(iso_now_ms);
-    let command_type = s(command, "type").unwrap_or_default();
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
-    require_thread(&conn, &thread_id)?;
-    let mut ctx = usage_ctx(&conn, &thread_id)?;
-    usage_ctx_session(&conn, &thread_id, &mut ctx);
+    usage_limit_dispatch_with_conn(&conn, command)
+}
+
+fn usage_limit_dispatch_with_conn(
+    conn: &Connection,
+    command: &Map<String, Value>,
+) -> Result<Value, WsErr> {
+    let created_at = s(command, "createdAt").unwrap_or_else(iso_now_ms);
+    let command_type = s(command, "type").unwrap_or_default();
+    let parsed = parse_usage_limit_command(&command_type, command)?;
+    let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
+    require_thread(conn, &thread_id)?;
+    let mut ctx = usage_ctx(conn, &thread_id)?;
+    usage_ctx_session(conn, &thread_id, &mut ctx);
     let occurred_at = iso_now_ms();
     let gv = |v: &Value, k: &str| v.get(k).cloned().unwrap_or(Value::Null);
     let gc = |k: &str| command.get(k).cloned().unwrap_or(Value::Null);
@@ -11717,42 +11875,115 @@ fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let mut patch = Map::new();
     let mut extra_events: Vec<OutEvent> = Vec::new();
 
-    match command_type.as_str() {
-        "thread.usage-limit.admit" => {
-            let recovery_id = command.get("recoveryId").and_then(Value::as_str);
-            let bad_recovery = recovery_id.is_some_and(|rid| {
-                gs(&ctx.recovery, "id").as_deref() != Some(rid)
-                    || gs(&ctx.recovery, "state").as_deref() != Some("resuming")
-                    || gv(&ctx.recovery, "policyEpoch") != gc("policyEpoch")
+    match parsed {
+        UsageLimitCommand::Admit {
+            recovery_id,
+            admission_sequence,
+            policy_epoch,
+        } => {
+            let stale_episode = recovery_id.as_deref().is_some_and(|rid| {
+                ctx.recovery.get("id").and_then(Value::as_str) != Some(rid)
+                    || ctx.recovery.get("state").and_then(Value::as_str) != Some("resuming")
+                    || ctx.recovery.get("policyEpoch").and_then(Value::as_f64)
+                        != Some(policy_epoch as f64)
             });
-            if !bad_recovery {
-                let current = gv(&ctx.recovery_source, "admissionSequence").as_i64();
-                let incoming = gc("admissionSequence").as_i64().unwrap_or(0);
-                if current.map_or(true, |c| c <= incoming) {
+            if !stale_episode {
+                let current = ctx
+                    .recovery_source
+                    .get("admissionSequence")
+                    .and_then(Value::as_i64);
+                if current.map_or(true, |current| current <= admission_sequence) {
                     patch.insert(
                         "usageLimitRecoverySource".into(),
                         json!({
-                            "turnId": format!("pending:{incoming}"),
+                            "turnId": format!("pending:{admission_sequence}"),
                             "bindingKey": "admission",
-                            "admissionSequence": incoming,
-                            "policyEpoch": gc("policyEpoch"),
+                            "admissionSequence": admission_sequence,
+                            "policyEpoch": policy_epoch,
                         }),
                     );
                 }
             }
         }
-        "thread.usage-limit.source" => {
-            let source = gc("source");
-            let binding_ok = command
-                .get("expectedBindingKey")
-                .map_or(true, |e| gv(&ctx.recovery_source, "bindingKey") == *e);
-            if ctx.session_active_turn_id.as_deref() == source.get("turnId").and_then(Value::as_str)
-                && binding_ok
-            {
+        UsageLimitCommand::Source {
+            expected_binding_key,
+            source,
+        } => {
+            let active_turn_matches = source
+                .get("turnId")
+                .and_then(Value::as_str)
+                .is_some_and(|turn_id| {
+                    ctx.session_active_turn_id.as_deref() == Some(turn_id)
+                });
+            let binding_matches = expected_binding_key.as_deref().is_none_or(|expected| {
+                ctx.recovery_source
+                    .get("bindingKey")
+                    .and_then(Value::as_str)
+                    == Some(expected)
+            });
+            if active_turn_matches && binding_matches {
                 patch.insert("usageLimitRecoverySource".into(), source);
             }
         }
-        "thread.usage-limit.defer" => {
+        UsageLimitCommand::Started {
+            recovery_id,
+            turn_id,
+        } => {
+            if usage_recovery_matches_resumed_turn(&ctx, &recovery_id, &turn_id) {
+                let mut next = ctx.recovery.clone();
+                next["resumedTurnId"] = json!(turn_id);
+                patch.insert("usageLimitRecovery".into(), next);
+            }
+        }
+        UsageLimitCommand::Finish {
+            recovery_id,
+            turn_id,
+        } => {
+            if usage_recovery_matches_resumed_turn(&ctx, &recovery_id, &turn_id) {
+                patch.insert("usageLimitRecovery".into(), Value::Null);
+            }
+        }
+        UsageLimitCommand::CancelTurn {
+            recovery_id,
+            source_turn_id,
+            turn_id,
+        } => {
+            let lt = latest_turn(conn, &thread_id);
+            let latest_id = lt.as_ref().map(|(id, ..)| id.as_str());
+            let matches_turn = latest_id == Some(source_turn_id.as_str())
+                || latest_id == Some(turn_id.as_str())
+                || ctx.session_active_turn_id.as_deref() == Some(turn_id.as_str());
+            if matches_turn {
+                patch.insert(
+                    "usageLimitRecoveryCancelledAt".into(),
+                    json!(occurred_at.as_str()),
+                );
+                patch.insert(
+                    "usageLimitRecoveryCancelledTurnId".into(),
+                    json!(turn_id.as_str()),
+                );
+                let rec_match = !ctx.recovery.is_null()
+                    && (ctx.recovery.get("id").and_then(Value::as_str)
+                        == Some(recovery_id.as_str())
+                        || ctx.recovery.get("turnId").and_then(Value::as_str)
+                            == Some(turn_id.as_str())
+                        || ctx.recovery.get("resumedTurnId").and_then(Value::as_str)
+                            == Some(turn_id.as_str()));
+                if rec_match {
+                    patch.insert("usageLimitRecovery".into(), Value::Null);
+                    let goal_active = ctx
+                        .goal
+                        .as_deref()
+                        .is_some_and(|goal| !goal.trim().is_empty());
+                    let owned_pause = ctx.recovery.get("goalPausedAt").is_some();
+                    if owned_pause && ctx.goal_paused_at.is_none() && goal_active {
+                        patch.insert("goalPausedAt".into(), json!(occurred_at.as_str()));
+                    }
+                }
+            }
+        }
+        UsageLimitCommand::Other => match command_type.as_str() {
+            "thread.usage-limit.defer" => {
             let paused_at = ctx
                 .goal
                 .as_deref()
@@ -11775,53 +12006,6 @@ fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 patch.insert("usageLimitRecovery".into(), next);
                 if let Some(pa) = paused_at {
                     patch.insert("goalPausedAt".into(), json!(pa));
-                }
-            }
-        }
-        "thread.usage-limit.started" | "thread.usage-limit.finish" => {
-            let valid = !ctx.recovery.is_null()
-                && gs(&ctx.recovery, "id") == s(command, "recoveryId")
-                && gs(&ctx.recovery, "state").as_deref() == Some("resuming")
-                && (ctx.recovery.get("resumedTurnId").is_none()
-                    || gs(&ctx.recovery, "resumedTurnId") == s(command, "turnId"));
-            if valid {
-                if command_type.ends_with("finish") {
-                    patch.insert("usageLimitRecovery".into(), Value::Null);
-                } else {
-                    let mut next = ctx.recovery.clone();
-                    next["resumedTurnId"] = gc("turnId");
-                    patch.insert("usageLimitRecovery".into(), next);
-                }
-            }
-        }
-        "thread.usage-limit.cancel-turn" => {
-            let lt = latest_turn(&conn, &thread_id);
-            let latest_id = lt.as_ref().map(|(id, ..)| id.as_str());
-            let turn_id = s(command, "turnId").unwrap_or_default();
-            let source_turn = s(command, "sourceTurnId").unwrap_or_default();
-            let matches_turn = latest_id == Some(turn_id.as_str())
-                || latest_id == Some(source_turn.as_str())
-                || ctx.session_active_turn_id.as_deref() == Some(turn_id.as_str());
-            if matches_turn {
-                patch.insert("usageLimitRecoveryCancelledAt".into(), json!(iso_now_ms()));
-                patch.insert("usageLimitRecoveryCancelledTurnId".into(), json!(turn_id));
-                let rec_match = !ctx.recovery.is_null()
-                    && (gs(&ctx.recovery, "id") == s(command, "recoveryId")
-                        || gs(&ctx.recovery, "turnId").as_deref() == Some(turn_id.as_str())
-                        || gs(&ctx.recovery, "resumedTurnId").as_deref() == Some(turn_id.as_str()));
-                if rec_match {
-                    patch.insert("usageLimitRecovery".into(), Value::Null);
-                    let goal_active = ctx
-                        .goal
-                        .as_deref()
-                        .map(|g| !g.trim().is_empty())
-                        .unwrap_or(false);
-                    if ctx.recovery.get("goalPausedAt").is_some()
-                        && ctx.goal_paused_at.is_none()
-                        && goal_active
-                    {
-                        patch.insert("goalPausedAt".into(), json!(iso_now_ms()));
-                    }
                 }
             }
         }
@@ -12033,9 +12217,11 @@ fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 "unsupported usage-limit command {command_type}"
             )));
         }
+        },
     }
 
     let meta = usage_limit_meta_event(&thread_id, &occurred_at, &patch);
+    let meta_payload = meta.payload.clone();
     let causation = meta.event_id.clone();
     for ev in &mut extra_events {
         if ev.causation_event_id.is_none() {
@@ -12044,34 +12230,15 @@ fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
     }
     let mut events = vec![meta];
     events.extend(extra_events);
-    let seq = commit_events(&conn, &events, command)?;
-    // Projection: apply patched columns.
-    for (key, col) in USAGE_PATCH_COLS {
-        if let Some(v) = patch.get(*key) {
-            let sql_val = if matches!(
-                *key,
-                "usageLimitRecovery" | "usageLimitRecoverySource" | "goalAchievements"
-            ) {
-                json_to_sql(&json!(v.to_string()))
-            } else {
-                json_to_sql(v)
-            };
-            conn.execute(
-                &format!(
-                    "UPDATE projection_threads SET {col} = ?1, updated_at = ?2 WHERE thread_id = ?3"
-                ),
-                params![sql_val, occurred_at, thread_id],
-            )
-            .map_err(|e| err(format!("usage-limit projection: {e}")))?;
-        }
-    }
-    if !patch.is_empty() {
-        conn.execute(
-            "UPDATE projection_threads SET updated_at = ?1 WHERE thread_id = ?2",
-            params![occurred_at, thread_id],
-        )
-        .ok();
-    }
+    let seq = commit_events(conn, &events, command)?;
+    replay_projection_event(
+        conn,
+        "thread.meta-updated",
+        &thread_id,
+        &meta_payload,
+        seq,
+        &occurred_at,
+    )?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -16574,5 +16741,818 @@ mod message_text_chunk_projection_tests {
         project_message_sent(&conn, "t", &kept, 2).unwrap();
         assert_eq!(chunk_rows(&conn, "m-keep").len(), 1);
         assert_eq!(load_message_text(&conn, "t", "m-keep"), Some("keep".into()));
+    }
+}
+
+#[cfg(test)]
+mod usage_limit_command_tests {
+    use super::*;
+
+    fn test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+               thread_id TEXT PRIMARY KEY,
+               project_id TEXT NOT NULL DEFAULT 'p',
+               title TEXT,
+               updated_at TEXT NOT NULL,
+               runtime_mode TEXT NOT NULL DEFAULT 'full-access',
+               interaction_mode TEXT NOT NULL DEFAULT 'default',
+               model_selection_json TEXT,
+               latest_turn_id TEXT,
+               deleted_at TEXT,
+               archived_at TEXT,
+               settled_at TEXT,
+               parent_thread_id TEXT,
+               snoozed_until TEXT,
+               snooze_reminder_at TEXT,
+               latest_user_message_at TEXT,
+               latest_human_message_at TEXT,
+               sidechat_expired_at TEXT,
+               claude_cache_review_json TEXT,
+               pending_approval_count INTEGER NOT NULL DEFAULT 0,
+               pending_user_input_count INTEGER NOT NULL DEFAULT 0,
+               usage_limit_recovery_json TEXT,
+               usage_limit_recovery_source_json TEXT,
+               usage_limit_recovery_cancelled_at TEXT,
+               usage_limit_recovery_cancelled_turn_id TEXT,
+               usage_limit_recovery_last_reset_at TEXT,
+               goal TEXT,
+               goal_started_at TEXT,
+               goal_paused_at TEXT,
+               goal_achievements_json TEXT
+             );
+             CREATE TABLE projection_thread_sessions (
+               thread_id TEXT PRIMARY KEY,
+               status TEXT NOT NULL,
+               active_turn_id TEXT
+             );
+             CREATE TABLE projection_turns (
+               row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+               thread_id TEXT NOT NULL,
+               turn_id TEXT,
+               state TEXT,
+               requested_at TEXT
+             );
+             CREATE TABLE orchestration_events (
+               sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+               event_id TEXT NOT NULL UNIQUE,
+               aggregate_kind TEXT NOT NULL,
+               stream_id TEXT NOT NULL,
+               stream_version INTEGER NOT NULL,
+               event_type TEXT NOT NULL,
+               occurred_at TEXT NOT NULL,
+               command_id TEXT,
+               causation_event_id TEXT,
+               correlation_id TEXT,
+               actor_kind TEXT NOT NULL,
+               payload_json TEXT NOT NULL,
+               metadata_json TEXT NOT NULL
+             );
+             CREATE TABLE orchestration_command_receipts (
+               command_id TEXT PRIMARY KEY,
+               aggregate_kind TEXT NOT NULL,
+               aggregate_id TEXT NOT NULL,
+               accepted_at TEXT NOT NULL,
+               result_sequence INTEGER NOT NULL,
+               status TEXT NOT NULL,
+               error TEXT,
+               fingerprint_version INTEGER,
+               command_fingerprint TEXT
+             );
+             CREATE TABLE projection_state (
+               projector TEXT PRIMARY KEY,
+               last_applied_sequence INTEGER NOT NULL,
+               updated_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn seed_thread(
+        conn: &Connection,
+        updated_at: &str,
+        recovery: Option<&Value>,
+        source: Option<&Value>,
+        goal: Option<&str>,
+        goal_paused_at: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, updated_at, model_selection_json, \
+               usage_limit_recovery_json, usage_limit_recovery_source_json, goal, \
+               goal_started_at, goal_paused_at) \
+             VALUES ('t', ?1, '{\"provider\":\"codex\",\"model\":\"gpt-5-codex\"}', ?2, ?3, ?4, \
+               '2026-01-01T00:00:00.000Z', ?5)",
+            params![
+                updated_at,
+                recovery.map(Value::to_string),
+                source.map(Value::to_string),
+                goal,
+                goal_paused_at,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn set_recovery(conn: &Connection, recovery: Option<&Value>) {
+        conn.execute(
+            "UPDATE projection_threads SET usage_limit_recovery_json = ?1 WHERE thread_id = 't'",
+            params![recovery.map(Value::to_string)],
+        )
+        .unwrap();
+    }
+
+    fn recovery(conn: &Connection) -> Value {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT usage_limit_recovery_json FROM projection_threads WHERE thread_id = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        raw.map(|raw| serde_json::from_str(&raw).unwrap())
+            .unwrap_or(Value::Null)
+    }
+
+    fn source(conn: &Connection) -> Value {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT usage_limit_recovery_source_json FROM projection_threads \
+                 WHERE thread_id = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        raw.map(|raw| serde_json::from_str(&raw).unwrap())
+            .unwrap_or(Value::Null)
+    }
+
+    fn thread_updated_at(conn: &Connection) -> String {
+        conn.query_row(
+            "SELECT updated_at FROM projection_threads WHERE thread_id = 't'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn set_session_active_turn(conn: &Connection, active_turn: Option<&str>) {
+        conn.execute(
+            "INSERT OR REPLACE INTO projection_thread_sessions (thread_id, status, active_turn_id) \
+             VALUES ('t', 'running', ?1)",
+            params![active_turn],
+        )
+        .unwrap();
+    }
+
+    fn insert_turn(conn: &Connection, turn_id: Option<&str>, state: &str, requested_at: &str) {
+        conn.execute(
+            "INSERT INTO projection_turns (thread_id, turn_id, state, requested_at) \
+             VALUES ('t', ?1, ?2, ?3)",
+            params![turn_id, state, requested_at],
+        )
+        .unwrap();
+    }
+
+    fn base_command(command_type: &str) -> Map<String, Value> {
+        let mut command = Map::new();
+        command.insert("type".into(), json!(command_type));
+        command.insert("commandId".into(), json!(format!("cmd-{}", uuid_v4())));
+        command.insert("threadId".into(), json!("t"));
+        command.insert("createdAt".into(), json!("2026-01-01T00:00:00.000Z"));
+        command
+    }
+
+    fn dispatch(conn: &Connection, command: &Map<String, Value>) -> Result<Value, WsErr> {
+        usage_limit_dispatch_with_conn(conn, command)
+    }
+
+    fn latest_event(conn: &Connection) -> (String, Value) {
+        conn.query_row(
+            "SELECT event_type, payload_json FROM orchestration_events \
+             ORDER BY sequence DESC LIMIT 1",
+            [],
+            |row| {
+                let event_type: String = row.get(0)?;
+                let payload: String = row.get(1)?;
+                Ok((event_type, serde_json::from_str(&payload).unwrap()))
+            },
+        )
+        .unwrap()
+    }
+
+    fn event_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM orchestration_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    fn no_op_payload(payload: &Value) -> bool {
+        payload.as_object().is_some_and(|object| object.len() == 2)
+            && payload.get("threadId") == Some(&json!("t"))
+            && payload
+                .get("updatedAt")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty())
+    }
+
+    #[test]
+    fn admit_replaces_pending_source_monotonically_and_guards_resuming_episode() {
+        let conn = test_conn();
+        let recovery_value = json!({
+            "id": "r1",
+            "state": "resuming",
+            "turnId": "turn-limit",
+            "policyEpoch": 0
+        });
+        let existing_source = json!({
+            "turnId": "pending:2",
+            "bindingKey": "admission",
+            "admissionSequence": 2,
+            "policyEpoch": 0
+        });
+        seed_thread(
+            &conn,
+            "2026-01-01T00:00:00.000Z",
+            Some(&recovery_value),
+            Some(&existing_source),
+            None,
+            None,
+        );
+
+        let admit = |sequence: i64, recovery_id: Option<&str>, epoch: i64| {
+            let mut command = base_command("thread.usage-limit.admit");
+            command.insert("admissionSequence".into(), json!(sequence));
+            command.insert("policyEpoch".into(), json!(epoch));
+            if let Some(recovery_id) = recovery_id {
+                command.insert("recoveryId".into(), json!(recovery_id));
+            }
+            command
+        };
+
+        dispatch(&conn, &admit(1, Some("r1"), 0)).unwrap();
+        let (event_type, payload) = latest_event(&conn);
+        assert_eq!(event_type, "thread.meta-updated");
+        assert!(no_op_payload(&payload));
+        assert_eq!(source(&conn), existing_source);
+        assert_eq!(
+            thread_updated_at(&conn),
+            payload.get("updatedAt").and_then(Value::as_str).unwrap()
+        );
+
+        dispatch(&conn, &admit(2, Some("r1"), 0)).unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert_eq!(
+            payload.get("usageLimitRecoverySource"),
+            Some(&existing_source)
+        );
+
+        dispatch(&conn, &admit(3, Some("r1"), 0)).unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert_eq!(
+            payload.get("usageLimitRecoverySource"),
+            Some(&json!({
+                "turnId": "pending:3",
+                "bindingKey": "admission",
+                "admissionSequence": 3,
+                "policyEpoch": 0
+            }))
+        );
+        assert_eq!(
+            source(&conn),
+            json!({
+                "turnId": "pending:3",
+                "bindingKey": "admission",
+                "admissionSequence": 3,
+                "policyEpoch": 0
+            })
+        );
+
+        for command in [
+            admit(9, Some("stale-episode"), 0),
+            admit(9, Some("r1"), 1),
+        ] {
+            dispatch(&conn, &command).unwrap();
+            let (_, payload) = latest_event(&conn);
+            assert!(no_op_payload(&payload));
+            assert_eq!(
+                source(&conn).get("admissionSequence"),
+                Some(&json!(3))
+            );
+        }
+        set_recovery(
+            &conn,
+            Some(&json!({
+                "id": "r1",
+                "state": "waiting",
+                "turnId": "turn-limit",
+                "policyEpoch": 0
+            })),
+        );
+        dispatch(&conn, &admit(9, Some("r1"), 0)).unwrap();
+        assert_eq!(source(&conn).get("admissionSequence"), Some(&json!(3)));
+        // Without a recoveryId guard, an admission still replaces the source.
+        dispatch(&conn, &admit(4, None, 0)).unwrap();
+        assert_eq!(
+            source(&conn),
+            json!({
+                "turnId": "pending:4",
+                "bindingKey": "admission",
+                "admissionSequence": 4,
+                "policyEpoch": 0
+            })
+        );
+    }
+
+    #[test]
+    fn source_binds_only_the_live_turn_and_expected_binding() {
+        let conn = test_conn();
+        let existing_source = json!({
+            "turnId": "pending:2",
+            "bindingKey": "admission",
+            "admissionSequence": 2,
+            "policyEpoch": 0
+        });
+        seed_thread(
+            &conn,
+            "2026-01-01T00:00:00.000Z",
+            None,
+            Some(&existing_source),
+            None,
+            None,
+        );
+        set_session_active_turn(&conn, Some("turn-live"));
+
+        let source_command = |turn_id: &str, binding_key: &str, expected: Option<&str>, seq: Option<i64>| {
+            let mut command = base_command("thread.usage-limit.source");
+            let mut source = Map::new();
+            source.insert("turnId".into(), json!(turn_id));
+            source.insert("bindingKey".into(), json!(binding_key));
+            source.insert("policyEpoch".into(), json!(0));
+            if let Some(seq) = seq {
+                source.insert("admissionSequence".into(), json!(seq));
+            }
+            command.insert("source".into(), Value::Object(source));
+            if let Some(expected) = expected {
+                command.insert("expectedBindingKey".into(), json!(expected));
+            }
+            command
+        };
+
+        dispatch(
+            &conn,
+            &source_command("turn-live", "detected", Some("admission"), None),
+        )
+        .unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert_eq!(
+            payload.get("usageLimitRecoverySource"),
+            Some(&json!({
+                "turnId": "turn-live",
+                "bindingKey": "detected",
+                "policyEpoch": 0
+            }))
+        );
+        assert_eq!(
+            source(&conn),
+            json!({
+                "turnId": "turn-live",
+                "bindingKey": "detected",
+                "policyEpoch": 0
+            })
+        );
+
+        dispatch(
+            &conn,
+            &source_command("turn-live", "other", Some("admission"), None),
+        )
+        .unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert!(no_op_payload(&payload));
+        assert_eq!(source(&conn).get("bindingKey"), Some(&json!("detected")));
+
+        set_session_active_turn(&conn, Some("replacement-live-turn"));
+        dispatch(
+            &conn,
+            &source_command("turn-live", "other", None, Some(7)),
+        )
+        .unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert!(no_op_payload(&payload));
+        assert_eq!(source(&conn).get("bindingKey"), Some(&json!("detected")));
+
+        set_session_active_turn(&conn, Some("turn-live"));
+        dispatch(
+            &conn,
+            &source_command("turn-live", "detected", None, Some(7)),
+        )
+        .unwrap();
+        assert_eq!(source(&conn).get("admissionSequence"), Some(&json!(7)));
+
+        conn.execute(
+            "DELETE FROM projection_thread_sessions WHERE thread_id = 't'",
+            [],
+        )
+        .unwrap();
+        dispatch(
+            &conn,
+            &source_command("turn-live", "detected", None, None),
+        )
+        .unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert!(no_op_payload(&payload));
+    }
+
+    #[test]
+    fn started_and_finish_transition_only_the_matching_resuming_turn() {
+        let conn = test_conn();
+        let recovery_value = json!({
+            "id": "r1",
+            "state": "resuming",
+            "turnId": "turn-limit",
+            "bindingKey": "detected",
+            "policyEpoch": 0
+        });
+        seed_thread(
+            &conn,
+            "2026-01-01T00:00:00.000Z",
+            Some(&recovery_value),
+            None,
+            None,
+            None,
+        );
+
+        let started = |recovery_id: &str, turn_id: &str| {
+            let mut command = base_command("thread.usage-limit.started");
+            command.insert("recoveryId".into(), json!(recovery_id));
+            command.insert("turnId".into(), json!(turn_id));
+            command
+        };
+        let finish = |recovery_id: &str, turn_id: &str| {
+            let mut command = base_command("thread.usage-limit.finish");
+            command.insert("recoveryId".into(), json!(recovery_id));
+            command.insert("turnId".into(), json!(turn_id));
+            command
+        };
+
+        dispatch(&conn, &started("other-episode", "turn-resumed")).unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert!(no_op_payload(&payload));
+        assert_eq!(recovery(&conn), recovery_value);
+
+        dispatch(&conn, &started("r1", "turn-resumed")).unwrap();
+        assert_eq!(
+            recovery(&conn).get("resumedTurnId"),
+            Some(&json!("turn-resumed"))
+        );
+        assert_eq!(recovery(&conn).get("state"), Some(&json!("resuming")));
+
+        dispatch(&conn, &started("r1", "different-turn")).unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert!(no_op_payload(&payload));
+        assert_eq!(
+            recovery(&conn).get("resumedTurnId"),
+            Some(&json!("turn-resumed"))
+        );
+
+        dispatch(&conn, &finish("r1", "different-turn")).unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert!(no_op_payload(&payload));
+        assert_eq!(
+            recovery(&conn).get("resumedTurnId"),
+            Some(&json!("turn-resumed"))
+        );
+
+        dispatch(&conn, &finish("r1", "turn-resumed")).unwrap();
+        assert_eq!(recovery(&conn), Value::Null);
+        let is_sql_null: bool = conn
+            .query_row(
+                "SELECT usage_limit_recovery_json IS NULL FROM projection_threads \
+                 WHERE thread_id = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(is_sql_null);
+
+        set_recovery(
+            &conn,
+            Some(&json!({
+                "id": "r1",
+                "state": "waiting",
+                "turnId": "turn-limit",
+                "policyEpoch": 0
+            })),
+        );
+        dispatch(&conn, &finish("r1", "turn-limit")).unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert!(no_op_payload(&payload));
+        assert_eq!(recovery(&conn).get("state"), Some(&json!("waiting")));
+
+        set_recovery(&conn, None);
+        dispatch(&conn, &finish("r1", "turn-limit")).unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert!(no_op_payload(&payload));
+        assert_eq!(recovery(&conn), Value::Null);
+    }
+
+    #[test]
+    fn cancel_turn_matches_exact_bound_latest_or_active_turn_and_clears_owned_recovery() {
+        let conn = test_conn();
+        let recovery_value = json!({
+            "id": "r1",
+            "state": "resuming",
+            "turnId": "turn-failed",
+            "resumedTurnId": "turn-resumed",
+            "bindingKey": "detected",
+            "policyEpoch": 0,
+            "goalPausedAt": "2026-01-01T00:00:00.000Z"
+        });
+        seed_thread(
+            &conn,
+            "2026-01-01T00:00:00.000Z",
+            Some(&recovery_value),
+            None,
+            Some("Ship the release"),
+            None,
+        );
+        set_session_active_turn(&conn, Some("turn-live"));
+        insert_turn(&conn, None, "pending", "2026-01-03T00:00:00.000Z");
+        insert_turn(&conn, Some("turn-failed"), "error", "2026-01-02T00:00:00.000Z");
+        insert_turn(&conn, Some("turn-other"), "completed", "2026-01-01T00:00:00.000Z");
+
+        let cancel_turn = |recovery_id: &str, source_turn_id: &str, turn_id: &str| {
+            let mut command = base_command("thread.usage-limit.cancel-turn");
+            command.insert("recoveryId".into(), json!(recovery_id));
+            command.insert("sourceTurnId".into(), json!(source_turn_id));
+            command.insert("turnId".into(), json!(turn_id));
+            command
+        };
+
+        dispatch(&conn, &cancel_turn("r1", "turn-stale", "turn-stale-2")).unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert!(no_op_payload(&payload));
+        assert_eq!(recovery(&conn), recovery_value);
+        assert_eq!(
+            payload.get("usageLimitRecoveryCancelledTurnId"),
+            None
+        );
+
+        dispatch(&conn, &cancel_turn("r1", "turn-failed", "turn-cancelled")).unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert_eq!(
+            payload.get("updatedAt"),
+            payload.get("usageLimitRecoveryCancelledAt")
+        );
+        assert_eq!(
+            payload.get("usageLimitRecoveryCancelledTurnId"),
+            Some(&json!("turn-cancelled"))
+        );
+        assert_eq!(payload.get("goalPausedAt"), payload.get("updatedAt"));
+        assert_eq!(recovery(&conn), Value::Null);
+        assert_eq!(
+            conn.query_row(
+                "SELECT usage_limit_recovery_cancelled_at IS NOT NULL FROM projection_threads \
+                 WHERE thread_id = 't'",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap(),
+            true
+        );
+
+        let recovery_value = json!({
+            "id": "r1",
+            "state": "resuming",
+            "turnId": "turn-failed",
+            "resumedTurnId": "turn-resumed",
+            "bindingKey": "detected",
+            "policyEpoch": 0,
+            "goalPausedAt": "2026-01-01T00:00:00.000Z"
+        });
+        set_recovery(&conn, Some(&recovery_value));
+        dispatch(&conn, &cancel_turn("other-episode", "turn-failed", "turn-failed")).unwrap();
+        assert_eq!(
+            latest_event(&conn).1.get("usageLimitRecoveryCancelledTurnId"),
+            Some(&json!("turn-failed"))
+        );
+        // The recovery's own turnId still matches the cancelled command turn.
+        assert_eq!(recovery(&conn), Value::Null);
+
+        set_recovery(
+            &conn,
+            Some(&json!({
+                "id": "r2",
+                "state": "resuming",
+                "turnId": "turn-unrelated",
+                "bindingKey": "detected",
+                "policyEpoch": 0
+            })),
+        );
+        dispatch(&conn, &cancel_turn("r2", "turn-failed", "turn-other-cancel")).unwrap();
+        assert_eq!(
+            latest_event(&conn).1.get("usageLimitRecoveryCancelledTurnId"),
+            Some(&json!("turn-other-cancel"))
+        );
+        assert_eq!(recovery(&conn), Value::Null);
+
+        set_recovery(
+            &conn,
+            Some(&json!({
+                "id": "r3",
+                "state": "resuming",
+                "turnId": "turn-unrelated",
+                "bindingKey": "detected",
+                "policyEpoch": 0
+            })),
+        );
+        dispatch(&conn, &cancel_turn("r3", "turn-other", "turn-live")).unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert_eq!(
+            payload.get("usageLimitRecoveryCancelledTurnId"),
+            Some(&json!("turn-live"))
+        );
+        assert_eq!(recovery(&conn), Value::Null);
+
+        set_recovery(
+            &conn,
+            Some(&json!({
+                "id": "r4",
+                "state": "resuming",
+                "turnId": "turn-unrelated",
+                "resumedTurnId": "turn-resumed-unrelated",
+                "bindingKey": "detected",
+                "policyEpoch": 0
+            })),
+        );
+        dispatch(&conn, &cancel_turn("other-episode", "turn-failed", "turn-keep-recovery")).unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert_eq!(
+            payload.get("usageLimitRecoveryCancelledTurnId"),
+            Some(&json!("turn-keep-recovery"))
+        );
+        assert_eq!(recovery(&conn).get("id"), Some(&json!("r4")));
+        assert!(payload.get("goalPausedAt").is_none());
+    }
+
+    #[test]
+    fn latest_turn_ignores_pending_rows_and_breaks_ties_by_turn_id() {
+        let conn = test_conn();
+        insert_turn(&conn, None, "pending", "2026-01-05T00:00:00.000Z");
+        insert_turn(&conn, Some("turn-a"), "completed", "2026-01-04T00:00:00.000Z");
+        insert_turn(&conn, Some("turn-b"), "completed", "2026-01-04T00:00:00.000Z");
+        assert_eq!(
+            latest_turn(&conn, "t"),
+            Some((
+                "turn-b".to_string(),
+                "completed".to_string(),
+                "2026-01-04T00:00:00.000Z".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn usage_limit_commands_validate_required_schema_fields() {
+        let conn = test_conn();
+        seed_thread(
+            &conn,
+            "2026-01-01T00:00:00.000Z",
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let rejects = |command_type: &str, mutate: &dyn Fn(&mut Map<String, Value>)| {
+            let mut command = base_command(command_type);
+            mutate(&mut command);
+            assert!(
+                dispatch(&conn, &command).is_err(),
+                "expected invalid command rejection for {command_type}"
+            );
+        };
+
+        rejects("thread.usage-limit.admit", &|command| {
+            command.remove("commandId");
+        });
+        rejects("thread.usage-limit.admit", &|command| {
+            command.insert("threadId".into(), json!("  "));
+        });
+        rejects("thread.usage-limit.admit", &|command| {
+            command.remove("createdAt");
+        });
+        rejects("thread.usage-limit.admit", &|command| {
+            command.insert("policyEpoch".into(), json!(0));
+        });
+        rejects("thread.usage-limit.admit", &|command| {
+            command.insert("admissionSequence".into(), json!(-1));
+            command.insert("policyEpoch".into(), json!(0));
+        });
+        rejects("thread.usage-limit.admit", &|command| {
+            command.insert("admissionSequence".into(), json!(1));
+            command.insert("policyEpoch".into(), json!("0"));
+        });
+        rejects("thread.usage-limit.admit", &|command| {
+            command.insert("admissionSequence".into(), json!(1));
+            command.insert("policyEpoch".into(), json!(0));
+            command.insert("recoveryId".into(), json!(" "));
+        });
+        rejects("thread.usage-limit.source", &|command| {
+            command.remove("source");
+        });
+        rejects("thread.usage-limit.source", &|command| {
+            command.insert("source".into(), json!([]));
+        });
+        rejects("thread.usage-limit.source", &|command| {
+            command.insert("source".into(), json!({"turnId": "", "bindingKey": "k", "policyEpoch": 0}));
+        });
+        rejects("thread.usage-limit.source", &|command| {
+            command.insert("source".into(), json!({"turnId": "turn", "bindingKey": " ", "policyEpoch": 0}));
+        });
+        rejects("thread.usage-limit.source", &|command| {
+            command.insert("source".into(), json!({"turnId": "turn", "bindingKey": "k", "policyEpoch": -1}));
+        });
+        rejects("thread.usage-limit.source", &|command| {
+            command.insert("source".into(), json!({"turnId": "turn", "bindingKey": "k", "policyEpoch": 0, "admissionSequence": -1}));
+        });
+        rejects("thread.usage-limit.source", &|command| {
+            command.insert("source".into(), json!({"turnId": "turn", "bindingKey": "k", "policyEpoch": 0}));
+            command.insert("expectedBindingKey".into(), Value::Null);
+        });
+        rejects("thread.usage-limit.started", &|command| {
+            command.insert("recoveryId".into(), json!("r1"));
+        });
+        rejects("thread.usage-limit.finish", &|command| {
+            command.insert("recoveryId".into(), json!(" "));
+            command.insert("turnId".into(), json!("turn"));
+        });
+        rejects("thread.usage-limit.finish", &|command| {
+            command.insert("recoveryId".into(), json!("r1"));
+            command.insert("turnId".into(), json!(null));
+        });
+        rejects("thread.usage-limit.cancel-turn", &|command| {
+            command.insert("recoveryId".into(), json!("r1"));
+            command.insert("sourceTurnId".into(), json!("turn"));
+        });
+        rejects("thread.usage-limit.cancel-turn", &|command| {
+            command.insert("recoveryId".into(), json!("r1"));
+            command.insert("sourceTurnId".into(), json!(" "));
+            command.insert("turnId".into(), json!("turn"));
+        });
+        assert_eq!(event_count(&conn), 0);
+        let receipts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_command_receipts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipts, 0);
+    }
+
+    #[test]
+    fn stale_metadata_receipt_is_committed_and_projects_updated_at() {
+        let conn = test_conn();
+        let recovery_value = json!({
+            "id": "r1",
+            "state": "waiting",
+            "turnId": "turn-limit",
+            "policyEpoch": 0
+        });
+        seed_thread(
+            &conn,
+            "2026-01-01T00:00:00.000Z",
+            Some(&recovery_value),
+            None,
+            None,
+            None,
+        );
+        let mut command = base_command("thread.usage-limit.admit");
+        command.insert("recoveryId".into(), json!("other-episode"));
+        command.insert("admissionSequence".into(), json!(1));
+        command.insert("policyEpoch".into(), json!(0));
+        let command_id = command.get("commandId").and_then(Value::as_str).unwrap().to_string();
+        let result = dispatch(&conn, &command).unwrap();
+        let sequence = result.get("sequence").and_then(Value::as_i64).unwrap();
+        let (event_type, payload) = latest_event(&conn);
+        assert_eq!(event_type, "thread.meta-updated");
+        assert!(no_op_payload(&payload));
+        assert_eq!(
+            thread_updated_at(&conn),
+            payload.get("updatedAt").and_then(Value::as_str).unwrap()
+        );
+        assert_eq!(recovery(&conn), recovery_value);
+        let (status, result_sequence): (String, i64) = conn
+            .query_row(
+                "SELECT status, result_sequence FROM orchestration_command_receipts \
+                 WHERE command_id = ?1",
+                params![command_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "accepted");
+        assert_eq!(result_sequence, sequence);
     }
 }

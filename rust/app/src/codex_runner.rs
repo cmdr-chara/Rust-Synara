@@ -2649,7 +2649,6 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 if let Some(reset_at) =
                     crate::usage_limit::usage_limit_reset_at(&usage_windows, now_ms)
                 {
-                    let epoch = format!("codex-{turn_id}");
                     let model_sel: Value = conn
                         .query_row(
                             "SELECT model_selection_json FROM projection_threads WHERE thread_id=?1",
@@ -2671,7 +2670,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         json!({
                             "turnId": turn_id,
                             "bindingKey": "detection",
-                            "policyEpoch": epoch,
+                            "policyEpoch": 0,
                         }),
                     );
                     let mut sched = serde_json::Map::new();
@@ -2683,7 +2682,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         "id": format!("ul-{turn_id}"),
                         "turnId": turn_id,
                         "bindingKey": "detection",
-                        "policyEpoch": epoch,
+                        "policyEpoch": 0,
                         "resetAt": reset_at,
                         "provider": model_sel.get("provider").cloned().unwrap_or(json!("codex")),
                         "providerInstanceId": model_sel.get("instanceId").or_else(|| model_sel.get("provider")).cloned().unwrap_or(json!("codex")),
