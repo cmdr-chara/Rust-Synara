@@ -1266,6 +1266,19 @@ fn effort_bars(s: &ShellState, t: &Synara) -> El {
                 .clamp(0.0, summary.values.len() as f64 - 1.0) as usize;
             crate::picker::commit_ordered_effort_ladder_index(s, index);
         })
+        .on_focus_change(|s: &mut ShellState, focused: bool, tx: &mut rune::Tx| {
+            // Upstream TooltipTrigger opens the ladder on keyboard focus as well as hover.
+            // Pointer focus stays silent, matching the tooltip's focus-visible semantics.
+            if focused {
+                if tx.focus_visible() {
+                    s.effort_bars_ladder_open = true;
+                }
+            } else if s.effort_bars_hover_due_clock <= 0.0
+                && s.effort_bars_preview_index.is_none()
+            {
+                s.effort_bars_ladder_open = false;
+            }
+        })
         .h(CAPSULE_H)
         .px(2.0)
         .ml(-8.5)

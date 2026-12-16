@@ -5953,6 +5953,33 @@ fn effort_ladder_wheel_opens_immediately_and_clears_preview() {
 }
 
 #[test]
+fn effort_bars_keyboard_focus_opens_and_blur_closes_ladder() {
+    let mut state = effort_bars_test_state();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "chat".into();
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("composer-effort-bars").is_some());
+    assert!(!rt.state.effort_bars_ladder_open);
+    assert!(rt.presented("composer-effort-ladder").is_none());
+
+    rt.update(|_s, tx| tx.focus("composer-effort-bars", true));
+    rt.frame(0.016);
+    assert_eq!(rt.presented_focus_key(), Some("composer-effort-bars"));
+    assert!(rt.state.effort_bars_ladder_open, "keyboard focus opens the ladder");
+    assert!(rt.presented("composer-effort-ladder").is_some());
+
+    rt.update(|_s, tx| tx.focus("prompt", true));
+    for _ in 0..30 {
+        rt.frame(0.016);
+    }
+    assert!(!rt.state.effort_bars_ladder_open, "focus leaving the bars closes the ladder");
+    assert!(rt.presented("composer-effort-ladder").is_none());
+}
+
+#[test]
 fn effort_display_radio_group_uses_roving_focus_and_wrapping_arrows() {
     let mut state = crate::state::ShellState::default();
     state.dark_theme = true;
