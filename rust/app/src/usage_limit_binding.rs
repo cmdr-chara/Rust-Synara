@@ -131,7 +131,8 @@ struct DriverContext {
     env: Vec<(String, String)>,
     home_dir: String,
     isolate_credentials: bool,
-    configured_binary: Option<String>,
+    codex_binary_path: String,
+    claude_binary_path: String,
     binary: String,
 }
 
@@ -263,6 +264,40 @@ fn trim_config_string(config: &Value, key: &str) -> Option<String> {
 
 fn expand_account_home(input: &str, home_dir: &str) -> String {
     crate::claude_environment::expand_account_home_path(input, home_dir)
+}
+
+fn nfc_normalized(value: &str) -> String {
+    icu_normalizer::ComposingNormalizer::new_nfc()
+        .normalize(value)
+        .into_owned()
+}
+
+fn provider_settings_binary_path(settings: &Value, provider: &str, default: &str) -> String {
+    settings
+        .pointer(&format!("/providers/{provider}/binaryPath"))
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_string())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn path_is_absolute(platform: &str, value: &str) -> bool {
+    let windows_shape = || {
+        let bytes = value.as_bytes();
+        bytes.first().is_some_and(|byte| *byte == b'/' || *byte == b'\\')
+            || (bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'/' || bytes[2] == b'\\'))
+    };
+    if platform_is_windows(platform) {
+        return windows_shape();
+    }
+    if value.starts_with('/') {
+        return true;
+    }
+    // Test seams exercise another provider platform against host-native fixture
+    // paths; production always reports the host platform.
+    cfg!(windows) && windows_shape()
 }
 
 fn normalized_location(platform: &str, path: &str) -> String {
@@ -461,24 +496,18 @@ fn build_codex_context(
         .to_string();
     let configured_binary = trim_config_string(config, "binaryPath")
         .filter(|value| value != "codex");
-    let binary = configured_binary
-        .clone()
-        .or_else(|| {
-            ["SYNARA_CODEX_CLI", "CODEX_BINARY_PATH"]
-                .iter()
-                .find_map(|key| {
-                    env_get(context.platform, context.base_env, key)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string)
-                })
-        })
-        .unwrap_or_else(|| "codex".to_string());
+    let codex_binary_path = configured_binary.unwrap_or_else(|| {
+        provider_settings_binary_path(context.settings, "codex", "codex")
+    });
+    let claude_binary_path =
+        provider_settings_binary_path(context.settings, "claudeAgent", "claude");
+    let binary = codex_binary_path.clone();
     DriverContext {
         env,
         home_dir,
         isolate_credentials,
-        configured_binary,
+        codex_binary_path,
+        claude_binary_path,
         binary,
     }
 }
@@ -523,11 +552,81 @@ fn read_json_record(path: &Path) -> Option<Map<String, Value>> {
         .cloned()
 }
 
+const CODEX_KEYCHAIN_SERVICE: &str = "Codex Auth";
+const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+
+fn read_keychain_password(platform: &str, service: &str, account: Option<&str>) -> Option<String> {
+    if platform != "darwin" {
+        return None;
+    }
+    let mut command = std::process::Command::new("security");
+    command.args(["find-generic-password", "-s", service, "-w"]);
+    if let Some(account) = account {
+        command.args(["-a", account]);
+    }
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8(output.stdout).ok()?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn decode_keychain_json(value: &str) -> Option<Value> {
+    let trimmed = value.trim();
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        return Some(parsed);
+    }
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty()
+        || hex.len() % 2 != 0
+        || !hex.as_bytes().iter().all(u8::is_ascii_hexdigit)
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for index in (0..hex.len()).step_by(2) {
+        bytes.push(u8::from_str_radix(&hex[index..index + 2], 16).ok()?);
+    }
+    serde_json::from_str::<Value>(&String::from_utf8(bytes).ok()?).ok()
+}
+
+fn codex_auth_account_id(record: &Map<String, Value>) -> Option<Option<String>> {
+    let tokens = record.get("tokens").and_then(Value::as_object);
+    let access_token = tokens
+        .and_then(|tokens| tokens.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if access_token.is_none() {
+        return None;
+    }
+    let account_id = tokens
+        .and_then(|tokens| tokens.get("account_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    Some(account_id)
+}
+
 fn claude_has_usable_cli_credentials(
     platform: &str,
     env: &[(String, String)],
     home_dir: &str,
 ) -> bool {
+    let resolved_home = (!home_dir.trim().is_empty())
+        .then_some(home_dir)
+        .or_else(|| {
+            env_get(platform, env, "HOME")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or(home_dir);
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut push = |path: PathBuf| {
         if !paths.contains(&path) {
@@ -540,7 +639,7 @@ fn claude_has_usable_cli_credentials(
     {
         push(Path::new(config_dir).join(".credentials.json"));
     }
-    push(Path::new(home_dir).join(".claude").join(".credentials.json"));
+    push(Path::new(resolved_home).join(".claude").join(".credentials.json"));
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as f64)
@@ -562,13 +661,27 @@ fn claude_has_usable_cli_credentials(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty());
+        if access_token.is_none() && refresh_token.is_none() {
+            continue;
+        }
         let expires_at = oauth.get("expiresAt").and_then(Value::as_f64);
-        let usable_expiry = expires_at.is_none_or(|expiry| expiry > now_ms);
-        if access_token.is_some() && (usable_expiry || refresh_token.is_some()) {
+        let usable = expires_at.is_none_or(|expiry| expiry > now_ms)
+            || refresh_token.is_some();
+        if usable {
             return true;
         }
     }
     false
+}
+
+fn claude_credentials_record_has_token(record: &Map<String, Value>) -> bool {
+    record
+        .get("claudeAiOauth")
+        .and_then(Value::as_object)
+        .and_then(|oauth| oauth.get("accessToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
 }
 
 fn claude_has_credentials(
@@ -587,7 +700,7 @@ fn claude_has_credentials(
     };
     if strict_credentials {
         let credential_dir = match secure_storage {
-            Some(value) if !value.trim().is_empty() => value.to_string(),
+            Some(value) if !value.is_empty() => value.to_string(),
             Some(_) => Path::new(home_dir)
                 .join(".claude")
                 .to_string_lossy()
@@ -601,8 +714,10 @@ fn claude_has_credentials(
                         .into_owned()
                 }),
         };
-        push(Path::new(&credential_dir).join(".credentials.json"));
-    } else if let Some(config_dir) = env_get(platform, env, "CLAUDE_CONFIG_DIR") {
+        push(Path::new(&nfc_normalized(&credential_dir)).join(".credentials.json"));
+    } else if let Some(config_dir) = env_get(platform, env, "CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+    {
         push(Path::new(config_dir).join(".credentials.json"));
     }
     if !strict_credentials {
@@ -612,18 +727,40 @@ fn claude_has_credentials(
         let Some(record) = read_json_record(&path) else {
             continue;
         };
-        let Some(oauth) = record.get("claudeAiOauth").and_then(Value::as_object) else {
-            continue;
-        };
-        if oauth
-            .get("accessToken")
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.is_empty())
-        {
+        if claude_credentials_record_has_token(&record) {
             return true;
         }
     }
-    false
+    let keychain_directory = match secure_storage {
+        Some(value) => Some(value),
+        None => env_get(platform, env, "CLAUDE_CONFIG_DIR"),
+    };
+    if strict_credentials && keychain_directory.is_none() {
+        return false;
+    }
+    let keychain_service = match keychain_directory.filter(|value| !value.is_empty()) {
+        Some(directory) => {
+            let digest = Sha256::digest(nfc_normalized(directory).as_bytes());
+            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("{CLAUDE_KEYCHAIN_SERVICE}-{}", &hex[..8])
+        }
+        None => CLAUDE_KEYCHAIN_SERVICE.to_string(),
+    };
+    let keychain_account = env_get(platform, env, "USER")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            env_get(platform, env, "LOGNAME")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        });
+    let secret = keychain_account
+        .and_then(|account| read_keychain_password(platform, &keychain_service, Some(account)))
+        .or_else(|| read_keychain_password(platform, &keychain_service, None));
+    secret
+        .and_then(|value| decode_keychain_json(&value))
+        .and_then(|value| value.as_object().cloned())
+        .is_some_and(|record| claude_credentials_record_has_token(&record))
 }
 
 fn build_claude_context(
@@ -812,7 +949,7 @@ fn build_claude_context(
     let home_dir = env_get(context.platform, &env, "HOME")
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or(&credential_home)
+        .unwrap_or(context.home_dir)
         .to_string();
     let isolate_credentials = !instance.is_default
         || selected.selected_specified
@@ -822,17 +959,17 @@ fn build_claude_context(
         || env_get(context.platform, &env, "CLAUDE_SECURESTORAGE_CONFIG_DIR").is_some();
     let configured_binary = trim_config_string(config, "binaryPath")
         .filter(|value| value != "claude");
-    let binary = crate::claude_runner::claude_binary_from_settings(
-        context.settings,
-        Some(&instance.instance_id),
-        None,
-        |key| env_get(context.platform, context.base_env, key).map(str::to_string),
-    );
+    let claude_binary_path = configured_binary.unwrap_or_else(|| {
+        provider_settings_binary_path(context.settings, "claudeAgent", "claude")
+    });
+    let codex_binary_path = provider_settings_binary_path(context.settings, "codex", "codex");
+    let binary = claude_binary_path.clone();
     DriverContext {
         env,
         home_dir,
         isolate_credentials,
-        configured_binary,
+        codex_binary_path,
+        claude_binary_path,
         binary,
     }
 }
@@ -874,25 +1011,19 @@ fn codex_recovery_identity(
         let Some(record) = read_json_record(&path) else {
             continue;
         };
-        let tokens = record.get("tokens").and_then(Value::as_object);
-        let access_token = tokens
-            .and_then(|tokens| tokens.get("access_token"))
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty());
-        if access_token.is_some() {
-            let account_id = tokens
-                .and_then(|tokens| tokens.get("account_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty());
+        if let Some(account_id) = codex_auth_account_id(&record) {
             return account_id.map(|account_id| format!("codex-account:{account_id}"));
         }
-        if record
-            .get("OPENAI_API_KEY")
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.is_empty())
+    }
+    if !driver.isolate_credentials {
+        let keychain = read_keychain_password(platform, CODEX_KEYCHAIN_SERVICE, None);
+        if let Some(record) = keychain
+            .as_deref()
+            .and_then(decode_keychain_json)
+            .and_then(|value| value.as_object().cloned())
+            && let Some(account_id) = codex_auth_account_id(&record)
         {
-            continue;
+            return account_id.map(|account_id| format!("codex-account:{account_id}"));
         }
     }
     None
@@ -996,30 +1127,31 @@ fn claude_recovery_identity(
         return None;
     }
     let working_directory = working_directory?;
-    if !Path::new(working_directory).is_absolute() {
+    if !path_is_absolute(platform, working_directory) {
         return None;
     }
     if let Some(project_root) = project_root
-        && !Path::new(project_root).is_absolute()
+        && !path_is_absolute(platform, project_root)
     {
         return None;
     }
     let selected_config = env_get(platform, env, "CLAUDE_CONFIG_DIR");
     let secure_storage = env_get(platform, env, "CLAUDE_SECURESTORAGE_CONFIG_DIR");
     if let Some(selected_config) = selected_config
-        && (selected_config.trim().is_empty() || !Path::new(selected_config).is_absolute())
+        && (selected_config.trim().is_empty() || !path_is_absolute(platform, selected_config))
     {
         return None;
     }
-    let config_home = match selected_config {
+    let config_home = nfc_normalized(&match selected_config {
         Some(value) => value.to_string(),
         None => Path::new(&driver.home_dir)
             .join(".claude")
             .to_string_lossy()
             .into_owned(),
-    };
+    });
     if let Some(secure_storage) = secure_storage
-        && (!Path::new(secure_storage).is_absolute() || secure_storage != config_home)
+        && (!path_is_absolute(platform, secure_storage)
+            || nfc_normalized(secure_storage) != config_home)
     {
         return None;
     }
@@ -1210,25 +1342,26 @@ pub(crate) fn recovery_binding_key(
         "homeDir".to_string(),
         Value::String(driver_context.home_dir.clone()),
     );
-    material.insert(
-        "workingDirectory".to_string(),
-        working_directory.map_or(Value::Null, |value| Value::String(value.to_string())),
-    );
-    material.insert(
-        "projectRoot".to_string(),
-        project_root.map_or(Value::Null, |value| Value::String(value.to_string())),
-    );
-    let binary_field = if provider == "codex" {
-        "codexBinaryPath"
-    } else {
-        "claudeBinaryPath"
-    };
-    if let Some(configured) = driver_context.configured_binary.as_deref() {
+    if let Some(working_directory) = working_directory {
         material.insert(
-            binary_field.to_string(),
-            Value::String(configured.to_string()),
+            "workingDirectory".to_string(),
+            Value::String(working_directory.to_string()),
         );
     }
+    if let Some(project_root) = project_root {
+        material.insert(
+            "projectRoot".to_string(),
+            Value::String(project_root.to_string()),
+        );
+    }
+    material.insert(
+        "codexBinaryPath".to_string(),
+        Value::String(driver_context.codex_binary_path.clone()),
+    );
+    material.insert(
+        "claudeBinaryPath".to_string(),
+        Value::String(driver_context.claude_binary_path.clone()),
+    );
     material.insert(
         "isolateCredentials".to_string(),
         Value::Bool(driver_context.isolate_credentials),
@@ -1743,5 +1876,266 @@ mod tests {
             .to_string(),
         );
         assert!(claude_key(&fixture, &settings, &env, working, "linux").is_none());
+    }
+
+    #[test]
+    fn binding_material_tracks_both_provider_binary_paths() {
+        let fixture = Fixture::new("binary-pair");
+        write_codex_auth(&fixture, "acct-a", "access", "refresh");
+        write_claude_profile(&fixture, ACCOUNT_A, ORG_A, "access", "refresh");
+        let env = fixture.env();
+        let working = fixture.workspace.to_str().unwrap();
+
+        let mut codex_settings = codex_settings(&fixture, &fixture.codex_exe);
+        codex_settings["providers"]["claudeAgent"] =
+            json!({ "binaryPath": fixture.claude_exe.to_string_lossy() });
+        let codex_base = codex_key(&fixture, &codex_settings, &env, working).unwrap();
+        codex_settings["providers"]["claudeAgent"] =
+            json!({ "binaryPath": fixture.claude_exe_alt.to_string_lossy() });
+        let codex_claude_binary_changed =
+            codex_key(&fixture, &codex_settings, &env, working).unwrap();
+        assert_ne!(codex_base, codex_claude_binary_changed);
+
+        let mut claude_settings = claude_settings(&fixture, &fixture.claude_exe);
+        claude_settings["providers"]["codex"] =
+            json!({ "binaryPath": fixture.codex_exe.to_string_lossy() });
+        let claude_base = claude_key(&fixture, &claude_settings, &env, working, "linux").unwrap();
+        claude_settings["providers"]["codex"] =
+            json!({ "binaryPath": fixture.codex_exe_alt.to_string_lossy() });
+        let claude_codex_binary_changed =
+            claude_key(&fixture, &claude_settings, &env, working, "linux").unwrap();
+        assert_ne!(claude_base, claude_codex_binary_changed);
+    }
+
+    #[test]
+    fn binding_uses_provider_context_binary_without_rust_harness_env_fallbacks() {
+        let fixture = Fixture::new("binary-env");
+        write_codex_auth(&fixture, "acct-a", "access", "refresh");
+        write_claude_profile(&fixture, ACCOUNT_A, ORG_A, "access", "refresh");
+        let settings = codex_settings(&fixture, &fixture.codex_exe);
+        let env = fixture.env();
+        let working = fixture.workspace.to_str().unwrap();
+        let codex_base = codex_key(&fixture, &settings, &env, working).unwrap();
+        let mut codex_env = env.clone();
+        codex_env.push((
+            "SYNARA_CODEX_CLI".to_string(),
+            fixture.codex_exe_alt.to_string_lossy().into_owned(),
+        ));
+        codex_env.push((
+            "CODEX_BINARY_PATH".to_string(),
+            fixture.codex_exe_alt.to_string_lossy().into_owned(),
+        ));
+        assert_eq!(codex_key(&fixture, &settings, &codex_env, working).unwrap(), codex_base);
+
+        let claude_settings = claude_settings(&fixture, &fixture.claude_exe);
+        let claude_base = claude_key(&fixture, &claude_settings, &env, working, "linux").unwrap();
+        let mut claude_env = env.clone();
+        claude_env.push((
+            "SYNARA_CLAUDE_CLI".to_string(),
+            fixture.claude_exe_alt.to_string_lossy().into_owned(),
+        ));
+        claude_env.push((
+            "CLAUDE_BINARY_PATH".to_string(),
+            fixture.claude_exe_alt.to_string_lossy().into_owned(),
+        ));
+        assert_eq!(
+            claude_key(&fixture, &claude_settings, &claude_env, working, "linux").unwrap(),
+            claude_base
+        );
+    }
+
+    #[test]
+    fn codex_binding_prefers_codex_home_auth_and_stops_at_first_oauth_record() {
+        let fixture = Fixture::new("codex-order");
+        let settings = codex_settings(&fixture, &fixture.codex_exe);
+        let working = fixture.workspace.to_str().unwrap();
+        write_codex_auth(&fixture, "acct-home", "access-home", "refresh-home");
+        let base_env = fixture.env();
+        let home_key = codex_key(&fixture, &settings, &base_env, working).unwrap();
+
+        let custom_home = fixture.root.join("codex-custom");
+        fs::create_dir_all(&custom_home).unwrap();
+        fs::write(
+            custom_home.join("auth.json"),
+            json!({
+                "tokens": {
+                    "access_token": "access-custom",
+                    "refresh_token": "refresh-custom",
+                    "account_id": "acct-custom"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut custom_env = base_env.clone();
+        custom_env.push((
+            "CODEX_HOME".to_string(),
+            custom_home.to_string_lossy().into_owned(),
+        ));
+        let custom_key = codex_key(&fixture, &settings, &custom_env, working).unwrap();
+        assert_ne!(custom_key, home_key);
+
+        write_codex_auth(&fixture, "acct-home-rotated", "access", "refresh");
+        assert_eq!(
+            codex_key(&fixture, &settings, &custom_env, working).unwrap(),
+            custom_key
+        );
+
+        fs::write(
+            custom_home.join("auth.json"),
+            json!({
+                "tokens": {
+                    "access_token": "access-custom",
+                    "refresh_token": "refresh-custom"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(codex_key(&fixture, &settings, &custom_env, working).is_none());
+    }
+
+    #[test]
+    fn claude_binding_enforces_config_and_secure_storage_homes() {
+        let fixture = Fixture::new("claude-homes");
+        let settings = claude_settings(&fixture, &fixture.claude_exe);
+        let working = fixture.workspace.to_str().unwrap();
+        write_claude_profile(&fixture, ACCOUNT_A, ORG_A, "access", "refresh");
+
+        let config_dir = fixture.root.join("config-claude");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(
+            config_dir.join(".credentials.json"),
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": "config-access",
+                    "refreshToken": "config-refresh"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            config_dir.join(".claude.json"),
+            json!({
+                "oauthAccount": {
+                    "accountUuid": ACCOUNT_A,
+                    "organizationUuid": ORG_A
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut env = fixture.env();
+        env.push((
+            "CLAUDE_CONFIG_DIR".to_string(),
+            config_dir.to_string_lossy().into_owned(),
+        ));
+        assert!(claude_key(&fixture, &settings, &env, working, "linux").is_some());
+
+        let mut matching_secure_env = env.clone();
+        matching_secure_env.push((
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR".to_string(),
+            config_dir.to_string_lossy().into_owned(),
+        ));
+        assert!(claude_key(
+            &fixture,
+            &settings,
+            &matching_secure_env,
+            working,
+            "linux"
+        )
+        .is_some());
+
+        let mut other_secure_env = env.clone();
+        other_secure_env.push((
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR".to_string(),
+            fixture.root.join("other-secure").to_string_lossy().into_owned(),
+        ));
+        assert!(claude_key(
+            &fixture,
+            &settings,
+            &other_secure_env,
+            working,
+            "linux"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn claude_binding_isolates_instance_credentials_from_ambient_home() {
+        let fixture = Fixture::new("claude-isolated");
+        let mut settings = claude_settings(&fixture, &fixture.claude_exe);
+        settings["providerInstances"] = json!({
+            "claudeAgent": {
+                "driver": "claudeAgent",
+                "enabled": true,
+                "environment": [{"name": "CUSTOM_ACCOUNT_ROUTE", "value": "instance"}]
+            }
+        });
+        let env = fixture.env();
+        let working = fixture.workspace.to_str().unwrap();
+        write_claude_profile(&fixture, ACCOUNT_A, ORG_A, "access", "refresh");
+        assert!(claude_key(&fixture, &settings, &env, working, "linux").is_none());
+
+        let isolated_home = crate::claude_environment::isolated_home_path(
+            fixture.state_dir.to_str().unwrap(),
+            Some("claudeAgent"),
+        );
+        let isolated = PathBuf::from(&isolated_home);
+        fs::create_dir_all(isolated.join(".claude")).unwrap();
+        fs::write(
+            isolated.join(".claude").join(".credentials.json"),
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": "isolated-access",
+                    "refreshToken": "isolated-refresh"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            isolated.join(".claude.json"),
+            json!({
+                "oauthAccount": {
+                    "accountUuid": ACCOUNT_A,
+                    "organizationUuid": ORG_A
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(claude_key(&fixture, &settings, &env, working, "linux").is_some());
+    }
+
+    #[test]
+    fn path_is_absolute_matches_node_platform_semantics() {
+        assert!(path_is_absolute("linux", "/workspace"));
+        assert!(!path_is_absolute("linux", "relative/workspace"));
+        if !cfg!(windows) {
+            assert!(!path_is_absolute("linux", "C:/workspace"));
+        }
+        assert!(path_is_absolute("win32", "C:/workspace"));
+        assert!(path_is_absolute("win32", "C:\\workspace"));
+        assert!(path_is_absolute("win32", "/workspace"));
+        assert!(path_is_absolute("win32", "\\workspace"));
+        assert!(!path_is_absolute("win32", "C:workspace"));
+        assert!(!path_is_absolute("win32", "relative"));
+    }
+
+    #[test]
+    fn decode_keychain_json_accepts_direct_and_hex_payloads() {
+        assert_eq!(
+            decode_keychain_json("{\"claudeAiOauth\":{\"accessToken\":\"a\"}}"),
+            Some(json!({"claudeAiOauth": {"accessToken": "a"}}))
+        );
+        let encoded: String = "{\"a\":1}"
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(decode_keychain_json(&encoded), Some(json!({"a": 1})));
+        assert_eq!(decode_keychain_json(&format!("0x{encoded}")), Some(json!({"a": 1})));
+        assert_eq!(decode_keychain_json("not-json"), None);
     }
 }
