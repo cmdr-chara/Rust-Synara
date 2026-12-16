@@ -2161,7 +2161,13 @@ pub(crate) fn reconcile_worker_states(project_id: &str) -> Result<(), crate::tod
 /// worker thread id derives from the work item id and both commands carry
 /// stable ids, so a crash before the attach write (or a recovered pending start)
 /// replays into the same thread instead of forking a second worker.
-fn start_worker(project_id: &str, record: &Value) -> Result<(), crate::todo::WsErr> {
+fn start_worker_on(
+    project_id: &str,
+    record: &Value,
+    conn: &rusqlite::Connection,
+    attachments_root: &std::path::Path,
+    dispatch: &mut dyn FnMut(&Value) -> Result<Value, crate::todo::WsErr>,
+) -> Result<(), crate::todo::WsErr> {
     let work_item_id = record
         .get("workItemId")
         .and_then(Value::as_str)
@@ -2181,8 +2187,14 @@ fn start_worker(project_id: &str, record: &Value) -> Result<(), crate::todo::WsE
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let created_at = record
+        .get("admittedAt")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(crate::todo::iso_now_ms);
     if prompt.trim().is_empty() {
-        release_failed(&work_item_id);
+        mark_worker_start_failed_on(conn, &work_item_id, "Hub work item has no prompt.");
         return Err(err("Hub work item has no prompt."));
     }
     let title = record
@@ -2190,78 +2202,124 @@ fn start_worker(project_id: &str, record: &Value) -> Result<(), crate::todo::WsE
         .and_then(Value::as_str)
         .unwrap_or("Hub task")
         .to_string();
-    let thread_id = format!("{}-worker", work_item_id);
-    let now = crate::todo::iso_now_ms();
-    let task_model_selection: Option<Value> = state_conn().ok().and_then(|conn| {
-        conn.query_row(
+    let thread_id = format!("{work_item_id}-worker");
+    let message_id = format!("{work_item_id}-message");
+    let task_model_selection: Option<Value> = conn
+        .query_row(
             "SELECT COALESCE(bp.task_model_selection_json, pac.coordinator_model_selection_json) \
              FROM project_agent_configs pac LEFT JOIN bot_profiles bp ON bp.project_id=pac.project_id \
              WHERE pac.project_id=?1",
             [project_id],
             |r| r.get::<_, Option<String>>(0),
-        ).ok().flatten().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).filter(|v| v.is_object())
-    });
+        )
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(|v| v.is_object());
     let mut create = json!({
         "type": "thread.create",
         "commandId": format!("{work_item_id}-thread-create"),
         "threadId": thread_id,
         "projectId": target_project,
         "title": title,
-        "createdAt": now,
+        "createdAt": created_at,
     });
     if let Some(model) = task_model_selection.clone() {
         create.as_object_mut().map(|o| o.insert("modelSelection".into(), model));
     }
-    if let Err(e) = crate::orchestration_engine::handle("orchestration.dispatchCommand", &create) {
+    if let Err(e) = dispatch(&create) {
         if !e.0.contains("UNIQUE") && !e.0.contains("already exists") {
-            release_failed(&work_item_id);
-            return Err(err(format!("hub worker thread create: {}", e.0)));
+            let message = format!("hub worker thread create: {}", e.0);
+            mark_worker_start_failed_on(conn, &work_item_id, &message);
+            return Err(err(message));
         }
     }
+    let attachments = match prepare_worker_attachments_on(
+        record,
+        conn,
+        attachments_root,
+        &thread_id,
+        &message_id,
+        &created_at,
+    ) {
+        Ok(attachments) => attachments,
+        Err(e) => {
+            if compensate_worker_thread(dispatch, &thread_id, &work_item_id, &created_at) {
+                mark_worker_start_failed_on(conn, &work_item_id, &e.0);
+            }
+            return Err(e);
+        }
+    };
     let mut turn = json!({
         "type": "thread.turn.start",
         "commandId": format!("{work_item_id}-turn-start"),
         "threadId": thread_id,
-        "createdAt": crate::todo::iso_now_ms(),
+        "createdAt": created_at,
         "dispatchMode": "queue",
         "dispatchOrigin": "hubWork",
         "message": {
-            "messageId": format!("{work_item_id}-message"),
+            "messageId": message_id,
             "text": prompt,
-            "attachments": [],
+            "attachments": attachments,
         },
     });
     if let Some(model) = task_model_selection {
         turn.as_object_mut().map(|o| o.insert("modelSelection".into(), model));
     }
-    if let Err(e) = crate::orchestration_engine::handle("orchestration.dispatchCommand", &turn) {
-        release_failed(&work_item_id);
-        return Err(err(format!("hub worker turn start: {}", e.0)));
+    if let Err(e) = dispatch(&turn) {
+        let message = format!("hub worker turn start: {}", e.0);
+        if compensate_worker_thread(dispatch, &thread_id, &work_item_id, &created_at) {
+            mark_worker_start_failed_on(conn, &work_item_id, &message);
+        }
+        return Err(err(message));
     }
     // Attach the worker and mark the item running.
-    if let Ok(conn) = state_conn() {
-        if let Ok(raw) = conn.query_row(
-            "SELECT record_json, revision FROM project_agent_work_items WHERE work_item_id = ?1",
-            [&work_item_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-        ) {
-            let (raw, revision) = raw;
-            let mut current = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
-            current.as_object_mut().map(|o| {
-                o.insert("workerThreadId".into(), json!(thread_id));
-                o.insert("state".into(), json!("running"));
-                o.insert("queueReason".into(), Value::Null);
-                o.insert("admittedAt".into(), json!(crate::todo::iso_now_ms()));
-                o.insert("revision".into(), json!(revision + 1));
-            });
-            let _ = conn.execute(
+    let attach = (|| -> Result<(), crate::todo::WsErr> {
+        let (raw, revision) = conn
+            .query_row(
+                "SELECT record_json, revision FROM project_agent_work_items WHERE work_item_id = ?1",
+                [&work_item_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .map_err(|e| err(e.to_string()))?;
+        let mut current = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+        current.as_object_mut().map(|o| {
+            o.insert("workerThreadId".into(), json!(thread_id));
+            o.insert("state".into(), json!("running"));
+            o.insert("queueReason".into(), Value::Null);
+            o.insert("admittedAt".into(), json!(crate::todo::iso_now_ms()));
+            o.insert("revision".into(), json!(revision + 1));
+        });
+        let updated = conn
+            .execute(
                 "UPDATE project_agent_work_items SET state = 'running', worker_thread_id = ?1, \
                  revision = revision + 1, record_json = ?2 WHERE work_item_id = ?3",
-                rusqlite::params![thread_id, current.to_string(), work_item_id],
-            );
+                rusqlite::params![&thread_id, current.to_string(), &work_item_id],
+            )
+            .map_err(|e| err(e.to_string()))?;
+        if updated == 0 {
+            return Err(err("Hub work changed. Reload and retry."));
         }
+        Ok(())
+    })();
+    if let Err(e) = attach {
+        if compensate_worker_thread(dispatch, &thread_id, &work_item_id, &created_at) {
+            mark_worker_start_failed_on(conn, &work_item_id, &e.0);
+        }
+        return Err(e);
     }
     Ok(())
+}
+
+fn start_worker(project_id: &str, record: &Value) -> Result<(), crate::todo::WsErr> {
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    let attachments_root = attachments_dir();
+    let mut dispatch = |command: &Value| {
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", command)
+    };
+    start_worker_on(project_id, record, &conn, &attachments_root, &mut dispatch)
 }
 
 /// Admit one queued item into a fresh worker thread.
@@ -2301,27 +2359,77 @@ fn admit_pending_starts(project_id: &str) -> Result<(), crate::todo::WsErr> {
     Ok(())
 }
 
-fn release_failed(work_item_id: &str) {
-    if let Ok(conn) = state_conn() {
-        if let Ok((raw, revision)) = conn.query_row(
-            "SELECT record_json, revision FROM project_agent_work_items WHERE work_item_id = ?1",
-            [work_item_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-        ) {
-            let mut record = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
-            record.as_object_mut().map(|o| {
-                o.insert("state".into(), json!("queued"));
-                o.insert("slotHeld".into(), json!(false));
-                o.insert("admittedAt".into(), Value::Null);
-                o.insert("revision".into(), json!(revision + 1));
-            });
-            let _ = conn.execute(
-                "UPDATE project_agent_work_items SET state = 'queued', slot_held = 0, \
-                 revision = revision + 1, record_json = ?1 WHERE work_item_id = ?2",
-                rusqlite::params![record.to_string(), work_item_id],
-            );
-        }
-    }
+fn prepare_worker_attachments_on(
+    record: &Value,
+    conn: &rusqlite::Connection,
+    attachments_root: &std::path::Path,
+    target_thread_id: &str,
+    target_message_id: &str,
+    now: &str,
+) -> Result<Vec<Value>, crate::todo::WsErr> {
+    let work_item_id = record
+        .get("workItemId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let source_messages: Vec<Value> = record
+        .get("sourceMessages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    clone_delegated_attachments_on(
+        conn,
+        attachments_root,
+        &source_messages,
+        target_thread_id,
+        target_message_id,
+        work_item_id,
+        now,
+    )
+}
+
+fn mark_worker_start_failed_on(
+    conn: &rusqlite::Connection,
+    work_item_id: &str,
+    summary: &str,
+) {
+    let Ok((raw, revision)) = conn.query_row(
+        "SELECT record_json, revision FROM project_agent_work_items WHERE work_item_id = ?1",
+        [work_item_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+    ) else {
+        return;
+    };
+    let now = crate::todo::iso_now_ms();
+    let summary: String = summary.trim().chars().take(4_000).collect();
+    let mut record = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+    record.as_object_mut().map(|o| {
+        o.insert("state".into(), json!("failed"));
+        o.insert("slotHeld".into(), json!(false));
+        o.insert("resultSummary".into(), json!(summary));
+        o.insert("revision".into(), json!(revision + 1));
+        o.insert("updatedAt".into(), json!(now));
+    });
+    let _ = conn.execute(
+        "UPDATE project_agent_work_items SET state = 'failed', slot_held = 0, \
+         revision = revision + 1, record_json = ?1 \
+         WHERE work_item_id = ?2 AND revision = ?3",
+        rusqlite::params![record.to_string(), work_item_id, revision],
+    );
+}
+
+fn compensate_worker_thread(
+    dispatch: &mut dyn FnMut(&Value) -> Result<Value, crate::todo::WsErr>,
+    thread_id: &str,
+    work_item_id: &str,
+    created_at: &str,
+) -> bool {
+    dispatch(&json!({
+        "type": "thread.delete",
+        "commandId": format!("{work_item_id}-thread-delete"),
+        "threadId": thread_id,
+        "createdAt": created_at,
+    }))
+    .is_ok()
 }
 
 /// Background admission loop: every few seconds each enabled hub project
@@ -3741,5 +3849,220 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.1, Some("attachment_reservation_conflict"));
         assert_eq!(managed_count(&fx.conn), 2);
+    }
+
+    fn worker_fixture(tag: &str) -> DelegatedFixture {
+        let fx = delegated_fixture(tag);
+        fx.conn
+            .execute_batch(
+                "CREATE TABLE project_agent_configs (\
+                   project_id TEXT PRIMARY KEY, coordinator_model_selection_json TEXT);\
+                 CREATE TABLE bot_profiles (\
+                   project_id TEXT PRIMARY KEY, task_model_selection_json TEXT);\
+                 CREATE TABLE project_agent_work_items (\
+                   sequence INTEGER PRIMARY KEY AUTOINCREMENT,\
+                   work_item_id TEXT NOT NULL UNIQUE, project_id TEXT NOT NULL,\
+                   scope_key TEXT NOT NULL DEFAULT '', task_index INTEGER NOT NULL DEFAULT 0,\
+                   state TEXT NOT NULL, worker_thread_id TEXT,\
+                   slot_held INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL,\
+                   record_json TEXT NOT NULL);",
+            )
+            .unwrap();
+        fx
+    }
+
+    fn worker_record(work_item_id: &str, source_messages: Value) -> Value {
+        json!({
+            "workItemId": work_item_id,
+            "projectId": "hub",
+            "targetProjectId": "hub",
+            "requestId": "req-1",
+            "scopeKey": "source:test",
+            "fingerprint": "fp",
+            "taskIndex": 0,
+            "taskKey": "task:0",
+            "sourceThreadId": "coord",
+            "sourceMessages": source_messages,
+            "creationSpec": {"prompt": "Implement it", "taskKey": "task:0"},
+            "title": "Task",
+            "workerThreadId": Value::Null,
+            "state": "starting",
+            "queueReason": Value::Null,
+            "resultSummary": Value::Null,
+            "slotHeld": true,
+            "admittedAt": CLONE_NOW,
+            "revision": 1,
+            "createdAt": CLONE_NOW,
+            "updatedAt": CLONE_NOW
+        })
+    }
+
+    fn insert_worker_record(fx: &DelegatedFixture, record: &Value) {
+        fx.conn
+            .execute(
+                "INSERT INTO project_agent_work_items \
+                 (work_item_id, project_id, scope_key, task_index, state, \
+                  worker_thread_id, slot_held, revision, record_json) \
+                 VALUES (?1, ?2, ?3, 0, ?4, NULL, 1, ?5, ?6)",
+                rusqlite::params![
+                    record["workItemId"].as_str(),
+                    record["projectId"].as_str(),
+                    record["scopeKey"].as_str(),
+                    "starting",
+                    record["revision"].as_i64(),
+                    record.to_string()
+                ],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn start_worker_clones_delegated_attachments_and_replays_same_commands() {
+        let fx = worker_fixture("worker-clone");
+        let source_id = "att_v2_0123456789abcdef0123456789abcdef";
+        let source = insert_claimed_source(
+            &fx,
+            source_id,
+            "coord",
+            "coord-message",
+            "file",
+            "spec.md",
+            "text/markdown",
+            b"spec",
+            false,
+        );
+        let source_messages = json!([{
+            "threadId": "coord",
+            "messageId": "coord-message",
+            "attachments": [source],
+        }]);
+        let record = worker_record("work-1", source_messages);
+        insert_worker_record(&fx, &record);
+
+        let mut commands = Vec::new();
+        {
+            let mut dispatch = |command: &Value| -> Result<Value, crate::todo::WsErr> {
+                commands.push(command.clone());
+                Ok(json!({"sequence": commands.len()}))
+            };
+            start_worker_on("hub", &record, &fx.conn, &fx.root, &mut dispatch).unwrap();
+        }
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["type"], json!("thread.create"));
+        let turn = &commands[1];
+        assert_eq!(turn["type"], json!("thread.turn.start"));
+        let cloned = turn["message"]["attachments"].as_array().unwrap();
+        assert_eq!(cloned.len(), 1);
+        let cloned_id = cloned[0]["id"].as_str().unwrap().to_string();
+        assert_ne!(cloned_id, source_id);
+        assert_eq!(cloned[0]["name"], json!("spec.md"));
+        assert_eq!(managed_count(&fx.conn), 2);
+
+        fx.conn
+            .execute(
+                "UPDATE managed_attachment_blobs \
+                 SET state = 'claimed', claim_command_id = 'work-1-turn-start', \
+                     claim_message_id = 'work-1-message' \
+                 WHERE attachment_id = ?1",
+                [&cloned_id],
+            )
+            .unwrap();
+        fx.conn
+            .execute(
+                "UPDATE project_agent_work_items \
+                 SET state = 'starting', worker_thread_id = NULL, slot_held = 1, revision = 1, \
+                     record_json = ?1 WHERE work_item_id = 'work-1'",
+                [record.to_string()],
+            )
+            .unwrap();
+        let first_commands = commands.clone();
+        commands.clear();
+        let mut dispatch =
+            |command: &Value| -> Result<Value, crate::todo::WsErr> {
+                commands.push(command.clone());
+                Ok(json!({"sequence": 10}))
+            };
+        start_worker_on("hub", &record, &fx.conn, &fx.root, &mut dispatch).unwrap();
+        assert_eq!(commands, first_commands);
+        assert_eq!(managed_count(&fx.conn), 2);
+        let row = load_record(&fx.conn, "work-1");
+        assert_eq!(row["state"], json!("running"));
+        assert_eq!(row["workerThreadId"], json!("work-1-worker"));
+    }
+
+    #[test]
+    fn start_worker_fails_creation_and_compensates_when_attachment_unavailable() {
+        let fx = worker_fixture("worker-fail");
+        let source_messages = json!([{
+            "threadId": "coord",
+            "messageId": "coord-message",
+            "attachments": [{
+                "type": "file",
+                "id": "missing-legacy",
+                "name": "missing.md",
+                "mimeType": "text/markdown",
+                "sizeBytes": 4
+            }]
+        }]);
+        let record = worker_record("work-fail", source_messages);
+        insert_worker_record(&fx, &record);
+
+        let mut commands = Vec::new();
+        {
+            let mut dispatch = |command: &Value| -> Result<Value, crate::todo::WsErr> {
+                commands.push(command.clone());
+                Ok(json!({"sequence": commands.len()}))
+            };
+            let failure = start_worker_on("hub", &record, &fx.conn, &fx.root, &mut dispatch)
+                .unwrap_err();
+            assert_eq!(failure.1, Some("attachment_source_unavailable"));
+        }
+        let types: Vec<&str> = commands
+            .iter()
+            .map(|command| command["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, vec!["thread.create", "thread.delete"]);
+        let row = load_record(&fx.conn, "work-fail");
+        assert_eq!(row["state"], json!("failed"));
+        assert_eq!(row["slotHeld"], json!(false));
+        assert_eq!(row["workerThreadId"], Value::Null);
+        assert!(row["resultSummary"].as_str().unwrap().contains("unavailable"));
+        assert_eq!(managed_count(&fx.conn), 0);
+    }
+
+    #[test]
+    fn start_worker_keeps_slot_when_compensation_cleanup_fails() {
+        let fx = worker_fixture("worker-cleanup");
+        let source_messages = json!([{
+            "threadId": "coord",
+            "messageId": "coord-message",
+            "attachments": [{
+                "type": "file",
+                "id": "missing-legacy",
+                "name": "missing.md",
+                "mimeType": "text/markdown",
+                "sizeBytes": 4
+            }]
+        }]);
+        let record = worker_record("work-cleanup", source_messages);
+        insert_worker_record(&fx, &record);
+        let mut command_types = Vec::new();
+        {
+            let mut dispatch = |command: &Value| -> Result<Value, crate::todo::WsErr> {
+                command_types.push(command["type"].as_str().unwrap().to_string());
+                if command["type"] == json!("thread.delete") {
+                    return Err(crate::todo::WsErr("Cannot stop worker.".into(), None));
+                }
+                Ok(json!({"sequence": 1}))
+            };
+            let failure = start_worker_on("hub", &record, &fx.conn, &fx.root, &mut dispatch)
+                .unwrap_err();
+            assert_eq!(failure.1, Some("attachment_source_unavailable"));
+        }
+        assert_eq!(command_types, vec!["thread.create", "thread.delete"]);
+        let row = load_record(&fx.conn, "work-cleanup");
+        assert_eq!(row["state"], json!("starting"));
+        assert_eq!(row["slotHeld"], json!(true));
+        assert_eq!(row["workerThreadId"], Value::Null);
     }
 }
