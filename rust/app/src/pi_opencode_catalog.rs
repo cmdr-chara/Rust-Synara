@@ -639,45 +639,236 @@ fn write_credential_atomic(path: &std::path::Path, content: &str) -> std::io::Re
     }
 }
 
+const PI_AUTH_LOCK_STALE: Duration = Duration::from_millis(30_000);
+const PI_AUTH_LOCK_WAIT: Duration = Duration::from_millis(30_000);
+const PI_AUTH_LOCK_MAX_DELAY: Duration = Duration::from_millis(2_000);
+const PI_AUTH_LOCK_MAX_WINDOWS_PERMISSION_RETRIES: u32 = 5;
+
+/// Pi 1.4.0 `FileAuthStorageBackend.withLockAsync` passes
+/// `proper-lockfile` a 30s stale threshold and a 30s acquisition deadline.
+#[derive(Clone, Copy)]
+struct PiAuthLockOptions {
+    stale: Duration,
+    wait: Duration,
+    max_delay: Duration,
+    max_windows_permission_retries: u32,
+}
+
+impl Default for PiAuthLockOptions {
+    fn default() -> Self {
+        Self {
+            stale: PI_AUTH_LOCK_STALE,
+            wait: PI_AUTH_LOCK_WAIT,
+            max_delay: PI_AUTH_LOCK_MAX_DELAY,
+            max_windows_permission_retries: PI_AUTH_LOCK_MAX_WINDOWS_PERMISSION_RETRIES,
+        }
+    }
+}
+
+/// `proper-lockfile` appends `.lock` to the auth path and locks by atomically
+/// creating that directory.
+fn pi_auth_lock_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    std::path::PathBuf::from(lock_name)
+}
+
+enum PiAuthLockAttemptError {
+    Locked,
+    WindowsPermission,
+    Fatal,
+}
+
+fn classify_pi_auth_lock_error(error: &std::io::Error) -> PiAuthLockAttemptError {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        return PiAuthLockAttemptError::Locked;
+    }
+    // On Windows a just-removed lock directory can remain delete-pending and
+    // reject mkdir with EPERM until other handles close.
+    if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied {
+        return PiAuthLockAttemptError::WindowsPermission;
+    }
+    PiAuthLockAttemptError::Fatal
+}
+
+/// `proper-lockfile` lock attempt: create the lock directory, or when it
+/// already exists reclaim it if its mtime is strictly older than `stale`, then
+/// retry once without a stale check so a racing owner cannot be evicted.
+fn try_acquire_pi_auth_lock_once(
+    lock_path: &std::path::Path,
+    stale: Duration,
+    now: std::time::SystemTime,
+) -> Result<(), PiAuthLockAttemptError> {
+    let mut allow_stale = !stale.is_zero();
+    loop {
+        match std::fs::create_dir(lock_path) {
+            Ok(()) => return Ok(()),
+            Err(error) => match classify_pi_auth_lock_error(&error) {
+                PiAuthLockAttemptError::Locked => {}
+                other => return Err(other),
+            },
+        }
+        if !allow_stale {
+            return Err(PiAuthLockAttemptError::Locked);
+        }
+        let metadata = match std::fs::metadata(lock_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                allow_stale = false;
+                continue;
+            }
+            Err(error) => return Err(classify_pi_auth_lock_error(&error)),
+        };
+        let modified = metadata
+            .modified()
+            .map_err(|_| PiAuthLockAttemptError::Fatal)?;
+        let is_stale = now.duration_since(modified).is_ok_and(|age| age > stale);
+        if !is_stale {
+            return Err(PiAuthLockAttemptError::Locked);
+        }
+        match std::fs::remove_dir(lock_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(classify_pi_auth_lock_error(&error)),
+        }
+        allow_stale = false;
+    }
+}
+
+fn pi_auth_lock_retry_delay(retry: u32, max_delay: Duration, remaining: Duration) -> Duration {
+    let base_cap_ms = (max_delay.as_millis() as u64 / 2).max(1);
+    let base_ms = 10u64
+        .saturating_mul(1u64 << retry.min(20))
+        .min(base_cap_ms);
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| u64::from(duration.subsec_nanos() % 1000))
+        .unwrap_or(0);
+    let delay_ms = (base_ms.saturating_mul(1000 + jitter) + 999) / 1000;
+    Duration::from_millis(delay_ms).min(remaining)
+}
+
+fn acquire_pi_auth_lock_with<N>(
+    lock_path: &std::path::Path,
+    options: PiAuthLockOptions,
+    now: N,
+) -> Result<PiAuthLockGuard, ()>
+where
+    N: Fn() -> std::time::SystemTime,
+{
+    let started = std::time::Instant::now();
+    let mut retry: u32 = 0;
+    let mut windows_permission_retries: u32 = 0;
+    loop {
+        match try_acquire_pi_auth_lock_once(lock_path, options.stale, now()) {
+            Ok(()) => {
+                return Ok(PiAuthLockGuard {
+                    path: Some(lock_path.to_path_buf()),
+                });
+            }
+            Err(PiAuthLockAttemptError::Fatal) => return Err(()),
+            Err(error) => {
+                let elapsed = started.elapsed();
+                if elapsed >= options.wait {
+                    return Err(());
+                }
+                if matches!(error, PiAuthLockAttemptError::WindowsPermission) {
+                    windows_permission_retries = windows_permission_retries.saturating_add(1);
+                    if windows_permission_retries > options.max_windows_permission_retries {
+                        return Err(());
+                    }
+                }
+                let remaining = options.wait.checked_sub(elapsed).unwrap_or_default();
+                let delay = pi_auth_lock_retry_delay(retry, options.max_delay, remaining);
+                retry = retry.saturating_add(1);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+}
+
+struct PiAuthLockGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl PiAuthLockGuard {
+    fn release(mut self) -> Result<(), ()> {
+        self.release_inner()
+    }
+
+    fn release_inner(&mut self) -> Result<(), ()> {
+        let Some(path) = self.path.take() else {
+            return Ok(());
+        };
+        match std::fs::remove_dir(&path) {
+            Ok(()) => Ok(()),
+            // `proper-lockfile` removeLock ignores ENOENT.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(()),
+        }
+    }
+}
+
+impl Drop for PiAuthLockGuard {
+    fn drop(&mut self) {
+        let _ = self.release_inner();
+    }
+}
+
 /// Match Pi 1.4.0 `AuthStorage.modify`: serialized read-modify-write of one
-/// provider entry from disk (never the cached snapshot). Returning `None` from
-/// `modify` leaves the file untouched and resolves with the current entry. A
-/// successful write preserves all other providers/root fields and invalidates
-/// the cached revision so the next `readLatestData` reloads from disk.
-fn modify_auth_credential<F>(
+/// provider entry from disk (never the cached snapshot). The cross-process
+/// auth.json.lock directory is held across the read/modify/write and released
+/// on every exit path; release failures are ignored like the async
+/// `withLockAsync` finally block. Returning `None` from `modify` leaves the
+/// file untouched and resolves with the current entry. A successful write
+/// preserves all other providers/root fields and invalidates the cached
+/// revision so the next `readLatestData` reloads from disk.
+fn modify_auth_credential_with_lock_options<F>(
     path: &std::path::Path,
     provider: &str,
     modify: F,
+    lock_options: PiAuthLockOptions,
 ) -> Result<Option<Value>, ()>
 where
     F: FnOnce(Option<&Value>) -> Result<Option<Value>, ()>,
 {
     ensure_pi_auth_file_exists(path).map_err(|_| ())?;
-    let loaded_revision = auth_file_revision(path);
-    let content = std::fs::read_to_string(path).map_err(|_| ())?;
-    let parsed: Value = if content.is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(strip_bom(&content)).map_err(|_| ())?
-    };
-    let Value::Object(mut current_data) = parsed else {
-        return Err(());
-    };
-    let current_credential = current_data.get(provider).cloned();
-    match modify(current_credential.as_ref())? {
-        Some(next_value) => {
-            current_data.insert(provider.to_string(), next_value.clone());
-            let merged = Value::Object(current_data);
-            let serialized = serde_json::to_string_pretty(&merged).map_err(|_| ())?;
-            write_credential_atomic(path, &serialized).map_err(|_| ())?;
-            update_auth_snapshot(path, merged, None);
-            Ok(Some(next_value))
+    let lock = acquire_pi_auth_lock_with(
+        &pi_auth_lock_path(path),
+        lock_options,
+        std::time::SystemTime::now,
+    )?;
+    let outcome = (|| -> Result<Option<Value>, ()> {
+        let loaded_revision = auth_file_revision(path);
+        let content = std::fs::read_to_string(path).map_err(|_| ())?;
+        let parsed: Value = if content.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(strip_bom(&content)).map_err(|_| ())?
+        };
+        let Value::Object(mut current_data) = parsed else {
+            return Err(());
+        };
+        let current_credential = current_data.get(provider).cloned();
+        match modify(current_credential.as_ref())? {
+            Some(next_value) => {
+                current_data.insert(provider.to_string(), next_value.clone());
+                let merged = Value::Object(current_data);
+                let serialized = serde_json::to_string_pretty(&merged).map_err(|_| ())?;
+                write_credential_atomic(path, &serialized).map_err(|_| ())?;
+                update_auth_snapshot(path, merged, None);
+                Ok(Some(next_value))
+            }
+            None => {
+                update_auth_snapshot(path, Value::Object(current_data), loaded_revision);
+                Ok(current_credential)
+            }
         }
-        None => {
-            update_auth_snapshot(path, Value::Object(current_data), loaded_revision);
-            Ok(current_credential)
-        }
-    }
+    })();
+    let _ = lock.release();
+    outcome
 }
 
 /// Match Pi 1.4.0 `resolveProviderAuth`/`resolveStoredOAuth` for one stored
@@ -691,6 +882,29 @@ fn resolve_stored_oauth_credential_with_transport<F>(
     now_ms: i64,
     minimum_validity_ms: Option<i64>,
     refresh: F,
+) -> Option<OAuthCredential>
+where
+    F: Fn(&str, &str, i64) -> Option<Value>,
+{
+    resolve_stored_oauth_credential_with_transport_and_lock_options(
+        agent_dir,
+        provider,
+        oauth_token_url,
+        now_ms,
+        minimum_validity_ms,
+        refresh,
+        PiAuthLockOptions::default(),
+    )
+}
+
+fn resolve_stored_oauth_credential_with_transport_and_lock_options<F>(
+    agent_dir: &std::path::Path,
+    provider: &str,
+    oauth_token_url: Option<&str>,
+    now_ms: i64,
+    minimum_validity_ms: Option<i64>,
+    refresh: F,
+    lock_options: PiAuthLockOptions,
 ) -> Option<OAuthCredential>
 where
     F: Fn(&str, &str, i64) -> Option<Value>,
@@ -713,23 +927,28 @@ where
     let _refresh_guard = lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let post_value = match modify_auth_credential(&path, provider, |current| {
-        let Some(current_value) = current else {
-            return Ok(None);
-        };
-        let current_credential = OAuthCredential::parse(current_value).ok_or(())?;
-        if !expires_soon(&current_credential) {
-            // Another caller or process already refreshed.
-            return Ok(None);
-        }
-        let refreshed_value =
-            refresh(oauth_token_url, &current_credential.refresh, now_ms).ok_or(())?;
-        let refreshed = OAuthCredential::parse(&refreshed_value).ok_or(())?;
-        if refreshed.expired_at(now_ms) {
-            return Err(());
-        }
-        Ok(Some(refreshed_value))
-    }) {
+    let post_value = match modify_auth_credential_with_lock_options(
+        &path,
+        provider,
+        |current| {
+            let Some(current_value) = current else {
+                return Ok(None);
+            };
+            let current_credential = OAuthCredential::parse(current_value).ok_or(())?;
+            if !expires_soon(&current_credential) {
+                // Another caller or process already refreshed.
+                return Ok(None);
+            }
+            let refreshed_value =
+                refresh(oauth_token_url, &current_credential.refresh, now_ms).ok_or(())?;
+            let refreshed = OAuthCredential::parse(&refreshed_value).ok_or(())?;
+            if refreshed.expired_at(now_ms) {
+                return Err(());
+            }
+            Ok(Some(refreshed_value))
+        },
+        lock_options,
+    ) {
         Ok(Some(value)) => value,
         Ok(None) | Err(()) => return None,
     };
@@ -4901,6 +5120,7 @@ mod tests {
         )
         .expect("refreshed credential");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!dir.join("auth.json.lock").exists());
         assert_eq!(resolved.access, "new-access");
         let updated: Value =
             serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
@@ -4972,6 +5192,7 @@ mod tests {
             .is_none());
             assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), before);
         }
+        assert!(!dir.join("auth.json.lock").exists());
         let resolved = resolve_stored_oauth_credential_with_transport(
             &dir,
             "opencode",
@@ -5178,5 +5399,206 @@ mod tests {
         );
         assert!(radius_oauth_token_url("https://").is_none());
         assert!(radius_oauth_token_url("   ").is_none());
+    }
+
+    fn auth_lock_test_options(wait_ms: u64) -> PiAuthLockOptions {
+        PiAuthLockOptions {
+            stale: PI_AUTH_LOCK_STALE,
+            wait: Duration::from_millis(wait_ms),
+            max_delay: Duration::from_millis(2),
+            max_windows_permission_retries: 2,
+        }
+    }
+
+    #[test]
+    fn auth_lock_matches_pi_lockfile_path_and_lifetime() {
+        let dir = temp_auth_dir("pi-auth-lock-path");
+        let auth_path = dir.join("auth.json");
+        assert_eq!(pi_auth_lock_path(&auth_path), dir.join("auth.json.lock"));
+        let defaults = PiAuthLockOptions::default();
+        assert_eq!(defaults.stale, Duration::from_millis(30_000));
+        assert_eq!(defaults.wait, Duration::from_millis(30_000));
+        assert_eq!(defaults.max_delay, Duration::from_millis(2_000));
+        assert_eq!(defaults.max_windows_permission_retries, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_lock_reclaims_only_stale_directory_and_releases_cleanup() {
+        let dir = temp_auth_dir("pi-auth-lock-stale");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+        std::fs::create_dir(&lock_path).unwrap();
+        let modified = std::fs::metadata(&lock_path).unwrap().modified().unwrap();
+        let stale = PI_AUTH_LOCK_STALE;
+
+        let at_threshold = modified + stale;
+        assert!(
+            acquire_pi_auth_lock_with(
+                &lock_path,
+                auth_lock_test_options(12),
+                || at_threshold,
+            )
+            .is_err()
+        );
+        assert!(lock_path.is_dir());
+
+        let past_stale = modified + stale + Duration::from_millis(1);
+        let guard = acquire_pi_auth_lock_with(&lock_path, auth_lock_test_options(12), || {
+            past_stale
+        })
+        .expect("stale lock directory should be reclaimed");
+        assert!(lock_path.is_dir());
+        guard.release().unwrap();
+        assert!(!lock_path.exists());
+
+        std::fs::create_dir(&lock_path).unwrap();
+        let modified = std::fs::metadata(&lock_path).unwrap().modified().unwrap();
+        let past_stale = modified + stale + Duration::from_millis(1);
+        let guard =
+            acquire_pi_auth_lock_with(&lock_path, auth_lock_test_options(12), || past_stale)
+                .unwrap();
+        std::fs::remove_dir(&lock_path).unwrap();
+        assert!(guard.release().is_ok(), "ENOENT on release is ignored");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_lock_conflict_fails_closed_without_write_or_refresh() {
+        let now = oauth_time_ms();
+        let dir = temp_auth_dir("pi-auth-lock-conflict");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+        let original = json!({
+            "opencode": {
+                "type": "oauth",
+                "access": "old-access",
+                "refresh": "old-refresh",
+                "expires": now - 1
+            }
+        });
+        std::fs::write(&auth_path, original.to_string()).unwrap();
+        std::fs::create_dir(&lock_path).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let resolved = resolve_stored_oauth_credential_with_transport_and_lock_options(
+            &dir,
+            "opencode",
+            Some("https://radius.example/v1/oauth/token"),
+            now,
+            None,
+            |_, _, at| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(json!({
+                    "type": "oauth",
+                    "access": "new-access",
+                    "refresh": "new-refresh",
+                    "expires": at + 3600_000
+                }))
+            },
+            auth_lock_test_options(12),
+        );
+        assert!(resolved.is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            std::fs::read_to_string(&auth_path).unwrap(),
+            original.to_string()
+        );
+        assert!(lock_path.is_dir(), "a live holder's lock must not be removed");
+        std::fs::remove_dir(&lock_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_lock_serializes_concurrent_mutations_from_disk() {
+        let dir = temp_auth_dir("pi-auth-lock-concurrent");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+        std::fs::write(
+            &auth_path,
+            json!({
+                "unrelated": {"type": "api_key", "key": "keep"},
+                "opencode": {
+                    "type": "oauth",
+                    "access": "old-access",
+                    "refresh": "old-refresh",
+                    "expires": 1
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mutations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let mutations = mutations.clone();
+                    let auth_path = &auth_path;
+                    scope.spawn(move || {
+                        modify_auth_credential_with_lock_options(
+                            auth_path,
+                            "opencode",
+                            |current| {
+                                let Some(current) = current else {
+                                    return Ok(None);
+                                };
+                                if current["access"] == "new-access" {
+                                    return Ok(None);
+                                }
+                                std::thread::sleep(Duration::from_millis(60));
+                                mutations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                Ok(Some(json!({
+                                    "type": "oauth",
+                                    "access": "new-access",
+                                    "refresh": "new-refresh",
+                                    "expires": 2
+                                })))
+                            },
+                            auth_lock_test_options(1_000),
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            mutations.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the disk lock must serialize the read-modify-write"
+        );
+        for result in results {
+            let credential = result.expect("serialized mutation").expect("updated credential");
+            assert_eq!(credential["access"], "new-access");
+        }
+        assert!(!lock_path.exists());
+        let updated: Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert_eq!(updated["opencode"]["access"], "new-access");
+        assert_eq!(updated["unrelated"]["key"], "keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_lock_releases_on_mutation_failure_and_preserves_file() {
+        let dir = temp_auth_dir("pi-auth-lock-failure");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+        let original = json!({"opencode": {"type": "api_key", "key": "keep"}});
+        std::fs::write(&auth_path, original.to_string()).unwrap();
+        let result = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "opencode",
+            |_| Err(()),
+            auth_lock_test_options(100),
+        );
+        assert!(result.is_err());
+        assert!(!lock_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&auth_path).unwrap(),
+            original.to_string()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
