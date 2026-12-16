@@ -9,8 +9,9 @@
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,25 @@ const SEARCH_ENTRIES_MAX_LIMIT: usize = 200;
 const SEARCH_LOCAL_MAX_LIMIT: usize = 100;
 const LOCAL_DEFAULT_LIMIT: usize = 50;
 const INDEX_TTL: Duration = Duration::from_secs(30);
-const WALK_MAX_ENTRIES: usize = 100_000;
+const WORKSPACE_INDEX_MAX_ENTRIES: usize = 25_000;
+const WORKSPACE_GIT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const WORKSPACE_GIT_HARDENED_CONFIG_ARGS: [&str; 4] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+];
+const IGNORED_DIRECTORY_NAMES: [&str; 9] = [
+    ".git",
+    ".convex",
+    "node_modules",
+    ".next",
+    ".turbo",
+    "dist",
+    "build",
+    "out",
+    ".cache",
+];
 
 pub struct IndexEntry {
     pub rel: String,
@@ -31,83 +50,154 @@ pub struct IndexEntry {
 struct Index {
     entries: Vec<IndexEntry>,
     built_at: Instant,
+    truncated: bool,
 }
 
 static INDEXES: LazyLock<Mutex<HashMap<PathBuf, Index>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn git_entry_list(root: &Path) -> Option<Vec<IndexEntry>> {
-    let out = Command::new("git")
+fn is_path_in_ignored_directory(relative_path: &str) -> bool {
+    let first = relative_path.split('/').next().unwrap_or("");
+    !first.is_empty() && IGNORED_DIRECTORY_NAMES.contains(&first)
+}
+
+fn to_posix_path(input: &str) -> String {
+    let separator = std::path::MAIN_SEPARATOR;
+    input.replace(separator, "/")
+}
+
+fn split_null_separated_paths(input: &str, truncated: bool) -> Vec<String> {
+    let mut parts: Vec<String> = input.split('\0').map(str::to_string).collect();
+    if truncated && parts.last().is_some_and(|last| !last.is_empty()) {
+        parts.pop();
+    }
+    parts.retain(|value| !value.is_empty());
+    parts
+}
+
+struct GitOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stdout_truncated: bool,
+}
+
+fn run_git_bounded(root: &Path, args: &[&str]) -> Option<GitOutput> {
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let mut stdout = Vec::new();
+    let mut stdout_truncated = false;
+    if let Some(mut pipe) = child.stdout.take() {
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = WORKSPACE_GIT_MAX_OUTPUT_BYTES.saturating_sub(stdout.len());
+                    if n > remaining {
+                        stdout.extend_from_slice(&chunk[..remaining]);
+                        stdout_truncated = true;
+                    } else {
+                        stdout.extend_from_slice(&chunk[..n]);
+                    }
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+    let status = child.wait().ok()?;
+    Some(GitOutput {
+        status,
+        stdout,
+        stdout_truncated,
+    })
+}
+
+fn git_entry_list(root: &Path) -> Option<(Vec<IndexEntry>, bool)> {
+    let mut list_args = Vec::from(WORKSPACE_GIT_HARDENED_CONFIG_ARGS);
+    list_args.extend([
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ]);
+    let listed = run_git_bounded(root, &list_args)?;
+    if !listed.status.success() {
         return None;
     }
     // `--cached` still lists tracked files deleted from disk but not staged
     // (an agent's plain `rm` or rename). Drop them so the index never surfaces
     // a path that opens to ENOENT.
-    let deleted = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "--deleted", "-z"])
-        .output()
-        .ok()?;
-    if !deleted.status.success() {
+    let mut deleted_args = Vec::from(WORKSPACE_GIT_HARDENED_CONFIG_ARGS);
+    deleted_args.extend(["ls-files", "--deleted", "-z"]);
+    let deleted = run_git_bounded(root, &deleted_args)?;
+    if !deleted.status.success() || deleted.stdout_truncated {
         return None;
     }
     let deleted_stdout = String::from_utf8_lossy(&deleted.stdout);
-    let deleted_paths: HashSet<&str> = deleted_stdout
-        .split('\0')
-        .filter(|s| !s.is_empty())
+    let deleted_paths: HashSet<String> = split_null_separated_paths(&deleted_stdout, false)
+        .into_iter()
         .collect();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut entries: Vec<IndexEntry> = Vec::new();
-    let mut dirs: Vec<String> = Vec::new();
-    for file in stdout
-        .split('\0')
-        .filter(|s| !s.is_empty() && !deleted_paths.contains(s))
-    {
-        entries.push(IndexEntry {
-            rel: file.to_string(),
-            kind: "file",
-        });
-        let mut prefix = Path::new(file).parent();
-        while let Some(parent) = prefix {
-            let rel = parent.to_string_lossy();
-            if rel.is_empty() {
-                break;
-            }
-            dirs.push(rel.to_string());
-            prefix = parent.parent();
+    let listed_stdout = String::from_utf8_lossy(&listed.stdout);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut file_paths: Vec<String> = Vec::new();
+    for raw in split_null_separated_paths(&listed_stdout, listed.stdout_truncated) {
+        if deleted_paths.contains(&raw) {
+            continue;
+        }
+        let path = to_posix_path(&raw);
+        if path.is_empty() || is_path_in_ignored_directory(&path) {
+            continue;
+        }
+        if seen.insert(path.clone()) {
+            file_paths.push(path);
         }
     }
-    dirs.sort();
-    dirs.dedup();
-    for rel in dirs {
-        entries.push(IndexEntry {
-            rel,
-            kind: "directory",
-        });
+    let mut directory_set: HashSet<String> = HashSet::new();
+    for file_path in &file_paths {
+        let segments: Vec<&str> = file_path
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        for index in 1..segments.len() {
+            let directory = segments[..index].join("/");
+            if !is_path_in_ignored_directory(&directory) {
+                directory_set.insert(directory);
+            }
+        }
     }
-    Some(entries)
+    let mut directory_entries: Vec<IndexEntry> = directory_set
+        .into_iter()
+        .map(|rel| IndexEntry { rel, kind: "directory" })
+        .collect();
+    directory_entries.sort_by(|a, b| a.rel.cmp(&b.rel));
+    file_paths.sort();
+    let mut entries = directory_entries;
+    entries.extend(file_paths.into_iter().map(|rel| IndexEntry {
+        rel,
+        kind: "file",
+    }));
+    let truncated = listed.stdout_truncated || entries.len() > WORKSPACE_INDEX_MAX_ENTRIES;
+    entries.truncate(WORKSPACE_INDEX_MAX_ENTRIES);
+    Some((entries, truncated))
 }
 
-fn walk_entry_list(root: &Path) -> Vec<IndexEntry> {
+fn walk_entry_list(root: &Path) -> (Vec<IndexEntry>, bool) {
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if entries.len() >= WALK_MAX_ENTRIES {
-            break;
-        }
+    let mut truncated = false;
+    'outer: while let Some(dir) = stack.pop() {
         let Ok(read) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -119,7 +209,7 @@ fn walk_entry_list(root: &Path) -> Vec<IndexEntry> {
                 continue;
             };
             if meta.is_dir() {
-                if name.starts_with('.') || name == "node_modules" {
+                if name.starts_with('.') || IGNORED_DIRECTORY_NAMES.contains(&name.as_ref()) {
                     continue;
                 }
                 stack.push(path.clone());
@@ -128,19 +218,25 @@ fn walk_entry_list(root: &Path) -> Vec<IndexEntry> {
                 continue;
             };
             entries.push(IndexEntry {
-                rel: rel.to_string_lossy().to_string(),
+                rel: to_posix_path(&rel.to_string_lossy()),
                 kind: if meta.is_dir() { "directory" } else { "file" },
             });
+            if entries.len() >= WORKSPACE_INDEX_MAX_ENTRIES {
+                truncated = true;
+                break 'outer;
+            }
         }
     }
-    entries
+    (entries, truncated)
 }
 
 fn build_index(root: &Path) -> Index {
-    let entries = git_entry_list(root).unwrap_or_else(|| walk_entry_list(root));
+    let (entries, truncated) =
+        git_entry_list(root).unwrap_or_else(|| walk_entry_list(root));
     Index {
         entries,
         built_at: Instant::now(),
+        truncated,
     }
 }
 
@@ -225,11 +321,11 @@ fn required_cwd(payload: &Value) -> Result<PathBuf, WsErr> {
     Ok(PathBuf::from(cwd))
 }
 
-fn search_ranked(root: &Path, query: &str) -> Vec<(u64, String, &'static str)> {
+fn search_ranked(root: &Path, query: &str) -> (Vec<(u64, String, &'static str)>, bool) {
     index_for(root);
     let map = INDEXES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(index) = map.get(root) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let query_chars = norm_chars(query);
     let mut scored: Vec<(u64, String, &'static str)> = index
@@ -241,7 +337,7 @@ fn search_ranked(root: &Path, query: &str) -> Vec<(u64, String, &'static str)> {
         })
         .collect();
     scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    scored
+    (scored, index.truncated)
 }
 
 pub fn prewarm_search_index(payload: &Value) -> Result<Value, WsErr> {
@@ -301,7 +397,7 @@ pub fn search_entries(payload: &Value) -> Result<Value, WsErr> {
             Some("FS_BROWSE_FAILED"),
         ));
     }
-    let scored = search_ranked(&root, &query);
+    let (scored, index_truncated) = search_ranked(&root, &query);
     let filtered: Vec<Value> = scored
         .iter()
         .filter(|(_, _, kind)| kind_filter.as_deref().map(|k| k == *kind).unwrap_or(true))
@@ -317,7 +413,7 @@ pub fn search_entries(payload: &Value) -> Result<Value, WsErr> {
             entry
         })
         .collect();
-    let truncated = filtered.len() > limit;
+    let truncated = index_truncated || filtered.len() > limit;
     let entries: Vec<Value> = filtered.into_iter().take(limit).collect();
     Ok(json!({ "entries": entries, "truncated": truncated }))
 }
@@ -346,7 +442,7 @@ pub fn search_local_entries(payload: &Value) -> Result<Value, WsErr> {
             Some("FS_BROWSE_FAILED"),
         ));
     }
-    let scored = search_ranked(&root, &query);
+    let (scored, index_truncated) = search_ranked(&root, &query);
     let filtered: Vec<Value> = scored
         .iter()
         .filter(|(_, _, kind)| include_files || *kind == "directory")
@@ -368,7 +464,121 @@ pub fn search_local_entries(payload: &Value) -> Result<Value, WsErr> {
             entry
         })
         .collect();
-    let truncated = filtered.len() > limit;
+    let truncated = index_truncated || filtered.len() > limit;
     let entries: Vec<Value> = filtered.into_iter().take(limit).collect();
     Ok(json!({ "entries": entries, "truncated": truncated }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "synara-search-{label}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_file(root: &Path, rel: &str) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(path, "contents").expect("write file");
+    }
+
+    fn run_git(root: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn split_null_paths_drops_partial_tail_when_truncated() {
+        assert_eq!(
+            split_null_separated_paths("src/a\0src/b", true),
+            vec!["src/a".to_string()]
+        );
+        assert_eq!(
+            split_null_separated_paths("src/a\0src/b\0", true),
+            vec!["src/a".to_string(), "src/b".to_string()]
+        );
+        assert_eq!(
+            split_null_separated_paths("src/a\0src/b", false),
+            vec!["src/a".to_string(), "src/b".to_string()]
+        );
+    }
+
+    #[test]
+    fn git_index_excludes_ignored_directory_names() {
+        let dir = temp_dir("ignored-dirs");
+        write_file(&dir, "src/keep.ts");
+        write_file(&dir, ".convex/data.json");
+        write_file(&dir, "node_modules/pkg/index.js");
+        write_file(&dir, "dist/bundle.js");
+        write_file(&dir, "build/out.js");
+        write_file(&dir, "out/app.js");
+        write_file(&dir, "src/dist/nested.ts");
+        if !run_git(&dir, &["init", "-q"]) {
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        if !run_git(
+            &dir,
+            &[
+                "add",
+                "-f",
+                "src/keep.ts",
+                ".convex/data.json",
+                "node_modules/pkg/index.js",
+                "dist/bundle.js",
+                "build/out.js",
+                "out/app.js",
+                "src/dist/nested.ts",
+            ],
+        ) {
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let (entries, truncated) = git_entry_list(&dir).expect("git index");
+        let rels: Vec<&str> = entries.iter().map(|entry| entry.rel.as_str()).collect();
+        assert!(!truncated);
+        assert!(rels.contains(&"src/keep.ts"));
+        assert!(rels.contains(&"src"));
+        assert!(rels.contains(&"src/dist/nested.ts"));
+        assert!(!rels.iter().any(|rel| rel.starts_with(".convex/")));
+        assert!(!rels.iter().any(|rel| rel.starts_with("node_modules/")));
+        assert!(!rels
+            .iter()
+            .any(|rel| *rel == "dist" || rel.starts_with("dist/")));
+        assert!(!rels
+            .iter()
+            .any(|rel| *rel == "build" || rel.starts_with("build/")));
+        assert!(!rels.iter().any(|rel| *rel == "out" || rel.starts_with("out/")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn non_git_walk_skips_ignored_directory_names() {
+        let dir = temp_dir("walk-ignored");
+        write_file(&dir, "src/keep.ts");
+        write_file(&dir, "dist/bundle.js");
+        let (entries, truncated) = walk_entry_list(&dir);
+        let rels: Vec<&str> = entries.iter().map(|entry| entry.rel.as_str()).collect();
+        assert!(!truncated);
+        assert!(rels.contains(&"src/keep.ts"));
+        assert!(!rels.iter().any(|rel| *rel == "dist" || rel.starts_with("dist/")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
