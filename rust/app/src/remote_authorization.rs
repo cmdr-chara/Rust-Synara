@@ -4,15 +4,18 @@
 //! Upstream's host connectivity keeps a live authorization lease: it polls the
 //! account service with a HostProof snapshot, revalidates live remote sessions
 //! (`reverify`), retires revoked devices durably, and stops admission when the
-//! account no longer authorizes the host. This port keeps the smallest durable
-//! piece of that machine. The local build has no paid-admission gate, so the
-//! poll only revalidates the session registry and device trust; it never
-//! invents admission for a new stream.
+//! account no longer authorizes the host. Remote admission waits on a snapshot
+//! as fresh as the revocation poll and, when the snapshot reports commercial
+//! enforcement, requires a lease confirmed by a paid policy. This port keeps
+//! the smallest durable piece of that machine; the live poller is also the
+//! paid admission guard's freshness and availability source.
 //!
 //! Everything here is inert unless the account file describes a complete host
 //! link and a host identity exists. A loopback-only install therefore never
-//! contacts the account service and never touches remote sessions.
+//! contacts the account service, starts no live admission gate, and keeps its
+//! existing local behavior.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -51,6 +54,9 @@ pub struct HostAuthorization {
     pub owner_in_org: bool,
     pub revoked_device_jkts: Vec<String>,
     pub pending_revocation_device_jkts: Vec<String>,
+    /// The account service's deployment policy flag. `None` is an older server
+    /// that did not report commercial enforcement at all.
+    pub remote_billing_enforced: Option<bool>,
 }
 
 impl HostAuthorization {
@@ -75,6 +81,7 @@ impl HostAuthorization {
             owner_in_org: value.get("ownerInOrg")?.as_bool()?,
             revoked_device_jkts: string_array(value.get("revokedDeviceJkts")),
             pending_revocation_device_jkts: string_array(value.get("pendingRevocationDeviceJkts")),
+            remote_billing_enforced: value.get("remoteBillingEnforced").and_then(Value::as_bool),
         })
     }
 }
@@ -111,6 +118,16 @@ impl AuthorizationError {
                 || (self.code == "not_host_owner" && self.message == ENROLLMENT_REFUSAL_MESSAGE))
     }
 
+    fn is_subscription_required(&self) -> bool {
+        self.status == 403 && self.code == "subscription_required"
+    }
+
+    /// The account service could not verify commercial policy while a paid
+    /// lease had not yet been confirmed.
+    fn is_billing_unavailable(&self) -> bool {
+        self.status == 503 && self.code == "billing_unavailable"
+    }
+
     /// The host no longer belongs to its owner: unlinked, deleted or handed
     /// over. These are the only answers that may retire trust, and only after
     /// the confirmation window.
@@ -144,6 +161,65 @@ pub trait AccountAuthorizationClient: Send + Sync {
 pub trait AuthorizationTrust: Send + Sync {
     fn revoke_device(&self, device_jkt: &str);
     fn disable(&self);
+}
+
+/// Admission-visible lease state, published without the poller lock so paid
+/// admission guards can read it from inside a policy notification.
+#[derive(Default)]
+struct AdmissionStatus {
+    lease_until_ms: AtomicU64,
+    monotonic_lease_until_ms: AtomicU64,
+    expired: AtomicBool,
+    permanently_denied: AtomicBool,
+    stopped: AtomicBool,
+    last_lease_was_paid: AtomicBool,
+}
+
+impl AdmissionStatus {
+    fn new() -> Self {
+        Self {
+            expired: AtomicBool::new(true),
+            ..Self::default()
+        }
+    }
+
+    fn available(&self, now_ms: u64, monotonic_ms: u64) -> bool {
+        !self.permanently_denied.load(Ordering::SeqCst)
+            && !self.expired.load(Ordering::SeqCst)
+            && !self.stopped.load(Ordering::SeqCst)
+            && now_ms < self.lease_until_ms.load(Ordering::SeqCst)
+            && monotonic_ms < self.monotonic_lease_until_ms.load(Ordering::SeqCst)
+    }
+
+    fn paid_available(&self, now_ms: u64, monotonic_ms: u64) -> bool {
+        self.last_lease_was_paid.load(Ordering::SeqCst) && self.available(now_ms, monotonic_ms)
+    }
+
+    fn grant(&self, lease_until_ms: u64, monotonic_lease_until_ms: u64, paid: bool) {
+        self.lease_until_ms.store(lease_until_ms, Ordering::SeqCst);
+        self.monotonic_lease_until_ms
+            .store(monotonic_lease_until_ms, Ordering::SeqCst);
+        self.last_lease_was_paid.store(paid, Ordering::SeqCst);
+        self.expired.store(false, Ordering::SeqCst);
+    }
+
+    fn clear_lease(&self) {
+        self.lease_until_ms.store(0, Ordering::SeqCst);
+        self.monotonic_lease_until_ms.store(0, Ordering::SeqCst);
+        self.expired.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_expired(&self) {
+        self.expired.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_permanently_denied(&self) {
+        self.permanently_denied.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_stopped(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +352,14 @@ impl AuthorizationWakeHandle {
         self.wake_signal
             .update(|state| state.check_requested = true);
     }
+
+    fn generation(&self) -> u64 {
+        self.wake_signal.generation()
+    }
+
+    fn wait_for_change(&self, generation: u64, timeout: Duration) {
+        self.wake_signal.wait_for_change(generation, timeout);
+    }
 }
 
 /// One poll's worth of state. `check_once` is the deterministic unit tests
@@ -285,14 +369,13 @@ pub struct AuthorizationPoller {
     client: Arc<dyn AccountAuthorizationClient>,
     trust: Arc<dyn AuthorizationTrust>,
     config: PollConfig,
-    lease_until_ms: u64,
-    monotonic_lease_until_ms: u64,
+    status: Arc<AdmissionStatus>,
     monotonic_now: Arc<dyn Fn() -> u64 + Send + Sync>,
     active: Arc<dyn Fn() -> bool + Send + Sync>,
     wake_signal: Arc<WakeSignal>,
+    last_check_started_mono_ms: Option<u64>,
     last_check_settled_mono_ms: Option<u64>,
-    expired: bool,
-    permanently_denied: bool,
+    billing_policy: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     refusals: u32,
     denial: Option<Denial>,
 }
@@ -313,14 +396,13 @@ impl AuthorizationPoller {
             client,
             trust,
             config,
-            lease_until_ms: 0,
-            monotonic_lease_until_ms: 0,
+            status: Arc::new(AdmissionStatus::new()),
             monotonic_now: Arc::new(process_monotonic_now_ms),
             active: Arc::new(|| true),
             wake_signal: Arc::new(WakeSignal::new()),
+            last_check_started_mono_ms: None,
             last_check_settled_mono_ms: None,
-            expired: true,
-            permanently_denied: false,
+            billing_policy: None,
             refusals: 0,
             denial: None,
         }
@@ -335,7 +417,7 @@ impl AuthorizationPoller {
     }
 
     /// Overrides the monotonic clock used to bound the lease against wall-clock
-    /// rollback. Primarily a test seam.
+    /// rollback and to enforce admission freshness. Primarily a test seam.
     #[allow(dead_code)]
     pub fn with_monotonic_now(
         mut self,
@@ -345,26 +427,41 @@ impl AuthorizationPoller {
         self
     }
 
+    /// Notifies the host connectivity layer when an authenticated snapshot or
+    /// refusal establishes the deployment billing policy, matching upstream's
+    /// `rememberBillingPolicy`.
+    pub fn with_billing_policy(
+        mut self,
+        listener: impl Fn(bool) + Send + Sync + 'static,
+    ) -> Self {
+        self.billing_policy = Some(Arc::new(listener));
+        self
+    }
+
     /// A wall-clock jump cannot extend an authenticated lease: both the wall
     /// deadline and the monotonic deadline must still be ahead.
     #[allow(dead_code)]
     pub fn available(&self, now_ms: u64) -> bool {
-        !self.permanently_denied
-            && !self.expired
-            && !self.is_stopped()
-            && now_ms < self.lease_until_ms
-            && (self.monotonic_now)() < self.monotonic_lease_until_ms
+        self.status.available(now_ms, (self.monotonic_now)())
+    }
+
+    /// Admission among paid hosts requires the current lease to have been
+    /// confirmed by a snapshot that reported commercial enforcement.
+    #[allow(dead_code)]
+    pub fn paid_available(&self, now_ms: u64) -> bool {
+        self.status
+            .paid_available(now_ms, (self.monotonic_now)())
     }
 
     pub fn permanently_denied(&self) -> bool {
-        self.permanently_denied
+        self.status.permanently_denied.load(Ordering::SeqCst)
     }
 
     /// Next cadence: permanent denial stops polling; `checkSoon` asks for an
     /// immediate check; an idle host uses its slower cadence; otherwise
     /// consecutive refusals back off exponentially.
     pub fn next_delay_ms(&self) -> Option<u64> {
-        if self.permanently_denied {
+        if self.permanently_denied() {
             return None;
         }
         if self.wake_signal.check_requested() {
@@ -422,6 +519,7 @@ impl AuthorizationPoller {
 
     #[allow(dead_code)]
     pub fn stop(&self) {
+        self.status.mark_stopped();
         self.wake_signal.update(|state| state.stopped = true);
     }
 
@@ -429,13 +527,20 @@ impl AuthorizationPoller {
         self.wake_signal.is_stopped()
     }
 
-    fn wake_generation(&self) -> u64 {
-        self.wake_signal.generation()
-    }
-
-    fn wait_for_wake(&self, generation: u64, timeout_ms: u64) {
-        self.wake_signal
-            .wait_for_change(generation, Duration::from_millis(timeout_ms));
+    /// Admission waits here first. Within one poll interval of the last check
+    /// it decides on that answer, so on-demand checks never outpace the poll.
+    pub fn ensure_fresh(&mut self, now_ms: u64) {
+        if self.is_stopped() || self.permanently_denied() {
+            return;
+        }
+        let fresh = self.last_check_started_mono_ms.is_some_and(|started| {
+            (self.monotonic_now)()
+                .saturating_sub(started)
+                < self.config.poll_interval_ms
+        });
+        if !fresh {
+            let _ = self.check_once(now_ms);
+        }
     }
 
     /// Fetches one snapshot (with the per-attempt timeout and single retry),
@@ -444,10 +549,19 @@ impl AuthorizationPoller {
     /// must reach `reverify` before admission closes.
     pub fn check_once(&mut self, now_ms: u64) -> CheckOutcome {
         self.wake_signal.take_check_requested();
+        self.last_check_started_mono_ms = Some((self.monotonic_now)());
         let outcome = self.run_check(now_ms);
         let settled = (self.monotonic_now)();
         self.last_check_settled_mono_ms = Some(settled);
         outcome
+    }
+
+    fn note_billing_policy(&self, enforced: bool) {
+        if let Some(listener) = &self.billing_policy {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                listener(enforced);
+            }));
+        }
     }
 
     fn run_check(&mut self, now_ms: u64) -> CheckOutcome {
@@ -464,6 +578,9 @@ impl AuthorizationPoller {
         );
         match result {
             Ok(authorization) => {
+                if let Some(enforced) = authorization.remote_billing_enforced {
+                    self.note_billing_policy(enforced);
+                }
                 self.apply(&authorization);
                 // Any answer restores the normal cadence, including an
                 // ownership loss reported in a snapshot body.
@@ -474,15 +591,25 @@ impl AuthorizationPoller {
                 }
                 self.denial = None;
                 let monotonic = (self.monotonic_now)();
-                self.lease_until_ms = now_ms.saturating_add(self.config.lease_ms);
-                self.monotonic_lease_until_ms =
-                    monotonic.saturating_add(self.config.lease_ms);
-                self.expired = false;
+                self.status.grant(
+                    now_ms.saturating_add(self.config.lease_ms),
+                    monotonic.saturating_add(self.config.lease_ms),
+                    authorization.remote_billing_enforced == Some(true),
+                );
                 CheckOutcome::Granted
             }
             Err(error) => {
-                if error.is_remote_access_refusal() {
-                    self.refusals = self.refusals.saturating_add(1);
+                if error.is_subscription_required() || error.is_billing_unavailable() {
+                    self.note_billing_policy(true);
+                }
+                let unverified_paid_cutover =
+                    error.is_billing_unavailable() && !self.last_lease_was_paid();
+                if error.is_remote_access_refusal() || unverified_paid_cutover {
+                    if unverified_paid_cutover {
+                        self.refusals = 0;
+                    } else {
+                        self.refusals = self.refusals.saturating_add(1);
+                    }
                     self.denial = None;
                     self.clear_lease();
                     self.close_unavailable(false);
@@ -500,16 +627,23 @@ impl AuthorizationPoller {
         }
     }
 
+    fn last_lease_was_paid(&self) -> bool {
+        self.status.last_lease_was_paid.load(Ordering::SeqCst)
+    }
+
     /// Closes connected work once an uninterrupted lease runs out. Repeated
     /// calls are harmless until a later success re-establishes the lease.
     pub fn expire_if_due(&mut self, now_ms: u64) {
-        if self.expired || self.permanently_denied || self.is_stopped() {
+        if self.status.expired.load(Ordering::SeqCst)
+            || self.permanently_denied()
+            || self.is_stopped()
+        {
             return;
         }
         if self.available(now_ms) {
             return;
         }
-        self.expired = true;
+        self.status.mark_expired();
         self.close_unavailable(false);
     }
 
@@ -557,15 +691,13 @@ impl AuthorizationPoller {
             self.close_unavailable(false);
             return;
         }
-        self.permanently_denied = true;
+        self.status.mark_permanently_denied();
         self.trust.disable();
         self.close_unavailable(true);
     }
 
     fn clear_lease(&mut self) {
-        self.expired = true;
-        self.lease_until_ms = 0;
-        self.monotonic_lease_until_ms = 0;
+        self.status.clear_lease();
     }
 
     fn close_unavailable(&self, permanent: bool) {
@@ -577,6 +709,97 @@ impl AuthorizationPoller {
                 REMOTE_SESSION_RESTART_CLOSE_CODE
             },
         );
+    }
+}
+
+/// Shared handle used by live remote admission paths. Availability reads the
+/// published lease state without taking the poller lock; only freshness
+/// preparation serializes with the polling loop.
+#[derive(Clone)]
+pub struct AuthorizationAdmissionHandle {
+    poller: Arc<Mutex<AuthorizationPoller>>,
+    status: Arc<AdmissionStatus>,
+    monotonic_now: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl AuthorizationAdmissionHandle {
+    fn new(poller: Arc<Mutex<AuthorizationPoller>>) -> Self {
+        let (status, monotonic_now) = {
+            let guard = poller.lock().unwrap_or_else(|error| error.into_inner());
+            (guard.status.clone(), guard.monotonic_now.clone())
+        };
+        Self {
+            poller,
+            status,
+            monotonic_now,
+        }
+    }
+
+    pub fn ensure_fresh(&self) {
+        let mut poller = self.poller.lock().unwrap_or_else(|error| error.into_inner());
+        poller.ensure_fresh(now_ms());
+    }
+
+    pub fn available(&self) -> bool {
+        self.status.available(now_ms(), (self.monotonic_now)())
+    }
+
+    pub fn paid_available(&self) -> bool {
+        self.status
+            .paid_available(now_ms(), (self.monotonic_now)())
+    }
+
+    /// The host connectivity admission predicate: a live lease, plus a paid
+    /// lease through the admission guard whenever commercial enforcement is on.
+    pub fn admits_remote(&self) -> bool {
+        self.available()
+            && (!remote_sessions::remote_billing_enforced()
+                || remote_sessions::can_admit_remote_session())
+    }
+}
+
+fn live_admission_slot() -> &'static Mutex<Option<AuthorizationAdmissionHandle>> {
+    static SLOT: OnceLock<Mutex<Option<AuthorizationAdmissionHandle>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn live_admission() -> Option<AuthorizationAdmissionHandle> {
+    live_admission_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+fn install_live_admission(handle: AuthorizationAdmissionHandle) {
+    *live_admission_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(handle);
+}
+
+/// Prepares and answers remote admission synchronously. The guard's freshness
+/// fetch shares the poller lock with the poll thread, so concurrent admissions
+/// decide on one fresh answer. A loopback-only install has no live poller and
+/// keeps its existing local behavior.
+pub fn admit_remote_now() -> bool {
+    let Some(handle) = live_admission() else {
+        return true;
+    };
+    handle.ensure_fresh();
+    handle.admits_remote()
+}
+
+/// Async wrapper for the remote tunnel and resource ingress paths. The
+/// freshness read can block on the account service, so it runs off the async
+/// runtime thread; a worker failure refuses admission.
+pub async fn admit_remote() -> bool {
+    if live_admission().is_none() {
+        return true;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(_) => tokio::task::spawn_blocking(admit_remote_now)
+            .await
+            .unwrap_or(false),
+        Err(_) => admit_remote_now(),
     }
 }
 
@@ -858,6 +1081,12 @@ fn wire_poller_events(poller: &AuthorizationPoller) -> PollerEventWiring {
     }
 }
 
+fn lock_poller(
+    poller: &Mutex<AuthorizationPoller>,
+) -> std::sync::MutexGuard<'_, AuthorizationPoller> {
+    poller.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 /// Starts the polling loop for the linked host, if any. Detached like the
 /// existing expiration sweep; the process lifespan bounds it. A 250 ms wake
 /// slice lets the 60 s lease expire promptly without a second timer thread.
@@ -871,6 +1100,9 @@ pub fn spawn_if_linked() {
     if POLLER_STARTED.set(()).is_err() {
         return;
     }
+    static ADMISSION_GUARD: OnceLock<crate::remote_sessions::AdmissionGuardRelease> =
+        OnceLock::new();
+    let api_issuer = link.api_issuer.clone();
     let client = Arc::new(LiveAccountAuthorizationClient {
         account_url: link.account_url,
         api_issuer: link.api_issuer,
@@ -882,37 +1114,73 @@ pub fn spawn_if_linked() {
     let host_id = link.host_id;
     let active: Arc<dyn Fn() -> bool + Send + Sync> =
         Arc::new(|| !crate::remote_sessions::list().is_empty());
-    let poller = AuthorizationPoller::new(host_id, client, trust, PollConfig::default())
-        .with_active(active);
+    let poller =
+        AuthorizationPoller::new(host_id, client, trust, PollConfig::default())
+            .with_active(active)
+            .with_billing_policy(|enforced| {
+                crate::remote_sessions::set_remote_billing_enforced(enforced);
+                if enforced && !crate::remote_sessions::can_admit_remote_session() {
+                    crate::remote_sessions::close_all_with(
+                        "Remote billing policy requires authorization",
+                        REMOTE_SESSION_RESTART_CLOSE_CODE,
+                    );
+                }
+            });
+    let wake = poller.wake_handle();
     let wiring = wire_poller_events(&poller);
+    let poller = Arc::new(Mutex::new(poller));
+    let admission = AuthorizationAdmissionHandle::new(poller.clone());
+    install_live_admission(admission.clone());
+    let guard = crate::remote_sessions::register_admission_guard(
+        crate::remote_sessions::AdmissionGuard::new(api_issuer, {
+            let admission = admission.clone();
+            move || admission.paid_available()
+        })
+        .with_prepare({
+            let admission = admission.clone();
+            move || admission.ensure_fresh()
+        }),
+    );
+    let _ = ADMISSION_GUARD.set(guard);
     std::thread::spawn(move || {
         let _wiring = wiring;
-        let mut poller = poller;
         'poll: loop {
-            if poller.is_stopped() {
+            if lock_poller(&poller).is_stopped() {
                 break;
             }
-            poller.check_once(now_ms());
-            if poller.permanently_denied() || poller.is_stopped() {
-                break;
+            {
+                let mut guard = lock_poller(&poller);
+                let _ = guard.check_once(now_ms());
+            }
+            {
+                let guard = lock_poller(&poller);
+                if guard.permanently_denied() || guard.is_stopped() {
+                    break;
+                }
             }
             loop {
-                let Some(wait) = poller.wait_ms() else {
+                let Some(wait) = lock_poller(&poller).wait_ms() else {
                     break 'poll;
                 };
-                if poller.is_stopped() {
+                if lock_poller(&poller).is_stopped() {
                     break 'poll;
                 }
                 if wait == 0 {
                     break;
                 }
-                poller.expire_if_due(now_ms());
-                if poller.permanently_denied() || poller.is_stopped() {
-                    break 'poll;
+                {
+                    let mut guard = lock_poller(&poller);
+                    guard.expire_if_due(now_ms());
                 }
-                let generation = poller.wake_generation();
-                poller.wait_for_wake(generation, wait.min(250));
-                if poller.wake_generation() != generation {
+                {
+                    let guard = lock_poller(&poller);
+                    if guard.permanently_denied() || guard.is_stopped() {
+                        break 'poll;
+                    }
+                }
+                let generation = wake.generation();
+                wake.wait_for_change(generation, Duration::from_millis(wait.min(250)));
+                if wake.generation() != generation {
                     // `wake`/`checkSoon`: re-read the cadence instead of forcing a check.
                     continue;
                 }
@@ -930,6 +1198,7 @@ mod tests {
     struct FakeClient {
         response: Mutex<Result<HostAuthorization, AuthorizationError>>,
         acknowledged: Mutex<Vec<Vec<String>>>,
+        fetches: AtomicU64,
     }
 
     impl FakeClient {
@@ -937,11 +1206,16 @@ mod tests {
             Arc::new(Self {
                 response: Mutex::new(response),
                 acknowledged: Mutex::new(Vec::new()),
+                fetches: AtomicU64::new(0),
             })
         }
 
         fn set(&self, response: Result<HostAuthorization, AuthorizationError>) {
             *self.response.lock().unwrap() = response;
+        }
+
+        fn fetches(&self) -> u64 {
+            self.fetches.load(Ordering::SeqCst)
         }
     }
 
@@ -951,6 +1225,7 @@ mod tests {
             _host_id: &str,
             _attempt_timeout: Duration,
         ) -> Result<HostAuthorization, AuthorizationError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
             self.response.lock().unwrap().clone()
         }
 
@@ -992,7 +1267,14 @@ mod tests {
             owner_in_org,
             revoked_device_jkts: revoked.into_iter().map(str::to_string).collect(),
             pending_revocation_device_jkts: pending.into_iter().map(str::to_string).collect(),
+            remote_billing_enforced: None,
         }
+    }
+
+    fn authorization_with_billing(enforced: Option<bool>) -> HostAuthorization {
+        let mut snapshot = authorization(true, true, vec![], vec![]);
+        snapshot.remote_billing_enforced = enforced;
+        snapshot
     }
 
     fn config() -> PollConfig {
@@ -1015,6 +1297,7 @@ mod tests {
             "orgId": "workspace",
             "ownerInOrg": true,
             "revokedDeviceJkts": ["a", "b"],
+            "remoteBillingEnforced": true,
         }))
         .unwrap();
         assert!(parsed.discoverable);
@@ -1022,6 +1305,14 @@ mod tests {
         assert!(parsed.owner_in_org);
         assert_eq!(parsed.revoked_device_jkts, vec!["a", "b"]);
         assert!(parsed.pending_revocation_device_jkts.is_empty());
+        assert_eq!(parsed.remote_billing_enforced, Some(true));
+        let older = HostAuthorization::from_value(&serde_json::json!({
+            "discoverable": true,
+            "ownerUserId": "owner",
+            "ownerInOrg": true,
+        }))
+        .unwrap();
+        assert_eq!(older.remote_billing_enforced, None);
         assert!(HostAuthorization::from_value(&serde_json::json!({"ownerInOrg": true})).is_none());
     }
 
@@ -1588,5 +1879,230 @@ mod tests {
         .unwrap_err();
         assert_eq!(calls, 1);
         assert_eq!(error.status, 408);
+    }
+
+    #[test]
+    fn ensure_fresh_decides_on_a_recent_answer_and_checks_when_stale() {
+        let _guard = crate::remote_sessions::test_lock();
+        let monotonic = Arc::new(AtomicU64::new(0));
+        let clock = monotonic.clone();
+        let client = FakeClient::new(Ok(authorization(true, true, vec![], vec![])));
+        let mut config = config();
+        config.poll_interval_ms = 50;
+        let mut poller = AuthorizationPoller::new(
+            "host-1".to_string(),
+            client.clone(),
+            Arc::new(FakeTrust::default()),
+            config,
+        )
+        .with_monotonic_now(Arc::new(move || clock.load(Ordering::SeqCst)));
+
+        poller.ensure_fresh(1_000);
+        assert_eq!(client.fetches(), 1);
+        assert!(poller.available(1_000));
+
+        monotonic.store(49, Ordering::SeqCst);
+        poller.ensure_fresh(1_010);
+        assert_eq!(client.fetches(), 1);
+
+        monotonic.store(50, Ordering::SeqCst);
+        poller.ensure_fresh(2_000);
+        assert_eq!(client.fetches(), 2);
+    }
+
+    #[test]
+    fn paid_lease_requires_a_snapshot_that_confirms_commercial_enforcement() {
+        let _guard = crate::remote_sessions::test_lock();
+        let monotonic = Arc::new(AtomicU64::new(0));
+        let clock = monotonic.clone();
+        let client = FakeClient::new(Ok(authorization_with_billing(Some(true))));
+        let mut poller = AuthorizationPoller::new(
+            "host-1".to_string(),
+            client.clone(),
+            Arc::new(FakeTrust::default()),
+            config(),
+        )
+        .with_monotonic_now(Arc::new(move || clock.load(Ordering::SeqCst)));
+
+        assert!(!poller.paid_available(1_000));
+        assert_eq!(poller.check_once(1_000), CheckOutcome::Granted);
+        assert!(poller.available(1_000));
+        assert!(poller.paid_available(1_000));
+        assert!(poller.paid_available(1_000 + REMOTE_AUTHORIZATION_LEASE_MS - 1));
+        assert!(!poller.paid_available(1_000 + REMOTE_AUTHORIZATION_LEASE_MS));
+
+        monotonic.store(0, Ordering::SeqCst);
+        client.set(Ok(authorization_with_billing(Some(false))));
+        assert_eq!(poller.check_once(2_000), CheckOutcome::Granted);
+        assert!(poller.available(2_000));
+        assert!(!poller.paid_available(2_000));
+
+        client.set(Ok(authorization_with_billing(None)));
+        assert_eq!(poller.check_once(3_000), CheckOutcome::Granted);
+        assert!(poller.available(3_000));
+        assert!(!poller.paid_available(3_000));
+    }
+
+    #[test]
+    fn unverified_paid_cutover_clears_a_free_lease_without_retiring_trust_or_backing_off() {
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        let client = FakeClient::new(Ok(authorization_with_billing(Some(false))));
+        let trust = Arc::new(FakeTrust::default());
+        let mut poller = AuthorizationPoller::new(
+            "host-1".to_string(),
+            client.clone(),
+            trust.clone(),
+            config(),
+        );
+        let (_id, mut rx) = remote_sessions::add("owner-device", "owner", "relay", u64::MAX);
+
+        assert_eq!(poller.check_once(1_000), CheckOutcome::Granted);
+        assert!(!poller.paid_available(1_000));
+        client.set(Err(AuthorizationError {
+            status: 503,
+            code: "billing_unavailable".to_string(),
+            message: "Subscription verification is temporarily unavailable".to_string(),
+        }));
+        assert_eq!(poller.check_once(1_500), CheckOutcome::Refused);
+        assert!(!poller.available(1_500));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(remote_sessions::SessionClose::new(
+                REMOTE_SESSION_RESTART_CLOSE_CODE,
+                "Remote authorization unavailable"
+            ))
+        );
+        assert!(!trust.disabled.load(Ordering::SeqCst));
+        assert_eq!(poller.next_delay_ms(), Some(10));
+
+        client.set(Ok(authorization_with_billing(Some(true))));
+        assert_eq!(poller.check_once(2_000), CheckOutcome::Granted);
+        assert!(poller.paid_available(2_000));
+        assert_eq!(poller.next_delay_ms(), Some(10));
+    }
+
+    #[test]
+    fn paid_lease_lapses_through_a_billing_outage_without_retiring_trust() {
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        let client = FakeClient::new(Ok(authorization_with_billing(Some(true))));
+        let trust = Arc::new(FakeTrust::default());
+        let mut poller = AuthorizationPoller::new(
+            "host-1".to_string(),
+            client.clone(),
+            trust.clone(),
+            config(),
+        );
+        let (_id, mut rx) = remote_sessions::add("owner-device", "owner", "relay", u64::MAX);
+
+        assert_eq!(poller.check_once(1_000), CheckOutcome::Granted);
+        assert!(poller.paid_available(1_000));
+        client.set(Err(AuthorizationError {
+            status: 503,
+            code: "billing_unavailable".to_string(),
+            message: "Subscription verification is temporarily unavailable".to_string(),
+        }));
+        assert_eq!(poller.check_once(2_000), CheckOutcome::Failed);
+        assert!(poller.paid_available(2_000));
+        assert!(rx.try_recv().is_err());
+
+        poller.expire_if_due(1_000 + REMOTE_AUTHORIZATION_LEASE_MS);
+        assert!(!poller.paid_available(1_000 + REMOTE_AUTHORIZATION_LEASE_MS));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(remote_sessions::SessionClose::new(
+                REMOTE_SESSION_RESTART_CLOSE_CODE,
+                "Remote authorization unavailable"
+            ))
+        );
+        assert!(!trust.disabled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn billing_policy_listener_sees_snapshot_flags_and_billing_answers() {
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        let signals = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let observed = signals.clone();
+        let client = FakeClient::new(Ok(authorization_with_billing(Some(false))));
+        let mut poller = AuthorizationPoller::new(
+            "host-1".to_string(),
+            client.clone(),
+            Arc::new(FakeTrust::default()),
+            config(),
+        )
+        .with_billing_policy(move |enforced| {
+            observed.lock().unwrap().push(enforced);
+        });
+
+        assert_eq!(poller.check_once(1_000), CheckOutcome::Granted);
+        client.set(Err(AuthorizationError {
+            status: 403,
+            code: "subscription_required".to_string(),
+            message: "The host owner's remote subscription is required".to_string(),
+        }));
+        assert_eq!(poller.check_once(2_000), CheckOutcome::Refused);
+        client.set(Err(AuthorizationError {
+            status: 503,
+            code: "billing_unavailable".to_string(),
+            message: "Subscription verification is temporarily unavailable".to_string(),
+        }));
+        assert_eq!(poller.check_once(3_000), CheckOutcome::Refused);
+        client.set(Ok(authorization_with_billing(None)));
+        assert_eq!(poller.check_once(4_000), CheckOutcome::Granted);
+        assert_eq!(*signals.lock().unwrap(), vec![false, true, true]);
+    }
+
+    #[test]
+    fn paid_admission_guard_requires_both_a_live_and_paid_lease_when_enforced() {
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        let monotonic = Arc::new(AtomicU64::new(0));
+        let clock = monotonic.clone();
+        let client = FakeClient::new(Ok(authorization_with_billing(Some(false))));
+        let poller = AuthorizationPoller::new(
+            "host-1".to_string(),
+            client.clone(),
+            Arc::new(FakeTrust::default()),
+            config(),
+        )
+        .with_monotonic_now(Arc::new(move || clock.load(Ordering::SeqCst)));
+        let poller = Arc::new(Mutex::new(poller));
+        let admission = AuthorizationAdmissionHandle::new(poller.clone());
+        assert!(!admission.admits_remote());
+
+        let now = now_ms();
+        {
+            let mut guard = lock_poller(&poller);
+            assert_eq!(guard.check_once(now), CheckOutcome::Granted);
+        }
+        assert!(admission.admits_remote());
+        assert!(!admission.paid_available());
+
+        let release = remote_sessions::register_admission_guard(
+            remote_sessions::AdmissionGuard::new("https://account.example", {
+                let admission = admission.clone();
+                move || admission.paid_available()
+            })
+            .with_prepare({
+                let admission = admission.clone();
+                move || admission.ensure_fresh()
+            }),
+        );
+        remote_sessions::set_remote_billing_enforced(true);
+        assert!(!admission.admits_remote());
+
+        client.set(Ok(authorization_with_billing(Some(true))));
+        {
+            let mut guard = lock_poller(&poller);
+            assert_eq!(guard.check_once(now + 1), CheckOutcome::Granted);
+        }
+        assert!(admission.admits_remote());
+        drop(release);
+        assert!(!admission.admits_remote());
+
+        remote_sessions::set_remote_billing_enforced(false);
+        assert!(admission.admits_remote());
     }
 }

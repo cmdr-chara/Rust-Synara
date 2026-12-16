@@ -313,6 +313,12 @@ pub async fn serve_inner(
     if path != REMOTE_INNER_RPC_PATH && path != REMOTE_INNER_PAIRING_PATH {
         return;
     }
+    // Remote authorization gates both inner websocket routes (pairing and
+    // RPC), exactly upstream's tunnel admit hook. A loopback-only install has
+    // no live host authorization poller and keeps its existing behavior.
+    if !crate::remote_authorization::admit_remote().await {
+        return;
+    }
     let key = head.header("sec-websocket-key").unwrap_or("").to_string();
     if key.is_empty() {
         return;
@@ -423,6 +429,9 @@ pub async fn serve_inner(
                 let environment_id_blocking = environment_id.clone();
                 let minted = tokio::task::spawn_blocking(
                     move || -> Result<crate::host_auth_verify::MintedSessionCredential, String> {
+                        if !crate::remote_authorization::admit_remote_now() {
+                            return Err("Remote authorization unavailable".to_string());
+                        }
                         let identity = crate::host_identity::read_host_identity(&identity_path)?
                             .ok_or_else(|| "host identity missing".to_string())?;
                         let conn = crate::remote_pairing::open()?;
@@ -561,6 +570,15 @@ pub async fn serve_inner(
                     return;
                 }
             };
+            if !crate::remote_authorization::admit_remote().await {
+                send_inner_close(
+                    &mut client_tx,
+                    crate::remote_sessions::REMOTE_SESSION_RESTART_CLOSE_CODE,
+                    "Remote authorization unavailable",
+                )
+                .await;
+                return;
+            }
             let trusted = (|| -> Result<crate::remote_pairing::TrustScope, String> {
                 let conn = crate::remote_pairing::open()?;
                 let scope = crate::remote_pairing::local_scope(&secrets_dir, &environment_id)

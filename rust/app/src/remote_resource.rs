@@ -595,6 +595,10 @@ where
             return Ok(());
         }
     };
+    if !crate::remote_authorization::admit_remote().await {
+        write_refusal(stream).await;
+        return Ok(());
+    }
 
     let mut headers = match rebuild_headers(&head, route.max_body_bytes) {
         Ok(value) => value,

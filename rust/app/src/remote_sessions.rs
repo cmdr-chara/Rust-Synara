@@ -1,9 +1,10 @@
 //! Active remote session registry, the local subset of upstream
-//! remoteSessions/sessionRegistry.ts. Upstream interleaves billing policy
-//! enforcement and account-mediated admission guards; neither exists in the
-//! local build, so this registry keeps exactly what the owner experience
-//! needs: which devices hold live sessions, since when, until when, and the
-//! ability to drop them — individually, at credential expiry, or wholesale
+//! remoteSessions/sessionRegistry.ts. Upstream also gates admission on a
+//! commercial-policy flag and an account-mediated admission guard; this port
+//! keeps those paid admission guard semantics while the public deployment
+//! billing policy poll and legacy HTTP sockets remain out of scope. The
+//! registry owns which devices hold live sessions, since when, until when, and
+//! the ability to drop them — individually, at credential expiry, or wholesale
 //! when trust or authorization changes.
 
 use std::collections::{HashMap, HashSet};
@@ -58,6 +59,164 @@ pub struct AuthorizationSnapshot {
     pub owner_user_id: String,
     pub owner_in_org: bool,
     pub revoked_device_jkts: Vec<String>,
+}
+
+type GuardAvailable = Arc<dyn Fn() -> bool + Send + Sync>;
+type GuardPrepare = Arc<dyn Fn() + Send + Sync>;
+
+/// The paid admission guard upstream registers at host connectivity: the
+/// account authority it speaks for, whether a paid lease currently admits a
+/// remote session, and the freshness read admission should wait on first.
+#[derive(Clone)]
+pub struct AdmissionGuard {
+    #[allow(dead_code)]
+    pub authority: String,
+    pub available: GuardAvailable,
+    pub prepare: Option<GuardPrepare>,
+}
+
+impl AdmissionGuard {
+    pub fn new(
+        authority: impl Into<String>,
+        available: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            authority: authority.into(),
+            available: Arc::new(available),
+            prepare: None,
+        }
+    }
+
+    pub fn with_prepare(mut self, prepare: impl Fn() + Send + Sync + 'static) -> Self {
+        self.prepare = Some(Arc::new(prepare));
+        self
+    }
+}
+
+#[derive(Default)]
+struct RemoteAdmissionState {
+    remote_billing_enforced: bool,
+    billing_policy_revision: u64,
+    next_guard_id: u64,
+    admission_guard: Option<(u64, AdmissionGuard)>,
+}
+
+fn remote_admission_state() -> &'static Mutex<RemoteAdmissionState> {
+    static STATE: OnceLock<Mutex<RemoteAdmissionState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(RemoteAdmissionState::default()))
+}
+
+fn admission_state() -> std::sync::MutexGuard<'static, RemoteAdmissionState> {
+    remote_admission_state()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// Only an authenticated account answer establishes commercial enforcement.
+/// New proof bumps the revision even when its boolean value is unchanged.
+pub fn set_remote_billing_enforced(enforced: bool) {
+    let mut state = admission_state();
+    state.billing_policy_revision = state.billing_policy_revision.wrapping_add(1);
+    state.remote_billing_enforced = enforced;
+}
+
+pub fn remote_billing_enforced() -> bool {
+    admission_state().remote_billing_enforced
+}
+
+#[allow(dead_code)]
+pub fn billing_policy_revision() -> u64 {
+    admission_state().billing_policy_revision
+}
+
+pub struct AdmissionGuardRelease {
+    id: u64,
+}
+
+impl Drop for AdmissionGuardRelease {
+    fn drop(&mut self) {
+        let mut state = admission_state();
+        if state
+            .admission_guard
+            .as_ref()
+            .is_some_and(|(id, _)| *id == self.id)
+        {
+            state.admission_guard = None;
+        }
+    }
+}
+
+pub fn register_admission_guard(guard: AdmissionGuard) -> AdmissionGuardRelease {
+    let mut state = admission_state();
+    let id = state.next_guard_id;
+    state.next_guard_id = state.next_guard_id.wrapping_add(1);
+    state.admission_guard = Some((id, guard));
+    AdmissionGuardRelease { id }
+}
+
+/// Billing enforcement is only effective when the current admission guard
+/// admits a paid lease. The local build has no global deployment policy, so the
+/// guard's own authority is the only authority that can admit.
+pub fn can_admit_remote_session() -> bool {
+    let (enforced, guard) = {
+        let state = admission_state();
+        (
+            state.remote_billing_enforced,
+            state
+                .admission_guard
+                .as_ref()
+                .map(|(_, guard)| guard.clone()),
+        )
+    };
+    if !enforced {
+        return true;
+    }
+    let Some(guard) = guard else {
+        return false;
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (guard.available)()))
+        .unwrap_or(false)
+}
+
+/// Waits for any admission freshness read before a remote session or socket is
+/// admitted; it never rejects. Callers release the registry lock before
+/// invoking the closure so the poller can report policy changes safely.
+#[allow(dead_code)]
+pub fn prepare_remote_admission() {
+    let prepare = {
+        let state = admission_state();
+        state
+            .admission_guard
+            .as_ref()
+            .and_then(|(_, guard)| guard.prepare.clone())
+    };
+    if let Some(prepare) = prepare {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare()));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_remote_admission_for_test() {
+    let mut state = admission_state();
+    *state = RemoteAdmissionState::default();
+}
+
+#[cfg(test)]
+pub(crate) struct RemoteAdmissionResetGuard;
+
+#[cfg(test)]
+impl RemoteAdmissionResetGuard {
+    pub(crate) fn new() -> Self {
+        reset_remote_admission_for_test();
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for RemoteAdmissionResetGuard {
+    fn drop(&mut self) {
+        reset_remote_admission_for_test();
+    }
 }
 
 type ConnectionOpenedListener = Arc<dyn Fn() + Send + Sync>;
@@ -632,5 +791,89 @@ mod tests {
             ))
         );
         assert!(!list().iter().any(|s| s["id"] == id));
+    }
+
+    #[test]
+    fn billing_enforcement_requires_the_current_admission_guard() {
+        let _guard = test_lock();
+        let _state = RemoteAdmissionResetGuard::new();
+        let release = register_admission_guard(AdmissionGuard::new(
+            "https://account.example",
+            || false,
+        ));
+        assert!(can_admit_remote_session());
+        set_remote_billing_enforced(true);
+        assert!(!can_admit_remote_session());
+        drop(release);
+        set_remote_billing_enforced(false);
+        assert!(can_admit_remote_session());
+    }
+
+    #[test]
+    fn replacing_and_releasing_an_admission_guard_only_clears_its_own_registration() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _guard = test_lock();
+        let _state = RemoteAdmissionResetGuard::new();
+        set_remote_billing_enforced(true);
+        let release_old = register_admission_guard(AdmissionGuard::new(
+            "https://account.example",
+            || false,
+        ));
+        let available = Arc::new(AtomicBool::new(true));
+        let flag = available.clone();
+        let release_new = register_admission_guard(AdmissionGuard::new(
+            "https://account.example",
+            move || flag.load(Ordering::SeqCst),
+        ));
+        drop(release_old);
+        assert!(can_admit_remote_session());
+        available.store(false, Ordering::SeqCst);
+        assert!(!can_admit_remote_session());
+        drop(release_new);
+        assert!(!can_admit_remote_session());
+        let _recovered = register_admission_guard(AdmissionGuard::new(
+            "https://account.example",
+            || true,
+        ));
+        assert!(can_admit_remote_session());
+    }
+
+    #[test]
+    fn prepare_remote_admission_runs_the_registered_prepare_and_swallows_panics() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let _guard = test_lock();
+        let _state = RemoteAdmissionResetGuard::new();
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = calls.clone();
+        let release = register_admission_guard(AdmissionGuard::new(
+            "https://account.example",
+            || true,
+        )
+        .with_prepare(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        prepare_remote_admission();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(release);
+
+        let _panicking = register_admission_guard(AdmissionGuard::new(
+            "https://account.example",
+            || true,
+        )
+        .with_prepare(|| panic!("admission prepare failure")));
+        prepare_remote_admission();
+    }
+
+    #[test]
+    fn billing_policy_revision_changes_with_every_authenticated_decision() {
+        let _guard = test_lock();
+        let _state = RemoteAdmissionResetGuard::new();
+        let before = billing_policy_revision();
+        set_remote_billing_enforced(false);
+        assert_eq!(billing_policy_revision(), before.wrapping_add(1));
+        set_remote_billing_enforced(false);
+        assert_eq!(billing_policy_revision(), before.wrapping_add(2));
     }
 }
