@@ -586,8 +586,12 @@ pub async fn serve_inner(
                     return;
                 }
             };
-            let (session_id, close_rx) =
-                crate::remote_sessions::add(&verified.device_jkt, &verified.user_id, "direct");
+            let (session_id, close_rx) = crate::remote_sessions::add(
+                &verified.device_jkt,
+                &verified.user_id,
+                "direct",
+                verified.expires_at_seconds,
+            );
             session_registration = Some((session_id, close_rx));
             let client = parsed
                 .get("client")

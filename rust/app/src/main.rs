@@ -540,6 +540,14 @@ async fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(5));
             }
         });
+        // Remote sessions expire with their minted credential; upstream sweeps
+        // on the same 30-second cadence in hostConnectivity.
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                crate::remote_sessions::drop_expired_now();
+            }
+        });
     }
     // Loopback by default, matching upstream: remote exposure requires an
     // explicit SYNARA_HOST override, and ws_relay then enforces authentication

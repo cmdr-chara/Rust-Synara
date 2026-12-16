@@ -652,7 +652,7 @@ mod tests {
         String,
         tokio::sync::mpsc::UnboundedReceiver<crate::remote_sessions::SessionClose>,
     ) {
-        crate::remote_sessions::add(device_jkt, "user-1", via)
+        crate::remote_sessions::add(device_jkt, "user-1", via, u64::MAX)
     }
 
     fn remove_session(id: &str) {

@@ -608,6 +608,7 @@ where
         &attachment_scope.device_jkt,
         &attachment_scope.user_id,
         "direct",
+        expires_at_seconds,
     );
     let mut lifecycle = ResourceStreamLifecycle::new(session_id);
 
@@ -909,7 +910,8 @@ mod tests {
             "resource-jkt-{}",
             crate::orchestration_engine::uuid_v4()
         );
-        let (id, mut close_rx) = crate::remote_sessions::add(&device_jkt, "user-1", "direct");
+        let (id, mut close_rx) =
+            crate::remote_sessions::add(&device_jkt, "user-1", "direct", u64::MAX);
         let mut lifecycle = ResourceStreamLifecycle::new(id.clone());
         assert!(
             crate::remote_sessions::list()
@@ -940,7 +942,8 @@ mod tests {
             "resource-reset-{}",
             crate::orchestration_engine::uuid_v4()
         );
-        let (id, mut close_rx) = crate::remote_sessions::add(&device_jkt, "user-1", "resource");
+        let (id, mut close_rx) =
+            crate::remote_sessions::add(&device_jkt, "user-1", "resource", u64::MAX);
         let mut lifecycle = ResourceStreamLifecycle::new(id.clone());
         assert!(crate::remote_sessions::list()
             .iter()
@@ -958,6 +961,57 @@ mod tests {
             .any(|session| session["id"] == id));
         lifecycle.cleanup();
         lifecycle.cleanup();
+    }
+
+    #[test]
+    fn resource_session_lifecycle_follows_credential_expiry_and_authorization_change() {
+        let _guard = crate::remote_sessions::test_lock();
+        let expired_jkt = format!(
+            "resource-expired-{}",
+            crate::orchestration_engine::uuid_v4()
+        );
+        let (expired_id, mut expired_rx) =
+            crate::remote_sessions::add(&expired_jkt, "user-1", "direct", 1_800_000_000);
+        let mut expired_lifecycle = ResourceStreamLifecycle::new(expired_id.clone());
+        crate::remote_sessions::drop_expired(1_800_000_000);
+        assert_eq!(
+            expired_rx.try_recv().ok(),
+            Some(crate::remote_sessions::SessionClose::new(
+                crate::remote_sessions::REMOTE_SESSION_RESTART_CLOSE_CODE,
+                "credential expired"
+            ))
+        );
+        assert!(!crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == expired_id));
+        expired_lifecycle.cleanup();
+        expired_lifecycle.cleanup();
+
+        let changed_jkt = format!(
+            "resource-changed-{}",
+            crate::orchestration_engine::uuid_v4()
+        );
+        let (changed_id, mut changed_rx) =
+            crate::remote_sessions::add(&changed_jkt, "member", "relay", u64::MAX);
+        let mut changed_lifecycle = ResourceStreamLifecycle::new(changed_id.clone());
+        crate::remote_sessions::reverify(&crate::remote_sessions::AuthorizationSnapshot {
+            discoverable: false,
+            owner_user_id: "owner".to_string(),
+            owner_in_org: true,
+            revoked_device_jkts: Vec::new(),
+        });
+        assert_eq!(
+            changed_rx.try_recv().ok(),
+            Some(crate::remote_sessions::SessionClose::new(
+                crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+                "host authorization changed"
+            ))
+        );
+        assert!(!crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == changed_id));
+        changed_lifecycle.cleanup();
+        changed_lifecycle.cleanup();
     }
 
     #[tokio::test]

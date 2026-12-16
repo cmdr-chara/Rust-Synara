@@ -2,10 +2,11 @@
 //! remoteSessions/sessionRegistry.ts. Upstream interleaves billing policy
 //! enforcement and account-mediated admission guards; neither exists in the
 //! local build, so this registry keeps exactly what the owner experience
-//! needs: which devices hold live sessions, since when, and the ability to
-//! drop them — individually or wholesale when trust is revoked.
+//! needs: which devices hold live sessions, since when, until when, and the
+//! ability to drop them — individually, at credential expiry, or wholesale
+//! when trust or authorization changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -42,9 +43,21 @@ pub struct RemoteSession {
     pub user_id: String,
     pub device_jkt: String,
     pub started_at: String,
+    pub expires_at_seconds: u64,
     pub via: String,
     sequence: u64,
     close_signal: tokio::sync::mpsc::UnboundedSender<SessionClose>,
+}
+
+/// The authorization-relevant fields of upstream's HostAuthorizationSnapshot.
+/// Durable device trust still owns admission of every new connection; this
+/// snapshot only revalidates live sessions against the current account state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizationSnapshot {
+    pub discoverable: bool,
+    pub owner_user_id: String,
+    pub owner_in_org: bool,
+    pub revoked_device_jkts: Vec<String>,
 }
 
 fn registry() -> &'static Mutex<HashMap<String, RemoteSession>> {
@@ -64,6 +77,7 @@ fn insert_session(
     user_id: &str,
     via: &str,
     started_at: String,
+    expires_at_seconds: u64,
 ) -> (String, tokio::sync::mpsc::UnboundedReceiver<SessionClose>) {
     let id = crate::orchestration_engine::uuid_v4();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -72,6 +86,7 @@ fn insert_session(
         user_id: user_id.to_string(),
         device_jkt: device_jkt.to_string(),
         started_at,
+        expires_at_seconds,
         via: via.to_string(),
         sequence: next_sequence(),
         close_signal: tx,
@@ -85,11 +100,13 @@ fn insert_session(
 
 /// Registers a live session and returns the removal closure's receiver half:
 /// the connection task watches it for close signals. Removal is explicit via
-/// `remove` when the socket ends for any reason.
+/// `remove` when the socket ends for any reason; `expires_at_seconds` is the
+/// credential expiry that `drop_expired` enforces.
 pub fn add(
     device_jkt: &str,
     user_id: &str,
     via: &str,
+    expires_at_seconds: u64,
 ) -> (String, tokio::sync::mpsc::UnboundedReceiver<SessionClose>) {
     let started_at = chrono::DateTime::from_timestamp_millis(
         std::time::SystemTime::now()
@@ -99,7 +116,14 @@ pub fn add(
     )
     .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
     .unwrap_or_default();
-    insert_session(device_jkt, user_id, via, started_at)
+    insert_session(device_jkt, user_id, via, started_at, expires_at_seconds)
+}
+
+fn unix_now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn remove(id: &str) {
@@ -150,6 +174,50 @@ pub fn close_all() {
 /// calls are harmless because entries leave the registry before signaling.
 pub fn close_all_with(reason: &str, code: u16) {
     drop_where(|_| true, reason, code);
+}
+
+/// Revalidates live sessions against the current account authorization
+/// snapshot. Revoked devices drop first ("device revoked"), so a session that
+/// is both revoked and no longer the owner reports the device revocation;
+/// then, when the host lost discoverability or its owner left the org, every
+/// session not owned by the host owner drops ("host authorization changed").
+#[allow(dead_code)]
+pub fn reverify(authorization: &AuthorizationSnapshot) {
+    if !authorization.revoked_device_jkts.is_empty() {
+        let revoked: HashSet<&str> = authorization
+            .revoked_device_jkts
+            .iter()
+            .map(String::as_str)
+            .collect();
+        drop_where(
+            |session| revoked.contains(session.device_jkt.as_str()),
+            "device revoked",
+            REMOTE_SESSION_REVOKED_CLOSE_CODE,
+        );
+    }
+    if !authorization.discoverable || !authorization.owner_in_org {
+        drop_where(
+            |session| session.user_id != authorization.owner_user_id,
+            "host authorization changed",
+            REMOTE_SESSION_REVOKED_CLOSE_CODE,
+        );
+    }
+}
+
+/// Drops every session whose credential reached expiry. The close is the
+/// retryable 1012 code, matching upstream dropExpired.
+pub fn drop_expired(now_seconds: u64) {
+    drop_where(
+        |session| session.expires_at_seconds <= now_seconds,
+        "credential expired",
+        REMOTE_SESSION_RESTART_CLOSE_CODE,
+    );
+}
+
+/// Expiry sweep defaulting to the current clock, matching upstream's
+/// dropExpired(nowSeconds = floor(Date.now() / 1000)).
+pub fn drop_expired_now() {
+    drop_expired(unix_now_seconds());
 }
 
 /// Ends one live session through the same close path revocation uses. Returns
@@ -221,7 +289,7 @@ mod tests {
     #[test]
     fn add_list_remove_cycle() {
         let _guard = test_lock();
-        let (id, _rx) = add("jkt-1", "user-1", "direct");
+        let (id, _rx) = add("jkt-1", "user-1", "direct", u64::MAX);
         let sessions = list();
         let session = sessions.iter().find(|s| s["id"] == id).expect("listed");
         assert_eq!(session["userId"], "user-1");
@@ -241,18 +309,21 @@ mod tests {
             "user-1",
             "ssh-forward",
             "2026-08-14T10:02:00.000Z".to_string(),
+            u64::MAX,
         );
         let (first_id, _first_rx) = insert_session(
             "jkt-first",
             "user-1",
             "direct",
             "2026-08-14T10:00:00.000Z".to_string(),
+            u64::MAX,
         );
         let (second_id, _second_rx) = insert_session(
             "jkt-second",
             "user-1",
             "relay",
             "2026-08-14T10:01:00.000Z".to_string(),
+            u64::MAX,
         );
         let ids: Vec<String> = list()
             .into_iter()
@@ -268,8 +339,8 @@ mod tests {
     #[test]
     fn close_for_device_signals_only_matching() {
         let _guard = test_lock();
-        let (id_a, mut rx_a) = add("jkt-match", "", "direct");
-        let (_id_b, mut rx_b) = add("jkt-other", "", "direct");
+        let (id_a, mut rx_a) = add("jkt-match", "", "direct", u64::MAX);
+        let (_id_b, mut rx_b) = add("jkt-other", "", "direct", u64::MAX);
         close_for_device("jkt-match");
         assert_eq!(
             rx_a.try_recv().ok(),
@@ -295,8 +366,8 @@ mod tests {
     #[test]
     fn close_all_signals_every_session_and_is_idempotent() {
         let _guard = test_lock();
-        let (_id_a, mut rx_a) = add("jkt-all-a", "", "direct");
-        let (_id_b, mut rx_b) = add("jkt-all-b", "", "relay");
+        let (_id_a, mut rx_a) = add("jkt-all-a", "", "direct", u64::MAX);
+        let (_id_b, mut rx_b) = add("jkt-all-b", "", "relay", u64::MAX);
         close_all();
         let expected = SessionClose::new(
             REMOTE_SESSION_RESTART_CLOSE_CODE,
@@ -314,7 +385,7 @@ mod tests {
     #[test]
     fn close_all_with_keeps_revocation_reason_and_code() {
         let _guard = test_lock();
-        let (_id, mut rx) = add("jkt-disabled", "", "direct");
+        let (_id, mut rx) = add("jkt-disabled", "", "direct", u64::MAX);
         close_all_with("remote access disabled", HOST_SESSION_CLOSE_REVOKED);
         assert_eq!(
             rx.try_recv().ok(),
@@ -329,8 +400,8 @@ mod tests {
     #[test]
     fn end_closes_one_session_with_owner_reason_and_is_idempotent() {
         let _guard = test_lock();
-        let (first_id, mut first_rx) = add("jkt-end-first", "user-1", "relay");
-        let (second_id, mut second_rx) = add("jkt-end-second", "user-1", "direct");
+        let (first_id, mut first_rx) = add("jkt-end-first", "user-1", "relay", u64::MAX);
+        let (second_id, mut second_rx) = add("jkt-end-second", "user-1", "direct", u64::MAX);
         assert!(end(&first_id));
         assert_eq!(
             first_rx.try_recv().ok(),
@@ -346,5 +417,141 @@ mod tests {
         assert!(!end("missing-session"));
         assert!(first_rx.try_recv().is_err());
         remove(&second_id);
+    }
+
+    #[test]
+    fn reverify_drops_revoked_devices_then_non_owners_when_discoverability_off() {
+        let _guard = test_lock();
+        let (owner_id, mut owner_rx) = add("owner-key", "owner", "direct", u64::MAX);
+        let (member_id, mut member_rx) = add("revoked-key", "member", "relay", u64::MAX);
+        let (other_id, mut other_rx) =
+            add("other-key", "other-member", "ssh-forward", u64::MAX);
+        reverify(&AuthorizationSnapshot {
+            discoverable: true,
+            owner_user_id: "owner".to_string(),
+            owner_in_org: true,
+            revoked_device_jkts: vec!["revoked-key".to_string()],
+        });
+        assert_eq!(
+            member_rx.try_recv().ok(),
+            Some(SessionClose::new(
+                REMOTE_SESSION_REVOKED_CLOSE_CODE,
+                "device revoked"
+            ))
+        );
+        assert!(owner_rx.try_recv().is_err());
+        assert!(other_rx.try_recv().is_err());
+        assert!(!list().iter().any(|s| s["id"] == member_id));
+        assert!(list().iter().any(|s| s["id"] == owner_id));
+        assert!(list().iter().any(|s| s["id"] == other_id));
+
+        let discoverability_off = AuthorizationSnapshot {
+            discoverable: false,
+            owner_user_id: "owner".to_string(),
+            owner_in_org: true,
+            revoked_device_jkts: vec!["revoked-key".to_string()],
+        };
+        reverify(&discoverability_off);
+        assert_eq!(
+            other_rx.try_recv().ok(),
+            Some(SessionClose::new(
+                REMOTE_SESSION_REVOKED_CLOSE_CODE,
+                "host authorization changed"
+            ))
+        );
+        assert!(owner_rx.try_recv().is_err());
+        assert!(member_rx.try_recv().is_err());
+        assert!(!list().iter().any(|s| s["id"] == other_id));
+        assert!(list().iter().any(|s| s["id"] == owner_id));
+
+        reverify(&discoverability_off);
+        assert!(owner_rx.try_recv().is_err());
+        assert!(other_rx.try_recv().is_err());
+        remove(&owner_id);
+    }
+
+    #[test]
+    fn reverify_drops_non_owner_sessions_when_owner_left_org() {
+        let _guard = test_lock();
+        let (owner_id, mut owner_rx) = add("org-owner-key", "owner", "direct", u64::MAX);
+        let (member_id, mut member_rx) = add("org-member-key", "member", "relay", u64::MAX);
+        reverify(&AuthorizationSnapshot {
+            discoverable: true,
+            owner_user_id: "owner".to_string(),
+            owner_in_org: false,
+            revoked_device_jkts: Vec::new(),
+        });
+        assert_eq!(
+            member_rx.try_recv().ok(),
+            Some(SessionClose::new(
+                REMOTE_SESSION_REVOKED_CLOSE_CODE,
+                "host authorization changed"
+            ))
+        );
+        assert!(owner_rx.try_recv().is_err());
+        assert!(!list().iter().any(|s| s["id"] == member_id));
+        assert!(list().iter().any(|s| s["id"] == owner_id));
+        remove(&owner_id);
+    }
+
+    #[test]
+    fn reverify_revoked_device_reason_precedes_authorization_change() {
+        let _guard = test_lock();
+        let (_id, mut rx) = add("both-key", "member", "relay", u64::MAX);
+        reverify(&AuthorizationSnapshot {
+            discoverable: false,
+            owner_user_id: "owner".to_string(),
+            owner_in_org: true,
+            revoked_device_jkts: vec!["both-key".to_string()],
+        });
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(SessionClose::new(
+                REMOTE_SESSION_REVOKED_CLOSE_CODE,
+                "device revoked"
+            ))
+        );
+        assert!(!list().iter().any(|s| s["deviceJkt"] == "both-key"));
+    }
+
+    #[test]
+    fn drop_expired_closes_boundary_with_retryable_code_and_keeps_unexpired() {
+        let _guard = test_lock();
+        let now = 1_900_000_000u64;
+        let (expired_id, mut expired_rx) = add("jkt-expired", "user-1", "direct", now - 1);
+        let (boundary_id, mut boundary_rx) = add("jkt-boundary", "user-1", "relay", now);
+        let (live_id, mut live_rx) = add("jkt-live", "user-1", "ssh-forward", now + 1);
+        drop_expired(now);
+        let expected =
+            SessionClose::new(REMOTE_SESSION_RESTART_CLOSE_CODE, "credential expired");
+        assert_eq!(expired_rx.try_recv().ok(), Some(expected.clone()));
+        assert_eq!(boundary_rx.try_recv().ok(), Some(expected));
+        assert!(live_rx.try_recv().is_err());
+        assert!(!list()
+            .iter()
+            .any(|s| s["id"] == expired_id || s["id"] == boundary_id));
+        assert!(list().iter().any(|s| s["id"] == live_id));
+
+        drop_expired(now);
+        assert!(expired_rx.try_recv().is_err());
+        assert!(boundary_rx.try_recv().is_err());
+        assert!(live_rx.try_recv().is_err());
+        assert!(list().iter().any(|s| s["id"] == live_id));
+        remove(&live_id);
+    }
+
+    #[test]
+    fn drop_expired_now_uses_the_current_clock() {
+        let _guard = test_lock();
+        let (id, mut rx) = add("jkt-old", "user-1", "direct", 1);
+        drop_expired_now();
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(SessionClose::new(
+                REMOTE_SESSION_RESTART_CLOSE_CODE,
+                "credential expired"
+            ))
+        );
+        assert!(!list().iter().any(|s| s["id"] == id));
     }
 }

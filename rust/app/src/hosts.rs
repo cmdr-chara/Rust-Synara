@@ -1630,7 +1630,7 @@ mod remote_session_tests {
     fn list_sessions_and_end_session_reflect_the_registry() {
         let _guard = crate::remote_sessions::test_lock();
         let (id, mut close_rx) =
-            crate::remote_sessions::add("jkt-hosts", "user-1", "relay");
+            crate::remote_sessions::add("jkt-hosts", "user-1", "relay", u64::MAX);
         let listed = handle("hosts.listSessions", &json!({})).expect("list sessions");
         let sessions = listed["sessions"].as_array().expect("session array");
         let session = sessions

@@ -2828,7 +2828,8 @@ mod admission_tests {
         let todos = crate::todo::TodoStore::open(dir.to_str().unwrap());
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let streams = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        let (session_id, mut close_rx) = crate::remote_sessions::add("jkt-owner", "user-1", "direct");
+        let (session_id, mut close_rx) =
+            crate::remote_sessions::add("jkt-owner", "user-1", "direct", u64::MAX);
         let request = serde_json::json!({
             "_tag": "Request",
             "id": "end-client",
