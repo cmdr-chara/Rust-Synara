@@ -3528,67 +3528,151 @@ fn update_task(payload: &Value) -> Result<Value, WsErr> {
     update_task_with_principal(&conn, &input, &principal, None)
 }
 
-fn start_goal(payload: &Value) -> Result<Value, WsErr> {
-    let project_id = payload["projectId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let request_id = payload["requestId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let objective = payload["objective"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let conn = crate::orchestration_engine::open_state_rw()
-        .map_err(|_| err("Failed to start project goal."))?;
-    if let Some(r) = replay_receipt(&conn, &request_id, &project_id) {
-        return Ok(r);
-    }
-    require_hub_project(&conn, &project_id)?;
-    require_config_exists(&conn, &project_id)?;
-    if get_active_goal(&conn, &project_id)
-        .map_err(|_| err("Failed to load project goal."))?
-        .is_some()
-    {
-        return Err(err("This project already has an active or paused goal."));
-    }
-    // limits: input.limits ?? config.limits ?? DEFAULT_PROJECT_AGENT_LIMITS
-    let limits = if let Some(l) = payload.get("limits") {
-        l.clone()
-    } else {
-        let cfg_limits = conn
-            .query_row(
-                "SELECT limits_json FROM project_agent_configs WHERE project_id = ?1",
-                [&project_id],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .filter(|v| !v.is_null());
-        cfg_limits.unwrap_or_else(|| {
-            json!({
-                "maxConcurrentWorkers": 3,
-                "maxOutstandingTasks": 50,
-                "maxTaskAttempts": 3,
-                "workerStaleMs": 900000,
-                "workerContextChars": 12000,
-                "reviewInstructions": null,
-            })
-        })
+const PROJECT_AGENT_LIMIT_KEYS: [&str; 5] = [
+    "maxConcurrentWorkers",
+    "maxNewWorkersPerTurn",
+    "maxWorkerCreationsPerGoal",
+    "maxAutomaticContinuationsPerGoal",
+    "maxRepairRoundsPerTask",
+];
+
+fn default_project_agent_limits() -> Value {
+    json!({
+        "maxConcurrentWorkers": 8,
+        "maxNewWorkersPerTurn": 8,
+        "maxWorkerCreationsPerGoal": 40,
+        "maxAutomaticContinuationsPerGoal": 20,
+        "maxRepairRoundsPerTask": 2,
+    })
+}
+
+fn positive_limit_int(value: &Value) -> Option<i64> {
+    let Value::Number(number) = value else {
+        return None;
     };
+    let parsed = number.as_i64().or_else(|| {
+        number
+            .as_f64()
+            .filter(|value| value.is_finite() && value.fract() == 0.0)
+            .and_then(|value| {
+                (value >= i64::MIN as f64 && value <= i64::MAX as f64).then_some(value as i64)
+            })
+    })?;
+    (parsed >= 1).then_some(parsed)
+}
+
+fn parse_project_agent_limits(value: &Value) -> Option<Value> {
+    let Value::Object(object) = value else {
+        return None;
+    };
+    let mut limits = serde_json::Map::new();
+    for key in PROJECT_AGENT_LIMIT_KEYS {
+        let parsed = positive_limit_int(object.get(key)?)?;
+        limits.insert(key.to_string(), Value::from(parsed));
+    }
+    Some(Value::Object(limits))
+}
+
+#[derive(Clone)]
+struct StartGoalInput {
+    request_id: String,
+    project_id: String,
+    objective: String,
+    acceptance_criteria: Option<String>,
+    limits: Option<Value>,
+}
+
+fn parse_start_goal_input(payload: &Value) -> Result<StartGoalInput, WsErr> {
+    let request_id = create_task_required_string(payload, "requestId", Some(256))?;
+    let project_id = create_task_required_string(payload, "projectId", None)?;
+    let objective = create_task_required_string(payload, "objective", Some(16_000))?;
+    let acceptance_criteria = match payload.get("acceptanceCriteria") {
+        None => None,
+        Some(Value::String(raw)) if raw.chars().count() <= 16_000 => Some(raw.clone()),
+        Some(_) => return Err(err("Invalid tool input: acceptanceCriteria")),
+    };
+    let limits = match payload.get("limits") {
+        None => None,
+        Some(value) => Some(
+            parse_project_agent_limits(value)
+                .ok_or_else(|| err("Invalid tool input: limits"))?,
+        ),
+    };
+    Ok(StartGoalInput {
+        request_id,
+        project_id,
+        objective,
+        acceptance_criteria,
+        limits,
+    })
+}
+
+fn load_required_config_limits(conn: &Connection, project_id: &str) -> Result<Value, WsErr> {
+    let raw = conn
+        .query_row(
+            "SELECT limits_json FROM project_agent_configs WHERE project_id = ?1",
+            [project_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|error| {
+            mapped_service_error("Failed to load project coordinator.", err(error.to_string()))
+        })?;
+    let Some(limits_json) = raw else {
+        return Err(WsErr(
+            "Project Coordinator is not configured.".into(),
+            Some("unconfigured"),
+        ));
+    };
+    let Some(text) = limits_json else {
+        return Ok(default_project_agent_limits());
+    };
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|_| WsErr("Failed to load project coordinator.".into(), Some("invalid")))?;
+    if parsed.is_null() {
+        return Ok(default_project_agent_limits());
+    }
+    parse_project_agent_limits(&parsed)
+        .ok_or_else(|| WsErr("Failed to load project coordinator.".into(), Some("invalid")))
+}
+
+fn start_goal_with_principal(
+    conn: &Connection,
+    input: &StartGoalInput,
+    principal: &ProjectAgentThreadPrincipal,
+) -> Result<Value, WsErr> {
+    if principal.kind != "user" {
+        return Err(WsErr(
+            "Goal authorization can originate only from a user action.".into(),
+            Some("forbidden"),
+        ));
+    }
+    if let Some(existing) = replay_task_receipt(conn, &input.request_id, &input.project_id)? {
+        return Ok(existing);
+    }
+    require_hub_project(conn, &input.project_id)?;
+    let config_limits = load_required_config_limits(conn, &input.project_id)?;
+    let open = get_active_goal(conn, &input.project_id)
+        .map_err(|error| mapped_service_error("Failed to load project goal.", error))?;
+    if open.is_some() {
+        return Err(WsErr(
+            "This project already has an active or paused goal.".into(),
+            Some("conflict"),
+        ));
+    }
+    let limits = input.limits.clone().unwrap_or(config_limits);
     let now = crate::todo::iso_now_ms();
     let goal = json!({
         "id": crate::orchestration_engine::uuid_v4(),
-        "projectId": project_id,
-        "objective": objective,
+        "projectId": input.project_id,
+        "objective": input.objective,
         "authorizationSource": "user",
         "scopeVersion": 1,
-        "acceptanceCriteria": payload["acceptanceCriteria"].clone(),
+        "acceptanceCriteria": input
+            .acceptance_criteria
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
         "limits": limits,
         "status": "active",
         "continuationCount": 0,
@@ -3598,10 +3682,11 @@ fn start_goal(payload: &Value) -> Result<Value, WsErr> {
         "createdAt": now,
         "updatedAt": now,
     });
-    save_goal(&conn, &goal, None).map_err(|_| err("Failed to start project goal."))?;
+    save_goal(conn, &goal, None)
+        .map_err(|error| mapped_service_error("Failed to start project goal.", error))?;
     append_activity(
-        &conn,
-        &project_id,
+        conn,
+        &input.project_id,
         "goal-started",
         "user",
         None,
@@ -3612,9 +3697,34 @@ fn start_goal(payload: &Value) -> Result<Value, WsErr> {
             goal["objective"].as_str().unwrap_or_default()
         ),
         &now,
-    )?;
-    store_receipt(&conn, &request_id, &project_id, "startGoal", &goal);
+    )
+    .map_err(|error| mapped_service_error("Failed to record project activity.", error))?;
+    save_receipt_row(
+        conn,
+        &input.request_id,
+        &input.project_id,
+        "startGoal",
+        &goal,
+    )
+    .map_err(|error| {
+        mapped_service_error(
+            "Failed to persist request receipt.",
+            err(error.to_string()),
+        )
+    })?;
     Ok(goal)
+}
+
+fn start_goal(payload: &Value) -> Result<Value, WsErr> {
+    let input = parse_start_goal_input(payload)?;
+    let conn = crate::orchestration_engine::open_state_rw()
+        .map_err(|_| err("Failed to start project goal."))?;
+    let principal = ProjectAgentThreadPrincipal {
+        kind: "user".to_string(),
+        project_id: String::new(),
+        task_id: None,
+    };
+    start_goal_with_principal(&conn, &input, &principal)
 }
 
 #[derive(Clone)]
@@ -12311,6 +12421,566 @@ mod update_goal_tests {
             get_goal(&conn, "goal-1").unwrap().unwrap()["status"],
             json!("paused")
         );
+    }
+}
+
+#[cfg(test)]
+mod start_goal_tests {
+    use super::*;
+
+    fn start_goal_test_conn() -> (Connection, String) {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY, kind TEXT, title TEXT,
+                workspace_root TEXT, deleted_at TEXT
+            );
+            CREATE TABLE project_agent_configs (
+                project_id TEXT PRIMARY KEY,
+                limits_json TEXT
+            );
+            CREATE TABLE project_agent_goals (
+                goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
+                authorization_source TEXT NOT NULL, scope_version INTEGER NOT NULL,
+                acceptance_criteria TEXT, limits_json TEXT NOT NULL, status TEXT NOT NULL,
+                continuation_count INTEGER NOT NULL, worker_creation_count INTEGER NOT NULL,
+                authorized_at TEXT NOT NULL, revision INTEGER NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_activity (
+                activity_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+                kind TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_thread_id TEXT,
+                goal_id TEXT, task_id TEXT, source_json TEXT, summary TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_receipts (
+                request_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, operation TEXT NOT NULL,
+                result_json TEXT NOT NULL, created_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let (_, _, _, groups) = crate::server_lifecycle::canonical_workspace_roots();
+        let hub_id = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        let hub_root = groups.join(&hub_id);
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'group','Hub',?2,NULL)",
+            rusqlite::params![hub_id, hub_root.to_string_lossy()],
+        )
+        .unwrap();
+        (conn, hub_id)
+    }
+
+    fn insert_config_limits(conn: &Connection, project_id: &str, limits_json: Option<&str>) {
+        conn.execute(
+            "INSERT INTO project_agent_configs (project_id, limits_json) VALUES (?1, ?2)",
+            rusqlite::params![project_id, limits_json],
+        )
+        .unwrap();
+    }
+
+    fn insert_goal_status(conn: &Connection, id: &str, project_id: &str, status: &str) {
+        conn.execute(
+            "INSERT INTO project_agent_goals
+                (goal_id, project_id, objective, authorization_source, scope_version,
+                 acceptance_criteria, limits_json, status, continuation_count,
+                 worker_creation_count, authorized_at, revision, created_at, updated_at)
+             VALUES (?1, ?2, 'Old objective', 'user', 1, NULL,
+                     '{\"maxConcurrentWorkers\":8,\"maxNewWorkersPerTurn\":8,
+                     \"maxWorkerCreationsPerGoal\":40,\"maxAutomaticContinuationsPerGoal\":20,
+                     \"maxRepairRoundsPerTask\":2}', ?3, 0, 0,
+                     '2026-01-01T00:00:00.000Z', 1,
+                     '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            rusqlite::params![id, project_id, status],
+        )
+        .unwrap();
+    }
+
+    fn user_principal() -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: "user".to_string(),
+            project_id: String::new(),
+            task_id: None,
+        }
+    }
+
+    fn non_user_principal(kind: &str, project_id: &str) -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: kind.to_string(),
+            project_id: project_id.to_string(),
+            task_id: None,
+        }
+    }
+
+    fn start_goal_input(project_id: &str, request_id: &str) -> StartGoalInput {
+        StartGoalInput {
+            request_id: request_id.to_string(),
+            project_id: project_id.to_string(),
+            objective: "Ship parity".to_string(),
+            acceptance_criteria: None,
+            limits: None,
+        }
+    }
+
+    fn config_limits() -> Value {
+        json!({
+            "maxConcurrentWorkers": 6,
+            "maxNewWorkersPerTurn": 5,
+            "maxWorkerCreationsPerGoal": 30,
+            "maxAutomaticContinuationsPerGoal": 12,
+            "maxRepairRoundsPerTask": 3,
+        })
+    }
+
+    fn input_limits() -> Value {
+        json!({
+            "maxConcurrentWorkers": 2,
+            "maxNewWorkersPerTurn": 3,
+            "maxWorkerCreationsPerGoal": 4,
+            "maxAutomaticContinuationsPerGoal": 5,
+            "maxRepairRoundsPerTask": 1,
+        })
+    }
+
+    fn error_of(result: Result<Value, WsErr>) -> (String, Option<&'static str>) {
+        match result {
+            Ok(value) => panic!("expected an error, got {value}"),
+            Err(WsErr(message, code)) => (message, code),
+        }
+    }
+
+    fn count_rows(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn parse_start_goal_input_matches_contract_validation() {
+        let parsed = parse_start_goal_input(&json!({
+            "requestId": " req-1 ",
+            "projectId": " hub-1 ",
+            "objective": " Ship parity ",
+            "acceptanceCriteria": " criteria ",
+            "limits": {
+                "maxConcurrentWorkers": 2,
+                "maxNewWorkersPerTurn": 3,
+                "maxWorkerCreationsPerGoal": 4,
+                "maxAutomaticContinuationsPerGoal": 5,
+                "maxRepairRoundsPerTask": 1,
+                "extra": true
+            }
+        }))
+        .unwrap();
+        assert_eq!(parsed.request_id, "req-1");
+        assert_eq!(parsed.project_id, "hub-1");
+        assert_eq!(parsed.objective, "Ship parity");
+        assert_eq!(parsed.acceptance_criteria.as_deref(), Some(" criteria "));
+        assert_eq!(parsed.limits, Some(input_limits()));
+
+        let minimal = parse_start_goal_input(&json!({
+            "requestId": "req-2",
+            "projectId": "hub-1",
+            "objective": "   Trimmed objective   "
+        }))
+        .unwrap();
+        assert_eq!(minimal.objective, "Trimmed objective");
+        assert_eq!(minimal.acceptance_criteria, None);
+        assert_eq!(minimal.limits, None);
+
+        let padded = " ".repeat(10);
+        let boundary = parse_start_goal_input(&json!({
+            "requestId": "req-3",
+            "projectId": "hub-1",
+            "objective": format!("{padded}{}{padded}", "x".repeat(16_000)),
+            "acceptanceCriteria": "y".repeat(16_000)
+        }))
+        .unwrap();
+        assert_eq!(boundary.objective.chars().count(), 16_000);
+        assert_eq!(boundary.acceptance_criteria.unwrap().chars().count(), 16_000);
+    }
+
+    #[test]
+    fn parse_start_goal_input_rejects_invalid_payloads() {
+        let base = json!({
+            "requestId": "req-1",
+            "projectId": "hub-1",
+            "objective": "Ship parity"
+        });
+        for key in ["requestId", "projectId", "objective"] {
+            let mut missing = base.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(
+                parse_start_goal_input(&missing).is_err(),
+                "expected missing {key} rejection"
+            );
+        }
+        let invalid = json!({
+            "maxConcurrentWorkers": 1,
+            "maxNewWorkersPerTurn": 1,
+            "maxWorkerCreationsPerGoal": 1,
+            "maxAutomaticContinuationsPerGoal": 1,
+            "maxRepairRoundsPerTask": 1
+        });
+        let limits_with = |key: &str, value: Value| {
+            let mut limits = invalid.clone();
+            limits.as_object_mut().unwrap().insert(key.to_string(), value);
+            limits
+        };
+        let mut missing_field = invalid.clone();
+        missing_field.as_object_mut().unwrap().remove("maxNewWorkersPerTurn");
+        let invalid_cases = vec![
+            json!({"requestId": "   "}),
+            json!({"requestId": "x".repeat(257)}),
+            json!({"requestId": null}),
+            json!({"projectId": "   "}),
+            json!({"projectId": 5}),
+            json!({"objective": "   "}),
+            json!({"objective": "x".repeat(16_001)}),
+            json!({"objective": null}),
+            json!({"objective": 5}),
+            json!({"acceptanceCriteria": null}),
+            json!({"acceptanceCriteria": "x".repeat(16_001)}),
+            json!({"acceptanceCriteria": 5}),
+            json!({"acceptanceCriteria": false}),
+            json!({"limits": null}),
+            json!({"limits": []}),
+            json!({"limits": "limits"}),
+            json!({"limits": {}}),
+            json!({"limits": missing_field}),
+            json!({"limits": limits_with("maxConcurrentWorkers", json!(0))}),
+            json!({"limits": limits_with("maxNewWorkersPerTurn", json!(-1))}),
+            json!({"limits": limits_with("maxWorkerCreationsPerGoal", json!(1.5))}),
+            json!({"limits": limits_with("maxAutomaticContinuationsPerGoal", json!("1"))}),
+            json!({"limits": limits_with("maxRepairRoundsPerTask", Value::Null)}),
+        ];
+        for patch in invalid_cases {
+            let mut payload = base.clone();
+            let object = payload.as_object_mut().unwrap();
+            for (key, value) in patch.as_object().unwrap() {
+                object.insert(key.clone(), value.clone());
+            }
+            assert!(
+                parse_start_goal_input(&payload).is_err(),
+                "expected rejection for {patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn start_goal_creates_goal_activity_and_receipt() {
+        let (conn, hub_id) = start_goal_test_conn();
+        let limits = config_limits();
+        insert_config_limits(&conn, &hub_id, Some(&limits.to_string()));
+        let input = start_goal_input(&hub_id, "req-goal");
+        let goal = start_goal_with_principal(&conn, &input, &user_principal()).unwrap();
+
+        assert!(goal["id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(goal["projectId"], json!(hub_id));
+        assert_eq!(goal["objective"], json!("Ship parity"));
+        assert_eq!(goal["authorizationSource"], json!("user"));
+        assert_eq!(goal["scopeVersion"], json!(1));
+        assert_eq!(goal["acceptanceCriteria"], json!(null));
+        assert_eq!(goal["limits"], limits);
+        assert_eq!(goal["status"], json!("active"));
+        assert_eq!(goal["continuationCount"], json!(0));
+        assert_eq!(goal["workerCreationCount"], json!(0));
+        assert_eq!(goal["authorizedAt"], goal["createdAt"]);
+        assert_eq!(goal["createdAt"], goal["updatedAt"]);
+        assert_eq!(goal["revision"], json!(1));
+
+        let stored = get_goal(&conn, goal["id"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(stored, goal);
+
+        let activity = conn
+            .query_row(
+                "SELECT kind, actor_kind, actor_thread_id, goal_id, task_id, source_json, \
+                 summary, created_at FROM project_agent_activity WHERE project_id = ?1",
+                [&hub_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(activity.0, "goal-started");
+        assert_eq!(activity.1, "user");
+        assert_eq!(activity.2, None);
+        assert_eq!(activity.3, goal["id"].as_str().map(str::to_string));
+        assert_eq!(activity.4, None);
+        assert_eq!(activity.5.as_deref(), Some("null"));
+        assert_eq!(activity.6, "Started goal: Ship parity");
+        assert_eq!(activity.7, goal["createdAt"].as_str().unwrap());
+
+        let receipt = conn
+            .query_row(
+                "SELECT project_id, operation, result_json FROM project_agent_receipts \
+                 WHERE request_id = 'req-goal'",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt.0, hub_id);
+        assert_eq!(receipt.1, "startGoal");
+        assert_eq!(serde_json::from_str::<Value>(&receipt.2).unwrap(), goal);
+    }
+
+    #[test]
+    fn start_goal_limits_precedence_and_acceptance_criteria() {
+        let (conn, hub_id) = start_goal_test_conn();
+        insert_config_limits(&conn, &hub_id, Some(&config_limits().to_string()));
+        let mut input = start_goal_input(&hub_id, "req-input-limits");
+        input.acceptance_criteria = Some("  keep spacing  ".to_string());
+        input.limits = Some(input_limits());
+        let goal = start_goal_with_principal(&conn, &input, &user_principal()).unwrap();
+        assert_eq!(goal["limits"], input_limits());
+        assert_eq!(goal["acceptanceCriteria"], json!("  keep spacing  "));
+
+        let (conn, hub_id) = start_goal_test_conn();
+        insert_config_limits(&conn, &hub_id, None);
+        let goal = start_goal_with_principal(
+            &conn,
+            &start_goal_input(&hub_id, "req-null-config"),
+            &user_principal(),
+        )
+        .unwrap();
+        assert_eq!(goal["limits"], default_project_agent_limits());
+
+        let (conn, hub_id) = start_goal_test_conn();
+        insert_config_limits(&conn, &hub_id, Some("null"));
+        let goal = start_goal_with_principal(
+            &conn,
+            &start_goal_input(&hub_id, "req-json-null-config"),
+            &user_principal(),
+        )
+        .unwrap();
+        assert_eq!(goal["limits"], default_project_agent_limits());
+
+        let (conn, hub_id) = start_goal_test_conn();
+        insert_config_limits(&conn, &hub_id, Some("{}"));
+        assert_eq!(
+            error_of(start_goal_with_principal(
+                &conn,
+                &start_goal_input(&hub_id, "req-invalid-config"),
+                &user_principal(),
+            )),
+            (
+                "Failed to load project coordinator.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(count_rows(&conn, "project_agent_goals"), 0);
+    }
+
+    #[test]
+    fn start_goal_enforces_principal_then_replays_receipt_before_access() {
+        let (conn, hub_id) = start_goal_test_conn();
+        insert_config_limits(&conn, &hub_id, Some(&config_limits().to_string()));
+        let prior = json!({"id": "prior-goal", "projectId": hub_id});
+        save_receipt_row(&conn, "req-replay", &hub_id, "startGoal", &prior).unwrap();
+        let input = start_goal_input(&hub_id, "req-replay");
+
+        for kind in ["coordinator", "worker", "group-member", "unmanaged"] {
+            assert_eq!(
+                error_of(start_goal_with_principal(
+                    &conn,
+                    &input,
+                    &non_user_principal(kind, &hub_id),
+                )),
+                (
+                    "Goal authorization can originate only from a user action.".to_string(),
+                    Some("forbidden")
+                ),
+                "expected rejection for {kind}"
+            );
+        }
+
+        conn.execute("DELETE FROM projection_projects", []).unwrap();
+        assert_eq!(
+            start_goal_with_principal(&conn, &input, &user_principal()).unwrap(),
+            prior
+        );
+        assert_eq!(count_rows(&conn, "project_agent_goals"), 0);
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 0);
+    }
+
+    #[test]
+    fn start_goal_loads_hub_config_and_active_goal_in_order() {
+        let (conn, hub_id) = start_goal_test_conn();
+
+        let missing = "no-such-hub".to_string();
+        assert_eq!(
+            error_of(start_goal_with_principal(
+                &conn,
+                &start_goal_input(&missing, "req-missing"),
+                &user_principal(),
+            )),
+            (
+                "Project \"no-such-hub\" was not found.".to_string(),
+                Some("not-found")
+            )
+        );
+
+        let ordinary = "ordinary-project".to_string();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'project','Ordinary',?2,NULL)",
+            rusqlite::params![ordinary, std::env::temp_dir().to_string_lossy()],
+        )
+        .unwrap();
+        assert_eq!(
+            error_of(start_goal_with_principal(
+                &conn,
+                &start_goal_input(&ordinary, "req-ordinary"),
+                &user_principal(),
+            )),
+            (
+                "The coordinator is only available on hubs.".to_string(),
+                Some("forbidden")
+            )
+        );
+
+        assert_eq!(
+            error_of(start_goal_with_principal(
+                &conn,
+                &start_goal_input(&hub_id, "req-unconfigured"),
+                &user_principal(),
+            )),
+            (
+                "Project Coordinator is not configured.".to_string(),
+                Some("unconfigured")
+            )
+        );
+
+        insert_config_limits(&conn, &hub_id, Some(&config_limits().to_string()));
+        for status in ["active", "paused"] {
+            let goal_id = format!("existing-{status}");
+            insert_goal_status(&conn, &goal_id, &hub_id, status);
+            let request_id = format!("req-conflict-{status}");
+            assert_eq!(
+                error_of(start_goal_with_principal(
+                    &conn,
+                    &start_goal_input(&hub_id, &request_id),
+                    &user_principal(),
+                )),
+                (
+                    "This project already has an active or paused goal.".to_string(),
+                    Some("conflict")
+                )
+            );
+        }
+        assert_eq!(count_rows(&conn, "project_agent_goals"), 2);
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 0);
+        assert_eq!(count_rows(&conn, "project_agent_receipts"), 0);
+
+        conn.execute(
+            "UPDATE project_agent_goals SET status = 'stopped' WHERE goal_id = 'existing-active'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE project_agent_goals SET status = 'completed' WHERE goal_id = 'existing-paused'",
+            [],
+        )
+        .unwrap();
+        let goal = start_goal_with_principal(
+            &conn,
+            &start_goal_input(&hub_id, "req-after-closed"),
+            &user_principal(),
+        )
+        .unwrap();
+        assert_eq!(goal["status"], json!("active"));
+        assert_eq!(count_rows(&conn, "project_agent_goals"), 3);
+    }
+
+    #[test]
+    fn start_goal_reports_mapped_persist_and_load_failures() {
+        let (conn, hub_id) = start_goal_test_conn();
+        insert_config_limits(&conn, &hub_id, Some(&config_limits().to_string()));
+        conn.execute("DROP TABLE project_agent_activity", []).unwrap();
+        assert_eq!(
+            error_of(start_goal_with_principal(
+                &conn,
+                &start_goal_input(&hub_id, "req-activity-fail"),
+                &user_principal(),
+            )),
+            (
+                "Failed to record project activity.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(count_rows(&conn, "project_agent_goals"), 1);
+        assert_eq!(count_rows(&conn, "project_agent_receipts"), 0);
+
+        let (conn, hub_id) = start_goal_test_conn();
+        insert_config_limits(&conn, &hub_id, Some(&config_limits().to_string()));
+        conn.execute_batch(
+            "CREATE TRIGGER fail_receipt_insert BEFORE INSERT ON project_agent_receipts
+             BEGIN SELECT RAISE(ABORT, 'receipt insert failed'); END;",
+        )
+        .unwrap();
+        assert_eq!(
+            error_of(start_goal_with_principal(
+                &conn,
+                &start_goal_input(&hub_id, "req-receipt-fail"),
+                &user_principal(),
+            )),
+            (
+                "Failed to persist request receipt.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(count_rows(&conn, "project_agent_goals"), 1);
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 1);
+
+        let (conn, hub_id) = start_goal_test_conn();
+        insert_config_limits(&conn, &hub_id, Some(&config_limits().to_string()));
+        conn.execute_batch(
+            "CREATE TRIGGER fail_goal_insert BEFORE INSERT ON project_agent_goals
+             BEGIN SELECT RAISE(ABORT, 'goal insert failed'); END;",
+        )
+        .unwrap();
+        assert_eq!(
+            error_of(start_goal_with_principal(
+                &conn,
+                &start_goal_input(&hub_id, "req-goal-fail"),
+                &user_principal(),
+            )),
+            (
+                "Failed to start project goal.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 0);
+        assert_eq!(count_rows(&conn, "project_agent_receipts"), 0);
+
+        let (conn, hub_id) = start_goal_test_conn();
+        insert_config_limits(&conn, &hub_id, Some(&config_limits().to_string()));
+        conn.execute("DROP TABLE project_agent_receipts", []).unwrap();
+        assert_eq!(
+            error_of(start_goal_with_principal(
+                &conn,
+                &start_goal_input(&hub_id, "req-receipt-load-fail"),
+                &user_principal(),
+            )),
+            (
+                "Failed to load request receipt.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(count_rows(&conn, "project_agent_goals"), 0);
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 0);
     }
 }
 
