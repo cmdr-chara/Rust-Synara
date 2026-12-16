@@ -4,6 +4,7 @@
 //! set the wire shapes). Write/runtime methods stay relayed.
 use crate::orchestration_snapshot::open_state_copy;
 use crate::todo::{WsErr, state_dir};
+use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -3314,6 +3315,19 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
             }
         }
     }
+    if let Some(remote) = payload.get("libraryRemoteUrl") {
+        if !remote.is_null() {
+            let remote = remote.as_str().unwrap_or_default();
+            if remote.trim().is_empty()
+                || remote.len() > 2048
+                || !valid_library_remote_url(remote)
+            {
+                return Err(err(
+                    "The library remote URL must start with https:// or ssh:// or use git@host:path form.",
+                ));
+            }
+        }
+    }
     // merge per-field keep/replace/null-clears semantics
     let pick = |key: &str, old: Option<String>| -> Option<String> {
         match payload.get(key) {
@@ -4340,12 +4354,185 @@ fn run_git(root: &PathBuf, args: &[&str]) -> Result<String, WsErr> {
     let out = std::process::Command::new("git")
         .args(args)
         .current_dir(root)
+        .env("GIT_AUTHOR_NAME", "Synara Library")
+        .env("GIT_AUTHOR_EMAIL", "library@synara.local")
+        .env("GIT_COMMITTER_NAME", "Synara Library")
+        .env("GIT_COMMITTER_EMAIL", "library@synara.local")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .map_err(|e| err(e.to_string()))?;
     if !out.status.success() {
         return Err(err(String::from_utf8_lossy(&out.stderr).trim().to_string()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+fn redact_remote_urls_in_text(text: &str) -> String {
+    Regex::new(r"(https?|ssh)://[^/\s@]+@")
+        .unwrap()
+        .replace_all(text, "$1://")
+        .to_string()
+}
+
+fn valid_library_remote_url(url: &str) -> bool {
+    Regex::new(r"^(https|ssh)://\S+$|^git@[A-Za-z0-9._-]+:\S+$")
+        .unwrap()
+        .is_match(url)
+}
+
+fn iso_timestamp_millis_library(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|timestamp| timestamp.timestamp_millis())
+}
+
+fn unix_time_millis_library() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+struct LibraryPushRecord {
+    at: String,
+    error: Option<String>,
+    fail_count: i64,
+}
+
+fn library_push_record_path(root: &Path) -> PathBuf {
+    root.join(".git").join("synara-push-status.json")
+}
+
+fn read_library_push_record(root: &Path) -> Option<LibraryPushRecord> {
+    let text = std::fs::read_to_string(library_push_record_path(root)).ok()?;
+    let value = serde_json::from_str::<Value>(&text).ok()?;
+    let at = value.get("at")?.as_str()?.to_string();
+    Some(LibraryPushRecord {
+        at,
+        error: value
+            .get("error")
+            .and_then(|error| error.as_str().map(str::to_string)),
+        fail_count: value.get("failCount").and_then(Value::as_i64).unwrap_or(0),
+    })
+}
+
+fn write_library_push_record(root: &Path, error: Option<String>, fail_count: i64) {
+    let record = json!({
+        "at": crate::todo::iso_now_ms(),
+        "error": error,
+        "failCount": fail_count,
+    });
+    let _ = std::fs::write(
+        library_push_record_path(root),
+        serde_json::to_string(&record).unwrap_or_default(),
+    );
+}
+
+fn run_library_push_git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let mut command = std::process::Command::new("git");
+    command
+        .args(args)
+        .current_dir(root)
+        .env("GIT_AUTHOR_NAME", "Synara Library")
+        .env("GIT_AUTHOR_EMAIL", "library@synara.local")
+        .env("GIT_COMMITTER_NAME", "Synara Library")
+        .env("GIT_COMMITTER_EMAIL", "library@synara.local")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=10")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = crate::process_command::run_command_capture_with_timeout(
+        command,
+        std::time::Duration::from_secs(20),
+        None,
+        crate::process_command::CliCommandOptions::default(),
+    )
+    .map_err(|error| error.message().to_string())?;
+    if output.timed_out {
+        return Err(format!(
+            "git {} timed out after 20000ms",
+            args.first().copied().unwrap_or("command")
+        ));
+    }
+    if output.code != 0 {
+        let detail = if output.stderr.trim().is_empty() {
+            output.stdout.trim()
+        } else {
+            output.stderr.trim()
+        };
+        return Err(if detail.is_empty() {
+            format!("git {} exited with code {}", args.first().copied().unwrap_or("command"), output.code)
+        } else {
+            detail.to_string()
+        });
+    }
+    Ok(output.stdout.trim_end().to_string())
+}
+
+fn push_library_if_configured(root: &Path, remote_url: Option<String>, push_on_change: bool) {
+    let Some(remote_url) = remote_url.filter(|_| push_on_change) else {
+        return;
+    };
+    if !valid_library_remote_url(&remote_url) {
+        write_library_push_record(
+            root,
+            Some(
+                "The library remote URL must start with https:// or ssh:// or use git@host:path form."
+                    .to_string(),
+            ),
+            1,
+        );
+        return;
+    }
+    if let Some(previous) = read_library_push_record(root) {
+        if previous.error.is_some() && previous.fail_count > 0 {
+            if let Some(at) = iso_timestamp_millis_library(&previous.at) {
+                let backoff = (30_000i64.saturating_mul(previous.fail_count)).min(10 * 60_000);
+                if unix_time_millis_library() - at < backoff {
+                    return;
+                }
+            }
+        }
+    }
+    let outcome = (|| -> Result<(), String> {
+        let remotes = run_library_push_git(root, &["remote"])?;
+        if remotes.lines().any(|remote| remote == "synara-library") {
+            run_library_push_git(root, &["remote", "set-url", "synara-library", &remote_url])?;
+        } else {
+            run_library_push_git(root, &["remote", "add", "synara-library", &remote_url])?;
+        }
+        run_library_push_git(root, &["push", "--set-upstream", "synara-library", "main"])?;
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => write_library_push_record(root, None, 0),
+        Err(cause) => {
+            let redacted = redact_remote_urls_in_text(&cause);
+            let latest = read_library_push_record(root);
+            let fail_count = latest
+                .as_ref()
+                .filter(|record| record.error.is_some())
+                .map(|record| record.fail_count)
+                .unwrap_or(0)
+                + 1;
+            write_library_push_record(root, Some(redacted), fail_count);
+        }
+    }
+}
+
+fn push_library_in_background(root: &Path, remote_url: Option<String>, push_on_change: bool) {
+    if remote_url.is_none() || !push_on_change {
+        return;
+    }
+    let root = root.to_path_buf();
+    std::thread::spawn(move || {
+        let _queue_permit = acquire_library_queue_lock(&root);
+        push_library_if_configured(&root, remote_url, push_on_change);
+    });
 }
 
 fn write_library_marker(root: &PathBuf, project_id: &str) {
@@ -4738,7 +4925,9 @@ fn library_list(payload: &Value) -> Result<Value, WsErr> {
 }
 
 // Shared front-half for the mutating library ops: hub guard + root + ensure.
-fn library_write_root(payload: &Value) -> Result<(PathBuf, String, bool), WsErr> {
+fn library_write_root(
+    payload: &Value,
+) -> Result<(PathBuf, String, bool, Option<String>, bool), WsErr> {
     let project_id = payload["projectId"]
         .as_str()
         .unwrap_or_default()
@@ -4747,16 +4936,19 @@ fn library_write_root(payload: &Value) -> Result<(PathBuf, String, bool), WsErr>
     let conn = &copy.conn;
     require_hub_project(conn, &project_id)?;
     let root = library_root(conn, &project_id)?;
-    let managed = config_row(conn, &project_id)
-        .unwrap_or(None)
-        .and_then(|c| cfg_get(&c, 18))
-        .is_none();
-    Ok((root, project_id, managed))
+    let config = config_row(conn, &project_id).unwrap_or(None);
+    let managed = config.as_ref().and_then(|c| cfg_get(c, 18)).is_none();
+    let remote_url = config.as_ref().and_then(|c| cfg_get(c, 19));
+    let push_on_change = config
+        .as_ref()
+        .and_then(|c| cfg_get(c, 20))
+        .is_some_and(|value| value == "1");
+    Ok((root, project_id, managed, remote_url, push_on_change))
 }
 
 fn library_mkdir(payload: &Value) -> Result<Value, WsErr> {
     let _root_permit = acquire_library_root_lock(payload["projectId"].as_str().unwrap_or_default());
-    let (root, project_id, managed) = library_write_root(payload)?;
+    let (root, project_id, managed, remote_url, push_on_change) = library_write_root(payload)?;
     let _queue_permit = acquire_library_queue_lock(&root);
     ensure_library_repo(&root, managed, &project_id)?;
     let rel = payload["relativePath"].as_str().unwrap_or_default();
@@ -4773,12 +4965,14 @@ fn library_mkdir(payload: &Value) -> Result<Value, WsErr> {
     {
         let _ = std::fs::write(target.join(".gitkeep"), "");
     }
-    commit_library_change(&root, &format!("Create {normalized}"))
+    let result = commit_library_change(&root, &format!("Create {normalized}"))?;
+    push_library_in_background(&root, remote_url, push_on_change);
+    Ok(result)
 }
 
 fn library_rename(payload: &Value) -> Result<Value, WsErr> {
     let _root_permit = acquire_library_root_lock(payload["projectId"].as_str().unwrap_or_default());
-    let (root, project_id, managed) = library_write_root(payload)?;
+    let (root, project_id, managed, remote_url, push_on_change) = library_write_root(payload)?;
     let _queue_permit = acquire_library_queue_lock(&root);
     ensure_library_repo(&root, managed, &project_id)?;
     let from = payload["from"].as_str().unwrap_or_default();
@@ -4794,12 +4988,14 @@ fn library_rename(payload: &Value) -> Result<Value, WsErr> {
     }
     std::fs::rename(&source, &destination)
         .map_err(|_| err(format!("Could not rename \"{from_n}\" to \"{to_n}\".")))?;
-    commit_library_change(&root, &format!("Rename {from_n} to {to_n}"))
+    let result = commit_library_change(&root, &format!("Rename {from_n} to {to_n}"))?;
+    push_library_in_background(&root, remote_url, push_on_change);
+    Ok(result)
 }
 
 fn library_delete(payload: &Value) -> Result<Value, WsErr> {
     let _root_permit = acquire_library_root_lock(payload["projectId"].as_str().unwrap_or_default());
-    let (root, project_id, managed) = library_write_root(payload)?;
+    let (root, project_id, managed, remote_url, push_on_change) = library_write_root(payload)?;
     let _queue_permit = acquire_library_queue_lock(&root);
     ensure_library_repo(&root, managed, &project_id)?;
     let rel = payload["relativePath"].as_str().unwrap_or_default();
@@ -4827,7 +5023,9 @@ fn library_delete(payload: &Value) -> Result<Value, WsErr> {
         std::fs::remove_file(&target)
     };
     removal.map_err(|_| err(format!("Could not delete library entry \"{normalized}\".")))?;
-    commit_library_change(&root, &format!("Delete {normalized}"))
+    let result = commit_library_change(&root, &format!("Delete {normalized}"))?;
+    push_library_in_background(&root, remote_url, push_on_change);
+    Ok(result)
 }
 
 fn library_history(payload: &Value) -> Result<Value, WsErr> {
@@ -4878,7 +5076,7 @@ fn library_history(payload: &Value) -> Result<Value, WsErr> {
 
 fn library_restore(payload: &Value) -> Result<Value, WsErr> {
     let _root_permit = acquire_library_root_lock(payload["projectId"].as_str().unwrap_or_default());
-    let (root, project_id, managed) = library_write_root(payload)?;
+    let (root, project_id, managed, remote_url, push_on_change) = library_write_root(payload)?;
     let _queue_permit = acquire_library_queue_lock(&root);
     ensure_library_repo(&root, managed, &project_id)?;
     let rel = payload["relativePath"].as_str().unwrap_or_default();
@@ -4973,7 +5171,9 @@ fn library_restore(payload: &Value) -> Result<Value, WsErr> {
     if path_at_sha != normalized {
         run_git(&root, &["mv", "-f", "--", &path_at_sha, &normalized])?;
     }
-    commit_library_change(&root, &format!("Restore {normalized} from {}", &sha[..7]))
+    let result = commit_library_change(&root, &format!("Restore {normalized} from {}", &sha[..7]))?;
+    push_library_in_background(&root, remote_url, push_on_change);
+    Ok(result)
 }
 
 fn library_status(payload: &Value) -> Result<Value, WsErr> {
@@ -6073,6 +6273,39 @@ mod seed_document_tests {
         assert!(create_only.ends_with("file.txt"));
         assert!(!root.join("createonly").exists());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn library_push_validation_redaction_and_invalid_record_match_upstream() {
+        assert!(valid_library_remote_url("https://example.invalid/owner/repo.git"));
+        assert!(valid_library_remote_url("ssh://git@example.invalid/owner/repo.git"));
+        assert!(valid_library_remote_url("git@example.invalid:owner/repo.git"));
+        assert!(!valid_library_remote_url("C:/libraries/repo.git"));
+        assert!(!valid_library_remote_url("ftp://example.invalid/repo.git"));
+        assert!(!valid_library_remote_url("https://example.invalid/repo with spaces.git"));
+        assert_eq!(
+            redact_remote_urls_in_text(
+                "fatal: https://user:secret@example.invalid/x and ssh://key@example.invalid/y"
+            ),
+            "fatal: https://example.invalid/x and ssh://example.invalid/y"
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "synara-library-push-test-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        push_library_if_configured(&base, Some("C:/local/bare.git".to_string()), true);
+        let record = read_library_push_record(&base).unwrap();
+        assert_eq!(record.fail_count, 1);
+        assert_eq!(
+            record.error.as_deref(),
+            Some(
+                "The library remote URL must start with https:// or ssh:// or use git@host:path form."
+            )
+        );
+        assert!(!record.at.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 
