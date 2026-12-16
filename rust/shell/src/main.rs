@@ -1818,6 +1818,12 @@ mod state {
         pub composer_footer_inputs_key: String,
         /// Footer measurements need a post-layout synchronization pass, as upstream does.
         pub composer_footer_sync_pending: bool,
+        /// Detail-derived upstream `shouldOfferComposerResume` target availability.
+        pub composer_resume_target_available: bool,
+        /// Shell clock before which a Resume click is ignored after Stop leaves.
+        pub composer_resume_guard_until_clock: f64,
+        /// Whether the footer rendered Stop on the previous poll.
+        pub composer_show_stop_prev: bool,
         pub working: bool,
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
@@ -2049,6 +2055,8 @@ mod state {
         pub has_pending_user_input: bool,
         pub has_claude_cache_review: bool,
         pub claude_cache_review: Value,
+        pub has_usage_limit_recovery: bool,
+        pub has_actionable_proposed_plan: bool,
         pub has_thread_error: bool,
         pub time_display: String,
         pub provider: String,
@@ -2510,6 +2518,9 @@ mod state {
                 composer_footer_model_label_truncated: false,
                 composer_footer_inputs_key: String::new(),
                 composer_footer_sync_pending: false,
+                composer_resume_target_available: false,
+                composer_resume_guard_until_clock: 0.0,
+                composer_show_stop_prev: false,
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
@@ -2617,8 +2628,12 @@ mod state {
             .and_then(|t| t.get("messages"))
             .and_then(Value::as_array)
         else {
+            s.composer_resume_target_available = false;
             return;
         };
+        let detail_offers_resume = detail
+            .get("thread")
+            .is_some_and(crate::composer::thread_detail_offers_composer_resume);
         s.fast_mode_notice_thread_id = detail
             .get("thread")
             .and_then(|t| t.get("id"))
@@ -2672,7 +2687,12 @@ mod state {
                     .cloned()
                     .unwrap_or(Value::Null);
                 row.has_claude_cache_review = !row.claude_cache_review.is_null();
+                row.has_usage_limit_recovery = thread_has_usage_limit_recovery(thread);
+                row.has_actionable_proposed_plan = thread_has_actionable_proposed_plan(thread);
             }
+        }
+        if s.selected_thread.as_deref() == Some(s.fast_mode_notice_thread_id.as_str()) {
+            s.composer_resume_target_available = detail_offers_resume;
         }
         s.fast_mode_notice = detail
             .get("thread")
@@ -3141,6 +3161,18 @@ mod state {
         matches!(status, "completed" | "failed" | "error" | "interrupted" | "cancelled" | "canceled")
     }
 
+    fn thread_has_actionable_proposed_plan(row: &Value) -> bool {
+        row.get("hasActionableProposedPlan")
+            .or_else(|| row.get("has_actionable_proposed_plan"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    fn thread_has_usage_limit_recovery(row: &Value) -> bool {
+        row.get("usageLimitRecovery")
+            .is_some_and(|recovery| !recovery.is_null())
+    }
+
     fn subtree_ids(threads: &[ThreadRow], root: &str) -> std::collections::HashSet<String> {
         let mut out = std::collections::HashSet::new();
         let mut stack = vec![root.to_string()];
@@ -3342,12 +3374,12 @@ mod state {
                                 .to_string(),
                             needs_you: r.get("hasPendingApprovals").and_then(Value::as_bool).unwrap_or(false)
                                 || r.get("hasPendingUserInput").and_then(Value::as_bool).unwrap_or(false)
-                                || r.get("has_actionable_proposed_plan").and_then(Value::as_bool).unwrap_or(false),
+                                || thread_has_actionable_proposed_plan(r),
                             needs_reason: if r.get("hasPendingApprovals").and_then(Value::as_bool).unwrap_or(false) {
                                 "approve a command".to_string()
                             } else if r.get("hasPendingUserInput").and_then(Value::as_bool).unwrap_or(false) {
                                 "has a question".to_string()
-                            } else if r.get("has_actionable_proposed_plan").and_then(Value::as_bool).unwrap_or(false) {
+                            } else if thread_has_actionable_proposed_plan(r) {
                                 "plan ready".to_string()
                             } else {
                                 String::new()
@@ -3366,6 +3398,8 @@ mod state {
                             has_pending_user_input: r.get("hasPendingUserInput").and_then(Value::as_bool).unwrap_or(false),
                             has_claude_cache_review: r.get("claudeCacheReview").map(|value| !value.is_null()).unwrap_or(false),
                             claude_cache_review: r.get("claudeCacheReview").cloned().unwrap_or(Value::Null),
+                            has_usage_limit_recovery: thread_has_usage_limit_recovery(r),
+                            has_actionable_proposed_plan: thread_has_actionable_proposed_plan(r),
                             has_thread_error: r.get("error").map(|value| !value.is_null()).unwrap_or(false),
                             provider: r.get("session")
                                 .and_then(|se| se.get("providerName").or_else(|| se.get("provider_name")))
@@ -3949,6 +3983,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                                 s.surface = "chat".into();
                                 s.selected_thread = None;
                                 s.messages.clear();
+                                s.composer_resume_target_available = false;
                                 if !apply_sticky_model_selection(s) {
                                     apply_default_or_available_model_selection(s);
                                 }
@@ -4905,6 +4940,7 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32) -> El {
                             .on_press(|s: &mut ShellState| {
                                 s.selected_thread = None;
                                 s.messages.clear();
+                                s.composer_resume_target_available = false;
                             }),
                     ),
             );
@@ -16874,6 +16910,7 @@ fn activate_sidebar_palette_target_inner(
                 s.surface = "chat".into();
                 s.selected_thread = None;
                 s.messages.clear();
+                s.composer_resume_target_available = false;
                 s.transcript_visible_limit = 80;
                 if !apply_sticky_model_selection(s) {
                     apply_default_or_available_model_selection(s);
@@ -19857,7 +19894,7 @@ fn effort_bars_ladder_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) ->
 }
 
 fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
-    let mut changed = crate::composer::composer_footer_poll(s, tx);
+    let mut changed = crate::composer::composer_footer_poll(s, clock, tx);
     changed |= terminal_search_poll(s, clock, tx);
     changed |= effort_bars_ladder_poll(s, clock, tx);
     changed |= fast_badge_tooltip_poll(s, clock, tx);
@@ -23302,6 +23339,7 @@ fn open_new_chat_landing(s: &mut ShellState) {
     s.surface = "chat".into();
     s.selected_thread = None;
     s.messages.clear();
+    s.composer_resume_target_available = false;
     s.transcript_visible_limit = 80;
     if !apply_sticky_model_selection(s) {
         apply_default_or_available_model_selection(s);
@@ -23495,6 +23533,7 @@ fn dispatch_keybinding_command(s: &mut ShellState, command: &str, tx: &mut rune:
             if s.selected_thread.is_some() {
                 s.selected_thread = None;
                 s.messages.clear();
+                s.composer_resume_target_available = false;
                 true
             } else {
                 false
@@ -24210,6 +24249,7 @@ fn main() {
             if s.selected_thread.is_some() {
                 s.selected_thread = None;
                 s.messages.clear();
+                s.composer_resume_target_available = false;
                 return true;
             }
         }

@@ -42,6 +42,102 @@ pub(crate) fn composer_footer_compact(s: &ShellState) -> bool {
     )
 }
 
+pub(crate) const COMPOSER_RESUME_CLICK_GUARD_SECONDS: f64 = 0.5;
+
+/// Upstream `resolveTurnResumeTarget` + `shouldOfferComposerResume` target part.
+/// An interrupted latest turn offers Continue, and a newest user request that
+/// never linked to a turn offers Resend. Failed turns keep their Continue-task
+/// banner, and live turns never offer Resume.
+pub(crate) fn thread_detail_offers_composer_resume(thread: &serde_json::Value) -> bool {
+    let Some(messages) = thread.get("messages").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    if messages.is_empty() {
+        return false;
+    }
+    let latest_state = thread
+        .get("latestTurn")
+        .and_then(|turn| turn.get("state").or_else(|| turn.get("status")))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if latest_state == "running" {
+        return false;
+    }
+    let mut resend = false;
+    for message in messages.iter().rev() {
+        let role = message
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if role == "assistant" {
+            break;
+        }
+        if role != "user" {
+            continue;
+        }
+        if message
+            .get("startsNewTurn")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        {
+            continue;
+        }
+        if message.get("turnId").is_none_or(serde_json::Value::is_null) {
+            resend = true;
+        }
+        break;
+    }
+    resend || latest_state == "interrupted"
+}
+
+pub(crate) fn composer_has_sendable_content(s: &ShellState) -> bool {
+    !s.prompt.text.trim().is_empty() || !s.attachments.is_empty()
+}
+
+/// Upstream `showComposerResume` eligibility excluding the empty-composer
+/// content check: a server thread with messages, no live work, no pending
+/// request, no usage-limit wait, no held cache review, and no actionable plan
+/// follow-up prompt.
+pub(crate) fn composer_resume_available(s: &ShellState) -> bool {
+    if s.working || !s.composer_resume_target_available {
+        return false;
+    }
+    let Some(thread_id) = s.selected_thread.as_deref() else {
+        return false;
+    };
+    let Some(thread) = s.threads.iter().find(|thread| thread.id == thread_id) else {
+        return false;
+    };
+    if thread.has_pending_approval
+        || thread.has_pending_user_input
+        || thread.has_claude_cache_review
+        || thread.has_usage_limit_recovery
+        || thread.has_actionable_proposed_plan
+    {
+        return false;
+    }
+    true
+}
+
+/// Upstream footer `showResume`: the empty composer's Send circle becomes
+/// Resume when the thread offers a resume target.
+pub(crate) fn composer_show_resume(s: &ShellState) -> bool {
+    composer_resume_available(s) && !composer_has_sendable_content(s)
+}
+
+pub(crate) fn composer_resume_disabled(s: &ShellState) -> bool {
+    s.selected_thread
+        .as_deref()
+        .and_then(|thread_id| s.threads.iter().find(|thread| thread.id == thread_id))
+        .is_some_and(|thread| !thread.sidechat_expired_at.trim().is_empty())
+}
+
+/// Resume ignores clicks for 500ms after Stop leaves the footer, so a repeated
+/// Stop click cannot resume the task it just stopped.
+pub(crate) fn composer_resume_click_allowed(s: &ShellState, clock: f64) -> bool {
+    clock >= s.composer_resume_guard_until_clock
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ComposerFooterControlsPlan {
     pub(crate) show_context_meter: bool,
@@ -740,31 +836,42 @@ fn queue_composer_footer_layout_reads(s: &ShellState, tx: &mut rune::Tx) {
 /// do not necessarily refire when a keyed footer is remounted with identical
 /// geometry; their mutations land before the next poll, so synchronization never
 /// mixes partial rects from two renders.
-pub(crate) fn composer_footer_poll(s: &mut ShellState, tx: &mut rune::Tx) -> bool {
+pub(crate) fn composer_footer_poll(
+    s: &mut ShellState,
+    clock: f64,
+    tx: &mut rune::Tx,
+) -> bool {
+    let mut changed = false;
+    let show_stop = s.working;
+    if s.composer_show_stop_prev && !show_stop {
+        s.composer_resume_guard_until_clock = clock + COMPOSER_RESUME_CLICK_GUARD_SECONDS;
+        changed = true;
+    }
+    s.composer_show_stop_prev = show_stop;
     if composer_footer_inputs_key(s) != s.composer_footer_inputs_key {
-        let changed = composer_footer_sync(s);
-        if changed {
+        let synced = composer_footer_sync(s);
+        if synced {
             tx.wake_after(std::time::Duration::ZERO);
         }
-        return changed;
+        return changed || synced;
     }
     let reads_needed = s.surface == "chat" && !composer_footer_measurements_complete(s);
     if reads_needed {
         queue_composer_footer_layout_reads(s, tx);
     }
     if !s.composer_footer_sync_pending {
-        return false;
+        return changed;
     }
     s.composer_footer_sync_pending = false;
-    let changed = composer_footer_sync(s);
-    if changed {
+    let synced = composer_footer_sync(s);
+    if synced {
         // The next measurement pass must observe the newly rendered tier. A
         // tier commit does not by itself arm another poll when all layout
         // observers are live-only, so explicitly wake once; measurement reads
         // chain any further wakes they need.
         tx.wake_after(std::time::Duration::ZERO);
     }
-    changed
+    changed || synced
 }
 
 pub(crate) fn note_composer_footer_row(s: &mut ShellState, rect: [f32; 4], horizontal_padding: f32) {
@@ -1822,6 +1929,47 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
                 tx.live_only();
             });
     }
+    if composer_show_resume(s) {
+        let disabled = composer_resume_disabled(s);
+        let disabled_fill = crate::theme::c(if s.ui_dark_theme() { "#3a3a3a" } else { "#cdcdcd" });
+        let disabled_icon = crate::theme::c(if s.ui_dark_theme() { "#141414" } else { "#ffffff" });
+        return el().key("send-button")
+            .role("button")
+            .label("Resume task")
+            .description("Resume task")
+            .disabled(disabled)
+            .size(28.0, 28.0)
+            .radius(9999.0)
+            .center()
+            .fill(if disabled { disabled_fill } else { t.foreground })
+            .press_scale(if disabled { 1.0 } else { 0.94 })
+            .press_motion(crate::motion::press_in(), crate::motion::press_out())
+            .child(
+                rune::icon(&crate::central_icons::CI_PLAY, 14.0)
+                    .color(if disabled { disabled_icon } else { t.background }),
+            )
+            .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
+                if composer_resume_disabled(s) || !composer_resume_click_allowed(s, tx.clock()) {
+                    return;
+                }
+                crate::commands::send(crate::commands::ShellCommand::ResumeTurn);
+            })
+            .chain_on_layout_tx(|s: &mut ShellState, rect, tx| {
+                if !composer_footer_uses_status_row(s) {
+                    note_composer_footer_content_right(s, rect);
+                    wake_composer_footer_sync(s, tx);
+                    tx.read_layout("composer-footer", |s: &mut ShellState, row_rect, tx| {
+                        if let Some(row_rect) = row_rect {
+                            let density = crate::type_scale::ui_density_scale(s.appearance_density);
+                            note_composer_footer_row(s, row_rect, 12.0 * density);
+                        }
+                        wake_composer_footer_sync(s, tx);
+                        tx.live_only();
+                    });
+                }
+                tx.live_only();
+            });
+    }
     el().key("send-button")
         .role("button")
         .label("Send message")
@@ -2396,6 +2544,8 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
                 s.prompt = rune::TextEdit::new("");
                 s.attachments.clear();
                 crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
+            } else if composer_show_resume(s) && !composer_resume_disabled(s) {
+                crate::commands::send(crate::commands::ShellCommand::ResumeTurn);
             }
         });
     rune::auto_grow(field, min_lines, max_lines).grow(1.0)

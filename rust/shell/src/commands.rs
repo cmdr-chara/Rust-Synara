@@ -58,6 +58,7 @@ pub enum ShellCommand {
     CreateTodo(String),
     ToggleTodo(String, bool),
     StopTurn,
+    ResumeTurn,
     CompactThread(String),
     RespondClaudeCacheReview {
         thread_id: String,
@@ -1081,6 +1082,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     handle.update(|s, _tx| {
                         s.selected_thread = None;
                         s.messages.clear();
+                        s.composer_resume_target_available = false;
             s.transcript_visible_limit = 80;
                     });
                 }
@@ -1097,6 +1099,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::OpenExplorerFile(path) => open_explorer_file(&client, &handle, path),
                 ShellCommand::SaveExplorerFile => save_explorer_file(&client, &handle),
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
+                ShellCommand::ResumeTurn => resume_turn(&client, &handle),
                 ShellCommand::CompactThread(tid) => compact_thread(&client, &handle, tid),
                 ShellCommand::RespondClaudeCacheReview {
                     thread_id,
@@ -1533,6 +1536,7 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
             s.sidechat_messages.clear();
             s.sidechat_loading = false;
             s.messages.clear();
+            s.composer_resume_target_available = false;
             s.transcript_visible_limit = 80;
             s.status = "loading thread…".into();
             // upstream navigates to the thread route regardless of origin surface
@@ -3206,6 +3210,7 @@ fn delete_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Stri
                 if s.selected_thread.as_deref() == Some(tid.as_str()) {
                     s.selected_thread = None;
                     s.messages.clear();
+                    s.composer_resume_target_available = false;
                 }
                 s.thread_menu_delete_confirm = None;
                 s.archive_delete_confirm = None;
@@ -4002,6 +4007,40 @@ fn stop_turn(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let _ = client.call_result("orchestration.dispatchCommand", cmd);
 }
 
+/// Upstream composer Resume / Continue-task dispatch: `thread.turn.resume`
+/// continues an interrupted turn or resends the newest unattached request
+/// without adding a chat message.
+pub(crate) fn new_turn_resume_command(thread_id: &str) -> Value {
+    json!({
+        "type": "thread.turn.resume",
+        "commandId": uuid(),
+        "threadId": thread_id,
+        "computerControlGeneration": 0,
+        "createdAt": now_iso(),
+    })
+}
+
+fn resume_turn(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    let tid = match handle_thread_target(handle) {
+        Some(t) => t,
+        None => return,
+    };
+    let cmd = new_turn_resume_command(&tid);
+    match client.call_result("orchestration.dispatchCommand", cmd) {
+        Ok(Some(_)) => {
+            handle.update(|s, _tx| {
+                s.status = "sent".into();
+            });
+        }
+        Ok(None) => handle.update(|s, _tx| {
+            push_error_toast(s, "Could not resume task", "The backend returned an empty reply.");
+        }),
+        Err(error) => handle.update(move |s, _tx| {
+            push_error_toast(s, "Could not resume task", &error);
+        }),
+    }
+}
+
 fn handle_thread_target(handle: &AppHandle<ShellState>) -> Option<String> {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
@@ -4056,6 +4095,7 @@ fn open_created_thread(handle: &AppHandle<ShellState>, tid: &str) {
     handle.update(move |s, _tx| {
         s.selected_thread = Some(tid2);
         s.messages.clear();
+        s.composer_resume_target_available = false;
         s.transcript_visible_limit = 80;
     });
     crate::commands::send(ShellCommand::OpenThread(tid.to_string()));

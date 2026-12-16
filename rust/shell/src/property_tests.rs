@@ -7027,3 +7027,199 @@ fn composer_extras_panel_outside_press_dismisses_without_blocking_inner_presses(
     assert!(!rt.state.extras_menu_open, "outside press dismisses the window subview");
     assert_eq!(rt.state.extras_view, "main");
 }
+
+#[test]
+fn thread_detail_offers_composer_resume_matches_upstream_targets() {
+    let offers = |value: serde_json::Value| {
+        crate::composer::thread_detail_offers_composer_resume(&value)
+    };
+    assert!(offers(json!({
+        "messages":[{"role":"user","turnId":"turn-1"}],
+        "latestTurn":{"state":"interrupted"},
+    })));
+    assert!(offers(json!({
+        "messages":[{"role":"user","turnId":null}],
+        "latestTurn":{"state":"completed"},
+    })));
+    assert!(offers(json!({
+        "messages":[{"role":"user"}],
+        "latestTurn":{"state":"completed"},
+    })));
+    assert!(!offers(json!({
+        "messages":[{"role":"user","turnId":"turn-1"}],
+        "latestTurn":{"state":"error"},
+    })));
+    assert!(!offers(json!({
+        "messages":[{"role":"user","turnId":"turn-1"}],
+        "latestTurn":{"state":"completed"},
+    })));
+    assert!(!offers(json!({
+        "messages":[{"role":"user","turnId":null}],
+        "latestTurn":{"state":"running"},
+    })));
+    assert!(!offers(json!({
+        "messages":[],
+        "latestTurn":{"state":"interrupted"},
+    })));
+    assert!(!offers(json!({
+        "messages":[{"role":"user","turnId":null,"startsNewTurn":false}],
+        "latestTurn":{"state":"completed"},
+    })));
+    assert!(!offers(json!({
+        "messages":[
+            {"role":"user","turnId":null},
+            {"role":"assistant","text":"answered"},
+        ],
+        "latestTurn":{"state":"completed"},
+    })));
+}
+
+#[test]
+fn composer_resume_command_matches_upstream_resume_shape() {
+    let command = crate::commands::new_turn_resume_command("thread-1");
+    assert_eq!(
+        command.get("type").and_then(serde_json::Value::as_str),
+        Some("thread.turn.resume"),
+    );
+    assert_eq!(
+        command.get("threadId").and_then(serde_json::Value::as_str),
+        Some("thread-1"),
+    );
+    assert_eq!(
+        command
+            .get("computerControlGeneration")
+            .and_then(serde_json::Value::as_u64),
+        Some(0),
+    );
+    assert!(command
+        .get("commandId")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.is_empty()));
+    assert!(command
+        .get("createdAt")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|stamp| !stamp.is_empty()));
+}
+
+#[test]
+fn composer_resume_state_respects_upstream_guards() {
+    let mut state = composer_footer_test_state();
+    crate::state::apply_thread_detail(
+        &mut state,
+        &json!({
+            "thread":{
+                "id":"thread-fast",
+                "messages":[{"role":"user","turnId":"turn-1","text":"work"}],
+                "activities":[],
+                "latestTurn":{"state":"interrupted"},
+                "session":{"status":"ready","providerName":"claudeAgent"},
+                "hasPendingApprovals":false,
+                "hasPendingUserInput":false,
+                "claudeCacheReview":null
+            }
+        }),
+    );
+    assert!(crate::composer::composer_show_resume(&state));
+
+    state.prompt = rune::TextEdit::new("follow up");
+    assert!(
+        !crate::composer::composer_show_resume(&state),
+        "draft text keeps Send instead of Resume",
+    );
+    state.prompt = rune::TextEdit::new("");
+    state.attachments.push("file.ts".into());
+    assert!(
+        !crate::composer::composer_show_resume(&state),
+        "attachment content keeps Send instead of Resume",
+    );
+    state.attachments.clear();
+
+    state.working = true;
+    assert!(!crate::composer::composer_resume_available(&state));
+    state.working = false;
+
+    let blocked_cases: [fn(&mut crate::state::ShellState); 5] = [
+        |s| s.threads[0].has_pending_approval = true,
+        |s| s.threads[0].has_pending_user_input = true,
+        |s| s.threads[0].has_claude_cache_review = true,
+        |s| s.threads[0].has_usage_limit_recovery = true,
+        |s| s.threads[0].has_actionable_proposed_plan = true,
+    ];
+    for clear in blocked_cases {
+        clear_for_resume_test(&mut state);
+        clear(&mut state);
+        assert!(!crate::composer::composer_resume_available(&state));
+    }
+    clear_for_resume_test(&mut state);
+    state.threads[0].sidechat_expired_at = "2026-12-16T00:00:00.000Z".into();
+    assert!(crate::composer::composer_show_resume(&state));
+    assert!(crate::composer::composer_resume_disabled(&state));
+}
+
+fn clear_for_resume_test(state: &mut crate::state::ShellState) {
+    let row = &mut state.threads[0];
+    row.has_pending_approval = false;
+    row.has_pending_user_input = false;
+    row.has_claude_cache_review = false;
+    row.has_usage_limit_recovery = false;
+    row.has_actionable_proposed_plan = false;
+    row.sidechat_expired_at.clear();
+}
+
+#[test]
+fn composer_resume_click_guard_blocks_repeated_stop_click_for_500ms() {
+    let mut state = composer_footer_test_state();
+    state.working = true;
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.update(|s, tx| {
+        crate::composer::composer_footer_poll(s, 1.0, tx);
+    });
+    assert!(rt.state.composer_show_stop_prev);
+    rt.update(|s, tx| {
+        s.working = false;
+        crate::composer::composer_footer_poll(s, 2.0, tx);
+    });
+    assert_eq!(rt.state.composer_resume_guard_until_clock, 2.5);
+    assert!(!crate::composer::composer_resume_click_allowed(&rt.state, 2.49));
+    assert!(crate::composer::composer_resume_click_allowed(&rt.state, 2.5));
+}
+
+#[test]
+fn composer_send_button_switches_to_resume_task_for_interrupted_turns() {
+    let mut state = composer_footer_test_state();
+    crate::state::apply_thread_detail(
+        &mut state,
+        &json!({
+            "thread":{
+                "id":"thread-fast",
+                "messages":[{"role":"user","turnId":"turn-1","text":"work"}],
+                "activities":[],
+                "latestTurn":{"state":"interrupted"},
+                "session":{"status":"ready","providerName":"claudeAgent"},
+                "hasPendingApprovals":false,
+                "hasPendingUserInput":false,
+                "claudeCacheReview":null
+            }
+        }),
+    );
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&rt.a11y_json()).expect("a11y item list");
+    let send = a11y_item_by_key(&items, "send-button").expect("send button a11y node");
+    assert_eq!(send.get("t"), Some(&json!("Resume task")));
+    assert_eq!(send.get("d"), Some(&json!("Resume task")));
+
+    rt.update(|s, _| {
+        s.prompt = rune::TextEdit::new(" refine");
+    });
+    rt.frame(0.016);
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&rt.a11y_json()).expect("a11y item list");
+    let send = a11y_item_by_key(&items, "send-button").expect("send button a11y node");
+    assert_eq!(
+        send.get("t"),
+        Some(&json!("Send message")),
+        "a draft keeps the normal Send affordance",
+    );
+}
