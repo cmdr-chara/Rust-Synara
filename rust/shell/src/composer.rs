@@ -1320,15 +1320,23 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ("Automation", "Create a scheduled automation from this prompt", "/automation"),
 ];
 
-pub(crate) fn slash_menu_items(prompt: &str) -> Vec<ComposerMenuItem> {
+fn slash_menu_query(prompt: &str) -> Option<&str> {
     let trimmed = prompt.trim_start();
     if !trimmed.starts_with('/') || trimmed.chars().any(char::is_whitespace) {
-        return Vec::new();
+        return None;
     }
-    let query = trimmed[1..].to_lowercase();
+    let query = &trimmed[1..];
     if query.contains('/') {
-        return Vec::new();
+        return None;
     }
+    Some(query)
+}
+
+pub(crate) fn slash_menu_items(prompt: &str) -> Vec<ComposerMenuItem> {
+    let Some(raw_query) = slash_menu_query(prompt) else {
+        return Vec::new();
+    };
+    let query = raw_query.to_lowercase();
     SLASH_COMMANDS
         .iter()
         .copied()
@@ -1344,6 +1352,286 @@ pub(crate) fn slash_menu_items(prompt: &str) -> Vec<ComposerMenuItem> {
             insert: command.to_string(),
         })
         .collect()
+}
+
+fn normalize_composer_slash_command_name(value: &str) -> String {
+    value.trim().trim_start_matches('/').to_lowercase()
+}
+
+fn builtin_slash_command_names() -> std::collections::BTreeSet<&'static str> {
+    SLASH_COMMANDS
+        .iter()
+        .map(|(_, _, command)| command.trim_start_matches('/'))
+        .collect()
+}
+
+fn claude_native_command_aliases(command: &str) -> &'static [&'static str] {
+    match command {
+        "clear" => &["reset", "new"],
+        "config" => &["settings"],
+        "desktop" => &["app"],
+        "exit" => &["quit"],
+        "feedback" => &["bug"],
+        "mobile" => &["ios", "android"],
+        "permissions" => &["allowed-tools"],
+        "remote-control" => &["rc"],
+        "resume" => &["continue"],
+        _ => &[],
+    }
+}
+
+fn provider_native_search_terms(provider: &str, command: &str) -> Vec<String> {
+    let normalized = normalize_composer_slash_command_name(command);
+    let mut terms = vec![normalized.clone()];
+    if provider == "claudeAgent" && !normalized.is_empty() {
+        terms.extend(
+            claude_native_command_aliases(&normalized)
+                .iter()
+                .map(|alias| alias.to_string()),
+        );
+    }
+    terms
+}
+
+fn should_hide_provider_native_command(
+    provider: &str,
+    command: &str,
+    available_app_commands: &std::collections::BTreeSet<&'static str>,
+) -> bool {
+    let normalized = normalize_composer_slash_command_name(command);
+    let app_command_is_available = available_app_commands
+        .iter()
+        .any(|known| *known == normalized.as_str());
+    normalized == "automation"
+        || normalized == "computer-use"
+        || normalized == "debug"
+        || normalized == "default"
+        || (normalized == "design" && app_command_is_available)
+        || (normalized == "export" && app_command_is_available)
+        || (normalized == "feedback" && app_command_is_available)
+        || (normalized == "fork" && app_command_is_available)
+        || (normalized == "goal" && app_command_is_available)
+        || (normalized == "rename" && app_command_is_available)
+        || ((provider == "codex" || provider == "opencode") && normalized == "review")
+}
+
+fn normalize_provider_discovery_text(value: &str) -> String {
+    let mut out = String::new();
+    let mut separator = false;
+    for ch in value.to_lowercase().chars() {
+        if ch.is_whitespace() || matches!(ch, ':' | '/' | '_' | '-') {
+            separator = true;
+            continue;
+        }
+        if separator && !out.is_empty() {
+            out.push(' ');
+        }
+        separator = false;
+        out.push(ch);
+    }
+    out
+}
+
+fn compact_normalized_text(value: &str) -> String {
+    value.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn score_subsequence_match(value: &str, query: &str) -> Option<usize> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let value_chars: Vec<char> = value.chars().collect();
+    let query_chars: Vec<char> = query.chars().collect();
+    let mut query_index = 0usize;
+    let mut first_match: Option<usize> = None;
+    let mut previous_match: Option<usize> = None;
+    let mut gap_penalty = 0usize;
+    for (value_index, ch) in value_chars.iter().enumerate() {
+        if *ch != query_chars[query_index] {
+            continue;
+        }
+        if first_match.is_none() {
+            first_match = Some(value_index);
+        }
+        if let Some(previous) = previous_match {
+            gap_penalty += value_index.saturating_sub(previous + 1);
+        }
+        previous_match = Some(value_index);
+        query_index += 1;
+        if query_index == query_chars.len() {
+            let length_penalty = value_chars.len().saturating_sub(query_chars.len()).min(64);
+            return Some(first_match.unwrap_or(0) * 2 + gap_penalty * 4 + length_penalty);
+        }
+    }
+    None
+}
+
+fn score_token_coverage(value: &str, query: &str) -> Option<usize> {
+    let tokens: Vec<&str> = query.split(' ').filter(|token| !token.is_empty()).collect();
+    if tokens.len() <= 1 {
+        return None;
+    }
+    let value_chars: Vec<char> = value.chars().collect();
+    let mut offset = 0usize;
+    let mut total_distance = 0usize;
+    for token in tokens {
+        let token_chars: Vec<char> = token.chars().collect();
+        if token_chars.is_empty() || token_chars.len() > value_chars.len().saturating_sub(offset) {
+            return None;
+        }
+        let available = value_chars.len().saturating_sub(token_chars.len());
+        let mut found = None;
+        for start in offset..=available {
+            let end = start + token_chars.len();
+            if value_chars[start..end] == token_chars[..] {
+                found = Some(start);
+                break;
+            }
+        }
+        let index = found?;
+        total_distance += index - offset;
+        offset = index + token_chars.len();
+    }
+    Some(total_distance)
+}
+
+fn score_normalized_discovery_text(value: &str, query: &str, allow_fuzzy: bool) -> Option<usize> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    if value.is_empty() {
+        return None;
+    }
+    let compact_value = compact_normalized_text(value);
+    let compact_query = compact_normalized_text(query);
+    if value == query || compact_value == compact_query {
+        return Some(0);
+    }
+    if value.starts_with(query) || compact_value.starts_with(compact_query.as_str()) {
+        return Some(10);
+    }
+    let word_prefix = value
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .position(|word| word.starts_with(query));
+    if let Some(index) = word_prefix {
+        return Some(20 + index);
+    }
+    let boundary_needle = format!(" {query}");
+    if let Some(index) = value.find(&boundary_needle) {
+        return Some(30 + value[..index].chars().count());
+    }
+    if let Some(index) = value.find(query) {
+        return Some(40 + value[..index].chars().count());
+    }
+    if let Some(distance) = score_token_coverage(value, query) {
+        return Some(80 + distance);
+    }
+    if !allow_fuzzy {
+        return None;
+    }
+    if let Some(subsequence) = score_subsequence_match(&compact_value, &compact_query) {
+        return Some(120 + subsequence);
+    }
+    None
+}
+
+fn humanize_provider_command_name(command: &str) -> String {
+    command
+        .split(|ch| ch == '-' || ch == '_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn provider_command_menu_title(command: &str) -> String {
+    match normalize_composer_slash_command_name(command).as_str() {
+        "clear" => "Clear".to_string(),
+        "compact" => "Compact Context".to_string(),
+        "model" => "Model".to_string(),
+        "fast" => "Fast Mode".to_string(),
+        "plan" => "Plan Mode".to_string(),
+        "debug" => "Debug Mode".to_string(),
+        "default" => "Default Mode".to_string(),
+        "review" => "Code Review".to_string(),
+        "fork" => "Fork".to_string(),
+        "side" => "Sidechat".to_string(),
+        "status" => "Status".to_string(),
+        "subagents" => "Subagents".to_string(),
+        "feedback" => "Feedback Synara".to_string(),
+        _ => humanize_provider_command_name(command),
+    }
+}
+
+pub(crate) fn provider_slash_menu_items(
+    provider: &str,
+    command_names: &[String],
+    query: &str,
+) -> Vec<ComposerMenuItem> {
+    let available_app_commands = builtin_slash_command_names();
+    let normalized_query = normalize_provider_discovery_text(query);
+    let mut ranked = command_names
+        .iter()
+        .enumerate()
+        .filter_map(|(index, raw)| {
+            let name = raw.trim();
+            let normalized = normalize_composer_slash_command_name(name);
+            if normalized.is_empty()
+                || should_hide_provider_native_command(
+                    provider,
+                    &normalized,
+                    &available_app_commands,
+                )
+            {
+                return None;
+            }
+            let score = if normalized_query.is_empty() {
+                0
+            } else {
+                provider_native_search_terms(provider, &normalized)
+                    .iter()
+                    .filter_map(|term| {
+                        score_normalized_discovery_text(
+                            &normalize_provider_discovery_text(term),
+                            &normalized_query,
+                            true,
+                        )
+                    })
+                    .min()?
+            };
+            Some((score, index, name))
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    ranked
+        .into_iter()
+        .map(|(_, _, name)| ComposerMenuItem {
+            id: format!("provider-command:{provider}:{name}"),
+            label: provider_command_menu_title(name),
+            description: format!("Run {provider} native command"),
+            insert: format!("/{name}"),
+        })
+        .collect()
+}
+
+fn provider_slash_menu_items_for_state(s: &ShellState, query: &str) -> Vec<ComposerMenuItem> {
+    let Some((provider, instance_id, _, _)) = crate::selected_model_runtime_context(s) else {
+        return Vec::new();
+    };
+    let Some(command_names) = s
+        .model_native_commands
+        .get(&(instance_id, provider.clone()))
+    else {
+        return Vec::new();
+    };
+    provider_slash_menu_items(&provider, command_names, query)
 }
 
 pub(crate) fn mention_menu(s: &ShellState) -> Option<ComposerMenuSnapshot> {
@@ -1367,15 +1655,37 @@ pub(crate) fn mention_menu(s: &ShellState) -> Option<ComposerMenuSnapshot> {
     })
 }
 
-pub(crate) fn slash_menu(s: &ShellState) -> Option<ComposerMenuSnapshot> {
-    let items = slash_menu_items(&s.prompt.text);
-    if items.is_empty() {
+struct ComposerSlashMenuSections {
+    built_in: Vec<ComposerMenuItem>,
+    provider: Vec<ComposerMenuItem>,
+}
+
+impl ComposerSlashMenuSections {
+    fn items(&self) -> Vec<ComposerMenuItem> {
+        self.built_in
+            .iter()
+            .chain(self.provider.iter())
+            .cloned()
+            .collect()
+    }
+}
+
+fn composer_slash_menu_sections(s: &ShellState) -> Option<ComposerSlashMenuSections> {
+    let query = slash_menu_query(&s.prompt.text)?;
+    let built_in = slash_menu_items(&s.prompt.text);
+    let provider = provider_slash_menu_items_for_state(s, query);
+    if built_in.is_empty() && provider.is_empty() {
         return None;
     }
+    Some(ComposerSlashMenuSections { built_in, provider })
+}
+
+pub(crate) fn slash_menu(s: &ShellState) -> Option<ComposerMenuSnapshot> {
+    let sections = composer_slash_menu_sections(s)?;
     Some(ComposerMenuSnapshot {
         kind: ComposerMenuKind::Slash,
         at_byte: 0,
-        items,
+        items: sections.items(),
     })
 }
 
@@ -3276,20 +3586,74 @@ pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
         .child(stack)
 }
 
+fn slash_menu_row(
+    s: &ShellState,
+    t: &Synara,
+    item: &ComposerMenuItem,
+    index: usize,
+    active_index: Option<usize>,
+    icons: &[&'static rune::Icon; 8],
+    provider_row: bool,
+) -> El {
+    let name = item.label.clone();
+    let desc = item.description.clone();
+    let cmd = item.insert.clone();
+    let active_bg = if active_index == Some(index) {
+        crate::theme::c(if s.ui_dark_theme() { "#ffffff" } else { "#000000" }).alpha(0.08)
+    } else {
+        Color::TRANSPARENT
+    };
+    let ic: &'static rune::Icon = if provider_row {
+        &crate::central_icons::CI_ROBOT
+    } else {
+        icons[index % icons.len()]
+    };
+    crate::motion::interactive_row(
+        row()
+            .key(format!("slash-cmd-{index}"))
+            .role("button")
+            .label(name.clone())
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .gap(7.0)
+            .radius(7.0)
+            .fill(active_bg)
+            .items_center()
+            .child(rune::icon(ic, 12.0).color(t.muted_foreground))
+            .child(text(name).font(type_::LABEL).color(t.foreground))
+            .child(
+                el().key(format!("slash-cmd-{index}-desc"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(desc)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.muted_foreground)
+                            .truncate(),
+                    ),
+            )
+            .child(text(cmd.clone()).font(type_::MONO_CAPTION).color(t.muted_foreground)),
+        t.chip_fill,
+    )
+    .on_press(move |s: &mut ShellState| {
+        choose_slash_menu_item(s, &cmd);
+    })
+}
+
 /// Frosted-glass `/` slash-command popover anchored above the composer surface,
 /// matching upstream `composerPickerStyles.ts` (`bg-popover/70` + `backdrop-blur-2xl`).
 pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
-    let items = slash_menu_items(&s.prompt.text);
-    if items.is_empty() {
-        let trimmed = s.prompt.text.trim_start();
-        let trigger =
-            trimmed.starts_with('/') && !trimmed.chars().any(char::is_whitespace);
+    let trimmed = s.prompt.text.trim_start();
+    let trigger = trimmed.starts_with('/') && !trimmed.chars().any(char::is_whitespace);
+    let Some(sections) = composer_slash_menu_sections(s) else {
         return el().key(if trigger {
             "slash-popover-empty"
         } else {
             "slash-popover-none"
         });
-    }
+    };
+    let items = sections.items();
     let active_index = resolve_composer_highlight_index(
         s.composer_menu_highlighted_id.as_deref(),
         &items,
@@ -3313,61 +3677,59 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
         .gap(1.0)
         .radius(12.0)
         .fill(crate::theme::c(if s.ui_dark_theme() { "#18181a" } else { "#ffffff" }).alpha(0.74))
-        .border(1.0, crate::theme::c(if s.ui_dark_theme() { "#ffffff1a" } else { "#00000018" }))
-        .child(
+        .border(1.0, crate::theme::c(if s.ui_dark_theme() { "#ffffff1a" } else { "#00000018" }));
+    let mut row_index = 0usize;
+    if !sections.built_in.is_empty() {
+        panel = panel.child(
             el().key("slash-section-hdr")
                 .px(8.0)
                 .pt(3.0)
                 .pb(5.0)
                 .child(text("Built-in").font(type_::MONO_CAPTION).color(t.muted_foreground)),
         );
-    for (idx, item) in items.iter().enumerate() {
-        let name = item.label.clone();
-        let desc = item.description.clone();
-        let cmd = item.insert.clone();
-        let active_bg = if active_index == Some(idx) {
-            crate::theme::c(if s.ui_dark_theme() { "#ffffff" } else { "#000000" }).alpha(0.08)
-        } else {
-            Color::TRANSPARENT
-        };
-        let ic = icons[idx % icons.len()];
-        panel = panel.child(
-            crate::motion::interactive_row(
-                row()
-                    .key(format!("slash-cmd-{idx}"))
-                    .role("button")
-                    .label(name.clone())
-                    .w_full()
-                    .px(8.0)
-                    .py(6.0)
-                    .gap(7.0)
-                    .radius(7.0)
-                    .fill(active_bg)
-                    .items_center()
-                    .child(rune::icon(ic, 12.0).color(t.muted_foreground))
-                    .child(text(name).font(type_::LABEL).color(t.foreground))
-                    .child(
-                        el().key(format!("slash-cmd-{idx}-desc"))
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .child(text(desc).font(type_::MONO_CAPTION).color(t.muted_foreground).truncate()),
-                    )
-                    .child(text(cmd.clone()).font(type_::MONO_CAPTION).color(t.muted_foreground)),
-                t.chip_fill,
-            )
-            .on_press(move |s: &mut ShellState| {
-                choose_slash_menu_item(s, &cmd);
-            }),
-        );
+        for item in &sections.built_in {
+            panel = panel.child(slash_menu_row(
+                s,
+                t,
+                item,
+                row_index,
+                active_index,
+                &icons,
+                false,
+            ));
+            row_index += 1;
+        }
     }
-    panel = panel
-        .child(el().key("slash-sep").w_full().h(1.0).mt(3.0).mb(2.0).fill(t.border))
-        .child(
+    if !sections.provider.is_empty() {
+        if row_index > 0 {
+            panel = panel.child(
+                el().key("slash-sep")
+                    .w_full()
+                    .h(1.0)
+                    .mt(3.0)
+                    .mb(2.0)
+                    .fill(t.border),
+            );
+        }
+        panel = panel.child(
             el().key("slash-provider-hdr")
                 .px(8.0)
                 .py(3.0)
                 .child(text("Provider").font(type_::MONO_CAPTION).color(t.muted_foreground.alpha(0.55))),
         );
+        for item in &sections.provider {
+            panel = panel.child(slash_menu_row(
+                s,
+                t,
+                item,
+                row_index,
+                active_index,
+                &icons,
+                true,
+            ));
+            row_index += 1;
+        }
+    }
     let floating = crate::motion::popover_motion(panel);
     rune_kit::popover::anchored(k, floating, "composer-column", rune_kit::Placement::TopStart, 8.0)
 }

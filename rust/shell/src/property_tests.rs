@@ -7586,3 +7586,185 @@ fn composer_mention_menu_keyboard_navigation_and_tab_enter_selection() {
     assert_eq!(rt.state.prompt.text, format!("inspect @{selected_insert} "));
     assert_eq!(rt.state.composer_menu_highlighted_id, None);
 }
+
+fn composer_provider_menu_test_state(
+    provider: &str,
+    instance_id: &str,
+    commands: &[&str],
+) -> crate::state::ShellState {
+    let mut state = composer_menu_test_state();
+    state.provider_account_options.push(crate::state::ProviderAccountOption {
+        instance_id: instance_id.into(),
+        provider: provider.into(),
+        label: "Personal".into(),
+        enabled: true,
+        is_default: true,
+        accent_color: String::new(),
+    });
+    state.models.push(crate::state::ModelOption {
+        provider: provider.into(),
+        slug: "test-model".into(),
+        name: "Test Model".into(),
+    });
+    state.model_native_commands.insert(
+        (instance_id.into(), provider.into()),
+        commands.iter().map(|command| command.to_string()).collect(),
+    );
+    crate::commit_model_selection_for_instance(
+        &mut state,
+        provider,
+        instance_id,
+        "test-model",
+        "Test Model",
+    );
+    state
+}
+
+#[test]
+fn composer_provider_native_slash_rows_match_collision_filters_and_aliases() {
+    use crate::composer::{
+        active_composer_menu, provider_slash_menu_items, ComposerMenuKind,
+    };
+
+    let commands: Vec<String> = [
+        "automation",
+        "compact",
+        "clear",
+        "config",
+        "debug",
+        "default",
+        "export",
+        "feedback",
+        "fork",
+        "goal",
+        "rename",
+        "review",
+    ]
+    .iter()
+    .map(|command| command.to_string())
+    .collect();
+    let items = provider_slash_menu_items("claudeAgent", &commands, "");
+    let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "provider-command:claudeAgent:compact",
+            "provider-command:claudeAgent:clear",
+            "provider-command:claudeAgent:config",
+            "provider-command:claudeAgent:rename",
+            "provider-command:claudeAgent:review",
+        ],
+        "app-owned and non-colliding commands follow upstream hide rules"
+    );
+    assert_eq!(items[0].label, "Compact Context");
+    assert_eq!(items[0].description, "Run claudeAgent native command");
+    assert_eq!(items[0].insert, "/compact");
+    assert_eq!(items[1].label, "Clear");
+    assert_eq!(items[2].label, "Config");
+    assert_eq!(items[3].label, "Rename");
+    assert_eq!(items[4].label, "Code Review");
+
+    let reset = provider_slash_menu_items("claudeAgent", &commands, "reset");
+    assert_eq!(reset.len(), 1);
+    assert_eq!(reset[0].id, "provider-command:claudeAgent:clear");
+    let settings = provider_slash_menu_items("claudeAgent", &commands, "settings");
+    assert_eq!(settings.len(), 1);
+    assert_eq!(settings[0].id, "provider-command:claudeAgent:config");
+    let compact = provider_slash_menu_items("claudeAgent", &commands, "compact");
+    assert_eq!(compact.len(), 1);
+    assert_eq!(compact[0].insert, "/compact");
+    assert!(
+        provider_slash_menu_items("codex", &["clear".to_string()], "reset").is_empty(),
+        "native aliases are Claude-specific"
+    );
+    assert!(
+        provider_slash_menu_items("codex", &["review".to_string()], "").is_empty(),
+        "codex keeps the app-owned /review command"
+    );
+    assert!(
+        provider_slash_menu_items("opencode", &["review".to_string()], "").is_empty(),
+        "opencode keeps the app-owned /review command"
+    );
+    let hyphenated = provider_slash_menu_items(
+        "claudeAgent",
+        &["remote-control".to_string()],
+        "remote-control",
+    );
+    assert_eq!(hyphenated.len(), 1);
+    assert_eq!(hyphenated[0].label, "Remote Control");
+    assert_eq!(hyphenated[0].insert, "/remote-control");
+
+    let mut state = composer_provider_menu_test_state(
+        "claudeAgent",
+        "claudeAgent",
+        &["compact", "automation"],
+    );
+    state.prompt = rune::TextEdit::new("/");
+    let menu = active_composer_menu(&state).expect("slash menu");
+    assert_eq!(menu.kind, ComposerMenuKind::Slash);
+    assert_eq!(menu.items.len(), 9, "eight built-ins plus one visible native row");
+    assert_eq!(menu.items[8].id, "provider-command:claudeAgent:compact");
+    assert_eq!(menu.items[8].label, "Compact Context");
+}
+
+#[test]
+fn composer_provider_native_slash_selection_preserves_keyboard_and_attachments() {
+    let mut state = composer_provider_menu_test_state(
+        "claudeAgent",
+        "claudeAgent",
+        &["compact", "clear"],
+    );
+    state.prompt = rune::TextEdit::new("/comp");
+    state.attachments.push("pasted.png".into());
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("prompt", true));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, "/compact ");
+    assert_eq!(rt.state.composer_menu_highlighted_id, None);
+    assert_eq!(rt.state.attachments, vec!["pasted.png".to_string()]);
+
+    let mut state = composer_provider_menu_test_state("claudeAgent", "claudeAgent", &["compact"]);
+    state.prompt = rune::TextEdit::new("/");
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("prompt", true));
+    rt.frame(0.0);
+    for _ in 0..8 {
+        rt.key(rune::KeyEvent { key: rune::Key::Down, mods: rune::Mods::default() });
+        rt.frame(0.0);
+    }
+    assert_eq!(
+        rt.state.composer_menu_highlighted_id.as_deref(),
+        Some("provider-command:claudeAgent:compact"),
+        "arrow navigation walks from built-in rows into provider rows"
+    );
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, "/compact ");
+    assert_eq!(rt.state.composer_menu_highlighted_id, None);
+}
+
+#[test]
+fn composer_slash_overlay_renders_and_selects_provider_native_rows() {
+    let mut state = composer_provider_menu_test_state("claudeAgent", "claudeAgent", &["compact"]);
+    state.prompt = rune::TextEdit::new("/");
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("slash-popover").is_some());
+    assert!(rt.presented("slash-provider-hdr").is_some());
+    let provider_row = rt
+        .presented("slash-cmd-8")
+        .expect("provider native command row")
+        .0;
+    let x = provider_row[0] + provider_row[2] * 0.5;
+    let y = provider_row[1] + provider_row[3] * 0.5;
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, "/compact ");
+    assert_eq!(rt.state.composer_menu_highlighted_id, None);
+}
