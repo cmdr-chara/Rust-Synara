@@ -16,11 +16,12 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
-use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::acp_runner::{
-    append_activity, append_assistant_text, err, session_set_event, set_session, set_turn_state,
+    AssistantTextTracker, append_activity, err, next_provider_runtime_sequence,
+    session_set_event, set_session, set_turn_state, turn_start_delivery_mode,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
@@ -730,6 +731,289 @@ fn runtime_overrides(runtime_mode: &str) -> Value {
     }
 }
 
+const CODEX_TOOL_LIFECYCLE_ITEM_TYPES: &[&str] = &[
+    "command_execution",
+    "file_change",
+    "mcp_tool_call",
+    "dynamic_tool_call",
+    "collab_agent_tool_call",
+    "web_search",
+    "image_view",
+    "image_generation",
+];
+
+fn codex_normalize_item_type(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len() + 8);
+    let mut previous: Option<char> = None;
+    for ch in raw.trim().chars() {
+        if matches!(ch, '.' | '_' | '/' | '-') || ch.is_whitespace() {
+            if !normalized.is_empty() && !normalized.ends_with(' ') {
+                normalized.push(' ');
+            }
+            previous = Some(' ');
+            continue;
+        }
+        if ch.is_uppercase()
+            && previous.is_some_and(|prev| prev.is_ascii_lowercase() || prev.is_ascii_digit())
+        {
+            normalized.push(' ');
+        }
+        normalized.push(ch.to_ascii_lowercase());
+        previous = Some(ch);
+    }
+    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn codex_is_generated_image_item_type(raw: &str) -> bool {
+    let compact = raw
+        .trim()
+        .chars()
+        .filter(|ch| !matches!(ch, '.' | '_' | '/' | '-') && !ch.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        compact.as_str(),
+        "imagegeneration" | "imagegenerationcall" | "imagegenerationend"
+    )
+}
+
+fn codex_canonical_item_type(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "unknown";
+    }
+    if codex_is_generated_image_item_type(trimmed) {
+        return "image_generation";
+    }
+    let normalized = codex_normalize_item_type(trimmed);
+    if normalized == "sub agent activity" {
+        return "collab_agent_tool_call";
+    }
+    if normalized.contains("user") {
+        return "user_message";
+    }
+    if normalized.contains("agent message") || normalized.contains("assistant") {
+        return "assistant_message";
+    }
+    if normalized.contains("reasoning") || normalized.contains("thought") {
+        return "reasoning";
+    }
+    if normalized.contains("plan") || normalized.contains("todo") {
+        return "plan";
+    }
+    if normalized.contains("command") {
+        return "command_execution";
+    }
+    if normalized.contains("file change") || normalized.contains("patch") || normalized.contains("edit") {
+        return "file_change";
+    }
+    if normalized.contains("mcp") {
+        return "mcp_tool_call";
+    }
+    if normalized.contains("dynamic tool") {
+        return "dynamic_tool_call";
+    }
+    if normalized.contains("collab") || normalized.contains("sub agent") {
+        return "collab_agent_tool_call";
+    }
+    if normalized.contains("web search") {
+        return "web_search";
+    }
+    if normalized.contains("image") {
+        return "image_view";
+    }
+    if normalized.contains("review entered") || normalized.contains("entered review") {
+        return "review_entered";
+    }
+    if normalized.contains("review exited") || normalized.contains("exited review") {
+        return "review_exited";
+    }
+    if normalized.contains("compact") {
+        return "context_compaction";
+    }
+    if normalized.contains("error") {
+        return "error";
+    }
+    "unknown"
+}
+
+fn codex_is_tool_lifecycle_item_type(item_type: &str) -> bool {
+    CODEX_TOOL_LIFECYCLE_ITEM_TYPES.contains(&item_type)
+}
+
+fn codex_item_source(params: &Value) -> &Value {
+    params
+        .get("item")
+        .filter(|value| value.is_object())
+        .unwrap_or(params)
+}
+
+fn codex_item_type_from_params(params: &Value) -> Option<&str> {
+    let source = codex_item_source(params);
+    source
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| source.get("kind").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn codex_is_row_making_event(method: &str, params: &Value) -> bool {
+    match method {
+        "item/started" | "item/updated" | "item/completed" => {
+            let Some(raw_type) = codex_item_type_from_params(params) else {
+                return false;
+            };
+            let canonical = codex_canonical_item_type(raw_type);
+            codex_is_tool_lifecycle_item_type(canonical) || canonical == "context_compaction"
+        }
+        "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => true,
+        "item/tool/requestUserInput/answered" => true,
+        "error" => params
+            .get("willRetry")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn codex_joined_content_text(value: &Value) -> Option<String> {
+    let items = value.as_array()?;
+    let mut parts = Vec::new();
+    for entry in items {
+        let text = match entry {
+            Value::String(text) => Some(text.as_str()),
+            Value::Object(map) => map
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| map.get("summary").and_then(Value::as_str)),
+            _ => None,
+        };
+        if let Some(text) = text {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+fn codex_assistant_completion_text(params: &Value) -> Option<String> {
+    let source = codex_item_source(params);
+    for key in ["content", "text", "summary"] {
+        let Some(value) = source.get(key) else {
+            continue;
+        };
+        let candidate = match value {
+            Value::String(text) => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            Value::Array(_) => codex_joined_content_text(value),
+            Value::Object(map) => map
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string),
+            _ => None,
+        };
+        if let Some(candidate) = candidate {
+            return Some(candidate);
+        }
+    }
+    params
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn codex_accumulate_completion_text(accumulator: &mut Option<String>, text: Option<String>) {
+    let Some(text) = text.filter(|value| !value.trim().is_empty()) else {
+        return;
+    };
+    match accumulator {
+        Some(existing) if existing == &text => {}
+        Some(existing) => existing.push_str(&text),
+        None => *accumulator = Some(text),
+    }
+}
+
+fn codex_assistant_message_has_text(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: &str,
+) -> Result<bool, WsErr> {
+    conn.query_row(
+        "SELECT text FROM projection_thread_messages \
+         WHERE thread_id = ?1 AND message_id = ?2",
+        params![thread_id, message_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map(|text| text.is_some_and(|value| !value.is_empty()))
+    .map_err(|e| err(format!("assistant message lookup: {e}")))
+}
+
+fn apply_codex_assistant_runtime_event(
+    conn: &Connection,
+    tracker: &AssistantTextTracker,
+    completion_text: &mut Option<String>,
+    method: &str,
+    params: &Value,
+    runtime_sequence: i64,
+    child_owned: bool,
+) {
+    if child_owned {
+        return;
+    }
+    if codex_is_row_making_event(method, params) {
+        tracker.flush_as_row_boundary_with_conn(conn);
+    }
+    match method {
+        "item/agentMessage/delta" => {
+            let delta = params
+                .get("delta")
+                .and_then(Value::as_str)
+                .or_else(|| params.get("text").and_then(Value::as_str));
+            if let Some(delta) = delta {
+                tracker.push_chunk(delta, &iso_now_ms(), runtime_sequence);
+            }
+        }
+        "item/completed" => {
+            let item_type = codex_item_type_from_params(params)
+                .map(codex_canonical_item_type)
+                .unwrap_or("unknown");
+            if matches!(item_type, "assistant_message" | "review_exited") {
+                codex_accumulate_completion_text(
+                    completion_text,
+                    codex_assistant_completion_text(params),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn finish_codex_assistant_message(
+    conn: &Connection,
+    tracker: &AssistantTextTracker,
+    completion_text: Option<&str>,
+    thread_id: &str,
+    message_id: &str,
+    attachments_dir: &std::path::Path,
+) -> Result<bool, WsErr> {
+    let fallback_text = if codex_assistant_message_has_text(conn, thread_id, message_id)? {
+        None
+    } else {
+        completion_text
+    };
+    tracker.finish_with_conn_and_fallback(conn, attachments_dir, fallback_text)
+}
+
 fn parse_codex_user_input_questions(params: &Value) -> Vec<Value> {
     params
         .get("questions")
@@ -812,6 +1096,7 @@ struct CodexApprovalCtx {
     turn_id: String,
     runtime_mode: String,
     cancelled: Arc<AtomicBool>,
+    assistant_text: Option<Arc<AssistantTextTracker>>,
 }
 
 fn codex_request_kind(method: &str) -> Option<&'static str> {
@@ -988,6 +1273,9 @@ impl Rpc {
             }));
             return;
         }
+        if let Some(assistant_text) = ctx.assistant_text.as_deref() {
+            assistant_text.flush_as_row_boundary();
+        }
         let request_id = uuid_v4();
         let now = iso_now_ms();
         if let Ok(c) = open_state_rw() {
@@ -1099,6 +1387,9 @@ impl Rpc {
                 .to_string()
         };
         let now = iso_now_ms();
+        if let Some(assistant_text) = ctx.assistant_text.as_deref() {
+            assistant_text.flush_as_row_boundary();
+        }
         if let Ok(c) = open_state_rw() {
             let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
             if let Err(e) = c.execute(
@@ -2050,6 +2341,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         &assistant_msg_id,
         &now,
     )?;
+    let assistant_delivery_mode = turn_start_delivery_mode(&conn, thread_id, message_id);
+    let assistant_text = Arc::new(AssistantTextTracker::new(
+        assistant_delivery_mode == "buffered",
+        thread_id,
+        &assistant_msg_id,
+        &turn_id,
+    ));
     let turn_runtime_mode: String = conn
         .query_row(
             "SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1",
@@ -2137,6 +2435,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         turn_id: turn_id.clone(),
         runtime_mode: turn_runtime_mode.clone(),
         cancelled: cancelled.clone(),
+        assistant_text: Some(assistant_text.clone()),
     };
     let (mut child, mut rpc, reused_thread) =
         if let Some(mut parked) = take_parked(thread_id, &launch_key) {
@@ -2345,9 +2644,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             Some(&provider_thread_id),
         )?;
 
-        let mut text_buf = String::new();
         let mut flushed_first_word = false;
         let mut last_flush = std::time::Instant::now();
+        let mut completion_text: Option<String> = None;
         // codex multi-agent v2: agentThreadId -> (child thread id, child message id)
         let mut subagent_threads: std::collections::HashMap<String, (String, String)> =
             std::collections::HashMap::new();
@@ -2355,15 +2654,39 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         // the main thread so child transcripts grow live instead of at exit.
         let mut child_text_bufs: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
-        let terminal = loop {
-            let v = rpc.read_msg()?;
+        let terminal: Result<&str, WsErr> = loop {
+            let v = match rpc.read_msg() {
+                Ok(value) => value,
+                Err(error) => break Err(error),
+            };
             let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+            let params = v.get("params").unwrap_or(&v);
+            let runtime_sequence = if method.is_empty() {
+                None
+            } else {
+                Some(next_provider_runtime_sequence())
+            };
             if !method.is_empty() {
                 crate::orchestration_engine::persist_runtime_event(
                     thread_id,
                     Some(&turn_id),
                     method,
-                    v.get("params").unwrap_or(&v),
+                    params,
+                );
+            }
+            let owner = event_thread_id(&v);
+            let child_owned = owner
+                .as_ref()
+                .is_some_and(|thread| subagent_threads.contains_key(thread));
+            if let Some(runtime_sequence) = runtime_sequence {
+                apply_codex_assistant_runtime_event(
+                    &conn,
+                    &assistant_text,
+                    &mut completion_text,
+                    method,
+                    params,
+                    runtime_sequence,
+                    child_owned,
                 );
             }
             if method == "account/rateLimits/updated" {
@@ -2371,7 +2694,6 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                let params = v.get("params").unwrap_or(&Value::Null);
                 crate::provider_usage::persist("codex", params);
                 if let Some(next) =
                     crate::usage_limit::codex_usage_limit_windows(&usage_windows, params, now_ms)
@@ -2427,28 +2749,22 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     }
                 }
                 "item/agentMessage/delta" => {
-                    if let Some(d) = v.pointer("/params/delta").and_then(Value::as_str) {
+                    if let Some(d) = params.get("delta").and_then(Value::as_str) {
                         // Multi-agent v2: events carry the thread they belong
                         // to; a child agent's deltas go to its own transcript.
-                        let owner = event_thread_id(&v);
-                        let child_owned = owner
-                            .as_ref()
-                            .is_some_and(|o| subagent_threads.contains_key(o));
                         if child_owned {
                             child_text_bufs
                                 .entry(owner.unwrap_or_default())
                                 .or_default()
                                 .push_str(d);
-                        } else {
-                            text_buf.push_str(d);
                         }
                     }
                 }
                 "turn/completed" => {
                     final_usage = v.get("params").cloned();
-                    break "completed";
+                    break Ok("completed");
                 }
-                "turn/aborted" => break "cancelled",
+                "turn/aborted" => break Ok("cancelled"),
                 "error" => {
                     let will_retry = v
                         .pointer("/params/willRetry")
@@ -2483,7 +2799,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                             .and_then(Value::as_str)
                             .unwrap_or("codex turn error")
                             .to_string();
-                        return Err(err(msg));
+                        break Err(err(msg));
                     }
                 }
                 "" => {
@@ -2495,19 +2811,12 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     }
                 }
             }
-            let should_flush_first = !flushed_first_word && !text_buf.is_empty();
+            let should_flush_first =
+                !flushed_first_word && assistant_text.has_pending();
             if should_flush_first || last_flush.elapsed().as_millis() >= 60 {
-                if !text_buf.is_empty() {
-                    let _ = append_assistant_text(
-                        &conn,
-                        thread_id,
-                        &assistant_msg_id,
-                        &turn_id,
-                        &text_buf,
-                        true,
-                    );
+                if assistant_text.has_pending() {
+                    assistant_text.flush_pending_with_conn(&conn);
                     flushed_first_word = true;
-                    text_buf.clear();
                 }
                 for (owner, buf) in child_text_bufs.iter_mut() {
                     if buf.is_empty() {
@@ -2532,17 +2841,17 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 buf.clear();
             }
         }
-        if !text_buf.is_empty() {
-            let _ = append_assistant_text(
-                &conn,
-                thread_id,
-                &assistant_msg_id,
-                &turn_id,
-                &text_buf,
-                true,
-            );
+        if let Err(error) = finish_codex_assistant_message(
+            &conn,
+            &assistant_text,
+            completion_text.as_deref(),
+            thread_id,
+            &assistant_msg_id,
+            &crate::provider_attachments::attachments_dir(),
+        ) {
+            eprintln!("codex_runner: final assistant settle failed: {}", error.0);
         }
-        let _ = append_assistant_text(&conn, thread_id, &assistant_msg_id, &turn_id, "", false);
+        let terminal = terminal?;
         Ok(terminal.to_string())
     })();
 
@@ -3402,5 +3711,494 @@ exec python3 '{}' \"$@\"
         assert_eq!(v["sandbox"], "danger-full-access");
         let g = super::runtime_overrides("approval-required");
         assert_eq!(g["approvalPolicy"], "on-request");
+    }
+
+    fn assistant_delivery_test_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE,
+                aggregate_kind TEXT NOT NULL,
+                stream_id TEXT NOT NULL,
+                stream_version INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                occurred_at TEXT NOT NULL,
+                command_id TEXT,
+                causation_event_id TEXT,
+                correlation_id TEXT,
+                actor_kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_command_receipts (
+                command_id TEXT PRIMARY KEY,
+                aggregate_kind TEXT NOT NULL,
+                aggregate_id TEXT NOT NULL,
+                accepted_at TEXT NOT NULL,
+                result_sequence INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT,
+                fingerprint_version INTEGER,
+                command_fingerprint TEXT
+            );
+            CREATE TABLE projection_state (
+                projector TEXT PRIMARY KEY,
+                last_applied_sequence INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                workspace_root TEXT NOT NULL
+            );
+            CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                env_mode TEXT,
+                worktree_path TEXT,
+                working_directory TEXT
+            );
+            CREATE TABLE projection_thread_messages (
+                message_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                turn_id TEXT,
+                role TEXT NOT NULL,
+                text TEXT NOT NULL,
+                is_streaming INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                attachments_json TEXT,
+                source TEXT NOT NULL DEFAULT 'native',
+                starts_new_turn INTEGER NOT NULL DEFAULT 0,
+                async_user_input_json TEXT,
+                PRIMARY KEY (thread_id, message_id)
+            );",
+        )
+        .unwrap();
+        crate::attachments_http::ensure_managed_schema(&conn);
+        conn
+    }
+
+    fn assistant_delivery_test_payloads(conn: &rusqlite::Connection) -> Vec<serde_json::Value> {
+        let mut statement = conn
+            .prepare(
+                "SELECT payload_json FROM orchestration_events \
+                 WHERE event_type = 'thread.message-sent' ORDER BY sequence",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|raw| serde_json::from_str(&raw.unwrap()).unwrap())
+            .collect()
+    }
+
+    fn assistant_delivery_test_row(
+        conn: &rusqlite::Connection,
+        message_id: &str,
+    ) -> Option<(String, i64)> {
+        conn.query_row(
+            "SELECT text, is_streaming FROM projection_thread_messages \
+             WHERE thread_id = 'thread' AND message_id = ?1",
+            rusqlite::params![message_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()
+    }
+
+    #[test]
+    fn classifies_codex_item_types_and_row_making_events() {
+        assert_eq!(super::codex_canonical_item_type("agentMessage"), "assistant_message");
+        assert_eq!(
+            super::codex_canonical_item_type("commandExecution"),
+            "command_execution"
+        );
+        assert_eq!(super::codex_canonical_item_type("mcpToolCall"), "mcp_tool_call");
+        assert_eq!(
+            super::codex_canonical_item_type("subAgentActivity"),
+            "collab_agent_tool_call"
+        );
+        assert_eq!(
+            super::codex_canonical_item_type("image_generation_call"),
+            "image_generation"
+        );
+        assert_eq!(
+            super::codex_canonical_item_type("contextCompaction"),
+            "context_compaction"
+        );
+        assert_eq!(super::codex_canonical_item_type("reasoning"), "reasoning");
+        assert_eq!(super::codex_canonical_item_type("unknownThing"), "unknown");
+
+        assert!(super::codex_is_row_making_event(
+            "item/started",
+            &json!({"item": {"type": "commandExecution"}})
+        ));
+        assert!(super::codex_is_row_making_event(
+            "item/updated",
+            &json!({"item": {"type": "contextCompaction"}})
+        ));
+        assert!(super::codex_is_row_making_event(
+            "item/commandExecution/outputDelta",
+            &json!({})
+        ));
+        assert!(super::codex_is_row_making_event(
+            "item/tool/requestUserInput/answered",
+            &json!({})
+        ));
+        assert!(!super::codex_is_row_making_event(
+            "item/updated",
+            &json!({"item": {"type": "unknown"}})
+        ));
+        assert!(!super::codex_is_row_making_event(
+            "item/updated",
+            &json!({"item": {"type": "agentMessage"}})
+        ));
+    }
+
+    #[test]
+    fn extracts_codex_completion_text_from_items() {
+        assert_eq!(
+            super::codex_assistant_completion_text(&json!({
+                "item": {"type": "agentMessage", "text": " Done. "}
+            })),
+            Some("Done.".to_string())
+        );
+        assert_eq!(
+            super::codex_assistant_completion_text(&json!({
+                "item": {"type": "agentMessage", "content": [
+                    {"text": " First "},
+                    {"type": "output_text", "text": "Second"},
+                    {"text": " "}
+                ]}
+            })),
+            Some("First\n\nSecond".to_string())
+        );
+        assert_eq!(
+            super::codex_assistant_completion_text(&json!({
+                "item": {"type": "agentMessage", "text": "   "}
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn turn_start_delivery_mode_reads_original_turn_request() {
+        let conn = assistant_delivery_test_conn();
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              actor_kind, payload_json, metadata_json) \
+             VALUES ('e1', 'thread', 'thread', 1, 'thread.turn-start-requested', 'now', \
+                     'client', ?1, '{}')",
+            rusqlite::params![json!({
+                "messageId": "msg-buffered",
+                "assistantDeliveryMode": "buffered"
+            })
+            .to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              actor_kind, payload_json, metadata_json) \
+             VALUES ('e2', 'thread', 'thread', 2, 'thread.turn-start-requested', 'now', \
+                     'client', ?1, '{}')",
+            rusqlite::params![json!({"messageId": "msg-default"}).to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            super::turn_start_delivery_mode(&conn, "thread", "msg-buffered"),
+            "buffered"
+        );
+        assert_eq!(
+            super::turn_start_delivery_mode(&conn, "thread", "msg-default"),
+            "streaming"
+        );
+    }
+
+    #[test]
+    fn codex_buffered_delivery_splits_at_tool_and_user_input_rows() {
+        let conn = assistant_delivery_test_conn();
+        let tracker =
+            crate::acp_runner::AssistantTextTracker::new(true, "thread", "msg", "turn");
+        let mut completion_text = None;
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/agentMessage/delta",
+            &json!({"delta": "Plan: "}),
+            101,
+            false,
+        );
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/agentMessage/delta",
+            &json!({"delta": "scan files."}),
+            102,
+            false,
+        );
+        tracker.flush_pending_with_conn(&conn);
+        assert!(assistant_delivery_test_row(&conn, "msg").is_none());
+        assert!(assistant_delivery_test_payloads(&conn).is_empty());
+
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/started",
+            &json!({"item": {"type": "commandExecution", "id": "cmd-1"}}),
+            103,
+            false,
+        );
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/agentMessage/delta",
+            &json!({"delta": "Found: "}),
+            104,
+            false,
+        );
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/tool/requestUserInput/answered",
+            &json!({}),
+            105,
+            false,
+        );
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/agentMessage/delta",
+            &json!({"delta": "a.ts"}),
+            106,
+            false,
+        );
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/completed",
+            &json!({"item": {"type": "agentMessage", "text": "Ignored fallback"}}),
+            107,
+            false,
+        );
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/started",
+            &json!({"item": {"type": "commandExecution"}}),
+            108,
+            true,
+        );
+        assert!(
+            assistant_delivery_test_payloads(&conn).is_empty(),
+            "buffered delivery holds text until completion"
+        );
+
+        assert!(
+            super::finish_codex_assistant_message(
+                &conn,
+                &tracker,
+                completion_text.as_deref(),
+                "thread",
+                "msg",
+                &std::env::temp_dir(),
+            )
+            .unwrap()
+        );
+        let payloads = assistant_delivery_test_payloads(&conn);
+        assert_eq!(payloads.len(), 4);
+        assert_eq!(payloads[0]["text"], "Plan: scan files.");
+        assert_eq!(payloads[0]["segmentSequence"], 101);
+        assert!(payloads[0]["segmentStartedAt"].is_string());
+        assert_eq!(payloads[1]["text"], "Found: ");
+        assert_eq!(payloads[1]["segmentSequence"], 104);
+        assert!(payloads[1]["segmentStartedAt"].is_string());
+        assert_eq!(payloads[2]["text"], "a.ts");
+        assert_eq!(payloads[2]["segmentSequence"], 106);
+        assert!(payloads[2]["segmentStartedAt"].is_string());
+        assert_eq!(payloads[3]["streaming"], false);
+        assert_eq!(payloads[3]["text"], "Plan: scan files.Found: a.ts");
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "msg").unwrap(),
+            ("Plan: scan files.Found: a.ts".to_string(), 0)
+        );
+    }
+
+    #[test]
+    fn codex_buffered_delivery_uses_completion_text_when_no_deltas_arrive() {
+        let conn = assistant_delivery_test_conn();
+        let tracker =
+            crate::acp_runner::AssistantTextTracker::new(true, "thread", "msg", "turn");
+        let mut completion_text = None;
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/completed",
+            &json!({"item": {"type": "agentMessage", "text": "Completed answer"}}),
+            201,
+            false,
+        );
+        assert!(
+            super::finish_codex_assistant_message(
+                &conn,
+                &tracker,
+                completion_text.as_deref(),
+                "thread",
+                "msg",
+                &std::env::temp_dir(),
+            )
+            .unwrap()
+        );
+        let payloads = assistant_delivery_test_payloads(&conn);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["text"], "Completed answer");
+        assert!(payloads[0].get("segmentStartedAt").is_none());
+        assert_eq!(payloads[1]["streaming"], false);
+        assert_eq!(payloads[1]["text"], "Completed answer");
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "msg").unwrap(),
+            ("Completed answer".to_string(), 0)
+        );
+    }
+
+    #[test]
+    fn codex_streaming_delivery_does_not_duplicate_completion_fallback() {
+        let conn = assistant_delivery_test_conn();
+        let tracker =
+            crate::acp_runner::AssistantTextTracker::new(false, "thread", "msg", "turn");
+        let mut completion_text = None;
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/agentMessage/delta",
+            &json!({"delta": "Live answer"}),
+            301,
+            false,
+        );
+        tracker.flush_pending_with_conn(&conn);
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "msg").unwrap(),
+            ("Live answer".to_string(), 1)
+        );
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &tracker,
+            &mut completion_text,
+            "item/completed",
+            &json!({"item": {"type": "agentMessage", "text": "Live answer"}}),
+            302,
+            false,
+        );
+        assert!(
+            super::finish_codex_assistant_message(
+                &conn,
+                &tracker,
+                completion_text.as_deref(),
+                "thread",
+                "msg",
+                &std::env::temp_dir(),
+            )
+            .unwrap()
+        );
+        let payloads = assistant_delivery_test_payloads(&conn);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["text"], "Live answer");
+        assert_eq!(payloads[0]["streaming"], true);
+        assert_eq!(payloads[1]["text"], "Live answer");
+        assert_eq!(payloads[1]["streaming"], false);
+        assert_eq!(
+            assistant_delivery_test_row(&conn, "msg").unwrap(),
+            ("Live answer".to_string(), 0)
+        );
+    }
+
+    #[test]
+    fn codex_buffered_delivery_spills_at_24k_utf16_units() {
+        let conn = assistant_delivery_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let emoji = "🙂".repeat(12_000);
+        assert_eq!(emoji.encode_utf16().count(), 24_000);
+
+        let within_cap =
+            crate::acp_runner::AssistantTextTracker::new(true, "thread", "fits", "turn");
+        let mut completion_text = None;
+        super::apply_codex_assistant_runtime_event(
+            &conn,
+            &within_cap,
+            &mut completion_text,
+            "item/agentMessage/delta",
+            &json!({"delta": emoji}),
+            401,
+            false,
+        );
+        within_cap.flush_pending_with_conn(&conn);
+        assert!(
+            super::finish_codex_assistant_message(
+                &conn,
+                &within_cap,
+                completion_text.as_deref(),
+                "thread",
+                "fits",
+                &attachments_dir,
+            )
+            .unwrap()
+        );
+        let within_payloads = assistant_delivery_test_payloads(&conn);
+        assert_eq!(within_payloads.len(), 2);
+        assert!(within_payloads[0]["segmentStartedAt"].is_string());
+        assert_eq!(within_payloads[0]["segmentSequence"], 401);
+        assert_eq!(within_payloads[1]["text"], emoji);
+
+        let oversized_conn = assistant_delivery_test_conn();
+        let over_cap =
+            crate::acp_runner::AssistantTextTracker::new(true, "thread", "spilled", "turn");
+        let mut completion_text = None;
+        super::apply_codex_assistant_runtime_event(
+            &oversized_conn,
+            &over_cap,
+            &mut completion_text,
+            "item/agentMessage/delta",
+            &json!({"delta": format!("{emoji}x")}),
+            402,
+            false,
+        );
+        over_cap.flush_pending_with_conn(&oversized_conn);
+        let spilled_payloads = assistant_delivery_test_payloads(&oversized_conn);
+        assert_eq!(spilled_payloads.len(), 1, "spill flushes immediately");
+        assert!(spilled_payloads[0].get("segmentStartedAt").is_none());
+        assert_eq!(
+            spilled_payloads[0]["text"].as_str().unwrap().encode_utf16().count(),
+            24_001
+        );
+        assert!(
+            super::finish_codex_assistant_message(
+                &oversized_conn,
+                &over_cap,
+                completion_text.as_deref(),
+                "thread",
+                "spilled",
+                &attachments_dir,
+            )
+            .unwrap()
+        );
+        let spilled_payloads = assistant_delivery_test_payloads(&oversized_conn);
+        assert_eq!(spilled_payloads.len(), 2);
+        assert_eq!(spilled_payloads[1]["streaming"], false);
+        assert_eq!(
+            assistant_delivery_test_row(&oversized_conn, "spilled").unwrap(),
+            (format!("{emoji}x"), 0)
+        );
     }
 }
