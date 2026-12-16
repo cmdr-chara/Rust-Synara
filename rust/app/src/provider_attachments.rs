@@ -8,6 +8,8 @@
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use crate::attachments_http::{
     ensure_managed_schema, inferred_attachment_extension, is_managed_attachment_id,
@@ -429,6 +431,9 @@ pub fn image_blocks(attachments: &[Value]) -> Result<Vec<Value>, WsErr> {
 
 const PROVIDER_SEND_TURN_MAX_ATTACHMENTS: usize = 20;
 const PROVIDER_SEND_TURN_MAX_INPUT_CHARS: usize = 120_000;
+/// Upstream `PROVIDER_SEND_TURN_MAX_IMAGE_BYTES`.
+#[allow(dead_code)]
+pub(crate) const PROVIDER_SEND_TURN_MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_LOCAL_IMAGE_REFERENCE_UNITS: usize = 4_096;
 const LOCAL_IMAGE_EXTENSIONS: &[&str] = &[
     ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".tiff",
@@ -549,6 +554,280 @@ pub(crate) fn local_image_reference(value: &str) -> Option<String> {
     } else {
         Some(source)
     }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+fn absolute_lexical_cwd(cwd: &Path) -> Option<PathBuf> {
+    let normalized = lexical_normalize(cwd);
+    if normalized.is_absolute() {
+        return Some(normalized);
+    }
+    let current = lexical_normalize(&std::env::current_dir().ok()?);
+    if normalized.as_os_str().is_empty() {
+        return Some(current);
+    }
+    Some(lexical_normalize(&current.join(&normalized)))
+}
+
+#[cfg(windows)]
+fn is_windows_separator(byte: u8) -> bool {
+    byte == b'/' || byte == b'\\'
+}
+
+#[cfg(windows)]
+fn resolve_path_against_cwd(cwd: &Path, source: &str) -> Option<PathBuf> {
+    let bytes = source.as_bytes();
+    if bytes.is_empty() {
+        return Some(cwd.to_path_buf());
+    }
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if has_drive && bytes.len() >= 3 && is_windows_separator(bytes[2]) {
+        return Some(lexical_normalize(Path::new(source)));
+    }
+    if has_drive {
+        let cwd_text = cwd.as_os_str().to_string_lossy();
+        let cwd_bytes = cwd_text.as_bytes();
+        if cwd_bytes.len() >= 2
+            && cwd_bytes[0].is_ascii_alphabetic()
+            && cwd_bytes[1] == b':'
+            && cwd_bytes[0].eq_ignore_ascii_case(&bytes[0])
+        {
+            return Some(lexical_normalize(&cwd.join(&source[2..])));
+        }
+        return None;
+    }
+    if is_windows_separator(bytes[0]) {
+        if bytes.len() >= 2 && is_windows_separator(bytes[1]) {
+            return Some(lexical_normalize(Path::new(source)));
+        }
+        if let Some(Component::Prefix(prefix)) = cwd.components().next() {
+            let mut rooted = PathBuf::new();
+            rooted.push(prefix.as_os_str());
+            rooted.push(std::path::MAIN_SEPARATOR_STR);
+            let tail = source.trim_start_matches(|c| c == '/' || c == '\\');
+            if !tail.is_empty() {
+                rooted.push(tail);
+            }
+            return Some(lexical_normalize(&rooted));
+        }
+        return Some(lexical_normalize(Path::new(source)));
+    }
+    Some(lexical_normalize(&cwd.join(source)))
+}
+
+#[cfg(not(windows))]
+fn resolve_path_against_cwd(cwd: &Path, source: &str) -> Option<PathBuf> {
+    if source.starts_with('/') {
+        Some(lexical_normalize(Path::new(source)))
+    } else {
+        Some(lexical_normalize(&cwd.join(source)))
+    }
+}
+
+#[cfg(windows)]
+fn realpath(path: &Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let text = canonical.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        return Some(PathBuf::from(format!("\\\\{rest}")));
+    }
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        return Some(PathBuf::from(rest));
+    }
+    Some(canonical)
+}
+
+#[cfg(not(windows))]
+fn realpath(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
+#[derive(PartialEq, Eq)]
+enum PathComponentKey {
+    Prefix(std::ffi::OsString),
+    Root,
+    Cur,
+    Parent,
+    Normal(std::ffi::OsString),
+}
+
+fn platform_path_case(value: &std::ffi::OsStr) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        std::ffi::OsString::from(value.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        value.to_os_string()
+    }
+}
+
+fn path_component_keys(path: &Path) -> Vec<PathComponentKey> {
+    path.components()
+        .map(|component| match component {
+            Component::Prefix(prefix) => {
+                PathComponentKey::Prefix(platform_path_case(prefix.as_os_str()))
+            }
+            Component::RootDir => PathComponentKey::Root,
+            Component::CurDir => PathComponentKey::Cur,
+            Component::ParentDir => PathComponentKey::Parent,
+            Component::Normal(part) => PathComponentKey::Normal(platform_path_case(part)),
+        })
+        .collect()
+}
+
+fn is_contained_path(root: &Path, candidate: &Path) -> bool {
+    let root_key = path_component_keys(root);
+    if root_key.is_empty() {
+        return false;
+    }
+    let candidate_key = path_component_keys(candidate);
+    candidate_key.len() >= root_key.len() && candidate_key[..root_key.len()] == root_key[..]
+}
+
+fn lexical_relative(from: &Path, to: &Path) -> PathBuf {
+    let from_components: Vec<Component<'_>> = from.components().collect();
+    let to_components: Vec<Component<'_>> = to.components().collect();
+    let from_keys = path_component_keys(from);
+    let to_keys = path_component_keys(to);
+    let common = from_keys
+        .iter()
+        .zip(to_keys.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    if common == 0 {
+        return to.to_path_buf();
+    }
+    let mut relative = PathBuf::new();
+    for _ in &from_components[common..] {
+        relative.push("..");
+    }
+    for component in &to_components[common..] {
+        match component {
+            Component::Prefix(prefix) => relative.push(prefix.as_os_str()),
+            Component::RootDir => relative.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
+            Component::ParentDir => relative.push(".."),
+            Component::Normal(part) => relative.push(part),
+        }
+    }
+    relative
+}
+
+#[cfg(unix)]
+fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(windows)]
+fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::windows::fs::MetadataExt;
+    // Node compares dev/ino; stable Rust metadata exposes no file index, so
+    // creation and last-write time approximate the same replacement guard.
+    (metadata.creation_time(), metadata.last_write_time())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_metadata: &std::fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+/// Upstream `readAuthorizedFileBytes`, sufficient for assistant images: resolve
+/// relative paths against `cwd`, canonicalize the candidate and authorized
+/// roots, require both lexical and real containment in the same root, and
+/// reject directories, missing, empty, oversized, mutated, or unreadable files.
+#[allow(dead_code)]
+pub(crate) fn read_authorized_file_bytes(
+    source_path: &str,
+    cwd: &Path,
+    additional_roots: &[PathBuf],
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let real_cwd = realpath(cwd)?;
+    let absolute_cwd = absolute_lexical_cwd(cwd)?;
+    let requested = resolve_path_against_cwd(&absolute_cwd, source_path)?;
+    let canonical_cwd_alias = {
+        let relative = lexical_relative(&absolute_cwd, &requested);
+        if relative.as_os_str().is_empty() {
+            real_cwd.clone()
+        } else if relative.is_absolute() {
+            lexical_normalize(&relative)
+        } else {
+            lexical_normalize(&real_cwd.join(&relative))
+        }
+    };
+    let real_source = realpath(&requested)?;
+    let mut roots = Vec::with_capacity(additional_roots.len() + 1);
+    roots.push(real_cwd);
+    for root in additional_roots {
+        if let Some(real_root) = realpath(root) {
+            if !roots.contains(&real_root) {
+                roots.push(real_root);
+            }
+        }
+    }
+    let authorized = roots.iter().any(|root| {
+        (is_contained_path(root, &requested) || is_contained_path(root, &canonical_cwd_alias))
+            && is_contained_path(root, &real_source)
+    });
+    if !authorized {
+        return None;
+    }
+    let before = std::fs::metadata(&real_source).ok()?;
+    if !before.is_file() || before.len() == 0 || before.len() > max_bytes {
+        return None;
+    }
+    let before_size = before.len();
+    let expected_size = usize::try_from(before_size).ok()?;
+    let before_identity = file_identity(&before);
+    let before_modified = before.modified().ok()?;
+    let mut handle = std::fs::File::open(&real_source).ok()?;
+    let opened = handle.metadata().ok()?;
+    if !opened.is_file()
+        || file_identity(&opened) != before_identity
+        || opened.len() != before_size
+    {
+        return None;
+    }
+    let verified_path = realpath(&requested)?;
+    if verified_path != real_source {
+        return None;
+    }
+    let buffer_len = expected_size.checked_add(1)?;
+    let mut bytes = vec![0u8; buffer_len];
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        match handle.read(&mut bytes[offset..]) {
+            Ok(0) => break,
+            Ok(read) => offset += read,
+            Err(_) => return None,
+        }
+    }
+    let after = handle.metadata().ok()?;
+    if offset != expected_size
+        || after.len() != before_size
+        || after.modified().ok()? != before_modified
+    {
+        return None;
+    }
+    bytes.truncate(offset);
+    Some(bytes)
 }
 
 fn skip_escape(bytes: &[u8], index: usize) -> usize {
@@ -1486,5 +1765,188 @@ mod tests {
         let mut oversized = "a".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
         oversized.push_str("![x](./x.png)");
         assert!(assistant_image_references(&oversized).is_empty());
+    }
+
+    #[test]
+    fn read_authorized_file_bytes_resolves_relative_and_absolute_paths() {
+        let root = test_root("authorized-read");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        let file = root.join("assets").join("photo.png");
+        std::fs::write(&file, b"image-bytes").unwrap();
+
+        let relative = read_authorized_file_bytes(
+            "./assets/../assets/photo.png",
+            &root,
+            &[],
+            PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+        );
+        assert_eq!(relative.as_deref(), Some(&b"image-bytes"[..]));
+
+        let absolute = file.to_str().unwrap();
+        let from_absolute = read_authorized_file_bytes(
+            absolute,
+            &root,
+            &[],
+            PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+        );
+        assert_eq!(from_absolute.as_deref(), Some(&b"image-bytes"[..]));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_authorized_file_bytes_rejects_missing_directories_empty_and_oversized() {
+        let root = test_root("authorized-reject");
+        std::fs::write(root.join("small.png"), b"1234").unwrap();
+        std::fs::write(root.join("empty.png"), b"").unwrap();
+
+        assert!(read_authorized_file_bytes("missing.png", &root, &[], 1024).is_none());
+        assert!(read_authorized_file_bytes(".", &root, &[], 1024).is_none());
+        assert!(read_authorized_file_bytes("empty.png", &root, &[], 1024).is_none());
+        assert!(read_authorized_file_bytes("../", &root, &[], 1024).is_none());
+        assert_eq!(
+            read_authorized_file_bytes("small.png", &root, &[], 4).as_deref(),
+            Some(&b"1234"[..])
+        );
+        assert!(read_authorized_file_bytes("small.png", &root, &[], 3).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_authorized_file_bytes_requires_explicit_additional_roots() {
+        let cwd = test_root("authorized-cwd");
+        let sibling = test_root("authorized-sibling");
+        let outside = test_root("authorized-outside");
+        std::fs::write(cwd.join("inside.png"), b"inside").unwrap();
+        let sibling_file = sibling.join("photo.png");
+        std::fs::write(&sibling_file, b"photo").unwrap();
+        std::fs::write(outside.join("secret.png"), b"secret").unwrap();
+
+        assert_eq!(
+            read_authorized_file_bytes("inside.png", &cwd, &[], 1024).as_deref(),
+            Some(&b"inside"[..])
+        );
+        let sibling_name = sibling.file_name().unwrap().to_str().unwrap();
+        let relative_to_sibling = format!("../{sibling_name}/photo.png");
+        assert!(read_authorized_file_bytes(&relative_to_sibling, &cwd, &[], 1024).is_none());
+        assert_eq!(
+            read_authorized_file_bytes(
+                &relative_to_sibling,
+                &cwd,
+                std::slice::from_ref(&sibling),
+                1024
+            )
+            .as_deref(),
+            Some(&b"photo"[..])
+        );
+        assert_eq!(
+            read_authorized_file_bytes(
+                sibling_file.to_str().unwrap(),
+                &cwd,
+                std::slice::from_ref(&sibling),
+                1024
+            )
+            .as_deref(),
+            Some(&b"photo"[..])
+        );
+        assert!(read_authorized_file_bytes(
+            outside.join("secret.png").to_str().unwrap(),
+            &cwd,
+            std::slice::from_ref(&sibling),
+            1024
+        )
+        .is_none());
+
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&sibling);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    fn try_symlink_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    #[test]
+    fn read_authorized_file_bytes_rejects_symlink_escapes_and_allows_in_root_links() {
+        let cwd = test_root("authorized-link-cwd");
+        let sibling = test_root("authorized-link-sibling");
+        let real = cwd.join("real.png");
+        std::fs::write(&real, b"cwd-image").unwrap();
+        let sibling_file = sibling.join("photo.png");
+        std::fs::write(&sibling_file, b"sibling-image").unwrap();
+
+        if !try_symlink_file(&real, &cwd.join("alias.png")) {
+            let _ = std::fs::remove_dir_all(&cwd);
+            let _ = std::fs::remove_dir_all(&sibling);
+            return;
+        }
+        assert_eq!(
+            read_authorized_file_bytes("alias.png", &cwd, &[], 1024).as_deref(),
+            Some(&b"cwd-image"[..])
+        );
+
+        let escape = cwd.join("escape.png");
+        if !try_symlink_file(&sibling_file, &escape) {
+            let _ = std::fs::remove_dir_all(&cwd);
+            let _ = std::fs::remove_dir_all(&sibling);
+            return;
+        }
+        assert!(read_authorized_file_bytes("escape.png", &cwd, &[], 1024).is_none());
+        assert!(read_authorized_file_bytes(
+            "escape.png",
+            &cwd,
+            std::slice::from_ref(&sibling),
+            1024
+        )
+        .is_none());
+
+        let reverse = sibling.join("reverse.png");
+        if try_symlink_file(&real, &reverse) {
+            assert!(read_authorized_file_bytes(
+                reverse.to_str().unwrap(),
+                &cwd,
+                std::slice::from_ref(&sibling),
+                1024
+            )
+            .is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&sibling);
+    }
+
+    #[test]
+    fn read_authorized_file_bytes_enforces_exact_image_byte_limit() {
+        let root = test_root("authorized-limit");
+        let file = root.join("boundary.png");
+        let limit = PROVIDER_SEND_TURN_MAX_IMAGE_BYTES;
+        assert_eq!(limit, 10 * 1024 * 1024);
+
+        let handle = std::fs::File::create(&file).unwrap();
+        handle.set_len(limit).unwrap();
+        drop(handle);
+        let bytes = read_authorized_file_bytes("boundary.png", &root, &[], limit)
+            .expect("exact limit accepted");
+        assert_eq!(bytes.len() as u64, limit);
+
+        let handle = std::fs::File::create(&file).unwrap();
+        handle.set_len(limit + 1).unwrap();
+        drop(handle);
+        assert!(read_authorized_file_bytes("boundary.png", &root, &[], limit).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
