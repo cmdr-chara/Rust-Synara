@@ -1486,7 +1486,7 @@ fn read_pi_skill_descriptor(path: &Path, scope: &str) -> Option<Value> {
 
 struct PiSkillResource {
     path: PathBuf,
-    source: &'static str,
+    source: String,
     rank: i32,
     enabled: bool,
 }
@@ -1504,13 +1504,13 @@ impl PiSkillAccumulator {
         }
     }
 
-    fn add(&mut self, path: PathBuf, source: &'static str, rank: i32, enabled: bool) {
+    fn add(&mut self, path: PathBuf, source: impl Into<String>, rank: i32, enabled: bool) {
         if !self.seen_paths.insert(path.clone()) {
             return;
         }
         self.resources.push(PiSkillResource {
             path,
-            source,
+            source: source.into(),
             rank,
             enabled,
         });
@@ -1557,7 +1557,8 @@ fn pi_skill_resources(
     home_dir: &Path,
     agent_dir: &Path,
     project_trusted: bool,
-) -> Vec<PiSkillResource> {
+    environment: &[(String, String)],
+) -> Result<Vec<PiSkillResource>, String> {
     let cwd_path = pi_lexical_normalize(&absolute_skill_path(Path::new(cwd)));
     let home_path = pi_lexical_normalize(&absolute_skill_path(home_dir));
     let agent_path = pi_lexical_normalize(&absolute_skill_path(agent_dir));
@@ -1573,6 +1574,16 @@ fn pi_skill_resources(
     let project_entries = pi_settings_skill_entries(project_settings.as_ref());
 
     let mut accumulator = PiSkillAccumulator::new();
+    pi_package_skill_resources(
+        &cwd_path,
+        &home_path,
+        &agent_path,
+        project_trusted,
+        global_settings.as_ref(),
+        project_settings.as_ref(),
+        environment,
+        &mut accumulator,
+    )?;
     if project_trusted {
         pi_add_local_skill_resources(
             &mut accumulator,
@@ -1606,7 +1617,7 @@ fn pi_skill_resources(
     resources.sort_by_key(|resource| resource.rank);
     let mut seen = HashSet::new();
     resources.retain(|resource| seen.insert(pi_trust_key(&resource.path)));
-    resources
+    Ok(resources)
 }
 
 fn pi_skill_files_for_resource(path: &Path) -> Vec<PathBuf> {
@@ -1626,9 +1637,14 @@ fn pi_skill_files_for_resource(path: &Path) -> Vec<PathBuf> {
     }
 }
 
-fn native_pi_skills(cwd: &str, home_dir: &Path, agent_dir: &Path) -> Vec<Value> {
+fn native_pi_skills_with_environment(
+    cwd: &str,
+    home_dir: &Path,
+    agent_dir: &Path,
+    environment: &[(String, String)],
+) -> Result<Vec<Value>, String> {
     let project_trusted = resolve_pi_project_trusted(cwd, home_dir, agent_dir);
-    let resources = pi_skill_resources(cwd, home_dir, agent_dir, project_trusted);
+    let resources = pi_skill_resources(cwd, home_dir, agent_dir, project_trusted, environment)?;
     let mut out = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut real_paths: HashSet<PathBuf> = HashSet::new();
@@ -1641,7 +1657,7 @@ fn native_pi_skills(cwd: &str, home_dir: &Path, agent_dir: &Path) -> Vec<Value> 
             if real_paths.contains(&real_path) {
                 continue;
             }
-            let Some(descriptor) = read_pi_skill_descriptor(&file, resource.source) else {
+            let Some(descriptor) = read_pi_skill_descriptor(&file, &resource.source) else {
                 continue;
             };
             let Some(name) = descriptor
@@ -1659,7 +1675,1800 @@ fn native_pi_skills(cwd: &str, home_dir: &Path, agent_dir: &Path) -> Vec<Value> 
             out.push(descriptor);
         }
     }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+fn native_pi_skills(cwd: &str, home_dir: &Path, agent_dir: &Path) -> Vec<Value> {
+    let environment = crate::provider_env::sanitized_provider_environment();
+    native_pi_skills_with_environment(cwd, home_dir, agent_dir, &environment).unwrap_or_else(
+        |error| {
+            eprintln!(
+                "provider-native skill discovery failed; serving the Synara skills catalog only: {}",
+                error
+            );
+            Vec::new()
+        },
+    )
+}
+
+fn pi_package_process_environment(
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Vec<(String, String)> {
+    let mut environment = crate::provider_cache::provider_process_environment(instance)
+        .unwrap_or_else(|_| crate::provider_env::sanitized_provider_environment());
+    environment.retain(|(key, _)| {
+        !key.starts_with("SYNARA_")
+            && !crate::provider_env::PROVIDER_CREDENTIAL_KEYS
+                .iter()
+                .any(|candidate| {
+                    if cfg!(windows) {
+                        key.eq_ignore_ascii_case(candidate)
+                    } else {
+                        key == candidate
+                    }
+                })
+    });
+    if pi_environment_raw_value(&environment, "PI_OFFLINE").is_none() {
+        let configured = crate::provider_instances::instance_start_environment(instance)
+            .into_iter()
+            .find(|(key, _)| {
+                if cfg!(windows) {
+                    key.eq_ignore_ascii_case("PI_OFFLINE")
+                } else {
+                    key == "PI_OFFLINE"
+                }
+            });
+        if let Some(entry) = configured {
+            environment.push(entry);
+        } else if let Ok(value) = std::env::var("PI_OFFLINE") {
+            environment.push(("PI_OFFLINE".to_string(), value));
+        }
+    }
+    environment
+}
+
+// ── Pi package-provided skills ───────────────────────────────────────
+
+const PI_PACKAGE_RESOURCE_RANK: i32 = 4;
+const PI_PACKAGE_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Clone, Debug)]
+struct PiNpmCommand {
+    command: String,
+    args: Vec<String>,
+}
+
+impl Default for PiNpmCommand {
+    fn default() -> Self {
+        Self {
+            command: "npm".to_string(),
+            args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PiNpmSource {
+    spec: String,
+    name: String,
+    range: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PiGitSource {
+    repo: String,
+    host: String,
+    path: String,
+    ref_: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum PiPackageSource {
+    Npm(PiNpmSource),
+    Git(PiGitSource),
+    Local { path: String },
+}
+
+#[derive(Clone, Debug)]
+struct PiConfiguredPackage {
+    source: String,
+    filter: Option<Value>,
+    scope: &'static str,
+    identity: String,
+    autoload_false: bool,
+}
+
+fn pi_environment_raw_value<'a>(
+    environment: &'a [(String, String)],
+    key: &str,
+) -> Option<&'a str> {
+    environment
+        .iter()
+        .find(|(name, _)| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(key)
+            } else {
+                name == key
+            }
+        })
+        .map(|(_, value)| value.as_str())
+}
+
+fn pi_offline_flag_value(value: &str) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+}
+
+fn pi_package_offline_enabled(environment: &[(String, String)]) -> bool {
+    if let Some(value) = pi_environment_raw_value(environment, "PI_OFFLINE") {
+        return pi_offline_flag_value(value);
+    }
+    std::env::var("PI_OFFLINE")
+        .ok()
+        .is_some_and(|value| pi_offline_flag_value(&value))
+}
+
+fn pi_source_is_local(value: &str) -> bool {
+    let trimmed = value.trim();
+    ![
+        "npm:", "git:", "github:", "http:", "https:", "ssh:", "builtin:",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn pi_parse_npm_spec(spec: &str) -> (String, Option<String>) {
+    let trimmed = spec;
+    let version_separator = if trimmed.starts_with('@') {
+        trimmed[1..].find('@').map(|index| index + 1)
+    } else {
+        trimmed.find('@').filter(|index| *index > 0)
+    };
+    let Some(index) = version_separator else {
+        return (trimmed.to_string(), None);
+    };
+    let name = trimmed[..index].to_string();
+    let version = &trimmed[index + 1..];
+    if name.is_empty() || version.is_empty() {
+        return (trimmed.to_string(), None);
+    }
+    (name, Some(version.to_string()))
+}
+
+fn pi_percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let high = (bytes[index + 1] as char).to_digit(16)?;
+            let low = (bytes[index + 2] as char).to_digit(16)?;
+            out.push(((high << 4) | low) as u8);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn pi_git_install_part_unsafe(value: &str, allow_slash: bool) -> bool {
+    let Some(decoded) = pi_percent_decode(value) else {
+        return true;
+    };
+    for candidate in [value, decoded.as_str()] {
+        if candidate.contains('\0') || candidate.contains('\\') || candidate.starts_with('/') {
+            return true;
+        }
+        if !allow_slash && candidate.contains('/') {
+            return true;
+        }
+        if candidate.split('/').any(|segment| segment == "..") {
+            return true;
+        }
+    }
+    false
+}
+
+fn pi_build_git_source(
+    repo: String,
+    host: &str,
+    path: &str,
+    ref_: Option<String>,
+) -> Option<PiGitSource> {
+    if path.starts_with('/') {
+        return None;
+    }
+    let stripped = path.strip_suffix(".git").unwrap_or(path);
+    let normalized_path = stripped.trim_start_matches('/');
+    if host.is_empty() || normalized_path.is_empty() || normalized_path.split('/').count() < 2 {
+        return None;
+    }
+    if pi_git_install_part_unsafe(host, false) || pi_git_install_part_unsafe(normalized_path, true)
+    {
+        return None;
+    }
+    Some(PiGitSource {
+        repo,
+        host: host.to_string(),
+        path: normalized_path.to_string(),
+        ref_,
+    })
+}
+
+fn pi_split_git_ref(url: &str) -> (String, Option<String>) {
+    if let Some(rest) = url.strip_prefix("git@") {
+        if let Some(colon) = rest.find(':') {
+            let host = &rest[..colon];
+            let path_with_ref = &rest[colon + 1..];
+            if let Some(at) = path_with_ref.find('@') {
+                let repo_path = &path_with_ref[..at];
+                let ref_ = &path_with_ref[at + 1..];
+                if !repo_path.is_empty() && !ref_.is_empty() {
+                    return (format!("git@{host}:{repo_path}"), Some(ref_.to_string()));
+                }
+            }
+            return (url.to_string(), None);
+        }
+    }
+    if let Some(scheme_end) = url.find("://") {
+        let prefix_end = scheme_end + 3;
+        let after_scheme = &url[prefix_end..];
+        let Some(slash) = after_scheme.find('/') else {
+            return (url.to_string(), None);
+        };
+        let authority = &after_scheme[..slash];
+        let path_and_rest = &after_scheme[slash + 1..];
+        let path_end = path_and_rest
+            .find(['?', '#'])
+            .unwrap_or(path_and_rest.len());
+        let pathname = &path_and_rest[..path_end];
+        if let Some(at) = pathname.find('@') {
+            let repo_path = &pathname[..at];
+            let ref_ = &pathname[at + 1..];
+            if !repo_path.is_empty() && !ref_.is_empty() {
+                let repo = format!("{}://{}/{}", &url[..scheme_end], authority, repo_path);
+                return (repo, Some(ref_.to_string()));
+            }
+        }
+        return (url.to_string(), None);
+    }
+    if let Some(slash) = url.find('/') {
+        let host = &url[..slash];
+        let path_with_ref = &url[slash + 1..];
+        if let Some(at) = path_with_ref.find('@') {
+            let repo_path = &path_with_ref[..at];
+            let ref_ = &path_with_ref[at + 1..];
+            if !repo_path.is_empty() && !ref_.is_empty() {
+                return (format!("{host}/{repo_path}"), Some(ref_.to_string()));
+            }
+        }
+    }
+    (url.to_string(), None)
+}
+
+struct PiHostedGitInfo {
+    host: String,
+    user: String,
+    project: String,
+    committish: Option<String>,
+}
+
+fn pi_split_hosted_path(path: &str) -> Option<(String, String)> {
+    let clean = path.trim_matches('/');
+    let clean = clean.strip_suffix(".git").unwrap_or(clean);
+    let mut segments = clean.split('/');
+    let user = segments.next()?;
+    let project: Vec<&str> = segments.filter(|segment| !segment.is_empty()).collect();
+    if user.is_empty() || project.is_empty() {
+        return None;
+    }
+    Some((user.to_string(), project.join("/")))
+}
+
+fn pi_hosted_git_info(url: &str) -> Option<PiHostedGitInfo> {
+    for (prefix, host) in [
+        ("github:", "github.com"),
+        ("gitlab:", "gitlab.com"),
+        ("bitbucket:", "bitbucket.org"),
+        ("gist:", "gist.github.com"),
+    ] {
+        if let Some(rest) = url.strip_prefix(prefix) {
+            let (path, fragment) = rest
+                .split_once('#')
+                .map_or((rest, None), |(path, fragment)| (path, Some(fragment)));
+            let (user, project) = pi_split_hosted_path(path)?;
+            return Some(PiHostedGitInfo {
+                host: host.to_string(),
+                user,
+                project,
+                committish: fragment.filter(|value| !value.is_empty()).map(str::to_string),
+            });
+        }
+    }
+    let (base, fragment) = url
+        .split_once('#')
+        .map_or((url, None), |(base, fragment)| (base, Some(fragment)));
+    let (host, path) = if let Some(scheme_end) = base.find("://") {
+        let after_scheme = &base[scheme_end + 3..];
+        let slash = after_scheme.find('/')?;
+        let authority = &after_scheme[..slash];
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let host = authority.split(':').next().unwrap_or(authority);
+        (host.to_string(), &after_scheme[slash + 1..])
+    } else if let Some(rest) = base.strip_prefix("git@") {
+        let colon = rest.find(':')?;
+        (rest[..colon].to_string(), &rest[colon + 1..])
+    } else {
+        return None;
+    };
+    let lower = host.to_ascii_lowercase();
+    let canonical_host = match lower.as_str() {
+        "github.com" => "github.com",
+        "gitlab.com" => "gitlab.com",
+        "bitbucket.org" => "bitbucket.org",
+        "gist.github.com" => "gist.github.com",
+        _ => return None,
+    };
+    let (user, project) = pi_split_hosted_path(path)?;
+    Some(PiHostedGitInfo {
+        host: canonical_host.to_string(),
+        user,
+        project,
+        committish: fragment.filter(|value| !value.is_empty()).map(str::to_string),
+    })
+}
+
+fn pi_parse_git_url(source: &str) -> Option<PiGitSource> {
+    let trimmed = source.trim();
+    let has_git_prefix = trimmed.starts_with("git:");
+    let url = if has_git_prefix {
+        trimmed[4..].trim()
+    } else {
+        trimmed
+    };
+    if !has_git_prefix && !(url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("ssh://")
+        || url.starts_with("git://"))
+    {
+        return None;
+    }
+    let (repo_without_ref, split_ref) = pi_split_git_ref(url);
+    if let Some(info) = pi_hosted_git_info(&repo_without_ref) {
+        let shorthand = ["github:", "gitlab:", "bitbucket:", "gist:"]
+            .iter()
+            .any(|prefix| repo_without_ref.starts_with(prefix));
+        let use_https = !(repo_without_ref.starts_with("http://")
+            || repo_without_ref.starts_with("https://")
+            || repo_without_ref.starts_with("ssh://")
+            || repo_without_ref.starts_with("git://")
+            || repo_without_ref.starts_with("git@"));
+        let repo = if shorthand {
+            format!("https://{}/{}/{}", info.host, info.user, info.project)
+        } else if use_https {
+            format!("https://{repo_without_ref}")
+        } else {
+            repo_without_ref.clone()
+        };
+        let path = format!("{}/{}", info.user, info.project);
+        return pi_build_git_source(repo, &info.host, &path, split_ref.or(info.committish));
+    }
+    if let Some(rest) = repo_without_ref.strip_prefix("git@") {
+        let colon = rest.find(':')?;
+        let host = &rest[..colon];
+        let path = &rest[colon + 1..];
+        return pi_build_git_source(repo_without_ref.clone(), host, path, split_ref);
+    }
+    if let Some(scheme_end) = repo_without_ref.find("://") {
+        let after_scheme = &repo_without_ref[scheme_end + 3..];
+        let slash = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..slash];
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let host = authority.split(':').next().unwrap_or(authority);
+        let path_part = if slash < after_scheme.len() {
+            &after_scheme[slash + 1..]
+        } else {
+            ""
+        };
+        let path = path_part
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(path_part);
+        return pi_build_git_source(repo_without_ref.clone(), host, path, split_ref);
+    }
+    let slash = repo_without_ref.find('/')?;
+    let host = &repo_without_ref[..slash];
+    if !host.contains('.') && host != "localhost" {
+        return None;
+    }
+    let path = &repo_without_ref[slash + 1..];
+    let repo = format!("https://{repo_without_ref}");
+    pi_build_git_source(repo, host, path, split_ref)
+}
+
+fn pi_parse_package_source(source: &str) -> PiPackageSource {
+    if let Some(spec) = source.strip_prefix("npm:") {
+        let spec = spec.trim().to_string();
+        let (name, version) = pi_parse_npm_spec(&spec);
+        let range = version.as_deref().and_then(pi_semver_valid_range);
+        return PiPackageSource::Npm(PiNpmSource { spec, name, range });
+    }
+    if pi_source_is_local(source) {
+        return PiPackageSource::Local {
+            path: source.to_string(),
+        };
+    }
+    if let Some(git) = pi_parse_git_url(source) {
+        return PiPackageSource::Git(git);
+    }
+    PiPackageSource::Local {
+        path: source.to_string(),
+    }
+}
+
+// ── Minimal semver matching for installed package checks ─────────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PiSemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<String>,
+}
+
+fn pi_parse_semver_full(input: &str) -> Option<PiSemVer> {
+    let mut text = input.trim();
+    if let Some(rest) = text.strip_prefix('v') {
+        text = rest;
+    }
+    let text = text.split('+').next().unwrap_or(text);
+    let (core, pre_str) = match text.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (text, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if pre_str.is_some_and(|pre| pre.is_empty()) {
+        return None;
+    }
+    let pre = pre_str
+        .map(|pre| pre.split('.').map(str::to_string).collect())
+        .unwrap_or_default();
+    Some(PiSemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+fn pi_compare_semver(left: &PiSemVer, right: &PiSemVer) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match left
+        .major
+        .cmp(&right.major)
+        .then(left.minor.cmp(&right.minor))
+        .then(left.patch.cmp(&right.patch))
+    {
+        Ordering::Equal => {}
+        other => return other,
+    }
+    match (left.pre.is_empty(), right.pre.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for (left_id, right_id) in left.pre.iter().zip(right.pre.iter()) {
+                if left_id == right_id {
+                    continue;
+                }
+                let left_num = left_id.chars().all(|ch| ch.is_ascii_digit());
+                let right_num = right_id.chars().all(|ch| ch.is_ascii_digit());
+                return match (left_num, right_num) {
+                    (true, true) => left_id
+                        .parse::<u64>()
+                        .unwrap_or(0)
+                        .cmp(&right_id.parse::<u64>().unwrap_or(0)),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => left_id.cmp(right_id),
+                };
+            }
+            left.pre.len().cmp(&right.pre.len())
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PiPartialVersion {
+    major: Option<u64>,
+    minor: Option<u64>,
+    patch: Option<u64>,
+    pre: Vec<String>,
+}
+
+fn pi_parse_partial_version(input: &str) -> Option<PiPartialVersion> {
+    let mut text = input.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(rest) = text.strip_prefix('v') {
+        text = rest;
+    }
+    let text = text.split('+').next().unwrap_or(text);
+    let (core, pre_str) = match text.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (text, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let parse_part = |part: &str| -> Option<Option<u64>> {
+        if part == "*" || part.eq_ignore_ascii_case("x") {
+            Some(None)
+        } else if part.is_empty() {
+            None
+        } else {
+            part.parse::<u64>().ok().map(Some)
+        }
+    };
+    let major = parse_part(parts[0])?;
+    let minor = if parts.len() > 1 {
+        parse_part(parts[1])?
+    } else {
+        None
+    };
+    let patch = if parts.len() > 2 {
+        parse_part(parts[2])?
+    } else {
+        None
+    };
+    if major.is_none() && (minor.is_some() || patch.is_some()) {
+        return None;
+    }
+    if minor.is_none() && patch.is_some() {
+        return None;
+    }
+    let pre = if pre_str.is_some_and(|pre| pre.is_empty()) {
+        return None;
+    } else {
+        pre_str
+            .map(|pre| pre.split('.').map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    Some(PiPartialVersion {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+fn pi_partial_lower(partial: &PiPartialVersion) -> PiSemVer {
+    PiSemVer {
+        major: partial.major.unwrap_or(0),
+        minor: partial.minor.unwrap_or(0),
+        patch: partial.patch.unwrap_or(0),
+        pre: partial.pre.clone(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PiRangeOp {
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Eq,
+    Caret,
+    Tilde,
+    Bare,
+}
+
+fn pi_partial_bare_matches(version: &PiSemVer, partial: &PiPartialVersion) -> bool {
+    let Some(major) = partial.major else {
+        return true;
+    };
+    if version.major != major {
+        return false;
+    }
+    let Some(minor) = partial.minor else {
+        return true;
+    };
+    if version.minor != minor {
+        return false;
+    }
+    let Some(patch) = partial.patch else {
+        return true;
+    };
+    if version.patch != patch {
+        return false;
+    }
+    version.pre == partial.pre
+}
+
+fn pi_comparator_matches(
+    version: &PiSemVer,
+    op: PiRangeOp,
+    partial: &PiPartialVersion,
+) -> bool {
+    use std::cmp::Ordering;
+    let lower = pi_partial_lower(partial);
+    match op {
+        PiRangeOp::Bare | PiRangeOp::Eq => pi_partial_bare_matches(version, partial),
+        PiRangeOp::Gt => {
+            if partial.minor.is_none() {
+                version.major > lower.major
+            } else if partial.patch.is_none() {
+                pi_compare_semver(version, &PiSemVer {
+                    major: lower.major,
+                    minor: lower.minor + 1,
+                    patch: 0,
+                    pre: Vec::new(),
+                }) != Ordering::Less
+            } else {
+                pi_compare_semver(version, &lower) == Ordering::Greater
+            }
+        }
+        PiRangeOp::Gte => pi_compare_semver(version, &lower) != Ordering::Less,
+        PiRangeOp::Lt => pi_compare_semver(version, &lower) == Ordering::Less,
+        PiRangeOp::Lte => {
+            if partial.minor.is_none() {
+                version.major <= lower.major
+            } else if partial.patch.is_none() {
+                pi_compare_semver(version, &PiSemVer {
+                    major: lower.major,
+                    minor: lower.minor + 1,
+                    patch: 0,
+                    pre: Vec::new(),
+                }) == Ordering::Less
+            } else {
+                pi_compare_semver(version, &lower) != Ordering::Greater
+            }
+        }
+        PiRangeOp::Caret => {
+            let Some(major) = partial.major else {
+                return true;
+            };
+            let minor = partial.minor.unwrap_or(0);
+            let patch = partial.patch.unwrap_or(0);
+            if pi_compare_semver(version, &lower) == Ordering::Less {
+                return false;
+            }
+            let upper = if major > 0 {
+                PiSemVer {
+                    major: major + 1,
+                    minor: 0,
+                    patch: 0,
+                    pre: Vec::new(),
+                }
+            } else if minor > 0 {
+                PiSemVer {
+                    major: 0,
+                    minor: minor + 1,
+                    patch: 0,
+                    pre: Vec::new(),
+                }
+            } else if partial.patch.is_some() {
+                PiSemVer {
+                    major: 0,
+                    minor: 0,
+                    patch: patch + 1,
+                    pre: Vec::new(),
+                }
+            } else if partial.minor.is_some() {
+                PiSemVer {
+                    major: 0,
+                    minor: 1,
+                    patch: 0,
+                    pre: Vec::new(),
+                }
+            } else {
+                PiSemVer {
+                    major: 1,
+                    minor: 0,
+                    patch: 0,
+                    pre: Vec::new(),
+                }
+            };
+            pi_compare_semver(version, &upper) == Ordering::Less
+        }
+        PiRangeOp::Tilde => {
+            let Some(major) = partial.major else {
+                return true;
+            };
+            let minor = partial.minor.unwrap_or(0);
+            let patch = partial.patch.unwrap_or(0);
+            if pi_compare_semver(version, &lower) == Ordering::Less {
+                return false;
+            }
+            let upper = if partial.minor.is_none() {
+                PiSemVer {
+                    major: major + 1,
+                    minor: 0,
+                    patch: 0,
+                    pre: Vec::new(),
+                }
+            } else {
+                PiSemVer {
+                    major,
+                    minor: minor + 1,
+                    patch: 0,
+                    pre: Vec::new(),
+                }
+            };
+            pi_compare_semver(version, &upper) == Ordering::Less
+        }
+    }
+}
+
+fn pi_range_parse(range: &str) -> Option<Vec<Vec<(PiRangeOp, PiPartialVersion)>>> {
+    if range.trim().is_empty() {
+        return None;
+    }
+    let mut alternatives = Vec::new();
+    for alternative in range.split("||") {
+        let alternative = alternative.trim();
+        if alternative.is_empty() {
+            return None;
+        }
+        let mut comparators = Vec::new();
+        if let Some((left, right)) = alternative.split_once(" - ") {
+            let left = pi_parse_partial_version(left.trim())?;
+            let right = pi_parse_partial_version(right.trim())?;
+            comparators.push((PiRangeOp::Gte, left));
+            comparators.push((PiRangeOp::Lte, right));
+            alternatives.push(comparators);
+            continue;
+        }
+        for token in alternative.split_whitespace() {
+            let (op, rest) = if let Some(rest) = token.strip_prefix(">=") {
+                (PiRangeOp::Gte, rest)
+            } else if let Some(rest) = token.strip_prefix("<=") {
+                (PiRangeOp::Lte, rest)
+            } else if let Some(rest) = token.strip_prefix('>') {
+                (PiRangeOp::Gt, rest)
+            } else if let Some(rest) = token.strip_prefix('<') {
+                (PiRangeOp::Lt, rest)
+            } else if let Some(rest) = token.strip_prefix('=') {
+                (PiRangeOp::Eq, rest)
+            } else if let Some(rest) = token.strip_prefix('^') {
+                (PiRangeOp::Caret, rest)
+            } else if let Some(rest) = token.strip_prefix('~') {
+                (PiRangeOp::Tilde, rest)
+            } else {
+                (PiRangeOp::Bare, token)
+            };
+            let partial = pi_parse_partial_version(rest)?;
+            comparators.push((op, partial));
+        }
+        if comparators.is_empty() {
+            return None;
+        }
+        alternatives.push(comparators);
+    }
+    Some(alternatives)
+}
+
+fn pi_semver_valid_range(input: &str) -> Option<String> {
+    pi_range_parse(input).map(|_| input.trim().to_string())
+}
+
+fn pi_semver_satisfies(version: &str, range: &str) -> bool {
+    let Some(version) = pi_parse_semver_full(version) else {
+        return false;
+    };
+    let Some(alternatives) = pi_range_parse(range) else {
+        return false;
+    };
+    for comparators in alternatives {
+        let prerelease_allowed = version.pre.is_empty()
+            || comparators.iter().any(|(_, partial)| {
+                partial.major == Some(version.major)
+                    && partial.minor == Some(version.minor)
+                    && partial.patch == Some(version.patch)
+                    && !partial.pre.is_empty()
+            });
+        if !prerelease_allowed {
+            continue;
+        }
+        if comparators
+            .iter()
+            .all(|(op, partial)| pi_comparator_matches(&version, *op, partial))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// ── Settings packages, paths and installation ────────────────────────
+
+fn pi_scoped_base_dir(
+    scope: &str,
+    cwd: &Path,
+    agent_dir: &Path,
+    project_trusted: bool,
+) -> Result<PathBuf, String> {
+    if scope == "project" {
+        if !project_trusted {
+            return Err(
+                "Project is not trusted; refusing to access project package storage".to_string(),
+            );
+        }
+        return Ok(cwd.join(".pi"));
+    }
+    Ok(agent_dir.to_path_buf())
+}
+
+fn pi_package_identity(
+    source: &str,
+    scope: &str,
+    cwd: &Path,
+    agent_dir: &Path,
+    home_dir: &Path,
+    project_trusted: bool,
+) -> Option<String> {
+    match pi_parse_package_source(source) {
+        PiPackageSource::Npm(npm) => Some(format!("npm:{}", npm.name)),
+        PiPackageSource::Git(git) => Some(format!("git:{}/{}", git.host, git.path)),
+        PiPackageSource::Local { path } => {
+            let base = pi_scoped_base_dir(scope, cwd, agent_dir, project_trusted).ok()?;
+            let resolved = pi_resolve_path(&path, &base, home_dir, true);
+            Some(format!(
+                "local:{}",
+                pi_lexical_normalize(&absolute_skill_path(&resolved)).to_string_lossy()
+            ))
+        }
+    }
+}
+
+fn pi_collect_configured_scope(
+    settings: Option<&serde_json::Map<String, Value>>,
+    scope: &'static str,
+    cwd: &Path,
+    agent_dir: &Path,
+    home_dir: &Path,
+    project_trusted: bool,
+) -> Vec<PiConfiguredPackage> {
+    let Some(packages) = settings
+        .and_then(|record| record.get("packages"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in packages {
+        let (source, filter, autoload_false) = match entry {
+            Value::String(source) => (source.clone(), None, false),
+            Value::Object(object) => {
+                let Some(source) = object.get("source").and_then(Value::as_str) else {
+                    continue;
+                };
+                let autoload_false =
+                    object.get("autoload").and_then(Value::as_bool) == Some(false);
+                (
+                    source.to_string(),
+                    Some(Value::Object(object.clone())),
+                    autoload_false,
+                )
+            }
+            _ => continue,
+        };
+        let Some(identity) = pi_package_identity(
+            &source,
+            scope,
+            cwd,
+            agent_dir,
+            home_dir,
+            project_trusted,
+        ) else {
+            continue;
+        };
+        out.push(PiConfiguredPackage {
+            source,
+            filter,
+            scope,
+            identity,
+            autoload_false,
+        });
+    }
     out
+}
+
+fn pi_configured_packages(
+    global_settings: Option<&serde_json::Map<String, Value>>,
+    project_settings: Option<&serde_json::Map<String, Value>>,
+    cwd: &Path,
+    agent_dir: &Path,
+    home_dir: &Path,
+    project_trusted: bool,
+) -> Vec<PiConfiguredPackage> {
+    let mut all = Vec::new();
+    if project_trusted {
+        all.extend(pi_collect_configured_scope(
+            project_settings,
+            "project",
+            cwd,
+            agent_dir,
+            home_dir,
+            project_trusted,
+        ));
+    }
+    all.extend(pi_collect_configured_scope(
+        global_settings,
+        "user",
+        cwd,
+        agent_dir,
+        home_dir,
+        project_trusted,
+    ));
+    let mut result: Vec<PiConfiguredPackage> = Vec::new();
+    for entry in all {
+        if let Some(index) = result
+            .iter()
+            .position(|existing| existing.identity == entry.identity)
+        {
+            let existing_scope = result[index].scope;
+            if existing_scope == "project" && entry.scope == "user" {
+                if result[index].autoload_false {
+                    result.push(entry);
+                }
+            } else if entry.scope == "project" {
+                result[index] = entry;
+            }
+            continue;
+        }
+        result.push(entry);
+    }
+    result
+}
+
+fn pi_resolve_npm_command(
+    global_settings: Option<&serde_json::Map<String, Value>>,
+    project_settings: Option<&serde_json::Map<String, Value>>,
+) -> Result<PiNpmCommand, String> {
+    let configured = project_settings
+        .and_then(|record| record.get("npmCommand"))
+        .or_else(|| global_settings.and_then(|record| record.get("npmCommand")));
+    let Some(value) = configured else {
+        return Ok(PiNpmCommand::default());
+    };
+    if value.is_null() {
+        return Ok(PiNpmCommand::default());
+    }
+    let Some(entries) = value.as_array() else {
+        return Ok(PiNpmCommand::default());
+    };
+    if entries.is_empty() {
+        return Ok(PiNpmCommand::default());
+    }
+    let mut parts = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(text) = entry.as_str() else {
+            return Err("Invalid npmCommand: entries must be strings".to_string());
+        };
+        parts.push(text.to_string());
+    }
+    let command = parts.remove(0);
+    if command.is_empty() {
+        return Err("Invalid npmCommand: first array entry must be a non-empty command".to_string());
+    }
+    Ok(PiNpmCommand {
+        command,
+        args: parts,
+    })
+}
+
+fn pi_normalize_command_name(command: &str) -> String {
+    let base = command
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(command);
+    let lower = base.to_ascii_lowercase();
+    for extension in [".cmd", ".exe"] {
+        if lower.ends_with(extension) {
+            return base[..base.len() - extension.len()].to_string();
+        }
+    }
+    base.to_string()
+}
+
+fn pi_package_manager_name(command: &PiNpmCommand) -> Result<String, String> {
+    let supported = ["npm", "pnpm", "bun"];
+    let direct = pi_normalize_command_name(&command.command);
+    if let Some(separator) = command.args.iter().rposition(|arg| arg == "--") {
+        if let Some(wrapped) = command.args.get(separator + 1) {
+            return Ok(pi_normalize_command_name(wrapped));
+        }
+        return Ok(direct);
+    }
+    if supported.contains(&direct.as_str()) {
+        return Ok(direct);
+    }
+    let mut wrapped = Vec::new();
+    for arg in &command.args {
+        let name = pi_normalize_command_name(arg);
+        if supported.contains(&name.as_str()) && !wrapped.contains(&name) {
+            wrapped.push(name);
+        }
+    }
+    if wrapped.len() > 1 {
+        return Err(format!(
+            "Ambiguous npmCommand package managers: {}",
+            wrapped.join(", ")
+        ));
+    }
+    Ok(wrapped.into_iter().next().unwrap_or(direct))
+}
+
+fn pi_npm_install_root(
+    scope: &str,
+    cwd: &Path,
+    agent_dir: &Path,
+    project_trusted: bool,
+) -> Result<PathBuf, String> {
+    Ok(pi_scoped_base_dir(scope, cwd, agent_dir, project_trusted)?.join("npm"))
+}
+
+fn pi_git_install_root(
+    scope: &str,
+    cwd: &Path,
+    agent_dir: &Path,
+    project_trusted: bool,
+) -> Result<PathBuf, String> {
+    Ok(pi_scoped_base_dir(scope, cwd, agent_dir, project_trusted)?.join("git"))
+}
+
+fn pi_join_relative_inside(root: &Path, relative: &str) -> Option<PathBuf> {
+    if relative.is_empty()
+        || relative.contains('\\')
+        || relative.contains('\0')
+        || relative.starts_with('/')
+    {
+        return None;
+    }
+    let normalized_root = pi_lexical_normalize(&absolute_skill_path(root));
+    let mut out = normalized_root.clone();
+    for segment in relative.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        out.push(segment);
+    }
+    if !out.starts_with(&normalized_root) || out == normalized_root {
+        return None;
+    }
+    Some(out)
+}
+
+fn pi_npm_package_path(install_root: &Path, name: &str) -> Option<PathBuf> {
+    let node_modules = install_root.join("node_modules");
+    pi_join_relative_inside(&node_modules, name)
+}
+
+fn pi_git_install_path(
+    source: &PiGitSource,
+    scope: &str,
+    cwd: &Path,
+    agent_dir: &Path,
+    project_trusted: bool,
+) -> Result<Option<PathBuf>, String> {
+    let root = pi_git_install_root(scope, cwd, agent_dir, project_trusted)?;
+    Ok(pi_join_relative_inside(
+        &root,
+        &format!("{}/{}", source.host, source.path),
+    ))
+}
+
+fn pi_ensure_npm_project(install_root: &Path) {
+    let _ = fs::create_dir_all(install_root);
+    let ignore_path = install_root.join(".gitignore");
+    if !ignore_path.exists() {
+        let _ = fs::write(&ignore_path, "*\n!.gitignore\n");
+    }
+    let package_json = install_root.join("package.json");
+    if !package_json.exists() {
+        let _ = fs::write(
+            &package_json,
+            "{\n  \"name\": \"pi-extensions\",\n  \"private\": true\n}",
+        );
+    }
+}
+
+fn pi_ensure_git_ignore(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    let ignore_path = dir.join(".gitignore");
+    if !ignore_path.exists() {
+        let _ = fs::write(&ignore_path, "*\n!.gitignore\n");
+    }
+}
+
+fn pi_npm_install_args(package_manager: &str, specs: &[String], install_root: &Path) -> Vec<String> {
+    let root = install_root.to_string_lossy().to_string();
+    let mut args = Vec::new();
+    match package_manager {
+        "bun" => {
+            args.push("install".to_string());
+            args.extend(specs.iter().cloned());
+            args.push("--cwd".to_string());
+            args.push(root);
+            args.push("--omit=peer".to_string());
+        }
+        "pnpm" => {
+            args.push("install".to_string());
+            args.extend(specs.iter().cloned());
+            args.push("--prefix".to_string());
+            args.push(root);
+            args.push("--config.auto-install-peers=false".to_string());
+            args.push("--config.strict-peer-dependencies=false".to_string());
+            args.push("--config.strict-dep-builds=false".to_string());
+        }
+        _ => {
+            args.push("install".to_string());
+            args.extend(specs.iter().cloned());
+            args.push("--prefix".to_string());
+            args.push(root);
+            args.push("--legacy-peer-deps".to_string());
+        }
+    }
+    args
+}
+
+fn pi_git_dependency_install_args(package_manager: &str) -> Vec<String> {
+    match package_manager {
+        "bun" => vec![
+            "install".to_string(),
+            "--omit=dev".to_string(),
+            "--omit=peer".to_string(),
+        ],
+        "pnpm" => vec![
+            "install".to_string(),
+            "--prod".to_string(),
+            "--config.auto-install-peers=false".to_string(),
+            "--config.strict-peer-dependencies=false".to_string(),
+            "--config.strict-dep-builds=false".to_string(),
+        ],
+        "npm" => vec![
+            "install".to_string(),
+            "--omit=dev".to_string(),
+            "--legacy-peer-deps".to_string(),
+        ],
+        _ => vec!["install".to_string()],
+    }
+}
+
+fn pi_run_package_command(
+    binary: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    environment: &[(String, String)],
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let mut command =
+        crate::acp_runner::provider_process_command_in_environment(binary, environment, cwd);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let result = crate::process_command::run_command_capture_with_timeout(
+        command,
+        timeout,
+        None,
+        crate::process_command::CliCommandOptions::default(),
+    )
+    .map_err(|error| error.message().to_string())?;
+    if result.timed_out {
+        return Err(format!(
+            "{binary} {} timed out after {}ms",
+            args.join(" "),
+            timeout.as_millis()
+        ));
+    }
+    if result.code != 0 {
+        let detail = if !result.stderr.trim().is_empty() {
+            result.stderr.trim()
+        } else {
+            result.stdout.trim()
+        };
+        return Err(format!(
+            "{binary} {} failed with code {}: {detail}",
+            args.join(" "),
+            result.code
+        ));
+    }
+    Ok(())
+}
+
+fn pi_run_npm_command(
+    npm_command: &PiNpmCommand,
+    extra_args: &[String],
+    cwd: Option<&Path>,
+    environment: &[(String, String)],
+) -> Result<(), String> {
+    let mut args = npm_command.args.clone();
+    args.extend(extra_args.iter().cloned());
+    pi_run_package_command(
+        &npm_command.command,
+        &args,
+        cwd,
+        environment,
+        PI_PACKAGE_COMMAND_TIMEOUT,
+    )
+}
+
+fn pi_git_command_environment(environment: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = environment.to_vec();
+    if pi_environment_raw_value(&out, "GIT_TERMINAL_PROMPT").is_none() {
+        out.push(("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()));
+    }
+    out
+}
+
+fn pi_run_git_command(
+    args: &[String],
+    cwd: Option<&Path>,
+    environment: &[(String, String)],
+) -> Result<(), String> {
+    let env = pi_git_command_environment(environment);
+    pi_run_package_command("git", args, cwd, &env, PI_PACKAGE_COMMAND_TIMEOUT)
+}
+
+fn pi_installed_npm_version(install_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(install_path.join("package.json")).ok()?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let value: Value = serde_json::from_str(raw).ok()?;
+    value
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn pi_installed_npm_matches_configured(source: &PiNpmSource, install_path: &Path) -> bool {
+    let Some(installed) = pi_installed_npm_version(install_path) else {
+        return false;
+    };
+    match &source.range {
+        Some(range) => pi_semver_satisfies(&installed, range),
+        None => true,
+    }
+}
+
+fn pi_prune_empty_git_parents(target: &Path, root: &Path) {
+    let normalized_root = pi_lexical_normalize(&absolute_skill_path(root));
+    let mut current = target.parent().map(Path::to_path_buf);
+    while let Some(dir) = current {
+        let normalized = pi_lexical_normalize(&absolute_skill_path(&dir));
+        if normalized == normalized_root || !normalized.starts_with(&normalized_root) {
+            break;
+        }
+        let empty = fs::read_dir(&dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty || fs::remove_dir(&dir).is_err() {
+            break;
+        }
+        current = dir.parent().map(Path::to_path_buf);
+    }
+}
+
+fn pi_install_git_package(
+    source: &PiGitSource,
+    target: &Path,
+    scope: &str,
+    cwd: &Path,
+    agent_dir: &Path,
+    project_trusted: bool,
+    environment: &[(String, String)],
+    npm_command: &PiNpmCommand,
+) -> Result<(), String> {
+    let git_root = pi_git_install_root(scope, cwd, agent_dir, project_trusted)?;
+    pi_ensure_git_ignore(&git_root);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let result = (|| -> Result<(), String> {
+        pi_run_git_command(
+            &[
+                "clone".to_string(),
+                source.repo.clone(),
+                target.to_string_lossy().to_string(),
+            ],
+            None,
+            environment,
+        )?;
+        if let Some(ref_) = &source.ref_ {
+            pi_run_git_command(
+                &["checkout".to_string(), ref_.clone()],
+                Some(target),
+                environment,
+            )?;
+        }
+        if target.join("package.json").exists() {
+            let package_manager = pi_package_manager_name(npm_command)?;
+            let args = pi_git_dependency_install_args(&package_manager);
+            pi_run_npm_command(npm_command, &args, Some(target), environment)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(target);
+        pi_prune_empty_git_parents(target, &git_root);
+        return Err(error);
+    }
+    Ok(())
+}
+
+// ── Package skill resource collection ────────────────────────────────
+
+fn pi_read_pi_manifest(package_root: &Path) -> Option<serde_json::Map<String, Value>> {
+    let raw = fs::read_to_string(package_root.join("package.json")).ok()?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let package: Value = serde_json::from_str(raw).ok()?;
+    let pi = package.as_object()?.get("pi")?.as_object()?;
+    let mut manifest = serde_json::Map::new();
+    for field in ["extensions", "skills", "prompts", "themes"] {
+        let Some(entries) = pi.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        if entries.iter().all(Value::is_string) {
+            manifest.insert(field.to_string(), Value::Array(entries.clone()));
+        }
+    }
+    Some(manifest)
+}
+
+fn pi_manifest_entries(value: &Value) -> Option<Vec<String>> {
+    value.as_array().map(|entries| {
+        entries
+            .iter()
+            .filter_map(|entry| entry.as_str().map(str::to_string))
+            .collect()
+    })
+}
+
+fn pi_package_is_override_pattern(entry: &str) -> bool {
+    entry.starts_with('!') || entry.starts_with('+') || entry.starts_with('-')
+}
+
+fn pi_package_has_glob(entry: &str) -> bool {
+    entry.contains('*') || entry.contains('?')
+}
+
+fn pi_package_path_inside(root: &Path, path: &Path) -> bool {
+    let normalized_root = pi_lexical_normalize(&absolute_skill_path(root));
+    let normalized_path = pi_lexical_normalize(&absolute_skill_path(path));
+    if !normalized_path.starts_with(&normalized_root) {
+        return false;
+    }
+    match (fs::canonicalize(&normalized_root), fs::canonicalize(&normalized_path)) {
+        (Ok(root), Ok(path)) => path.starts_with(root),
+        _ => true,
+    }
+}
+
+fn pi_collect_glob_candidates(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "node_modules" {
+            continue;
+        }
+        let full = dir.join(&name);
+        let Ok(metadata) = fs::metadata(&full) else {
+            continue;
+        };
+        out.push(full.clone());
+        if metadata.is_dir() {
+            pi_collect_glob_candidates(&full, out);
+        }
+    }
+}
+
+fn pi_expand_package_glob(pattern: &str, root: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    pi_collect_glob_candidates(root, &mut candidates);
+    let mut matches: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|path| {
+            if !pi_package_path_inside(root, path) {
+                return false;
+            }
+            let relative = pi_relative_posix(root, path);
+            pi_minimatch(&relative, pattern)
+        })
+        .collect();
+    matches.sort_by(|left, right| pi_to_posix(left).cmp(&pi_to_posix(right)));
+    matches
+}
+
+fn pi_collect_package_files_from_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for path in paths {
+        let Ok(metadata) = fs::metadata(path) else {
+            continue;
+        };
+        if metadata.is_file() {
+            files.push(path.clone());
+        } else if metadata.is_dir() {
+            files.extend(collect_pi_skill_files(path, PiSkillMode::Pi));
+        }
+    }
+    files
+}
+
+fn pi_collect_files_from_manifest_entries(entries: &[String], root: &Path) -> Vec<PathBuf> {
+    let mut resolved = Vec::new();
+    for entry in entries {
+        if pi_package_is_override_pattern(entry) {
+            continue;
+        }
+        if pi_package_has_glob(entry) {
+            resolved.extend(pi_expand_package_glob(entry, root));
+        } else {
+            let candidate = Path::new(entry);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                root.join(candidate)
+            };
+            let normalized = pi_lexical_normalize(&joined);
+            if pi_package_path_inside(root, &normalized) {
+                resolved.push(normalized);
+            }
+        }
+    }
+    pi_collect_package_files_from_paths(&resolved)
+}
+
+fn pi_manifest_enabled_files(
+    entries: &[String],
+    root: &Path,
+    home_dir: &Path,
+) -> Vec<(PathBuf, bool)> {
+    let all_files = pi_collect_files_from_manifest_entries(entries, root);
+    let patterns: Vec<String> = entries
+        .iter()
+        .filter(|entry| pi_package_is_override_pattern(entry))
+        .cloned()
+        .collect();
+    let enabled = pi_apply_patterns(&all_files, &patterns, root, home_dir);
+    all_files
+        .into_iter()
+        .filter(|file| enabled.contains(file))
+        .map(|file| (file, true))
+        .collect()
+}
+
+fn pi_collect_manifest_skill_files(
+    package_root: &Path,
+    home_dir: &Path,
+) -> Vec<PathBuf> {
+    let manifest = pi_read_pi_manifest(package_root);
+    let entries = manifest
+        .as_ref()
+        .and_then(|manifest| manifest.get("skills"))
+        .and_then(pi_manifest_entries);
+    if let Some(entries) = entries.filter(|entries| !entries.is_empty()) {
+        return pi_manifest_enabled_files(&entries, package_root, home_dir)
+            .into_iter()
+            .map(|(file, _)| file)
+            .collect();
+    }
+    let dir = package_root.join("skills");
+    if !dir.exists() {
+        return Vec::new();
+    }
+    collect_pi_skill_files(&dir, PiSkillMode::Pi)
+}
+
+fn pi_package_default_skill_files(
+    package_root: &Path,
+    home_dir: &Path,
+) -> Vec<(PathBuf, bool)> {
+    let manifest = pi_read_pi_manifest(package_root);
+    if let Some(entries) = manifest
+        .as_ref()
+        .and_then(|manifest| manifest.get("skills"))
+        .and_then(pi_manifest_entries)
+    {
+        return pi_manifest_enabled_files(&entries, package_root, home_dir);
+    }
+    let dir = package_root.join("skills");
+    if !dir.exists() {
+        return Vec::new();
+    }
+    collect_pi_skill_files(&dir, PiSkillMode::Pi)
+        .into_iter()
+        .map(|file| (file, true))
+        .collect()
+}
+
+fn pi_package_filter_skill_files(
+    package_root: &Path,
+    user_patterns: &[String],
+    home_dir: &Path,
+) -> Vec<(PathBuf, bool)> {
+    let all_files = pi_collect_manifest_skill_files(package_root, home_dir);
+    if user_patterns.is_empty() {
+        return all_files
+            .into_iter()
+            .map(|file| (file, false))
+            .collect();
+    }
+    let enabled = pi_apply_patterns(&all_files, user_patterns, package_root, home_dir);
+    all_files
+        .into_iter()
+        .map(|file| {
+            let is_enabled = enabled.contains(&file);
+            (file, is_enabled)
+        })
+        .collect()
+}
+
+fn pi_apply_autoload_disabled_patterns(
+    all_files: &[PathBuf],
+    patterns: &[String],
+    base_dir: &Path,
+    home_dir: &Path,
+) -> Vec<(PathBuf, bool)> {
+    let mut result: Vec<(PathBuf, bool)> = Vec::new();
+    for pattern in patterns {
+        let (target, enabled, exact) = if let Some(rest) = pattern.strip_prefix('+') {
+            (rest, true, true)
+        } else if let Some(rest) = pattern.strip_prefix('-') {
+            (rest, false, true)
+        } else if let Some(rest) = pattern.strip_prefix('!') {
+            (rest, false, false)
+        } else {
+            (pattern.as_str(), true, false)
+        };
+        for file in all_files {
+            let matched = if exact {
+                pi_matches_any_exact_pattern(
+                    file,
+                    &[target.to_string()],
+                    base_dir,
+                    home_dir,
+                )
+            } else {
+                pi_matches_any_pattern(file, &[target.to_string()], base_dir, home_dir)
+            };
+            if !matched {
+                continue;
+            }
+            if let Some(existing) = result.iter_mut().find(|(path, _)| path == file) {
+                existing.1 = enabled;
+            } else {
+                result.push((file.clone(), enabled));
+            }
+        }
+    }
+    result
+}
+
+fn pi_package_delta_skill_files(
+    package_root: &Path,
+    user_patterns: &[String],
+    home_dir: &Path,
+) -> Vec<(PathBuf, bool)> {
+    if user_patterns.is_empty() {
+        return Vec::new();
+    }
+    let all_files = pi_collect_manifest_skill_files(package_root, home_dir);
+    pi_apply_autoload_disabled_patterns(&all_files, user_patterns, package_root, home_dir)
+}
+
+fn pi_collect_package_skill_resources(
+    package_root: &Path,
+    filter: Option<&Value>,
+    source_label: &str,
+    home_dir: &Path,
+    accumulator: &mut PiSkillAccumulator,
+) {
+    let entries: Vec<(PathBuf, bool)> = if let Some(filter) = filter {
+        let autoload_false = filter.get("autoload").and_then(Value::as_bool) == Some(false);
+        let patterns = filter
+            .get("skills")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            });
+        if autoload_false {
+            pi_package_delta_skill_files(
+                package_root,
+                patterns.as_deref().unwrap_or(&[]),
+                home_dir,
+            )
+        } else if let Some(patterns) = patterns {
+            pi_package_filter_skill_files(package_root, &patterns, home_dir)
+        } else {
+            pi_package_default_skill_files(package_root, home_dir)
+        }
+    } else {
+        let manifest = pi_read_pi_manifest(package_root);
+        if let Some(manifest) = manifest {
+            manifest
+                .get("skills")
+                .and_then(pi_manifest_entries)
+                .map(|entries| pi_manifest_enabled_files(&entries, package_root, home_dir))
+                .unwrap_or_default()
+        } else {
+            let dir = package_root.join("skills");
+            if dir.exists() {
+                collect_pi_skill_files(&dir, PiSkillMode::Pi)
+                    .into_iter()
+                    .map(|file| (file, true))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+    };
+    for (file, enabled) in entries {
+        accumulator.add(
+            file,
+            source_label.to_string(),
+            PI_PACKAGE_RESOURCE_RANK,
+            enabled,
+        );
+    }
+}
+
+fn pi_package_skill_resources(
+    cwd: &Path,
+    home_dir: &Path,
+    agent_dir: &Path,
+    project_trusted: bool,
+    global_settings: Option<&serde_json::Map<String, Value>>,
+    project_settings: Option<&serde_json::Map<String, Value>>,
+    environment: &[(String, String)],
+    accumulator: &mut PiSkillAccumulator,
+) -> Result<(), String> {
+    let packages = pi_configured_packages(
+        global_settings,
+        project_settings,
+        cwd,
+        agent_dir,
+        home_dir,
+        project_trusted,
+    );
+    if packages.is_empty() {
+        return Ok(());
+    }
+    let npm_command = pi_resolve_npm_command(global_settings, project_settings)?;
+    let offline = pi_package_offline_enabled(environment);
+    for entry in &packages {
+        let mut resolved_source = entry.source.clone();
+        let mut resolved_scope = entry.scope;
+        if entry.scope == "project" && entry.autoload_false {
+            if let Some(user) = packages
+                .iter()
+                .find(|candidate| candidate.scope == "user" && candidate.identity == entry.identity)
+            {
+                resolved_source = user.source.clone();
+                resolved_scope = user.scope;
+            }
+        }
+        match pi_parse_package_source(&resolved_source) {
+            PiPackageSource::Local { path } => {
+                let base = pi_scoped_base_dir(
+                    resolved_scope,
+                    cwd,
+                    agent_dir,
+                    project_trusted,
+                )?;
+                let resolved = pi_resolve_path(&path, &base, home_dir, true);
+                let Ok(metadata) = fs::metadata(&resolved) else {
+                    continue;
+                };
+                if !metadata.is_dir() {
+                    continue;
+                }
+                pi_collect_package_skill_resources(
+                    &resolved,
+                    entry.filter.as_ref(),
+                    &entry.source,
+                    home_dir,
+                    accumulator,
+                );
+            }
+            PiPackageSource::Npm(source) => {
+                let install_root = pi_npm_install_root(
+                    resolved_scope,
+                    cwd,
+                    agent_dir,
+                    project_trusted,
+                )?;
+                let Some(install_path) = pi_npm_package_path(&install_root, &source.name) else {
+                    continue;
+                };
+                let needs_install = !install_path.exists()
+                    || !pi_installed_npm_matches_configured(&source, &install_path);
+                if needs_install {
+                    if offline {
+                        continue;
+                    }
+                    pi_ensure_npm_project(&install_root);
+                    let package_manager = pi_package_manager_name(&npm_command)?;
+                    let args = pi_npm_install_args(
+                        &package_manager,
+                        &[source.spec.clone()],
+                        &install_root,
+                    );
+                    pi_run_npm_command(&npm_command, &args, None, environment)?;
+                    if !install_path.exists() {
+                        continue;
+                    }
+                }
+                pi_collect_package_skill_resources(
+                    &install_path,
+                    entry.filter.as_ref(),
+                    &entry.source,
+                    home_dir,
+                    accumulator,
+                );
+            }
+            PiPackageSource::Git(source) => {
+                let Some(install_path) = pi_git_install_path(
+                    &source,
+                    resolved_scope,
+                    cwd,
+                    agent_dir,
+                    project_trusted,
+                )?
+                else {
+                    continue;
+                };
+                if !install_path.exists() {
+                    if offline {
+                        continue;
+                    }
+                    pi_install_git_package(
+                        &source,
+                        &install_path,
+                        resolved_scope,
+                        cwd,
+                        agent_dir,
+                        project_trusted,
+                        environment,
+                        &npm_command,
+                    )?;
+                    if !install_path.exists() {
+                        continue;
+                    }
+                }
+                pi_collect_package_skill_resources(
+                    &install_path,
+                    entry.filter.as_ref(),
+                    &entry.source,
+                    home_dir,
+                    accumulator,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 // ── Origin tables ────────────────────────────────────────────────────
@@ -2186,7 +3995,21 @@ fn list_skills_with_context(
             state_dir,
             &sdk_agent_dir,
         );
-        native = native_pi_skills(&cwd, home, &effective_agent_dir);
+        let package_environment = pi_package_process_environment(&instance);
+        match native_pi_skills_with_environment(
+            &cwd,
+            home,
+            &effective_agent_dir,
+            &package_environment,
+        ) {
+            Ok(skills) => native = skills,
+            Err(error) => {
+                eprintln!(
+                    "provider-native skill discovery failed; serving the Synara skills catalog only: {}",
+                    error
+                );
+            }
+        }
         native_source = Some("pi.sdk".to_string());
     }
     let merged = dedupe(native.into_iter().chain(catalog).collect());
@@ -3728,6 +5551,635 @@ mod tests {
                 .iter()
                 .all(|skill| skill["scope"] != json!("auto"))
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn pi_test_environment(fake_bin: &Path) -> Vec<(String, String)> {
+        let mut environment = crate::provider_env::sanitized_provider_environment();
+        environment.retain(|(key, _)| !key.eq_ignore_ascii_case("PI_OFFLINE"));
+        environment.push(("PI_OFFLINE".to_string(), "0".to_string()));
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let existing = environment
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        environment.retain(|(key, _)| !key.eq_ignore_ascii_case("PATH"));
+        environment.push((
+            "PATH".to_string(),
+            format!("{}{separator}{existing}", fake_bin.display()),
+        ));
+        environment
+    }
+
+    fn pi_environment_with_offline(
+        environment: &[(String, String)],
+        offline: bool,
+    ) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = environment
+            .iter()
+            .filter(|(key, _)| !key.eq_ignore_ascii_case("PI_OFFLINE"))
+            .cloned()
+            .collect();
+        out.push((
+            "PI_OFFLINE".to_string(),
+            if offline { "1" } else { "0" }.to_string(),
+        ));
+        out
+    }
+
+    fn write_fake_npm(dir: &Path) -> PathBuf {
+        fs::create_dir_all(dir).expect("create fake bin");
+        #[cfg(windows)]
+        {
+            let path = dir.join("fake-npm.cmd");
+            let script = "@echo off\r\nset \"PREFIX=%~4\"\r\nif not exist \"%PREFIX%\\node_modules\\fake-pkg\\skills\\installed-skill\" mkdir \"%PREFIX%\\node_modules\\fake-pkg\\skills\\installed-skill\"\r\n> \"%PREFIX%\\node_modules\\fake-pkg\\package.json\" echo {\"name\":\"fake-pkg\",\"version\":\"1.2.0\",\"pi\":{\"skills\":[\"skills/installed-skill\"]}}\r\n> \"%PREFIX%\\node_modules\\fake-pkg\\skills\\installed-skill\\SKILL.md\" echo ---\r\n>> \"%PREFIX%\\node_modules\\fake-pkg\\skills\\installed-skill\\SKILL.md\" echo name: installed-skill\r\n>> \"%PREFIX%\\node_modules\\fake-pkg\\skills\\installed-skill\\SKILL.md\" echo description: Installed package skill\r\n>> \"%PREFIX%\\node_modules\\fake-pkg\\skills\\installed-skill\\SKILL.md\" echo ---\r\n>> \"%PREFIX%\\npm-calls.txt\" echo %~1 %~2 %~3 %~4\r\nexit /b 0\r\n";
+            fs::write(&path, script).expect("write fake npm");
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("fake-npm");
+            let script = "#!/bin/sh\nprefix=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--prefix\" ]; then prefix=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -z \"$prefix\" ]; then exit 2; fi\nmkdir -p \"$prefix/node_modules/fake-pkg/skills/installed-skill\"\nprintf '%s\\n' '{\"name\":\"fake-pkg\",\"version\":\"1.2.0\",\"pi\":{\"skills\":[\"skills/installed-skill\"]}}' > \"$prefix/node_modules/fake-pkg/package.json\"\nprintf '%s\\n' '---' 'name: installed-skill' 'description: Installed package skill' '---' > \"$prefix/node_modules/fake-pkg/skills/installed-skill/SKILL.md\"\nprintf '%s\\n' \"$*\" >> \"$prefix/npm-calls.txt\"\nexit 0\n";
+            fs::write(&path, script).expect("write fake npm");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake npm");
+            path
+        }
+    }
+
+    fn write_failing_npm(dir: &Path) -> PathBuf {
+        fs::create_dir_all(dir).expect("create fake bin");
+        #[cfg(windows)]
+        {
+            let path = dir.join("fake-npm-fail.cmd");
+            fs::write(&path, "@echo off\r\necho install failed 1>&2\r\nexit /b 1\r\n")
+                .expect("write failing npm");
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("fake-npm-fail");
+            fs::write(&path, "#!/bin/sh\necho install failed 1>&2\nexit 1\n")
+                .expect("write failing npm");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .expect("chmod failing npm");
+            path
+        }
+    }
+
+    fn write_fake_git(dir: &Path) -> PathBuf {
+        fs::create_dir_all(dir).expect("create fake bin");
+        #[cfg(windows)]
+        {
+            let path = dir.join("git.cmd");
+            let script = "@echo off\r\nif not \"%~1\"==\"clone\" exit /b 1\r\nif not exist \"%~3\\skills\\git-cloned\" mkdir \"%~3\\skills\\git-cloned\"\r\n> \"%~3\\skills\\git-cloned\\SKILL.md\" echo ---\r\n>> \"%~3\\skills\\git-cloned\\SKILL.md\" echo name: git-cloned\r\n>> \"%~3\\skills\\git-cloned\\SKILL.md\" echo description: Git installed skill\r\n>> \"%~3\\skills\\git-cloned\\SKILL.md\" echo ---\r\nexit /b 0\r\n";
+            fs::write(&path, script).expect("write fake git");
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("git");
+            let script = "#!/bin/sh\nif [ \"$1\" != \"clone\" ]; then exit 1; fi\ntarget=\"$3\"\nmkdir -p \"$target/skills/git-cloned\"\nprintf '%s\\n' '---' 'name: git-cloned' 'description: Git installed skill' '---' > \"$target/skills/git-cloned/SKILL.md\"\nexit 0\n";
+            fs::write(&path, script).expect("write fake git");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake git");
+            path
+        }
+    }
+
+    fn write_package_manifest(package_root: &Path, value: Value) {
+        fs::create_dir_all(package_root).expect("create package root");
+        fs::write(
+            package_root.join("package.json"),
+            value.to_string(),
+        )
+        .expect("write package manifest");
+    }
+
+    #[test]
+    fn pi_package_source_parsing_and_semver_matching_follow_upstream() {
+        match pi_parse_package_source("npm:@scope/tools@^1.2.0") {
+            PiPackageSource::Npm(source) => {
+                assert_eq!(source.spec, "@scope/tools@^1.2.0");
+                assert_eq!(source.name, "@scope/tools");
+                assert_eq!(source.range.as_deref(), Some("^1.2.0"));
+            }
+            other => panic!("unexpected source: {other:?}"),
+        }
+        match pi_parse_package_source("npm:demo-pkg@latest") {
+            PiPackageSource::Npm(source) => {
+                assert_eq!(source.name, "demo-pkg");
+                assert!(source.range.is_none());
+            }
+            other => panic!("unexpected source: {other:?}"),
+        }
+        match pi_parse_package_source("git:https://github.com/acme/skills.git#main") {
+            PiPackageSource::Git(source) => {
+                assert_eq!(source.host, "github.com");
+                assert_eq!(source.path, "acme/skills");
+                assert_eq!(source.ref_.as_deref(), Some("main"));
+            }
+            other => panic!("unexpected source: {other:?}"),
+        }
+        match pi_parse_package_source("git:git@github.com:acme/skills@v1") {
+            PiPackageSource::Git(source) => {
+                assert_eq!(source.repo, "git@github.com:acme/skills");
+                assert_eq!(source.host, "github.com");
+                assert_eq!(source.path, "acme/skills");
+                assert_eq!(source.ref_.as_deref(), Some("v1"));
+            }
+            other => panic!("unexpected source: {other:?}"),
+        }
+        assert!(pi_parse_git_url("git:https://github.com/acme/../../etc").is_none());
+        assert!(pi_parse_git_url("git:https://github.com/only-one").is_none());
+
+        assert!(pi_semver_satisfies("1.2.3", "^1.0.0"));
+        assert!(!pi_semver_satisfies("2.0.0", "^1.0.0"));
+        assert!(pi_semver_satisfies("1.2.3", "~1.2.0"));
+        assert!(pi_semver_satisfies("1.2.3", ">=1.0.0 <2.0.0"));
+        assert!(pi_semver_satisfies("1.2.3", "1"));
+        assert!(!pi_semver_satisfies("1.2.4", "1.2.3"));
+    }
+
+    #[test]
+    fn pi_package_skills_cover_filters_manifest_precedence_and_autoload_delta() {
+        let root = test_root("pi-package-skills");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&fake_bin).expect("create bin");
+
+        let packages = json!([
+            "npm:demo-pkg",
+            {"source": "npm:filtered-pkg", "skills": ["filtered-keep"]},
+            "npm:manifest-pkg",
+            {"source": "npm:disabled-pkg", "skills": []},
+            "npm:delta-pkg",
+        ]);
+        let global_settings = json!({
+            "packages": packages,
+            "skills": ["local-extra"],
+        });
+        fs::write(
+            agent_dir.join("settings.json"),
+            global_settings.to_string(),
+        )
+        .expect("write agent settings");
+        write_test_skill(
+            &agent_dir.join("local-extra").join("npm-auto"),
+            "SKILL.md",
+            "name: npm-auto\ndescription: Local copy wins",
+        );
+
+        let demo_root = agent_dir.join("npm/node_modules/demo-pkg");
+        write_package_manifest(&demo_root, json!({"name": "demo-pkg", "version": "1.0.0"}));
+        write_test_skill(
+            &demo_root.join("skills/npm-auto"),
+            "SKILL.md",
+            "name: npm-auto\ndescription: Package copy loses",
+        );
+        write_test_skill(
+            &demo_root.join("skills/npm-only"),
+            "SKILL.md",
+            "name: npm-only\ndescription: Package only skill",
+        );
+
+        let filtered_root = agent_dir.join("npm/node_modules/filtered-pkg");
+        write_package_manifest(
+            &filtered_root,
+            json!({"name": "filtered-pkg", "version": "1.0.0"}),
+        );
+        write_test_skill(
+            &filtered_root.join("skills/filtered-keep"),
+            "SKILL.md",
+            "name: filtered-keep\ndescription: Kept skill",
+        );
+        write_test_skill(
+            &filtered_root.join("skills/filtered-drop"),
+            "SKILL.md",
+            "name: filtered-drop\ndescription: Dropped skill",
+        );
+
+        let manifest_root = agent_dir.join("npm/node_modules/manifest-pkg");
+        write_package_manifest(
+            &manifest_root,
+            json!({
+                "name": "manifest-pkg",
+                "version": "1.0.0",
+                "pi": {"skills": ["skills/manifest-skill"]}
+            }),
+        );
+        write_test_skill(
+            &manifest_root.join("skills/manifest-skill"),
+            "SKILL.md",
+            "name: manifest-skill\ndescription: Manifest skill",
+        );
+        write_test_skill(
+            &manifest_root.join("skills/ignored-convention"),
+            "SKILL.md",
+            "name: ignored-convention\ndescription: Must not load",
+        );
+
+        let disabled_root = agent_dir.join("npm/node_modules/disabled-pkg");
+        write_package_manifest(
+            &disabled_root,
+            json!({"name": "disabled-pkg", "version": "1.0.0"}),
+        );
+        write_test_skill(
+            &disabled_root.join("skills/disabled-skill"),
+            "SKILL.md",
+            "name: disabled-skill\ndescription: Disabled skill",
+        );
+
+        let delta_root = agent_dir.join("npm/node_modules/delta-pkg");
+        write_package_manifest(
+            &delta_root,
+            json!({"name": "delta-pkg", "version": "1.0.0"}),
+        );
+        write_test_skill(
+            &delta_root.join("skills/default-on"),
+            "SKILL.md",
+            "name: default-on\ndescription: Disabled by delta",
+        );
+        write_test_skill(
+            &delta_root.join("skills/default-off"),
+            "SKILL.md",
+            "name: default-off\ndescription: Enabled by delta",
+        );
+
+        let project_settings = json!({
+            "packages": [
+                {
+                    "source": "npm:delta-pkg",
+                    "autoload": false,
+                    "skills": ["-skills/default-on", "+skills/default-off"]
+                }
+            ]
+        });
+        fs::create_dir_all(cwd.join(".pi")).expect("create project pi dir");
+        fs::write(
+            cwd.join(".pi").join("settings.json"),
+            project_settings.to_string(),
+        )
+        .expect("write project settings");
+        write_pi_trust(&agent_dir, &[(&cwd, true)]);
+
+        let environment = pi_test_environment(&fake_bin);
+        let skills = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("discover package skills");
+        assert_eq!(
+            pi_skill_names(&skills),
+            vec![
+                "npm-auto",
+                "default-off",
+                "npm-only",
+                "filtered-keep",
+                "manifest-skill",
+            ]
+        );
+        assert_eq!(pi_skill_by_name(&skills, "npm-auto")["scope"], json!("local"));
+        assert_eq!(
+            pi_skill_by_name(&skills, "filtered-keep")["scope"],
+            json!("npm:filtered-pkg")
+        );
+        assert_eq!(
+            pi_skill_by_name(&skills, "manifest-skill")["scope"],
+            json!("npm:manifest-pkg")
+        );
+        assert_eq!(
+            pi_skill_by_name(&skills, "default-off")["scope"],
+            json!("npm:delta-pkg")
+        );
+        assert!(!skills.iter().any(|skill| skill["name"] == json!("default-on")));
+        assert!(!skills.iter().any(|skill| skill["name"] == json!("disabled-skill")));
+        assert!(!skills.iter().any(|skill| skill["name"] == json!("filtered-drop")));
+        assert!(
+            !skills
+                .iter()
+                .any(|skill| skill["name"] == json!("ignored-convention"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_npm_package_installs_into_agent_store_and_reuses_matching_version() {
+        let root = test_root("pi-npm-install");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        let fake_npm = write_fake_npm(&fake_bin);
+        let settings = json!({
+            "packages": ["npm:fake-pkg@^1.0.0"],
+            "npmCommand": [fake_npm.to_string_lossy()],
+        });
+        fs::write(agent_dir.join("settings.json"), settings.to_string())
+            .expect("write agent settings");
+        let environment = pi_test_environment(&fake_bin);
+
+        let skills = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("install npm package");
+        let installed = pi_skill_by_name(&skills, "installed-skill");
+        assert_eq!(
+            installed["scope"],
+            json!("npm:fake-pkg@^1.0.0")
+        );
+        let package_root = agent_dir.join("npm/node_modules/fake-pkg");
+        assert!(package_root.join("skills/installed-skill/SKILL.md").is_file());
+        assert!(agent_dir.join("npm/package.json").is_file());
+        assert!(agent_dir.join("npm/.gitignore").is_file());
+        assert!(!home.join(".pi/agent/npm").exists());
+        let calls_path = agent_dir.join("npm/npm-calls.txt");
+        let calls = fs::read_to_string(&calls_path).expect("read npm calls");
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.contains("--prefix"));
+
+        let second = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("reuse installed npm package");
+        assert!(pi_skill_names(&second).contains(&"installed-skill".to_string()));
+        let calls = fs::read_to_string(&calls_path).expect("read npm calls");
+        assert_eq!(calls.lines().count(), 1);
+
+        fs::write(
+            package_root.join("package.json"),
+            json!({"name": "fake-pkg", "version": "0.9.0"}).to_string(),
+        )
+        .expect("write mismatched version");
+        native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("reinstall mismatched npm package");
+        let calls = fs::read_to_string(&calls_path).expect("read npm calls");
+        assert_eq!(calls.lines().count(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_npm_package_offline_skips_missing_and_reads_installed() {
+        let root = test_root("pi-npm-offline");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        let fake_npm = write_fake_npm(&fake_bin);
+        let settings = json!({
+            "packages": ["npm:fake-pkg@^1.0.0"],
+            "npmCommand": [fake_npm.to_string_lossy()],
+        });
+        fs::write(agent_dir.join("settings.json"), settings.to_string())
+            .expect("write agent settings");
+        let environment = pi_environment_with_offline(
+            &pi_test_environment(&fake_bin),
+            true,
+        );
+
+        let missing = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("offline missing package is skipped");
+        assert!(pi_skill_names(&missing).is_empty());
+        assert!(!agent_dir.join("npm").exists());
+
+        let package_root = agent_dir.join("npm/node_modules/fake-pkg");
+        write_package_manifest(
+            &package_root,
+            json!({"name": "fake-pkg", "version": "1.0.0"}),
+        );
+        write_test_skill(
+            &package_root.join("skills/offline-skill"),
+            "SKILL.md",
+            "name: offline-skill\ndescription: Installed offline",
+        );
+        let installed = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("offline installed package is read");
+        assert_eq!(pi_skill_names(&installed), vec!["offline-skill"]);
+        assert!(!agent_dir.join("npm/npm-calls.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_package_install_failure_surfaces_error() {
+        let root = test_root("pi-npm-fail");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        let fail_npm = write_failing_npm(&fake_bin);
+        let settings = json!({
+            "packages": ["npm:fail-pkg"],
+            "npmCommand": [fail_npm.to_string_lossy()],
+        });
+        fs::write(agent_dir.join("settings.json"), settings.to_string())
+            .expect("write agent settings");
+        let environment = pi_test_environment(&fake_bin);
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect_err("failed npm install must surface an error");
+        assert!(error.contains("failed with code 1"), "{error}");
+        assert!(!agent_dir.join("npm/node_modules/fail-pkg").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_git_packages_read_installed_and_clone_missing_into_agent_store() {
+        let root = test_root("pi-git-package");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        write_fake_git(&fake_bin);
+        let environment = pi_test_environment(&fake_bin);
+
+        let preinstalled_root = agent_dir.join("git/github.com/acme/git-skills");
+        write_test_skill(
+            &preinstalled_root.join("skills/preinstalled"),
+            "SKILL.md",
+            "name: preinstalled\ndescription: Preinstalled git skill",
+        );
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({"packages": ["git:https://github.com/acme/git-skills@main"]}).to_string(),
+        )
+        .expect("write preinstalled settings");
+        let preinstalled = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("read preinstalled git package");
+        assert_eq!(pi_skill_names(&preinstalled), vec!["preinstalled"]);
+        assert_eq!(
+            pi_skill_by_name(&preinstalled, "preinstalled")["scope"],
+            json!("git:https://github.com/acme/git-skills@main")
+        );
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({"packages": ["git:https://github.com/acme/cloned-pkg"]}).to_string(),
+        )
+        .expect("write cloned settings");
+        let cloned = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("clone missing git package");
+        assert_eq!(pi_skill_names(&cloned), vec!["git-cloned"]);
+        assert_eq!(
+            pi_skill_by_name(&cloned, "git-cloned")["scope"],
+            json!("git:https://github.com/acme/cloned-pkg")
+        );
+        let cloned_root = agent_dir.join("git/github.com/acme/cloned-pkg");
+        assert!(cloned_root.join("skills/git-cloned/SKILL.md").is_file());
+        assert!(agent_dir.join("git/.gitignore").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_project_packages_honor_trust_and_project_store() {
+        let root = test_root("pi-project-package-trust");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&fake_bin).expect("create bin");
+
+        let user_root = agent_dir.join("npm/node_modules/user-pkg");
+        write_package_manifest(
+            &user_root,
+            json!({"name": "user-pkg", "version": "1.0.0"}),
+        );
+        write_test_skill(
+            &user_root.join("skills/user-skill"),
+            "SKILL.md",
+            "name: user-skill\ndescription: User package skill",
+        );
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({"packages": ["npm:user-pkg"]}).to_string(),
+        )
+        .expect("write user settings");
+
+        let project_root = cwd
+            .join(".pi")
+            .join("npm")
+            .join("node_modules")
+            .join("project-pkg");
+        write_package_manifest(
+            &project_root,
+            json!({"name": "project-pkg", "version": "1.0.0"}),
+        );
+        write_test_skill(
+            &project_root.join("skills/project-skill"),
+            "SKILL.md",
+            "name: project-skill\ndescription: Project package skill",
+        );
+        fs::create_dir_all(cwd.join(".pi")).expect("create project pi dir");
+        fs::write(
+            cwd.join(".pi").join("settings.json"),
+            json!({"packages": ["npm:project-pkg"]}).to_string(),
+        )
+        .expect("write project settings");
+
+        let environment = pi_test_environment(&fake_bin);
+        let untrusted = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("untrusted discovery");
+        assert_eq!(pi_skill_names(&untrusted), vec!["user-skill"]);
+
+        write_pi_trust(&agent_dir, &[(&cwd, true)]);
+        let trusted = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("trusted discovery");
+        assert_eq!(
+            pi_skill_names(&trusted),
+            vec!["project-skill", "user-skill"]
+        );
+        assert_eq!(
+            pi_skill_by_name(&trusted, "project-skill")["scope"],
+            json!("npm:project-pkg")
+        );
+        assert_eq!(
+            pi_skill_by_name(&trusted, "project-skill")["path"],
+            json!(
+                project_root
+                    .join("skills")
+                    .join("project-skill")
+                    .join("SKILL.md")
+                    .to_string_lossy()
+            )
+        );
+
+        write_pi_trust(&agent_dir, &[(&cwd, false)]);
+        let denied = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("denied discovery");
+        assert_eq!(pi_skill_names(&denied), vec!["user-skill"]);
         let _ = fs::remove_dir_all(&root);
     }
 }
