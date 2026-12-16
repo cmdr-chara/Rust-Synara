@@ -1446,7 +1446,7 @@ impl Rpc {
             {
                 continue;
             }
-            self.answer_server_request(&v);
+            self.answer_server_request(&v)?;
         }
     }
 
@@ -1456,21 +1456,21 @@ impl Rpc {
     /// full-access mode they are auto-accepted because the runtime override
     /// already expresses the user's blanket grant. Unknown requests receive
     /// a protocol error instead of a silent approval.
-    fn answer_server_request(&mut self, v: &Value) {
+    fn answer_server_request(&mut self, v: &Value) -> Result<(), WsErr> {
         let Some(method) = v.get("method").and_then(Value::as_str) else {
-            return;
+            return Ok(());
         };
         if v.get("id").is_none() || v.get("id").and_then(Value::as_i64) == Some(-1) {
-            return;
+            return Ok(());
         }
         let params = v.get("params").cloned().unwrap_or(Value::Null);
         if method == "item/tool/requestUserInput" {
             if let Some(ctx) = self.approval_ctx.clone() {
-                self.handle_user_input_request(v, &params, &ctx);
+                self.handle_user_input_request(v, &params, &ctx)?;
             } else if let Some(rid) = v.get("id").cloned() {
                 let _ = self.write_raw(&json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32603,"message":"user input is unavailable before turn start"}}));
             }
-            return;
+            return Ok(());
         }
         let mcp_approval = is_mcp_tool_approval(method, &params);
         let request_kind = if mcp_approval {
@@ -1502,17 +1502,18 @@ impl Rpc {
                 }
                 let _ = self.write_raw(&response);
             }
-            return;
+            return Ok(());
         };
         let Some(ctx) = self.approval_ctx.clone() else {
             self.auto_accept(v, method, request_kind);
-            return;
+            return Ok(());
         };
         if ctx.runtime_mode == "full-access" {
             self.auto_accept(v, method, request_kind);
         } else {
-            self.handle_interactive_approval(v, method, request_kind, &ctx);
+            self.handle_interactive_approval(v, method, request_kind, &ctx)?;
         }
+        Ok(())
     }
 
     fn auto_accept(&mut self, v: &Value, method: &str, _request_kind: &str) {
@@ -1529,10 +1530,15 @@ impl Rpc {
         }
     }
 
-    fn handle_user_input_request(&mut self, v: &Value, params: &Value, ctx: &CodexApprovalCtx) {
+    fn handle_user_input_request(
+        &mut self,
+        v: &Value,
+        params: &Value,
+        ctx: &CodexApprovalCtx,
+    ) -> Result<(), WsErr> {
         let questions = parse_codex_user_input_questions(params);
         let Some(rid) = v.get("id").cloned() else {
-            return;
+            return Ok(());
         };
         if questions.is_empty() {
             let _ = self.write_raw(&json!({
@@ -1540,7 +1546,7 @@ impl Rpc {
                 "id":rid,
                 "error":{"code":-32602,"message":"item/tool/requestUserInput did not include a renderable question."},
             }));
-            return;
+            return Ok(());
         }
         if let Some(assistant_text) = ctx.assistant_text.as_deref() {
             assistant_text.flush_as_row_boundary();
@@ -1599,6 +1605,20 @@ impl Rpc {
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .unwrap_or(json!({}));
         let codex_answers = codex_user_input_answers(&answers);
+        if let Err(error) = self.write_raw(&json!({
+            "jsonrpc":"2.0",
+            "id":rid,
+            "result":{"answers": codex_answers},
+        })) {
+            let _ = crate::orchestration_engine::journal_claimed_interaction_response_failure(
+                &ctx.thread_id,
+                "userInput",
+                &request_id,
+                &error.0,
+                "uncertain",
+            );
+            return Err(error);
+        }
         if let Ok(c) = open_state_rw() {
             let _ = append_activity(
                 &c,
@@ -1610,11 +1630,7 @@ impl Rpc {
                 &json!({"requestId": request_id, "answers": codex_answers}),
             );
         }
-        let _ = self.write_raw(&json!({
-            "jsonrpc":"2.0",
-            "id":rid,
-            "result":{"answers": codex_answers},
-        }));
+        Ok(())
     }
 
     fn handle_interactive_approval(
@@ -1623,7 +1639,7 @@ impl Rpc {
         method: &str,
         request_kind: &str,
         ctx: &CodexApprovalCtx,
-    ) {
+    ) -> Result<(), WsErr> {
         let params = v.get("params").cloned().unwrap_or(Value::Null);
         let request_id = uuid_v4();
         let title = if is_mcp_tool_approval(method, &params) {
@@ -1710,19 +1726,7 @@ impl Rpc {
         }
         let decision = decision.unwrap_or_else(|| "cancel".to_string());
 
-        if let Ok(c) = open_state_rw() {
-            let _ = append_activity(
-                &c,
-                &ctx.thread_id,
-                &ctx.turn_id,
-                "info",
-                "approval.resolved",
-                "Approval resolved",
-                &json!({"requestId": request_id, "decision": decision}),
-            );
-        }
-
-        if let Some(rid) = v.get("id").cloned() {
+        let write_result = if let Some(rid) = v.get("id").cloned() {
             let result = if is_mcp_tool_approval(method, &params) {
                 let action = match decision.as_str() {
                     "accept" | "acceptForSession" => "accept",
@@ -1755,11 +1759,36 @@ impl Rpc {
             } else {
                 json!({"decision": decision})
             };
-            let _ = self.write_raw(&json!({"jsonrpc":"2.0","id":rid,"result":result}));
+            self.write_raw(&json!({"jsonrpc":"2.0","id":rid,"result":result}))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = write_result {
+            let _ = crate::orchestration_engine::journal_claimed_interaction_response_failure(
+                &ctx.thread_id,
+                "approval",
+                &request_id,
+                &error.0,
+                "uncertain",
+            );
+            return Err(error);
+        }
+
+        if let Ok(c) = open_state_rw() {
+            let _ = append_activity(
+                &c,
+                &ctx.thread_id,
+                &ctx.turn_id,
+                "info",
+                "approval.resolved",
+                "Approval resolved",
+                &json!({"requestId": request_id, "decision": decision}),
+            );
         }
         if decision == "cancel" && matches!(request_kind, "permissions" | "tool") {
             cancel_turn(&ctx.thread_id);
         }
+        Ok(())
     }
 }
 
@@ -3098,7 +3127,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 }
                 _ => {
                     if v.get("id").is_some() {
-                        rpc.answer_server_request(&v);
+                        if let Err(error) = rpc.answer_server_request(&v) {
+                            break Err(error);
+                        }
                     }
                 }
             }

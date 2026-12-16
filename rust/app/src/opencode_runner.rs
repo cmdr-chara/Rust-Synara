@@ -25,38 +25,6 @@ use crate::acp_runner::{
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
 
-fn record_response_failure(
-    thread_id: &str,
-    interaction_kind: &str,
-    request_id: &str,
-    detail: &str,
-    settlement_status: &str,
-) {
-    let Ok(conn) = open_state_rw() else {
-        return;
-    };
-    let response_command_id: Option<String> = conn
-        .query_row(
-            "SELECT response_command_id FROM projection_pending_interactions \
-             WHERE thread_id = ?1 AND request_id = ?2 AND interaction_kind = ?3",
-            params![thread_id, request_id, interaction_kind],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .ok()
-        .flatten();
-    let _ = crate::orchestration_engine::journal_pending_interaction_response_failure(
-        &conn,
-        thread_id,
-        interaction_kind,
-        request_id,
-        response_command_id.as_deref(),
-        detail,
-        Some(settlement_status),
-        None,
-        &iso_now_ms(),
-    );
-}
-
 struct RunningTurn {
     child: Arc<Mutex<Child>>,
     cancelled: Arc<AtomicBool>,
@@ -901,13 +869,17 @@ fn handle_permission_request(
     let (status, body) = match outcome {
         Ok(result) => result,
         Err(error) => {
-            record_response_failure(thread_id, "approval", &request_id, &error.0, "uncertain");
+            let _ = crate::orchestration_engine::journal_claimed_interaction_response_failure(
+                thread_id, "approval", &request_id, &error.0, "uncertain",
+            );
             return Err(error);
         }
     };
     if status >= 400 {
         let detail = format!("opencode permission reply HTTP {status}: {body}");
-        record_response_failure(thread_id, "approval", &request_id, &detail, "uncertain");
+        let _ = crate::orchestration_engine::journal_claimed_interaction_response_failure(
+            thread_id, "approval", &request_id, &detail, "uncertain",
+        );
         return Err(err(detail));
     }
     if let Ok(c) = open_state_rw() {
@@ -1262,12 +1234,8 @@ fn handle_form_request(
         match opencode_form_answer(form, &answers) {
             Ok(answer) => Some(json!({"answer": answer})),
             Err(error) => {
-                record_response_failure(
-                    thread_id,
-                    "userInput",
-                    &request_id,
-                    &error.0,
-                    "uncertain",
+                let _ = crate::orchestration_engine::journal_claimed_interaction_response_failure(
+                    thread_id, "userInput", &request_id, &error.0, "uncertain",
                 );
                 return Err(error);
             }
@@ -1288,13 +1256,17 @@ fn handle_form_request(
     let (status, response_body) = match outcome {
         Ok(result) => result,
         Err(error) => {
-            record_response_failure(thread_id, "userInput", &request_id, &error.0, "uncertain");
+            let _ = crate::orchestration_engine::journal_claimed_interaction_response_failure(
+                thread_id, "userInput", &request_id, &error.0, "uncertain",
+            );
             return Err(error);
         }
     };
     if status >= 400 {
         let detail = format!("opencode form reply HTTP {status}: {response_body}");
-        record_response_failure(thread_id, "userInput", &request_id, &detail, "uncertain");
+        let _ = crate::orchestration_engine::journal_claimed_interaction_response_failure(
+            thread_id, "userInput", &request_id, &detail, "uncertain",
+        );
         return Err(err(detail));
     }
     if let Ok(c) = open_state_rw() {

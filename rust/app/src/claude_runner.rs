@@ -3970,6 +3970,30 @@ fn handle_can_use_tool(
             .as_object()
             .map(|object| object.is_empty())
             .unwrap_or(true);
+        let result = if empty {
+            json!({
+                "behavior": "deny",
+                "message": "User cancelled tool execution.",
+            })
+        } else {
+            json!({
+                "behavior": "allow",
+                "updatedInput": {
+                    "questions": input.get("questions").cloned().unwrap_or(json!([])),
+                    "answers": remap_claude_answers(&questions, &answers),
+                },
+            })
+        };
+        if let Err(error) = respond(result) {
+            let _ = crate::orchestration_engine::journal_claimed_interaction_response_failure(
+                thread_id,
+                "userInput",
+                request_id,
+                &error.0,
+                "uncertain",
+            );
+            return Err(error);
+        }
         if let Ok(c) = open_state_rw() {
             let _ = append_activity(
                 &c,
@@ -3981,19 +4005,7 @@ fn handle_can_use_tool(
                 &json!({"requestId": request_id, "answers": answers, "cancelled": empty}),
             );
         }
-        if empty {
-            return respond(json!({
-                "behavior": "deny",
-                "message": "User cancelled tool execution.",
-            }));
-        }
-        return respond(json!({
-            "behavior": "allow",
-            "updatedInput": {
-                "questions": input.get("questions").cloned().unwrap_or(json!([])),
-                "answers": remap_claude_answers(&questions, &answers),
-            },
-        }));
+        return Ok(());
     }
 
     if runtime_mode == "full-access" {
@@ -4052,6 +4064,30 @@ fn handle_can_use_tool(
         }
     }
     let decision = decision.unwrap_or_else(|| "cancel".to_string());
+    let result = if decision == "accept" || decision == "acceptForSession" {
+        let mut result = json!({"behavior": "allow", "updatedInput": input});
+        if decision == "acceptForSession" {
+            if let Some(suggestions) = request.get("permission_suggestions").cloned() {
+                result["updatedPermissions"] = suggestions;
+            }
+        }
+        result
+    } else {
+        json!({
+            "behavior": "deny",
+            "message": if decision == "cancel" { "User cancelled tool execution." } else { "User declined tool execution." },
+        })
+    };
+    if let Err(error) = respond(result) {
+        let _ = crate::orchestration_engine::journal_claimed_interaction_response_failure(
+            thread_id,
+            "approval",
+            request_id,
+            &error.0,
+            "uncertain",
+        );
+        return Err(error);
+    }
     if let Ok(c) = open_state_rw() {
         let _ = append_activity(
             &c,
@@ -4063,20 +4099,7 @@ fn handle_can_use_tool(
             &json!({"requestId": request_id, "decision": decision}),
         );
     }
-    if decision == "accept" || decision == "acceptForSession" {
-        let mut result = json!({"behavior": "allow", "updatedInput": input});
-        if decision == "acceptForSession" {
-            if let Some(suggestions) = request.get("permission_suggestions").cloned() {
-                result["updatedPermissions"] = suggestions;
-            }
-        }
-        respond(result)
-    } else {
-        respond(json!({
-            "behavior": "deny",
-            "message": if decision == "cancel" { "User cancelled tool execution." } else { "User declined tool execution." },
-        }))
-    }
+    Ok(())
 }
 
 fn claude_window_tokens(value: &str) -> Option<i64> {

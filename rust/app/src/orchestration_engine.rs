@@ -10599,6 +10599,64 @@ pub(crate) fn journal_pending_interaction_response_failure(
     Ok(())
 }
 
+pub(crate) fn journal_claimed_interaction_response_failure_with_conn(
+    conn: &Connection,
+    thread_id: &str,
+    interaction_kind: &str,
+    request_id: &str,
+    detail: &str,
+    settlement_status: &str,
+    created_at: &str,
+) -> Result<(), WsErr> {
+    let claimed: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT response_command_id, lifecycle_generation \
+             FROM projection_pending_interactions \
+             WHERE thread_id = ?1 AND request_id = ?2 AND interaction_kind = ?3 \
+               AND status = 'responding'",
+            params![thread_id, request_id, interaction_kind],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    let Some((Some(command_id), lifecycle_generation)) = claimed else {
+        return Ok(());
+    };
+    if command_id.is_empty() {
+        return Ok(());
+    }
+    journal_pending_interaction_response_failure(
+        conn,
+        thread_id,
+        interaction_kind,
+        request_id,
+        Some(&command_id),
+        detail,
+        Some(settlement_status),
+        lifecycle_generation.as_deref(),
+        created_at,
+    )
+}
+
+pub(crate) fn journal_claimed_interaction_response_failure(
+    thread_id: &str,
+    interaction_kind: &str,
+    request_id: &str,
+    detail: &str,
+    settlement_status: &str,
+) -> Result<(), WsErr> {
+    let conn = open_state_rw()?;
+    journal_claimed_interaction_response_failure_with_conn(
+        &conn,
+        thread_id,
+        interaction_kind,
+        request_id,
+        detail,
+        settlement_status,
+        &iso_now_ms(),
+    )
+}
+
 fn revert_succeeded_activity(
     command_id: &str,
     thread_id: &str,
@@ -21795,6 +21853,129 @@ mod pending_interaction_settlement_tests {
         )
         .unwrap();
         assert_eq!(row(&conn, "approval", "req-1").status, "responding");
+    }
+
+    #[test]
+    fn claimed_response_send_failures_journal_and_preserve_row_for_retry() {
+        let conn = interaction_fixture();
+        seed_row(&conn, "approval", "req-1", "pending", Some("gen-a"));
+        journal_claimed_interaction_response_failure_with_conn(
+            &conn,
+            "t",
+            "approval",
+            "req-1",
+            "write failed before claim",
+            "uncertain",
+            "2026-07-14T12:00:01.000Z",
+        )
+        .unwrap();
+        let unclaimed_activities: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_activities \
+                 WHERE kind = 'provider.approval.respond.failed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unclaimed_activities, 0);
+
+        claim_pending_interaction_response(
+            &conn,
+            "t",
+            "approval",
+            "req-1",
+            Some("gen-a"),
+            "cmd-1",
+            Some("accept"),
+            "2026-07-14T12:00:01.000Z",
+            "2026-07-14T12:00:01.500Z",
+        )
+        .unwrap();
+        journal_claimed_interaction_response_failure_with_conn(
+            &conn,
+            "t",
+            "approval",
+            "req-1",
+            "codex write: broken pipe",
+            "uncertain",
+            "2026-07-14T12:00:02.000Z",
+        )
+        .unwrap();
+        let failed = row(&conn, "approval", "req-1");
+        assert_eq!(failed.status, "uncertain");
+        assert_eq!(failed.response_command_id.as_deref(), Some("cmd-1"));
+        assert_eq!(failed.resolved_at, None);
+        assert_eq!(counts(&conn), (0, 0));
+
+        // Once settled away from `responding`, a repeated runner failure does
+        // not append a duplicate activity for the old claim.
+        journal_claimed_interaction_response_failure_with_conn(
+            &conn,
+            "t",
+            "approval",
+            "req-1",
+            "second write failure",
+            "uncertain",
+            "2026-07-14T12:00:03.000Z",
+        )
+        .unwrap();
+        let approvals: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT json_extract(payload_json, '$.responseCommandId'), \
+                        json_extract(payload_json, '$.settlementStatus') \
+                 FROM projection_thread_activities \
+                 WHERE kind = 'provider.approval.respond.failed' ORDER BY sequence",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            approvals,
+            vec![("cmd-1".to_string(), "uncertain".to_string())]
+        );
+
+        seed_row(&conn, "userInput", "req-2", "pending", Some("gen-a"));
+        claim_pending_interaction_response(
+            &conn,
+            "t",
+            "userInput",
+            "req-2",
+            Some("gen-a"),
+            "cmd-2",
+            None,
+            "2026-07-14T12:00:04.000Z",
+            "2026-07-14T12:00:04.500Z",
+        )
+        .unwrap();
+        journal_claimed_interaction_response_failure_with_conn(
+            &conn,
+            "t",
+            "userInput",
+            "req-2",
+            "claude write: broken pipe",
+            "retryable",
+            "2026-07-14T12:00:05.000Z",
+        )
+        .unwrap();
+        let user_input = row(&conn, "userInput", "req-2");
+        assert_eq!(user_input.status, "retryable");
+        assert_eq!(user_input.response_command_id.as_deref(), Some("cmd-2"));
+        assert_eq!(counts(&conn), (0, 1));
+        let (kind, cmd, settlement): (String, String, String) = conn
+            .query_row(
+                "SELECT kind, json_extract(payload_json, '$.responseCommandId'), \
+                        json_extract(payload_json, '$.settlementStatus') \
+                 FROM projection_thread_activities \
+                 WHERE kind = 'provider.user-input.respond.failed'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "provider.user-input.respond.failed");
+        assert_eq!(cmd, "cmd-2");
+        assert_eq!(settlement, "retryable");
     }
 }
 

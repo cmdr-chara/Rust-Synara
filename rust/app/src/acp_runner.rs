@@ -5623,7 +5623,7 @@ impl Rpc {
         // replayed chunks must not leak into the new turn's message.
         for v in std::mem::take(&mut self.pending) {
             if v.get("method").is_some() && v.get("id").is_some() {
-                self.dispatch_incoming(&v, &mut on_notify);
+                self.dispatch_incoming(&v, &mut on_notify)?;
             } else if v.get("method").and_then(Value::as_str) == Some("session/update") {
                 // Late updates for an already-finalized turn are claimed before
                 // the replay/notification remainder is dropped.
@@ -5646,12 +5646,12 @@ impl Rpc {
                 }
                 return Ok(v.get("result").cloned().unwrap_or(Value::Null));
             }
-            self.dispatch_incoming(&v, &mut on_notify);
+            self.dispatch_incoming(&v, &mut on_notify)?;
         }
     }
 
     /// Server→client requests get a reply; notifications go to the streamer.
-    fn dispatch_incoming<F>(&mut self, v: &Value, on_notify: &mut F)
+    fn dispatch_incoming<F>(&mut self, v: &Value, on_notify: &mut F) -> Result<(), WsErr>
     where
         F: FnMut(&Value),
     {
@@ -5668,7 +5668,7 @@ impl Rpc {
                     if ctx.runtime_mode == "full-access" {
                         self.reply_auto(v);
                     } else {
-                        self.handle_permission(v, &ctx);
+                        self.handle_permission(v, &ctx)?;
                     }
                 } else {
                     self.reply_auto(v);
@@ -5676,7 +5676,7 @@ impl Rpc {
             }
             "cursor/ask_question" => {
                 if let Some(ctx) = self.approval_ctx.clone() {
-                    self.handle_cursor_ask_question(v, &ctx);
+                    self.handle_cursor_ask_question(v, &ctx)?;
                 } else if let Some(rid) = v.get("id").cloned() {
                     let _ = self.write_raw(&json!({
                         "jsonrpc": "2.0",
@@ -5800,6 +5800,7 @@ impl Rpc {
             }
             _ => on_notify(v),
         }
+        Ok(())
     }
 
     /// Reply to a request_permission picking the most permissive option —
@@ -5821,10 +5822,14 @@ impl Rpc {
     /// user-input.requested/resolved runtime events. Persist a userInput
     /// pending interaction, block on the user's decision (or cancel/timeout),
     /// then answer the agent with the collected answers keyed by question id.
-    fn handle_cursor_ask_question(&mut self, v: &Value, ctx: &ApprovalCtx) {
+    fn handle_cursor_ask_question(
+        &mut self,
+        v: &Value,
+        ctx: &ApprovalCtx,
+    ) -> Result<(), WsErr> {
         let params = v.get("params").cloned().unwrap_or(Value::Null);
         let Some(rid) = v.get("id").cloned() else {
-            return;
+            return Ok(());
         };
         let questions: Vec<Value> = params
             .get("questions")
@@ -5867,7 +5872,7 @@ impl Rpc {
                 "id": rid,
                 "error": {"code": -32602, "message": "cursor/ask_question did not include a renderable question."},
             }));
-            return;
+            return Ok(());
         }
         // The question card is a timeline row (upstream user-input.requested
         // is row-making): close the current assistant segment before it.
@@ -5923,6 +5928,20 @@ impl Rpc {
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or(json!({}));
+        if let Err(error) = self.write_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"answers": answers},
+        })) {
+            let _ = crate::orchestration_engine::journal_claimed_interaction_response_failure(
+                &ctx.thread_id,
+                "userInput",
+                &request_id,
+                &error.0,
+                "uncertain",
+            );
+            return Err(error);
+        }
         if let Ok(c) = open_state_rw() {
             let _ = append_activity(
                 &c,
@@ -5934,11 +5953,7 @@ impl Rpc {
                 &json!({"requestId": request_id, "answers": answers}),
             );
         }
-        let _ = self.write_raw(&json!({
-            "jsonrpc": "2.0",
-            "id": rid,
-            "result": {"answers": answers},
-        }));
+        Ok(())
     }
 
     /// Upstream approval gating (pendingInteractions + approval.requested/
@@ -5946,7 +5961,7 @@ impl Rpc {
     /// the user's `thread.approval.respond` decision lands on the row, the
     /// turn is cancelled, or the wait times out. Declined/cancelled turns
     /// reply ACP `outcome: "cancelled"` unless a reject option exists.
-    fn handle_permission(&mut self, v: &Value, ctx: &ApprovalCtx) {
+    fn handle_permission(&mut self, v: &Value, ctx: &ApprovalCtx) -> Result<(), WsErr> {
         let params = v.get("params").cloned().unwrap_or(Value::Null);
         let mut tool_call = params.get("toolCall").cloned().unwrap_or(Value::Null);
         if let Some(tool_call_id) = tool_call
@@ -5984,7 +5999,7 @@ impl Rpc {
                     "result": {"outcome": {"outcome": "cancelled"}},
                 }));
             }
-            return;
+            return Ok(());
         }
         let history = {
             let prior = ctx
@@ -6041,7 +6056,7 @@ impl Rpc {
                     "result": {"outcome": outcome},
                 }));
             }
-            return;
+            return Ok(());
         }
         // The approval card is a timeline row: flush text emitted before the
         // request and split any text the agent streams afterward.
@@ -6132,6 +6147,30 @@ impl Rpc {
             &options,
             ctx.cancelled.load(Ordering::SeqCst),
         );
+        let write_result = if let Some(rid) = v.get("id").cloned() {
+            let outcome = if ctx.cancelled.load(Ordering::SeqCst) {
+                json!({"outcome":"cancelled"})
+            } else {
+                outcome
+            };
+            self.write_raw(&json!({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"outcome": outcome},
+            }))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = write_result {
+            let _ = crate::orchestration_engine::journal_claimed_interaction_response_failure(
+                &ctx.thread_id,
+                "approval",
+                &request_id,
+                &error.0,
+                "uncertain",
+            );
+            return Err(error);
+        }
         if let Ok(c) = open_state_rw() {
             let payload = json!({
                 "requestId": request_id,
@@ -6149,18 +6188,7 @@ impl Rpc {
                 eprintln!("acp_runner: approval resolved activity: {}", e.0);
             }
         }
-        if let Some(rid) = v.get("id").cloned() {
-            let outcome = if ctx.cancelled.load(Ordering::SeqCst) {
-                json!({"outcome":"cancelled"})
-            } else {
-                outcome
-            };
-            let _ = self.write_raw(&json!({
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": {"outcome": outcome},
-            }));
-        }
+        Ok(())
     }
 }
 
