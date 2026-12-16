@@ -31,7 +31,7 @@ fn unavailable_attachment(id: &str) -> WsErr {
     ))
 }
 
-fn attachments_dir() -> std::path::PathBuf {
+pub(crate) fn attachments_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(state_dir()).join("attachments")
 }
 
@@ -1840,6 +1840,400 @@ pub(crate) fn stage_assistant_image_attachments(
     }
 }
 
+/// Deterministic provider completion command identity. Upstream derives this
+/// from the provider runtime event id; native runners stream directly without
+/// a durable runtime event, so the thread/turn/message triple stands in while
+/// keeping retries of one completion idempotent and giving a later turn a new
+/// reservation identity after rejection.
+pub(crate) fn assistant_completion_command_id(
+    thread_id: &str,
+    turn_id: &str,
+    message_id: &str,
+) -> String {
+    format!("provider:{thread_id}:{turn_id}:assistant-complete:{message_id}")
+}
+
+fn accepted_assistant_completion_payload(
+    conn: &rusqlite::Connection,
+    command_id: &str,
+    thread_id: &str,
+    message_id: &str,
+) -> Result<Option<Value>, WsErr> {
+    let receipt: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT status, result_sequence FROM orchestration_command_receipts \
+             WHERE command_id = ?1",
+            params![command_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| err(format!("read command receipt: {error}")))?;
+    let Some((status, result_sequence)) = receipt else {
+        return Ok(None);
+    };
+    if status != "accepted" {
+        return Ok(None);
+    }
+    let event: Option<(String, Option<String>, String)> = conn
+        .query_row(
+            "SELECT event_type, command_id, payload_json FROM orchestration_events \
+             WHERE sequence = ?1",
+            params![result_sequence],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| err(format!("read accepted assistant message event: {error}")))?;
+    let Some((event_type, event_command_id, payload_json)) = event else {
+        return Err(err("The accepted assistant message event is unavailable."));
+    };
+    let payload: Value = serde_json::from_str(&payload_json)
+        .map_err(|error| err(format!("decode accepted assistant message event: {error}")))?;
+    let matches = event_type == "thread.message-sent"
+        && event_command_id.as_deref() == Some(command_id)
+        && payload.get("threadId").and_then(Value::as_str) == Some(thread_id)
+        && payload.get("messageId").and_then(Value::as_str) == Some(message_id)
+        && payload.get("role").and_then(Value::as_str) == Some("assistant");
+    if !matches {
+        return Err(err("The accepted assistant message event is unavailable."));
+    }
+    Ok(Some(payload))
+}
+
+pub(crate) fn assistant_completion_already_committed(
+    conn: &rusqlite::Connection,
+    command_id: &str,
+    thread_id: &str,
+    message_id: &str,
+) -> Result<bool, WsErr> {
+    Ok(
+        accepted_assistant_completion_payload(conn, command_id, thread_id, message_id)?
+            .is_some(),
+    )
+}
+
+/// Upstream `resolveThreadWorkspaceCwd` over the native projection:
+/// worktree mode prefers a contained working directory, otherwise the
+/// materialized worktree; local mode prefers the working directory then the
+/// project workspace, except chat projects only have a root once materialized.
+fn thread_workspace_cwd(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Option<PathBuf> {
+    let row: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = conn
+        .query_row(
+            "SELECT t.env_mode, t.worktree_path, t.working_directory, p.kind, p.workspace_root \
+             FROM projection_threads t \
+             JOIN projection_projects p ON p.project_id = t.project_id \
+             WHERE t.thread_id = ?1",
+            params![thread_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let (env_mode, worktree_path, working_directory, project_kind, workspace_root) = row?;
+    let nonempty = |value: Option<String>| value.filter(|text| !text.is_empty());
+    let worktree_path = nonempty(worktree_path);
+    let working_directory = nonempty(working_directory);
+    let workspace_root = nonempty(workspace_root);
+    let mode = if worktree_path.is_some() {
+        "worktree".to_string()
+    } else {
+        env_mode.unwrap_or_else(|| "local".to_string())
+    };
+    let project_cwd = if project_kind.as_deref() == Some("chat") && worktree_path.is_none() {
+        None
+    } else {
+        workspace_root
+    };
+    let cwd = if mode == "worktree" {
+        match (worktree_path, working_directory) {
+            (Some(worktree), Some(working)) => {
+                let normalized = working.replace('\\', "/");
+                let has_parent_segment =
+                    normalized.split('/').any(|segment| segment == "..");
+                if !has_parent_segment
+                    && is_contained_path(Path::new(&worktree), Path::new(&working))
+                {
+                    Some(working)
+                } else {
+                    Some(worktree)
+                }
+            }
+            (Some(worktree), None) => Some(worktree),
+            _ => None,
+        }
+    } else {
+        working_directory.or(project_cwd)
+    };
+    cwd.map(PathBuf::from)
+}
+
+fn parse_local_preview_worktree_roots(stdout: &str) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for record in stdout.split("\0\0") {
+        let fields: Vec<&str> = record.split('\0').collect();
+        if fields
+            .iter()
+            .any(|field| field.starts_with("prunable"))
+        {
+            continue;
+        }
+        for field in fields {
+            let Some(candidate) = field.strip_prefix("worktree ") else {
+                continue;
+            };
+            let path = Path::new(candidate);
+            if !path.is_absolute() {
+                continue;
+            }
+            let Some(real) = realpath(path) else {
+                continue;
+            };
+            if real.is_dir() && !roots.contains(&real) {
+                roots.push(real);
+            }
+        }
+    }
+    roots
+}
+
+/// Upstream `listLocalPreviewWorktreeRoots`: host-owned Git worktree roots for
+/// explicit external image references, bounded by timeout/output and ignored
+/// on any failure. Only roots containing the real cwd qualify.
+fn list_local_preview_worktree_roots(cwd: &Path) -> Vec<PathBuf> {
+    let Some(real_cwd) = realpath(cwd) else {
+        return Vec::new();
+    };
+    let mut command = std::process::Command::new("git");
+    command
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .current_dir(&real_cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = crate::process_command::run_command_capture_with_timeout(
+        command,
+        std::time::Duration::from_millis(5_000),
+        None,
+        crate::process_command::CliCommandOptions {
+            max_buffer_bytes: 256 * 1024,
+            output_mode: crate::process_command::CliOutputMode::Error,
+        },
+    );
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if output.timed_out || output.code != 0 {
+        return Vec::new();
+    }
+    let roots = parse_local_preview_worktree_roots(&output.stdout);
+    if roots.iter().any(|root| is_contained_path(root, &real_cwd)) {
+        roots
+    } else {
+        Vec::new()
+    }
+}
+
+fn should_discover_additional_source_roots(
+    references: &[String],
+    cwd: &Path,
+    source_roots: &[PathBuf],
+) -> bool {
+    let Some(absolute_cwd) = absolute_lexical_cwd(cwd) else {
+        return false;
+    };
+    let real_roots: Vec<PathBuf> = source_roots.iter().filter_map(|root| realpath(root)).collect();
+    for reference in references {
+        let Some(requested) = resolve_path_against_cwd(&absolute_cwd, reference) else {
+            continue;
+        };
+        if is_contained_path(&absolute_cwd, &requested) {
+            continue;
+        }
+        if let Some(real_candidate) = realpath(&requested) {
+            if !real_roots
+                .iter()
+                .any(|root| is_contained_path(root, &real_candidate))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Port of upstream `stageInlineMessageImages`: before a provider completion
+/// is written, snapshot only that message's inline image references into the
+/// managed attachment store. Accepted completion receipts freeze the committed
+/// attachment set; missing workspace context or staging failures never discard
+/// the assistant answer.
+pub(crate) fn stage_inline_message_images(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    message_id: &str,
+    command_id: &str,
+    appended_text: &str,
+    attachments_dir: &Path,
+) -> Result<Option<Vec<Value>>, WsErr> {
+    if let Some(payload) =
+        accepted_assistant_completion_payload(conn, command_id, thread_id, message_id)?
+    {
+        let attachments: Vec<Value> = payload
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| item.get("type").and_then(Value::as_str) == Some("image"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok((!attachments.is_empty()).then_some(attachments));
+    }
+    let staged = (|| -> Result<Option<Vec<Value>>, WsErr> {
+        let stored: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT text, attachments_json FROM projection_thread_messages \
+                 WHERE thread_id = ?1 AND message_id = ?2",
+                params![thread_id, message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| err(format!("read projection message: {error}")))?;
+        let Some((stored_text, stored_attachments_json)) = stored else {
+            return Ok(None);
+        };
+        let text = format!("{stored_text}{appended_text}");
+        if !text.contains("![") {
+            return Ok(None);
+        }
+        let Some(cwd) = thread_workspace_cwd(conn, thread_id) else {
+            return Ok(None);
+        };
+        let existing_attachments: Vec<Value> = stored_attachments_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default();
+        let source_roots = vec![cwd.clone()];
+        let references = assistant_image_references(&text);
+        let additional_roots =
+            if should_discover_additional_source_roots(&references, &cwd, &source_roots) {
+                list_local_preview_worktree_roots(&cwd)
+            } else {
+                Vec::new()
+            };
+        let staged = stage_assistant_image_attachments(
+            conn,
+            &StageAssistantImageAttachmentsInput {
+                text: &text,
+                thread_id,
+                message_id,
+                command_id,
+                cwd: &cwd,
+                source_roots: &source_roots,
+                additional_source_roots: (!additional_roots.is_empty())
+                    .then_some(additional_roots.as_slice()),
+                attachments_dir,
+                existing_attachments: &existing_attachments,
+            },
+        )?;
+        Ok((!staged.attachments.is_empty()).then_some(staged.attachments))
+    })();
+    match staged {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            eprintln!("assistant image snapshots unavailable: {}", error.0);
+            Ok(None)
+        }
+    }
+}
+
+/// Claim staged inline images for the accepted assistant completion. Mirrors
+/// upstream claim semantics: ownership must match, a staged row must still be
+/// within its TTL, and an already claimed row is only reusable for the same
+/// message. Callers wrap this in the completion transaction so a rejection
+/// rolls back every claim and leaves the staged rows available for reclaim.
+pub(crate) fn claim_assistant_image_attachments(
+    conn: &rusqlite::Connection,
+    command_id: &str,
+    thread_id: &str,
+    message_id: &str,
+    attachments: &[Value],
+) -> Result<(), WsErr> {
+    let mut ids: Vec<String> = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        if attachment.get("type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        let id = attachment.get("id").and_then(Value::as_str).unwrap_or("");
+        if id.is_empty() {
+            return Err(err("Managed attachment claim was rejected: missing."));
+        }
+        if ids.iter().any(|existing| existing == id) {
+            return Err(err(
+                "Managed attachment claim was rejected: duplicate-id.",
+            ));
+        }
+        ids.push(id.to_string());
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let now = crate::todo::iso_now_ms();
+    for id in &ids {
+        let updated = conn
+            .execute(
+                "UPDATE managed_attachment_blobs \
+                 SET state = 'claimed', \
+                     claim_command_id = COALESCE(claim_command_id, ?1), \
+                     claim_message_id = ?2, \
+                     claimed_at = COALESCE(claimed_at, ?3), \
+                     staging_expires_at = NULL, \
+                     updated_at = ?3 \
+                 WHERE attachment_id = ?4 \
+                   AND owner_thread_id = ?5 \
+                   AND owner_kind = ?6 \
+                   AND owner_id = ?7 \
+                   AND ( \
+                     (state = 'staged' AND staging_expires_at IS NOT NULL AND staging_expires_at > ?3) \
+                     OR (state = 'claimed' AND claim_message_id = ?2) \
+                   )",
+                params![
+                    command_id,
+                    message_id,
+                    now,
+                    id,
+                    thread_id,
+                    LOCAL_LOOPBACK_OWNER_KIND,
+                    LOCAL_LOOPBACK_OWNER_ID,
+                ],
+            )
+            .map_err(|error| err(format!("claim managed attachments: {error}")))?;
+        if updated != 1 {
+            return Err(err("Managed attachment claim was rejected."));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3089,5 +3483,131 @@ mod tests {
         assert!(assistant_image_mime_for_path("./photo.png").is_some());
         assert!(assistant_image_mime_for_path("./notes.txt").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_inline_message_images_replays_accepted_completion_attachments() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_events (
+                sequence INTEGER PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                command_id TEXT,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_command_receipts (
+                command_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                result_sequence INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        let committed = json!([
+            {"type": "image", "id": "att_v2_committed", "sourcePath": "./shot.png"},
+            {"type": "file", "id": "file-ignored", "name": "notes.txt"}
+        ]);
+        conn.execute(
+            "INSERT INTO orchestration_events (sequence, event_type, command_id, payload_json) \
+             VALUES (7, 'thread.message-sent', 'cmd-1', ?1)",
+            params![json!({
+                "threadId": "thread",
+                "messageId": "msg",
+                "role": "assistant",
+                "attachments": committed,
+            })
+            .to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_command_receipts (command_id, status, result_sequence) \
+             VALUES ('cmd-1', 'accepted', 7)",
+            [],
+        )
+        .unwrap();
+        let root = test_root("inline-replay");
+        let attachments_dir = root.join("attachments");
+        let replayed = stage_inline_message_images(
+            &conn,
+            "thread",
+            "msg",
+            "cmd-1",
+            "",
+            &attachments_dir,
+        )
+        .unwrap()
+        .expect("accepted completion replays attachments");
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0]["id"], "att_v2_committed");
+        assert_eq!(replayed[0]["type"], "image");
+
+        conn.execute(
+            "UPDATE orchestration_events SET command_id = 'other' WHERE sequence = 7",
+            [],
+        )
+        .unwrap();
+        let error = stage_inline_message_images(
+            &conn,
+            "thread",
+            "msg",
+            "cmd-1",
+            "",
+            &attachments_dir,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("The accepted assistant message event is unavailable."));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thread_workspace_cwd_matches_upstream_worktree_and_chat_rules() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                workspace_root TEXT NOT NULL
+            );
+            CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                env_mode TEXT,
+                worktree_path TEXT,
+                working_directory TEXT
+            );
+            INSERT INTO projection_projects VALUES ('proj', 'project', '/repo');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads VALUES \
+             ('thread', 'proj', 'worktree', '/repo-wt', '/repo-wt/sub')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            thread_workspace_cwd(&conn, "thread"),
+            Some(PathBuf::from("/repo-wt/sub"))
+        );
+        conn.execute(
+            "UPDATE projection_threads SET working_directory = '/elsewhere' WHERE thread_id='thread'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            thread_workspace_cwd(&conn, "thread"),
+            Some(PathBuf::from("/repo-wt"))
+        );
+        conn.execute(
+            "UPDATE projection_threads SET env_mode='local', worktree_path=NULL, working_directory=NULL \
+             WHERE thread_id='thread'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            thread_workspace_cwd(&conn, "thread"),
+            Some(PathBuf::from("/repo"))
+        );
+        conn.execute("UPDATE projection_projects SET kind='chat'", [])
+            .unwrap();
+        assert_eq!(thread_workspace_cwd(&conn, "thread"), None);
     }
 }

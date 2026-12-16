@@ -16,7 +16,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::process_command::{
@@ -235,6 +235,17 @@ pub(crate) fn append_event(
     occurred_at: &str,
     payload: Value,
 ) -> Result<(), WsErr> {
+    append_event_with_command(conn, thread_id, event_type, occurred_at, payload, None).map(|_| ())
+}
+
+fn append_event_with_command(
+    conn: &Connection,
+    thread_id: &str,
+    event_type: &str,
+    occurred_at: &str,
+    payload: Value,
+    command_id: Option<&str>,
+) -> Result<i64, WsErr> {
     let stream_version: i64 = conn
         .query_row(
             "SELECT COALESCE(MAX(stream_version), 0) + 1 \
@@ -247,18 +258,20 @@ pub(crate) fn append_event(
         "INSERT INTO orchestration_events \
          (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
           command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json) \
-         VALUES (?1, 'thread', ?2, ?3, ?4, ?5, NULL, NULL, NULL, 'provider', ?6, ?7)",
+         VALUES (?1, 'thread', ?2, ?3, ?4, ?5, ?6, NULL, NULL, 'provider', ?7, ?8)",
         params![
             uuid_v4(),
             thread_id,
             stream_version,
             event_type,
             occurred_at,
+            command_id,
             payload.to_string(),
             crate::orchestration_engine::persisted_metadata_json(None),
         ],
     )
     .map_err(|e| err(format!("append {event_type}: {e}")))?;
+    let event_sequence = conn.last_insert_rowid();
     // Provider runners write the projection rows directly before journaling the
     // event. Advance every required snapshot cursor together so the shell
     // snapshot fence (the minimum required projector cursor) moves with the
@@ -278,7 +291,6 @@ pub(crate) fn append_event(
         _ => false,
     };
     if invalidates_shell {
-        let event_sequence = conn.last_insert_rowid();
         for projector in crate::orchestration_snapshot::REQUIRED_SNAPSHOT_PROJECTORS {
             conn.execute(
                 "INSERT OR REPLACE INTO projection_state \
@@ -290,7 +302,7 @@ pub(crate) fn append_event(
         }
     }
     crate::orchestration_reads::notify_domain_event();
-    Ok(())
+    Ok(event_sequence)
 }
 
 pub(crate) fn session_set_event(
@@ -421,6 +433,151 @@ pub(crate) fn set_turn_state(
     Ok(())
 }
 
+/// Port of upstream `completeAssistantMessage`: snapshot inline assistant
+/// images before settling the projection, claim them with the completion
+/// command identity, and write the message event + accepted receipt atomically.
+pub(crate) fn complete_assistant_message(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: &str,
+    turn_id: &str,
+    delta: &str,
+    attachments_dir: &std::path::Path,
+) -> Result<(), WsErr> {
+    let now = iso_now_ms();
+    let command_id = crate::provider_attachments::assistant_completion_command_id(
+        thread_id, turn_id, message_id,
+    );
+    if crate::provider_attachments::assistant_completion_already_committed(
+        conn, &command_id, thread_id, message_id,
+    )? {
+        return Ok(());
+    }
+    let existing: Option<(String, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT text, is_streaming, attachments_json FROM projection_thread_messages \
+             WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| err(format!("assistant message lookup: {e}")))?;
+    let finalized_before = existing
+        .as_ref()
+        .is_some_and(|(_, streaming, _)| *streaming == 0);
+    let staged_attachments = if finalized_before {
+        existing
+            .as_ref()
+            .and_then(|(_, _, raw)| raw.as_deref())
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|value| {
+                value.as_array().map(|items| {
+                    items
+                        .iter()
+                        .filter(|item| {
+                            item.get("type").and_then(Value::as_str) == Some("image")
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            })
+            .filter(|items| !items.is_empty())
+    } else {
+        crate::provider_attachments::stage_inline_message_images(
+            conn,
+            thread_id,
+            message_id,
+            &command_id,
+            delta,
+            attachments_dir,
+        )?
+    };
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| err(format!("assistant completion transaction: {e}")))?;
+    if let Some(attachments) = staged_attachments.as_ref() {
+        crate::provider_attachments::claim_assistant_image_attachments(
+            &tx,
+            &command_id,
+            thread_id,
+            message_id,
+            attachments,
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO projection_thread_messages \
+         (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+          attachments_json, source, starts_new_turn) \
+         VALUES (?1, ?2, ?3, 'assistant', ?4, 0, ?5, ?5, '[]', 'native', 0) \
+         ON CONFLICT(thread_id, message_id) DO UPDATE SET \
+          is_streaming = 0, \
+          updated_at = excluded.updated_at",
+        params![message_id, thread_id, turn_id, delta, now],
+    )
+    .map_err(|e| err(format!("assistant message: {e}")))?;
+    if let Some(attachments) = staged_attachments.as_ref() {
+        let serialized = serde_json::to_string(attachments).unwrap_or_else(|_| "[]".to_string());
+        tx.execute(
+            "UPDATE projection_thread_messages SET attachments_json = ?3 \
+             WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id, serialized],
+        )
+        .map_err(|e| err(format!("assistant message attachments: {e}")))?;
+    }
+    let mut payload = json!({
+        "threadId": thread_id,
+        "messageId": message_id,
+        "role": "assistant",
+        "text": delta,
+        "turnId": turn_id,
+        "streaming": false,
+        "source": "native",
+        "createdAt": now,
+        "updatedAt": now,
+    });
+    if let Some(attachments) = staged_attachments.as_ref() {
+        payload["attachments"] = json!(attachments);
+    }
+    let sequence = append_event_with_command(
+        &tx,
+        thread_id,
+        "thread.message-sent",
+        &now,
+        payload,
+        Some(&command_id),
+    )?;
+    let mut command = serde_json::Map::new();
+    command.insert("type".into(), json!("thread.message.assistant.complete"));
+    command.insert("commandId".into(), json!(command_id));
+    command.insert("threadId".into(), json!(thread_id));
+    command.insert("messageId".into(), json!(message_id));
+    command.insert("turnId".into(), json!(turn_id));
+    command.insert("createdAt".into(), json!(now));
+    if let Some(attachments) = staged_attachments.as_ref() {
+        command.insert("attachments".into(), json!(attachments));
+    }
+    let (fingerprint_version, command_fingerprint) =
+        crate::orchestration_engine::fingerprint_orchestration_command(&command);
+    tx.execute(
+        "INSERT INTO orchestration_command_receipts \
+         (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, \
+          fingerprint_version, command_fingerprint) \
+         VALUES (?1, 'thread', ?2, ?3, ?4, 'accepted', NULL, ?5, ?6)",
+        params![
+            command_id,
+            thread_id,
+            now,
+            sequence,
+            fingerprint_version,
+            command_fingerprint
+        ],
+    )
+    .map_err(|e| err(format!("assistant completion receipt: {e}")))?;
+    tx.commit()
+        .map_err(|e| err(format!("assistant completion commit: {e}")))?;
+    Ok(())
+}
+
 /// Append one assistant delta (or the final empty-delta settle) to the
 /// projection exactly like `project_message_sent`.
 pub(crate) fn append_assistant_text(
@@ -431,33 +588,29 @@ pub(crate) fn append_assistant_text(
     delta: &str,
     streaming: bool,
 ) -> Result<(), WsErr> {
-    let now = iso_now_ms();
-    if streaming {
-        conn.execute(
-            "INSERT INTO projection_thread_messages \
-             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
-              attachments_json, source, starts_new_turn) \
-             VALUES (?1, ?2, ?3, 'assistant', ?4, 1, ?5, ?5, '[]', 'native', 0) \
-             ON CONFLICT(thread_id, message_id) DO UPDATE SET \
-              text = projection_thread_messages.text || excluded.text, \
-              is_streaming = 1, \
-              updated_at = excluded.updated_at",
-            params![message_id, thread_id, turn_id, delta, now],
-        )
-        .map_err(|e| err(format!("assistant message: {e}")))?;
-    } else {
-        conn.execute(
-            "INSERT INTO projection_thread_messages \
-             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
-              attachments_json, source, starts_new_turn) \
-             VALUES (?1, ?2, ?3, 'assistant', ?4, 0, ?5, ?5, '[]', 'native', 0) \
-             ON CONFLICT(thread_id, message_id) DO UPDATE SET \
-              is_streaming = 0, \
-              updated_at = excluded.updated_at",
-            params![message_id, thread_id, turn_id, delta, now],
-        )
-        .map_err(|e| err(format!("assistant message: {e}")))?;
+    if !streaming {
+        return complete_assistant_message(
+            conn,
+            thread_id,
+            message_id,
+            turn_id,
+            delta,
+            &crate::provider_attachments::attachments_dir(),
+        );
     }
+    let now = iso_now_ms();
+    conn.execute(
+        "INSERT INTO projection_thread_messages \
+         (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+          attachments_json, source, starts_new_turn) \
+         VALUES (?1, ?2, ?3, 'assistant', ?4, 1, ?5, ?5, '[]', 'native', 0) \
+         ON CONFLICT(thread_id, message_id) DO UPDATE SET \
+          text = projection_thread_messages.text || excluded.text, \
+          is_streaming = 1, \
+          updated_at = excluded.updated_at",
+        params![message_id, thread_id, turn_id, delta, now],
+    )
+    .map_err(|e| err(format!("assistant message: {e}")))?;
     append_event(
         conn,
         thread_id,
@@ -469,7 +622,7 @@ pub(crate) fn append_assistant_text(
             "role": "assistant",
             "text": delta,
             "turnId": turn_id,
-            "streaming": streaming,
+            "streaming": true,
             "source": "native",
             "createdAt": now,
             "updatedAt": now,
@@ -7200,6 +7353,284 @@ mod tests {
                 .unwrap();
             assert_eq!(invalidation, event_rowid);
         }
+    }
+
+    fn assistant_completion_test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE,
+                aggregate_kind TEXT NOT NULL,
+                stream_id TEXT NOT NULL,
+                stream_version INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                occurred_at TEXT NOT NULL,
+                command_id TEXT,
+                causation_event_id TEXT,
+                correlation_id TEXT,
+                actor_kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_command_receipts (
+                command_id TEXT PRIMARY KEY,
+                aggregate_kind TEXT NOT NULL,
+                aggregate_id TEXT NOT NULL,
+                accepted_at TEXT NOT NULL,
+                result_sequence INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT,
+                fingerprint_version INTEGER,
+                command_fingerprint TEXT
+            );
+            CREATE TABLE projection_state (
+                projector TEXT PRIMARY KEY,
+                last_applied_sequence INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                workspace_root TEXT NOT NULL
+            );
+            CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                env_mode TEXT,
+                worktree_path TEXT,
+                working_directory TEXT
+            );
+            CREATE TABLE projection_thread_messages (
+                message_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                turn_id TEXT,
+                role TEXT NOT NULL,
+                text TEXT NOT NULL,
+                is_streaming INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                attachments_json TEXT,
+                source TEXT NOT NULL DEFAULT 'native',
+                starts_new_turn INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (thread_id, message_id)
+            );",
+        )
+        .unwrap();
+        crate::attachments_http::ensure_managed_schema(&conn);
+        conn
+    }
+
+    #[test]
+    fn assistant_completion_stages_claims_and_attaches_inline_images() {
+        let root = std::env::temp_dir().join(format!(
+            "synara-assistant-completion-{}-{}",
+            std::process::id(),
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let cwd = root.join("project");
+        let attachments_dir = root.join("attachments");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\nfake-png-bytes";
+        std::fs::write(cwd.join("shot.png"), bytes).unwrap();
+        let conn = assistant_completion_test_conn();
+        let now = "2026-01-01T00:00:00.000Z";
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, kind, workspace_root) \
+             VALUES ('proj', 'project', ?1)",
+            params![cwd.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, env_mode, worktree_path, working_directory) \
+             VALUES ('thread', 'proj', 'local', NULL, ?1)",
+            params![cwd.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+              attachments_json, source, starts_new_turn) \
+             VALUES ('msg', 'thread', 'turn', 'assistant', \
+                     'Here it is\n\n![shot](./shot.png)', 1, ?1, ?1, '[]', 'native', 0)",
+            params![now],
+        )
+        .unwrap();
+
+        complete_assistant_message(&conn, "thread", "msg", "turn", "", &attachments_dir).unwrap();
+
+        let command_id = crate::provider_attachments::assistant_completion_command_id(
+            "thread", "turn", "msg",
+        );
+        let expected_id = crate::provider_attachments::assistant_image_attachment_id(
+            "thread",
+            "msg",
+            "./shot.png",
+            &command_id,
+        );
+        let blob: (String, String, String, String, i64, Option<String>) = conn
+            .query_row(
+                "SELECT state, claim_command_id, claim_message_id, kind, size_bytes, staging_expires_at \
+                 FROM managed_attachment_blobs WHERE attachment_id = ?1",
+                params![expected_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(blob.0, "claimed");
+        assert_eq!(blob.1, command_id);
+        assert_eq!(blob.2, "msg");
+        assert_eq!(blob.3, "image");
+        assert_eq!(blob.4, bytes.len() as i64);
+        assert_eq!(blob.5, None);
+        let relative_path: String = conn
+            .query_row(
+                "SELECT relative_path FROM managed_attachment_blobs WHERE attachment_id = ?1",
+                params![expected_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(attachments_dir.join(&relative_path).is_file());
+
+        let (streaming, attachments_json): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT is_streaming, attachments_json FROM projection_thread_messages \
+                 WHERE thread_id = 'thread' AND message_id = 'msg'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(streaming, 0);
+        let attachments: Value =
+            serde_json::from_str(attachments_json.as_deref().unwrap()).unwrap();
+        let items = attachments.as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], expected_id);
+        assert_eq!(items[0]["sourcePath"], "./shot.png");
+        assert_eq!(items[0]["type"], "image");
+
+        let (event_command_id, payload_json): (Option<String>, String) = conn
+            .query_row(
+                "SELECT command_id, payload_json FROM orchestration_events \
+                 WHERE event_type = 'thread.message-sent' ORDER BY sequence DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(event_command_id.as_deref(), Some(command_id.as_str()));
+        let payload: Value = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload["messageId"], "msg");
+        assert_eq!(payload["streaming"], false);
+        assert_eq!(payload["attachments"][0]["id"], expected_id);
+
+        let (status, result_sequence): (String, i64) = conn
+            .query_row(
+                "SELECT status, result_sequence FROM orchestration_command_receipts \
+                 WHERE command_id = ?1",
+                params![command_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "accepted");
+        let event_sequence: i64 = conn
+            .query_row(
+                "SELECT MAX(sequence) FROM orchestration_events",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(result_sequence, event_sequence);
+
+        std::fs::remove_file(cwd.join("shot.png")).unwrap();
+        let events_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM orchestration_events", [], |row| row.get(0))
+            .unwrap();
+        complete_assistant_message(&conn, "thread", "msg", "turn", "", &attachments_dir).unwrap();
+        let events_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM orchestration_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events_after, events_before, "replay must not emit a second event");
+        let still_attached: String = conn
+            .query_row(
+                "SELECT attachments_json FROM projection_thread_messages \
+                 WHERE thread_id = 'thread' AND message_id = 'msg'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(still_attached.contains(&expected_id));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn assistant_completion_preserves_answer_when_image_snapshot_is_unavailable() {
+        let root = std::env::temp_dir().join(format!(
+            "synara-assistant-completion-missing-{}-{}",
+            std::process::id(),
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let cwd = root.join("project");
+        let attachments_dir = root.join("attachments");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let conn = assistant_completion_test_conn();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, kind, workspace_root) \
+             VALUES ('proj', 'project', ?1)",
+            params![cwd.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, env_mode, worktree_path, working_directory) \
+             VALUES ('thread', 'proj', 'local', NULL, ?1)",
+            params![cwd.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+              attachments_json, source, starts_new_turn) \
+             VALUES ('msg', 'thread', 'turn', 'assistant', \
+                     'answer ![missing](./missing.png)', 1, 'now', 'now', '[]', 'native', 0)",
+            [],
+        )
+        .unwrap();
+
+        complete_assistant_message(&conn, "thread", "msg", "turn", "", &attachments_dir).unwrap();
+        let (streaming, text, attachments_json): (i64, String, Option<String>) = conn
+            .query_row(
+                "SELECT is_streaming, text, attachments_json FROM projection_thread_messages \
+                 WHERE thread_id = 'thread' AND message_id = 'msg'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(streaming, 0);
+        assert_eq!(text, "answer ![missing](./missing.png)");
+        assert_eq!(attachments_json.as_deref(), Some("[]"));
+        let blobs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM managed_attachment_blobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(blobs, 0);
+        let payload_json: String = conn
+            .query_row(
+                "SELECT payload_json FROM orchestration_events WHERE event_type = 'thread.message-sent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let payload: Value = serde_json::from_str(&payload_json).unwrap();
+        assert!(payload.get("attachments").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
 }

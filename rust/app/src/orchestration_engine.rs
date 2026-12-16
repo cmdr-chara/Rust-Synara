@@ -107,7 +107,7 @@ fn command_fingerprint_intent(command: &Map<String, Value>) -> Map<String, Value
     intent
 }
 
-fn fingerprint_orchestration_command(command: &Map<String, Value>) -> (i64, String) {
+pub(crate) fn fingerprint_orchestration_command(command: &Map<String, Value>) -> (i64, String) {
     let canonical = canonical_json_string(&json!({
         "version": ORCHESTRATION_COMMAND_FINGERPRINT_VERSION,
         "command": Value::Object(command_fingerprint_intent(command)),
