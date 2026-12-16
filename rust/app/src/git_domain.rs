@@ -2410,9 +2410,23 @@ fn checkout(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
 fn create_branch(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
     require_repo(cwd)?;
     let branch = str_arg(payload, "branch")?;
-    stdout(cwd, &["checkout", "-b", branch], "git checkout -b failed")?;
+    let out = crate::git_pr::git_mutation_output(cwd, &["checkout", "-b", branch])
+        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
+    if !out.succeeded() {
+        return Err(err(format!(
+            "git checkout -b failed: {}",
+            out.stderr.trim().lines().next().unwrap_or("git failed")
+        )));
+    }
     if payload.get("publish").and_then(Value::as_bool) == Some(true) {
-        stdout(cwd, &["push", "-u", "origin", branch], "git push failed")?;
+        let out = crate::git_pr::git_mutation_output(cwd, &["push", "-u", "origin", branch])
+            .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
+        if !out.succeeded() {
+            return Err(err(format!(
+                "git push failed: {}",
+                out.stderr.trim().lines().next().unwrap_or("git failed")
+            )));
+        }
     }
     Ok(None)
 }

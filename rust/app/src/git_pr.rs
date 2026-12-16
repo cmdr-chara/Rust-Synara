@@ -564,7 +564,7 @@ fn set_branch_upstream(
     remote: &str,
     remote_branch: &str,
 ) -> Result<(), WsErr> {
-    stdout(
+    let out = git_mutation_output(
         cwd,
         &[
             "branch",
@@ -572,23 +572,26 @@ fn set_branch_upstream(
             &format!("{remote}/{remote_branch}"),
             local,
         ],
-        "git branch --set-upstream-to",
-    )?;
+    )
+    .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
+    if !out.succeeded() {
+        return Err(err(format!(
+            "git branch --set-upstream-to: {}",
+            out.stderr.trim().lines().next().unwrap_or("git failed")
+        )));
+    }
     Ok(())
 }
 
 fn fetch_pr_branch(cwd: &str, pr_number: i64, branch: &str) -> Result<(), WsErr> {
     let remote = primary_remote_name(cwd)?;
     let refspec = format!("+refs/pull/{pr_number}/head:refs/heads/{branch}");
-    let out = run(cwd, &["fetch", "--quiet", "--no-tags", &remote, &refspec])?;
-    if !out.status.success() {
+    let out = git_mutation_output(cwd, &["fetch", "--quiet", "--no-tags", &remote, &refspec])
+        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
+    if !out.succeeded() {
         return Err(err(format!(
             "git fetch pull request branch failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("")
+            out.stderr.trim().lines().next().unwrap_or("")
         )));
     }
     Ok(())
@@ -601,15 +604,12 @@ fn fetch_remote_branch(
     local: &str,
 ) -> Result<(), WsErr> {
     let refspec = format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
-    let out = run(cwd, &["fetch", "--quiet", "--no-tags", remote, &refspec])?;
-    if !out.status.success() {
+    let out = git_mutation_output(cwd, &["fetch", "--quiet", "--no-tags", remote, &refspec])
+        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
+    if !out.succeeded() {
         return Err(err(format!(
             "git fetch remote branch failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("")
+            out.stderr.trim().lines().next().unwrap_or("")
         )));
     }
     let target = format!("{remote}/{remote_branch}");
@@ -622,15 +622,12 @@ fn fetch_remote_branch(
     } else {
         vec!["branch", local, &target]
     };
-    let out = run(cwd, &args)?;
-    if !out.status.success() {
+    let out = git_mutation_output(cwd, &args)
+        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
+    if !out.succeeded() {
         return Err(err(format!(
             "git branch failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("")
+            out.stderr.trim().lines().next().unwrap_or("")
         )));
     }
     Ok(())
@@ -3573,12 +3570,17 @@ fn git_stdout_lossy(cwd: &str, args: &[&str]) -> Option<String> {
 }
 
 fn git_mutation(cwd: &str, args: &[&str], fallback: &str) -> Result<(), WsErr> {
-    let output = run(cwd, args)?;
-    if output.status.success() {
+    let output = git_mutation_output(cwd, args)
+        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
+    if output.succeeded() {
         return Ok(());
     }
-    let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Err(err(if message.is_empty() { fallback.to_string() } else { summarize_error(&message) }))
+    let message = output.stderr.trim();
+    Err(err(if message.is_empty() {
+        fallback.to_string()
+    } else {
+        summarize_error(message)
+    }))
 }
 
 fn parse_remote_names(output: &str) -> Vec<String> {
@@ -4083,13 +4085,11 @@ pub(crate) fn run_stacked_action_streaming(
         };
         pre_resolved_commit_suggestion = suggestion;
         let name = resolve_auto_feature_branch_name(&local_branch_names(cwd), Some(&preferred));
-        run(cwd, &["checkout", "-b", &name]).and_then(|o| {
-            if o.status.success() {
-                Ok(())
-            } else {
-                Err(err(String::from_utf8_lossy(&o.stderr).trim().to_string()))
-            }
-        })?;
+        let out = git_mutation_output(cwd, &["checkout", "-b", &name])
+            .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
+        if !out.succeeded() {
+            return Err(err(out.stderr.trim().to_string()));
+        }
         if let (Some(original_branch), Some(restore_ref)) = (
             initial_branch.as_deref(),
             committed_head_restore_ref.as_deref(),
@@ -5092,7 +5092,7 @@ pub(crate) fn handoff_thread(cwd: &str, payload: &Value) -> Result<Value, WsErr>
     let materialized_ref = read_head_ref(&wt_created_path).or_else(|| materialized_branch.clone());
     if let Some(branch) = &materialized_branch {
         // Publishing is best-effort: local-only repositories still hand off fine.
-        let _ = run(&wt_created_path, &["push", "-u", "origin", branch]);
+        let _ = git_mutation_output(&wt_created_path, &["push", "-u", "origin", branch]);
     }
 
     let moved = source_stash.had_changes;
@@ -6232,5 +6232,267 @@ mod worktree_link_tests {
         assert!(error.0.contains("git worktree add failed"), "{}", error.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod push_fetch_branch_tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "synara-pfb-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    fn init_repo(tag: &str) -> PathBuf {
+        let dir = temp_path(tag);
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.name", "Push Fetch Test"]);
+        git(&dir, &["config", "user.email", "pfb@example.test"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "seed"]);
+        dir
+    }
+
+    fn init_bare(tag: &str) -> PathBuf {
+        let dir = temp_path(tag);
+        git(&dir, &["init", "-q", "--bare", "-b", "main"]);
+        dir
+    }
+
+    #[test]
+    fn push_current_branch_uses_mutation_capture_and_preserves_remote_errors() {
+        let repo = init_repo("push");
+        let bare = init_bare("push-remote");
+        let missing_parent = temp_path("push-missing");
+        let missing = missing_parent.join("absent");
+        let cwd = repo.to_str().unwrap();
+        git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+
+        let first = push_current_branch(cwd, None).unwrap();
+        assert_eq!(first["status"], "pushed");
+        assert_eq!(first["branch"], "main");
+        assert_eq!(first["upstreamBranch"], "origin/main");
+        assert_eq!(first["setUpstream"], true);
+        git(&bare, &["rev-parse", "--verify", "refs/heads/main"]);
+
+        std::fs::write(repo.join("b.txt"), "two\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "next"]);
+        let second = push_current_branch(cwd, None).unwrap();
+        assert_eq!(second["status"], "pushed");
+        assert_eq!(second["setUpstream"], false);
+        assert_eq!(second["upstreamBranch"], "origin/main");
+        let local_head = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        assert_eq!(
+            git(&bare, &["rev-parse", "refs/heads/main"]).trim(),
+            local_head
+        );
+
+        git(
+            &repo,
+            &["remote", "set-url", "origin", missing.to_str().unwrap()],
+        );
+        std::fs::write(repo.join("c.txt"), "three\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "failing"]);
+        let error = push_current_branch(cwd, None).unwrap_err();
+        assert!(
+            error.0.contains("does not appear to be a git repository"),
+            "{}",
+            error.0
+        );
+        assert!(!error.0.starts_with("git push failed:"), "{}", error.0);
+        assert!(!error.0.contains("exceeded"), "{}", error.0);
+
+        let fallback =
+            git_mutation(cwd, &["config", "--get", "push.test.missing"], "mutation failed")
+                .unwrap_err();
+        assert_eq!(fallback.0, "mutation failed");
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&missing_parent);
+    }
+
+    #[test]
+    fn fetch_and_upstream_branch_helpers_capture_errors_and_apply_refs() {
+        let repo = init_repo("fetch");
+        let bare = init_bare("fetch-remote");
+        let cwd = repo.to_str().unwrap();
+        git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        git(&repo, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(repo.join("feature.txt"), "feature\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "feature"]);
+        git(&repo, &["push", "-q", "-u", "origin", "feature"]);
+        let feature_sha = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        git(&repo, &["checkout", "-q", "main"]);
+        git(&bare, &["update-ref", "refs/pull/42/head", &feature_sha]);
+
+        fetch_pr_branch(cwd, 42, "pr-42").unwrap();
+        assert_eq!(
+            git(&repo, &["rev-parse", "refs/heads/pr-42"]).trim(),
+            feature_sha
+        );
+        let error = fetch_pr_branch(cwd, 999, "pr-999").unwrap_err();
+        assert!(
+            error.0.starts_with("git fetch pull request branch failed: "),
+            "{}",
+            error.0
+        );
+        assert!(error.0.contains("999"), "{}", error.0);
+
+        fetch_remote_branch(cwd, "origin", "feature", "feature-copy").unwrap();
+        assert_eq!(
+            git(&repo, &["rev-parse", "refs/heads/feature-copy"]).trim(),
+            feature_sha
+        );
+        fetch_remote_branch(cwd, "origin", "feature", "feature-copy").unwrap();
+        set_branch_upstream(cwd, "feature-copy", "origin", "feature").unwrap();
+        assert_eq!(
+            git(&repo, &["config", "--get", "branch.feature-copy.merge"]).trim(),
+            "refs/heads/feature"
+        );
+
+        let error = fetch_remote_branch(cwd, "origin", "missing", "missing-copy").unwrap_err();
+        assert!(
+            error.0.starts_with("git fetch remote branch failed: "),
+            "{}",
+            error.0
+        );
+        assert!(error.0.contains("missing"), "{}", error.0);
+
+        let error = set_branch_upstream(cwd, "feature-copy", "origin", "missing").unwrap_err();
+        assert!(
+            error.0.starts_with("git branch --set-upstream-to: "),
+            "{}",
+            error.0
+        );
+
+        git(&repo, &["branch", "restore-me"]);
+        git(&repo, &["push", "-q", "origin", "restore-me"]);
+        let restore_sha = git(&repo, &["rev-parse", "restore-me"]).trim().to_string();
+        git(
+            &repo,
+            &["update-ref", "refs/remotes/origin/restore-me", &restore_sha],
+        );
+        assert_eq!(
+            resolve_committed_head_restore_ref(cwd, Some("restore-me"), None)
+                .unwrap()
+                .as_deref(),
+            Some("origin/restore-me")
+        );
+        git(&bare, &["update-ref", "-d", "refs/heads/restore-me"]);
+        let error = resolve_committed_head_restore_ref(cwd, Some("restore-me"), None).unwrap_err();
+        assert!(
+            error.0.contains("couldn't find remote ref refs/heads/restore-me"),
+            "{}",
+            error.0
+        );
+        assert!(!error.0.starts_with("git fetch failed:"), "{}", error.0);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn create_branch_handler_publish_uses_mutation_capture_and_keeps_errors() {
+        let repo = init_repo("create-branch");
+        let bare = init_bare("create-branch-remote");
+        let cwd = repo.to_str().unwrap();
+        git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+
+        let result = crate::git_domain::handle(
+            "git.createBranch",
+            &json!({"cwd": cwd, "branch": "domain-feature", "publish": true}),
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(
+            git(&repo, &["branch", "--show-current"]).trim(),
+            "domain-feature"
+        );
+        git(&bare, &["rev-parse", "--verify", "refs/heads/domain-feature"]);
+
+        let error = crate::git_domain::handle(
+            "git.createBranch",
+            &json!({"cwd": cwd, "branch": "domain-feature"}),
+        )
+        .unwrap_err();
+        assert!(
+            error.0.starts_with("git checkout -b failed: "),
+            "{}",
+            error.0
+        );
+        assert!(error.0.contains("already exists"), "{}", error.0);
+
+        git(&repo, &["remote", "remove", "origin"]);
+        let error = crate::git_domain::handle(
+            "git.createBranch",
+            &json!({"cwd": cwd, "branch": "publish-without-origin", "publish": true}),
+        )
+        .unwrap_err();
+        assert!(error.0.starts_with("git push failed: "), "{}", error.0);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn stacked_action_feature_push_uses_branch_and_push_mutation_capture() {
+        let repo = init_repo("stacked");
+        let bare = init_bare("stacked-remote");
+        let cwd = repo.to_str().unwrap();
+        git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        let result = run_stacked_action(
+            cwd,
+            &json!({"cwd": cwd, "action": "push", "featureBranch": true}),
+        )
+        .unwrap();
+        assert_eq!(result["action"], "push");
+        assert_eq!(result["branch"]["status"], "created");
+        let branch_name = result["branch"]["name"].as_str().unwrap();
+        assert!(!branch_name.is_empty());
+        assert_eq!(result["push"]["status"], "pushed");
+        assert_eq!(result["push"]["setUpstream"], true);
+        git(&bare, &["rev-parse", "--verify", &format!("refs/heads/{branch_name}")]);
+        assert_eq!(
+            git(&repo, &["branch", "--show-current"]).trim(),
+            branch_name
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&bare);
     }
 }
