@@ -844,7 +844,79 @@ fn pi_trust_key(path: &Path) -> String {
     }
 }
 
-fn pi_normalize_path_text(input: &str, home_dir: &Path, trim: bool) -> String {
+fn pi_file_url_to_path(value: &str) -> Option<String> {
+    let url = reqwest::Url::parse(value).ok()?;
+    if url.scheme() != "file" {
+        return None;
+    }
+    let host = url.host_str().unwrap_or("");
+    let pathname = url.path();
+    let pipe_normalized = {
+        let bytes = pathname.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b'|'
+            && (bytes.len() == 3 || bytes[3] == b'/')
+        {
+            Some(format!("/{}:{}", &pathname[1..2], &pathname[3..]))
+        } else {
+            None
+        }
+    };
+    let pathname = pipe_normalized.as_deref().unwrap_or(pathname);
+    let bytes = pathname.as_bytes();
+    if cfg!(windows) {
+        for index in 0..bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let second = bytes[index + 1];
+                let third = bytes[index + 2] | 0x20;
+                if (second == b'2' && third == b'f') || (second == b'5' && third == b'c') {
+                    return None;
+                }
+            }
+        }
+    } else {
+        for index in 0..bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let second = bytes[index + 1];
+                let third = bytes[index + 2] | 0x20;
+                if second == b'2' && third == b'f' {
+                    return None;
+                }
+            }
+        }
+    }
+    if cfg!(windows) {
+        let mut converted = pathname.replace('/', "\\");
+        if converted.contains('%') {
+            converted = pi_percent_decode(&converted)?;
+        }
+        if !host.is_empty() {
+            return Some(format!(r"\\{host}{converted}"));
+        }
+        let converted_bytes = converted.as_bytes();
+        if converted_bytes.len() < 3
+            || converted_bytes[0] != b'\\'
+            || !converted_bytes[1].is_ascii_alphabetic()
+            || converted_bytes[2] != b':'
+        {
+            return None;
+        }
+        Some(converted[1..].to_string())
+    } else {
+        if !host.is_empty() {
+            return None;
+        }
+        if pathname.contains('%') {
+            pi_percent_decode(pathname)
+        } else {
+            Some(pathname.to_string())
+        }
+    }
+}
+
+fn pi_normalize_path_text(input: &str, home_dir: &Path, trim: bool) -> Option<String> {
     let mut value = if trim {
         input.trim().to_string()
     } else {
@@ -887,26 +959,30 @@ fn pi_normalize_path_text(input: &str, home_dir: &Path, trim: bool) -> String {
     };
     if let Some(rest) = tilde_rest {
         if rest.is_empty() {
-            return home_dir.to_string_lossy().into_owned();
+            return Some(home_dir.to_string_lossy().into_owned());
         }
-        return home_dir.join(rest).to_string_lossy().into_owned();
+        return Some(home_dir.join(rest).to_string_lossy().into_owned());
     }
-    value
+    if value.starts_with("file://") {
+        return pi_file_url_to_path(&value);
+    }
+    Some(value)
 }
 
-fn pi_resolve_path(input: &str, base_dir: &Path, home_dir: &Path, trim: bool) -> PathBuf {
-    let normalized = pi_normalize_path_text(input, home_dir, trim);
+fn pi_resolve_path(input: &str, base_dir: &Path, home_dir: &Path, trim: bool) -> Option<PathBuf> {
+    let normalized = pi_normalize_path_text(input, home_dir, trim)?;
     let candidate = PathBuf::from(&normalized);
     let joined = if candidate.is_absolute() {
         candidate
     } else {
         base_dir.join(candidate)
     };
-    pi_lexical_normalize(&joined)
+    Some(pi_lexical_normalize(&joined))
 }
 
 fn pi_pattern_posix(pattern: &str, home_dir: &Path) -> String {
-    let normalized = pi_normalize_path_text(pattern, home_dir, false);
+    let normalized =
+        pi_normalize_path_text(pattern, home_dir, false).unwrap_or_else(|| pattern.to_string());
     if cfg!(windows) {
         normalized.replace('\\', "/")
     } else {
@@ -1642,7 +1718,9 @@ fn pi_add_local_skill_resources(
     }
     let mut all_files: Vec<PathBuf> = Vec::new();
     for entry in plain {
-        let resolved = pi_resolve_path(entry, base_dir, home_dir, true);
+        let Some(resolved) = pi_resolve_path(entry, base_dir, home_dir, true) else {
+            continue;
+        };
         let Ok(metadata) = fs::metadata(&resolved) else {
             continue;
         };
@@ -2632,7 +2710,7 @@ fn pi_package_identity(
         PiPackageSource::Git(git) => Some(format!("git:{}/{}", git.host, git.path)),
         PiPackageSource::Local { path } => {
             let base = pi_scoped_base_dir(scope, cwd, agent_dir, project_trusted).ok()?;
-            let resolved = pi_resolve_path(&path, &base, home_dir, true);
+            let resolved = pi_resolve_path(&path, &base, home_dir, true)?;
             Some(format!(
                 "local:{}",
                 pi_lexical_normalize(&absolute_skill_path(&resolved)).to_string_lossy()
@@ -3679,7 +3757,9 @@ fn pi_package_skill_resources(
                     agent_dir,
                     project_trusted,
                 )?;
-                let resolved = pi_resolve_path(&path, &base, home_dir, true);
+                let Some(resolved) = pi_resolve_path(&path, &base, home_dir, true) else {
+                    continue;
+                };
                 let Ok(metadata) = fs::metadata(&resolved) else {
                     continue;
                 };
@@ -6958,6 +7038,225 @@ exit 0
         )
         .expect("denied discovery");
         assert_eq!(pi_skill_names(&denied), vec!["user-skill"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn test_file_url(path: &Path) -> String {
+        let raw = pi_to_posix(&absolute_skill_path(path));
+        let body = raw.strip_prefix('/').unwrap_or(&raw);
+        let mut out = String::from("file:///");
+        for byte in body.as_bytes() {
+            match byte {
+                b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'_'
+                | b'.'
+                | b'~'
+                | b'/'
+                | b':' => out.push(*byte as char),
+                other => out.push_str(&format!("%{other:02X}")),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pi_file_url_normalization_matches_pi_1_4_0_paths() {
+        let home = Path::new("/home/tester");
+        let normalized = |value: &str| pi_normalize_path_text(value, home, true);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalized("  file:///C:/Work/pkg%20one  "),
+                Some(r"C:\Work\pkg one".to_string())
+            );
+            assert_eq!(
+                normalized("file:///c:/Work/pkg"),
+                Some(r"c:\Work\pkg".to_string())
+            );
+            assert_eq!(
+                normalized("file:///C|/Work/pkg"),
+                Some(r"C:\Work\pkg".to_string())
+            );
+            assert_eq!(
+                normalized("file:///C|/../Work/pkg"),
+                Some(r"C:\Work\pkg".to_string())
+            );
+            assert_eq!(normalized("file:///C|"), Some("C:".to_string()));
+            assert_eq!(
+                normalized("file:///w|/Work/pkg"),
+                Some(r"w:\Work\pkg".to_string())
+            );
+            assert_eq!(normalized("file:///C|Work/pkg"), None);
+            assert_eq!(
+                normalized("file:///C:/Work/%2e%2e/pkg"),
+                Some(r"C:\pkg".to_string())
+            );
+            assert_eq!(
+                normalized("file:///C:/Work/pkg%2520one"),
+                Some(r"C:\Work\pkg%20one".to_string())
+            );
+            assert_eq!(
+                normalized("file:///C:/W%C3%B6rk%20%E2%9C%93"),
+                Some(r"C:\Wörk ✓".to_string())
+            );
+            assert_eq!(
+                normalized("file://localhost/C:/Work/pkg"),
+                Some(r"C:\Work\pkg".to_string())
+            );
+            assert_eq!(
+                normalized("file://LOCALHOST/C:/Work/pkg"),
+                Some(r"C:\Work\pkg".to_string())
+            );
+            assert_eq!(
+                normalized("file://%6cocalhost/C:/Work/pkg"),
+                Some(r"C:\Work\pkg".to_string())
+            );
+            assert_eq!(
+                normalized("file://server/share/pkg"),
+                Some(r"\\server\share\pkg".to_string())
+            );
+            assert_eq!(
+                normalized("file://./C:/Work/pkg"),
+                Some(r"\\.\C:\Work\pkg".to_string())
+            );
+            assert_eq!(
+                normalized("file://127.0.0.1/C:/Work/pkg"),
+                Some(r"\\127.0.0.1\C:\Work\pkg".to_string())
+            );
+            assert_eq!(normalized("file:///C:/bad%2Fpath"), None);
+            assert_eq!(normalized("file:///C:/bad%2fpath"), None);
+            assert_eq!(normalized("file:///C:/bad%5Cpath"), None);
+            assert_eq!(normalized("file:///C:/bad%5cpath"), None);
+            assert_eq!(normalized("file:///C:/bad%ZZ"), None);
+            assert_eq!(normalized("file://"), None);
+            assert_eq!(normalized("file:///"), None);
+            assert_eq!(normalized("file:///relative/path"), None);
+            assert_eq!(
+                normalized("FILE:///C:/Work/pkg"),
+                Some("FILE:///C:/Work/pkg".to_string())
+            );
+            assert_eq!(normalized("file://user@localhost/C:/Work/pkg"), None);
+            assert_eq!(normalized("file://localhost:80/C:/Work/pkg"), None);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                normalized("  file:///tmp/pkg%20one  "),
+                Some("/tmp/pkg one".to_string())
+            );
+            assert_eq!(
+                normalized("file://localhost/tmp/pkg"),
+                Some("/tmp/pkg".to_string())
+            );
+            assert_eq!(
+                normalized("file://%6cocalhost/tmp/pkg"),
+                Some("/tmp/pkg".to_string())
+            );
+            assert_eq!(
+                normalized("file:///tmp/%2e%2e/pkg"),
+                Some("/pkg".to_string())
+            );
+            assert_eq!(
+                normalized("file:///tmp/a%5Cb"),
+                Some("/tmp/a\\b".to_string())
+            );
+            assert_eq!(
+                normalized("file:///tmp/W%C3%B6rk%20%E2%9C%93"),
+                Some("/tmp/Wörk ✓".to_string())
+            );
+            assert_eq!(normalized("file:///tmp/bad%2Fpath"), None);
+            assert_eq!(normalized("file:///tmp/bad%2fpath"), None);
+            assert_eq!(normalized("file://server/share/pkg"), None);
+            assert_eq!(normalized("file:///tmp/bad%ZZ"), None);
+            assert_eq!(
+                normalized("FILE:///tmp/pkg"),
+                Some("FILE:///tmp/pkg".to_string())
+            );
+            assert_eq!(normalized("file://user@localhost/tmp/pkg"), None);
+            assert_eq!(normalized("file://localhost:80/tmp/pkg"), None);
+        }
+    }
+
+    #[test]
+    fn pi_file_url_package_sources_load_and_match_local_identity() {
+        let root = test_root("pi-file-url-package");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        let package_root = root.join("local package");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&fake_bin).expect("create bin");
+
+        write_package_manifest(
+            &package_root,
+            json!({
+                "name": "local-package",
+                "version": "1.0.0",
+                "pi": {"skills": ["skills/url-skill"]}
+            }),
+        );
+        let skill_file = write_test_skill(
+            &package_root.join("skills").join("url-skill"),
+            "SKILL.md",
+            "name: url-skill\ndescription: Loaded from a file URL",
+        );
+        let file_url = test_file_url(&package_root);
+        assert!(
+            file_url.contains("%20"),
+            "fixture URL must percent-encode spaces"
+        );
+
+        let raw_identity = pi_package_identity(
+            &package_root.to_string_lossy(),
+            "user",
+            &cwd,
+            &agent_dir,
+            &home,
+            true,
+        );
+        let url_identity = pi_package_identity(&file_url, "user", &cwd, &agent_dir, &home, true);
+        assert_eq!(raw_identity, url_identity);
+        assert!(url_identity.is_some());
+
+        let invalid_source = if cfg!(windows) {
+            "file:///C:/bad%2Fpath".to_string()
+        } else {
+            "file:///tmp/bad%2Fpath".to_string()
+        };
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "packages": [
+                    format!("  {file_url}  "),
+                    invalid_source,
+                    "file:///bad%ZZ".to_string()
+                ],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write agent settings");
+
+        let environment = pi_test_environment(&fake_bin);
+        let skills = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("load local package through file URL");
+        assert_eq!(pi_skill_names(&skills), vec!["url-skill"]);
+        assert_eq!(
+            pi_skill_by_name(&skills, "url-skill")["path"],
+            json!(skill_file.to_string_lossy())
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
