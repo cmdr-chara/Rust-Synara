@@ -919,6 +919,61 @@ async fn intercept_todo(
         });
         return Some(Some(ClientMessage::Text(reply.to_string().into())));
     }
+    if crate::projects_provision::handles(tag) {
+        // Upstream serves project provisioning as a stream: phase/clone-progress
+        // chunks, a terminal `completed` chunk carrying the registration result,
+        // then a null success Exit.
+        let tx = native_tx.clone();
+        let rid = request_id.clone();
+        let task = tokio::spawn(async move {
+            let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+            let payload2 = payload.clone();
+            let join = tokio::task::spawn_blocking(move || {
+                let progress: crate::projects_provision::ProvisionProgress =
+                    std::sync::Arc::new(std::sync::Mutex::new(move |event| {
+                        let _ = ptx.send(event);
+                    }));
+                crate::projects_provision::handle_streaming(&payload2, progress)
+            });
+            let tx2 = tx.clone();
+            let rid2 = rid.clone();
+            let forwarder = tokio::spawn(async move {
+                while let Some(event) = prx.recv().await {
+                    let chunk = serde_json::json!({
+                        "_tag": "Chunk", "requestId": rid2, "values": [event],
+                    });
+                    if tx2
+                        .send(ClientMessage::Text(chunk.to_string().into()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let result = join.await;
+            let _ = forwarder.await;
+            let reply = match result {
+                Ok(Ok(())) => serde_json::json!({
+                    "_tag": "Exit", "requestId": rid,
+                    "exit": {"_tag": "Success", "value": null},
+                }),
+                Ok(Err(e)) => serde_json::json!({
+                    "_tag": "Exit", "requestId": rid,
+                    "exit": {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": error_json(e)}]},
+                }),
+                Err(_) => serde_json::json!({
+                    "_tag": "Exit", "requestId": rid,
+                    "exit": {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": error_json(crate::todo::WsErr("GitHub project provisioning task panicked".to_string(), None))}]},
+                }),
+            };
+            let _ = tx.send(ClientMessage::Text(reply.to_string().into()));
+        });
+        if let Ok(mut map) = streams.lock() {
+            map.insert(rpc_id_key(&request_id), task);
+        }
+        return Some(None);
+    }
+
     if tag == "server.consumeCodexResetCredit" {
         // Upstream evaluates independent RPCs concurrently. Reset redemption
         // blocks on a child app-server, so it must leave the socket read loop
@@ -2320,11 +2375,12 @@ fn error_json(crate::todo::WsErr(message, code): crate::todo::WsErr) -> serde_js
         }
         return error;
     }
+    let retryable = matches!(code, Some("NETWORK_ERROR" | "CLONE_FAILED"));
     serde_json::json!({
         "_tag": "WsRpcError",
         "message": message,
         "code": code,
-        "retryable": false,
+        "retryable": retryable,
     })
 }
 

@@ -1,55 +1,169 @@
 //! `projects.provisionFromGitHub` — clone a GitHub repository into the
-//! chosen parent directory, reusing the checkout when it already exists.
-//! Clone goes through `gh repo clone` when gh is on PATH (it carries the
-//! user's auth), else plain `git clone` of the public HTTPS URL.
+//! chosen parent directory, register it as a project, and stream upstream
+//! provisioning progress. Checkout mutation is staged beside the destination
+//! so failed clones never leave a partial workspace at the requested path.
 
-use serde_json::{Value, json};
+use regex::Regex;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Condvar, Mutex};
 
+use crate::process_command::{
+    CliCommandOptions, CliOutputCallback, CliOutputMode, run_command_capture_with_timeout,
+    run_command_capture_with_timeout_and_output_callback,
+};
 use crate::todo::WsErr;
 
-fn err(msg: impl Into<String>) -> WsErr {
-    WsErr(msg.into(), Some("PROVISION"))
+const CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const CLONE_OUTPUT_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+const VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const VERIFY_OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
+const MAX_CLONE_PROGRESS_MESSAGE_CHARS: usize = 240;
+const CLONE_SLOTS_LIMIT: usize = 2;
+
+pub(crate) type ProvisionProgress = Arc<Mutex<dyn FnMut(Value) + Send>>;
+
+#[derive(Clone)]
+struct ProvisionInput {
+    operation_id: String,
+    repository_input: String,
+    destination_parent_input: String,
+    directory_name_input: String,
+    command_id: String,
+    project_id: String,
+    new_project_space_id: Option<String>,
+    default_model_selection: Value,
+    created_at: String,
 }
 
-fn validation_error(code: &'static str, msg: impl Into<String>) -> WsErr {
-    WsErr(msg.into(), Some(code))
+struct Checkout {
+    repository: String,
+    workspace_root: String,
+    checkout: &'static str,
+    recovery_path: Option<PathBuf>,
 }
 
 pub fn handles(tag: &str) -> bool {
     tag == "projects.provisionFromGitHub"
 }
 
+/// Compatibility for non-streaming native callers. The websocket relay uses
+/// `handle_streaming`, which is the upstream wire shape.
 pub fn handle(_tag: &str, payload: &Value) -> Result<Value, WsErr> {
-    let operation_id = str_req(payload, "operationId")?;
-    let repository_input = str_req(payload, "repository")?;
-    let destination_parent_input = str_req(payload, "destinationParent")?;
-    let directory_name_input = str_req(payload, "directoryName")?;
-    let project_id = str_req(payload, "projectId")?;
+    let progress: ProvisionProgress = Arc::new(Mutex::new(|_| {}));
+    provision_and_register(payload, progress)
+}
 
-    let Some(repository) = parse_github_repository_input(&repository_input) else {
-        return Err(validation_error(
+pub fn handle_streaming(payload: &Value, progress: ProvisionProgress) -> Result<(), WsErr> {
+    provision_and_register(payload, progress).map(|_| ())
+}
+
+fn provision_and_register(payload: &Value, progress: ProvisionProgress) -> Result<Value, WsErr> {
+    let input = input_from_payload(payload)?;
+    let checkout = provision_checkout(&input, &progress)?;
+    let result = register_checkout(&input, &checkout, &progress)?;
+    publish(
+        &progress,
+        json!({
+            "operationId": input.operation_id,
+            "kind": "completed",
+            "result": result,
+        }),
+    );
+    Ok(result)
+}
+
+fn input_from_payload(payload: &Value) -> Result<ProvisionInput, WsErr> {
+    let new_project_space_id = match payload.get("newProjectSpaceId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.trim().is_empty() => Some(value.trim().to_string()),
+        _ => {
+            return Err(WsErr(
+                "newProjectSpaceId must be a non-empty string or null".to_string(),
+                Some("VALIDATION"),
+            ));
+        }
+    };
+    let default_model_selection =
+        payload
+            .get("defaultModelSelection")
+            .cloned()
+            .ok_or_else(|| {
+                WsErr(
+                    "defaultModelSelection is required".to_string(),
+                    Some("VALIDATION"),
+                )
+            })?;
+    Ok(ProvisionInput {
+        operation_id: str_req(payload, "operationId")?,
+        repository_input: str_req(payload, "repository")?,
+        destination_parent_input: str_req(payload, "destinationParent")?,
+        directory_name_input: str_req(payload, "directoryName")?,
+        command_id: str_req(payload, "commandId")?,
+        project_id: str_req(payload, "projectId")?,
+        new_project_space_id,
+        default_model_selection,
+        created_at: str_req(payload, "createdAt")?,
+    })
+}
+
+fn publish(progress: &ProvisionProgress, event: Value) {
+    if let Ok(mut publish) = progress.lock() {
+        publish(event);
+    }
+}
+
+fn publish_phase(
+    progress: &ProvisionProgress,
+    operation_id: &str,
+    phase: &str,
+    message: impl Into<String>,
+) {
+    publish(
+        progress,
+        json!({
+            "operationId": operation_id,
+            "kind": "phase",
+            "phase": phase,
+            "message": message.into(),
+        }),
+    );
+}
+
+fn provision_checkout(
+    input: &ProvisionInput,
+    progress: &ProvisionProgress,
+) -> Result<Checkout, WsErr> {
+    publish_phase(
+        progress,
+        &input.operation_id,
+        "validating",
+        "Validating repository",
+    );
+    let Some(repository) = parse_github_repository_input(&input.repository_input) else {
+        return Err(provisioning_error(
             "INVALID_REPOSITORY",
             "Enter a GitHub repository as `owner/repository` or a GitHub.com repository URL.",
         ));
     };
-    let Some(directory_name) = normalize_project_directory_name(&directory_name_input) else {
-        return Err(validation_error(
+    let Some(directory_name) = normalize_project_directory_name(&input.directory_name_input) else {
+        return Err(provisioning_error(
             "INVALID_DESTINATION",
             "Choose a valid folder name without path separators or reserved characters.",
         ));
     };
-    let expanded_parent = expand_home(&destination_parent_input);
+    let expanded_parent = expand_home(&input.destination_parent_input);
     if !is_absolute_upstream(&expanded_parent) {
-        return Err(validation_error(
+        return Err(provisioning_error(
             "INVALID_DESTINATION",
             "Choose an absolute destination folder on the Synara server.",
         ));
     }
     let parent_path = resolve_upstream_path(&expanded_parent);
     if !parent_path.is_dir() {
-        return Err(validation_error(
+        return Err(provisioning_error(
             "INVALID_DESTINATION",
             "The destination folder does not exist or is not a directory.",
         ));
@@ -58,33 +172,541 @@ pub fn handle(_tag: &str, payload: &Value) -> Result<Value, WsErr> {
         .canonicalize()
         .map(normalize_real_path)
         .map_err(|_| {
-            validation_error(
+            provisioning_error(
                 "INVALID_DESTINATION",
                 "The destination folder could not be resolved.",
             )
         })?;
     let dest = parent.join(&directory_name);
+    let workspace_root = dest.to_string_lossy().to_string();
 
-    let checkout = if dest.exists() {
-        verify_existing_destination(&dest, &repository)?
-    } else {
-        clone(&repository, &dest)?;
-        "created"
+    let lock_key = crate::orchestration_engine::normalize_root_pub(&workspace_root);
+    let destination_lock = destination_lock(&lock_key);
+    let _destination_guard = destination_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if let Some(existing) = inspect_existing_destination(&dest, &repository, &workspace_root)? {
+        return Ok(existing);
+    }
+
+    publish_phase(
+        progress,
+        &input.operation_id,
+        "resolving-access",
+        "Resolving GitHub access",
+    );
+    let staging_path = parent.join(format!(
+        ".synara-clone-{}-{}",
+        std::process::id(),
+        crate::os_random::uuid_v4().replace('-', "")
+    ));
+    let mut promoted = false;
+    let result = (|| {
+        publish_phase(
+            progress,
+            &input.operation_id,
+            "cloning",
+            format!("Cloning {repository}"),
+        );
+        {
+            let _slot = CloneSlot::acquire();
+            clone_to_staging(input, &repository, &parent, &staging_path, progress)?;
+        }
+
+        publish_phase(
+            progress,
+            &input.operation_id,
+            "verifying",
+            "Verifying checkout",
+        );
+        if !verify_checkout(&staging_path, &repository)? {
+            return Err(provisioning_error(
+                "CLONE_FAILED",
+                "The cloned repository's origin does not match the requested GitHub repository.",
+            ));
+        }
+
+        if let Some(appeared) = inspect_existing_destination(&dest, &repository, &workspace_root)? {
+            return Ok(appeared);
+        }
+
+        std::fs::rename(&staging_path, &dest).map_err(classify_promotion_failure)?;
+        promoted = true;
+        Ok(Checkout {
+            repository,
+            workspace_root,
+            checkout: "created",
+            recovery_path: Some(staging_path.clone()),
+        })
+    })();
+    if !promoted {
+        let _ = std::fs::remove_dir_all(&staging_path);
+    }
+    result
+}
+
+fn register_checkout(
+    input: &ProvisionInput,
+    checkout: &Checkout,
+    progress: &ProvisionProgress,
+) -> Result<Value, WsErr> {
+    publish_phase(
+        progress,
+        &input.operation_id,
+        "registering",
+        "Adding project to Synara",
+    );
+    let mut registration_committed = false;
+    let registration = (|| {
+        let existing = find_registered_project_id(&checkout.workspace_root)?;
+        let project_id = if let Some(existing) = existing {
+            existing
+        } else {
+            let title = Path::new(&checkout.workspace_root)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| checkout.workspace_root.clone());
+            let mut command = Map::new();
+            command.insert("type".to_string(), json!("project.create"));
+            command.insert("commandId".to_string(), json!(input.command_id));
+            command.insert("projectId".to_string(), json!(input.project_id));
+            command.insert("kind".to_string(), json!("project"));
+            command.insert("title".to_string(), json!(title));
+            command.insert("workspaceRoot".to_string(), json!(checkout.workspace_root));
+            command.insert("createWorkspaceRootIfMissing".to_string(), json!(false));
+            command.insert(
+                "defaultModelSelection".to_string(),
+                input.default_model_selection.clone(),
+            );
+            command.insert(
+                "spaceId".to_string(),
+                input
+                    .new_project_space_id
+                    .as_ref()
+                    .map_or(Value::Null, |space| json!(space)),
+            );
+            command.insert("createdAt".to_string(), json!(input.created_at));
+            match crate::orchestration_engine::project_create(&command) {
+                Ok(_) => {
+                    registration_committed = true;
+                    input.project_id.clone()
+                }
+                Err(error) => {
+                    if let Some(raced) = find_registered_project_id(&checkout.workspace_root)? {
+                        raced
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        Ok(project_id)
+    })();
+
+    let project_id = match registration {
+        Ok(project_id) => project_id,
+        Err(error) => {
+            recover_unregistered_checkout(checkout, registration_committed);
+            return Err(error);
+        }
     };
-    let workspace_root = dest
-        .canonicalize()
-        .map(normalize_real_path)
-        .unwrap_or(dest)
-        .to_string_lossy()
-        .to_string();
-
     Ok(json!({
-        "operationId": operation_id,
-        "repository": repository,
-        "workspaceRoot": workspace_root,
+        "operationId": input.operation_id,
+        "repository": checkout.repository,
+        "workspaceRoot": checkout.workspace_root,
         "projectId": project_id,
-        "checkout": checkout,
+        "checkout": checkout.checkout,
     }))
+}
+
+fn recover_unregistered_checkout(checkout: &Checkout, registration_committed: bool) {
+    if checkout.checkout != "created" || registration_committed {
+        return;
+    }
+    let Some(recovery_path) = &checkout.recovery_path else {
+        return;
+    };
+    let _ = std::fs::rename(&checkout.workspace_root, recovery_path);
+}
+
+fn find_registered_project_id(workspace_root: &str) -> Result<Option<String>, WsErr> {
+    let conn = crate::orchestration_engine::open_state_rw()?;
+    let normalized = crate::orchestration_engine::normalize_root_pub(workspace_root);
+    let mut statement = conn
+        .prepare(
+            "SELECT project_id, workspace_root, kind FROM projection_projects \
+             WHERE deleted_at IS NULL ORDER BY rowid",
+        )
+        .map_err(|error| WsErr(error.to_string(), None))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|error| WsErr(error.to_string(), None))?;
+    for row in rows {
+        let (project_id, root, kind) = row.map_err(|error| WsErr(error.to_string(), None))?;
+        if kind.as_deref().unwrap_or("project") == "project"
+            && crate::orchestration_engine::normalize_root_pub(&root) == normalized
+        {
+            return Ok(Some(project_id));
+        }
+    }
+    Ok(None)
+}
+
+fn inspect_existing_destination(
+    dest: &Path,
+    repository: &str,
+    workspace_root: &str,
+) -> Result<Option<Checkout>, WsErr> {
+    if !dest.exists() {
+        return Ok(None);
+    }
+    if !dest.is_dir() {
+        return Err(provisioning_error(
+            "DESTINATION_CONFLICT",
+            "The destination already exists and is not a directory. Choose another folder name.",
+        ));
+    }
+    if !verify_checkout(dest, repository)? {
+        return Err(provisioning_error(
+            "DESTINATION_CONFLICT",
+            "The destination already contains different files or a different repository. Choose another folder name.",
+        ));
+    }
+    Ok(Some(Checkout {
+        repository: repository.to_string(),
+        workspace_root: workspace_root.to_string(),
+        checkout: "reused",
+        recovery_path: None,
+    }))
+}
+
+fn verify_checkout(workspace_root: &Path, expected_repository: &str) -> Result<bool, WsErr> {
+    let mut command = Command::new("git");
+    command
+        .args(["remote", "get-url", "origin"])
+        .current_dir(workspace_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = run_command_capture_with_timeout(
+        command,
+        VERIFY_TIMEOUT,
+        None,
+        CliCommandOptions {
+            max_buffer_bytes: VERIFY_OUTPUT_LIMIT_BYTES,
+            output_mode: CliOutputMode::Error,
+        },
+    )
+    .map_err(|error| classify_clone_failure(error.message(), false))?;
+    if output.timed_out {
+        return Err(classify_clone_failure(
+            "git remote get-url origin timed out.",
+            false,
+        ));
+    }
+    if output.code != 0 {
+        let detail = format!("{}\n{}", output.stdout, output.stderr)
+            .trim()
+            .to_string();
+        let lower = detail.to_lowercase();
+        if lower.contains("not a git repository") || lower.contains("no such remote 'origin'") {
+            return Ok(false);
+        }
+        let detail = if detail.is_empty() {
+            format!("git exited with code {}.", output.code)
+        } else {
+            detail
+        };
+        return Err(classify_clone_failure(&detail, false));
+    }
+    Ok(
+        crate::pull_requests::repo_from_remote_url(output.stdout.trim())
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected_repository)),
+    )
+}
+
+fn clone_to_staging(
+    input: &ProvisionInput,
+    repository: &str,
+    parent: &Path,
+    staging_path: &Path,
+    progress: &ProvisionProgress,
+) -> Result<(), WsErr> {
+    let on_output = clone_progress_output_callback(&input.operation_id, progress);
+    let parent_text = parent.to_string_lossy().to_string();
+    let viewer_args = vec![
+        "api".to_string(),
+        "user".to_string(),
+        "--hostname".to_string(),
+        "github.com".to_string(),
+        "--jq".to_string(),
+        ".login".to_string(),
+    ];
+    let github_cli_ready = crate::github_inbox::gh_run(&viewer_args, &parent_text)
+        .ok()
+        .is_some_and(|output| !output.stdout.trim().is_empty());
+
+    if github_cli_ready {
+        let mut command = Command::new("gh");
+        command
+            .args([
+                "repo",
+                "clone",
+                "--no-upstream",
+                repository,
+                &staging_path.to_string_lossy(),
+                "--",
+                "--progress",
+            ])
+            .current_dir(parent)
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("SSH_ASKPASS", "")
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .env("GH_HOST", "github.com")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        return run_clone_command(command, on_output);
+    }
+
+    let url = format!("https://github.com/{repository}.git");
+    let mut command = Command::new("git");
+    command
+        .args([
+            "clone",
+            "--progress",
+            "--",
+            &url,
+            &staging_path.to_string_lossy(),
+        ])
+        .current_dir(parent)
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_ASKPASS", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    run_clone_command(command, on_output)
+}
+
+fn run_clone_command(command: Command, on_output: CliOutputCallback) -> Result<(), WsErr> {
+    let output = run_command_capture_with_timeout_and_output_callback(
+        command,
+        CLONE_TIMEOUT,
+        None,
+        CliCommandOptions {
+            max_buffer_bytes: CLONE_OUTPUT_LIMIT_BYTES,
+            output_mode: CliOutputMode::Truncate,
+        },
+        Some(on_output),
+    )
+    .map_err(|error| classify_clone_failure(error.message(), false))?;
+    if output.timed_out {
+        return Err(classify_clone_failure("", true));
+    }
+    if output.code != 0 {
+        return Err(classify_clone_failure(&output.stderr, false));
+    }
+    Ok(())
+}
+
+fn clone_progress_output_callback(
+    operation_id: &str,
+    progress: &ProvisionProgress,
+) -> CliOutputCallback {
+    let operation_id = operation_id.to_string();
+    let progress = progress.clone();
+    let mut buffer = String::new();
+    let mut last_message = String::new();
+    Arc::new(Mutex::new(move |chunk: &str, _is_stderr: bool| {
+        buffer.push_str(chunk);
+        let mut parts: Vec<String> = buffer.split(['\r', '\n']).map(str::to_string).collect();
+        buffer = parts.pop().unwrap_or_default();
+        if buffer.len() > 4_096 {
+            buffer = buffer
+                .chars()
+                .skip(buffer.chars().count() - 4_096)
+                .collect();
+        }
+        for part in parts {
+            let Some(message) = safe_clone_progress_message(&part) else {
+                continue;
+            };
+            if message == last_message {
+                continue;
+            }
+            last_message = message.clone();
+            publish(
+                &progress,
+                json!({
+                    "operationId": operation_id,
+                    "kind": "clone-progress",
+                    "phase": "cloning",
+                    "message": message,
+                }),
+            );
+        }
+    }))
+}
+
+fn safe_clone_progress_message(raw_line: &str) -> Option<String> {
+    static ANSI: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new("\u{1b}\\[[0-?]*[ -/]*[@-~]").unwrap());
+    static PROGRESS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new("(?i)^(?:remote:\\s*)?(?:Enumerating objects|Counting objects|Compressing objects|Receiving objects|Resolving deltas|Updating files|Checking out files|Filtering content):").unwrap()
+    });
+    let without_ansi = ANSI.replace_all(raw_line, "");
+    let normalized: String = without_ansi
+        .chars()
+        .filter(|c| {
+            let code = *c as u32;
+            !matches!(code, 0..=8 | 11 | 12 | 14..=31 | 127)
+        })
+        .collect();
+    let normalized = normalized.trim();
+    if !PROGRESS.is_match(normalized) {
+        return None;
+    }
+    Some(
+        normalized
+            .chars()
+            .take(MAX_CLONE_PROGRESS_MESSAGE_CHARS)
+            .collect(),
+    )
+}
+
+fn classify_clone_failure(detail: &str, configured_timeout: bool) -> WsErr {
+    if configured_timeout {
+        return provisioning_error(
+            "CLONE_TIMEOUT",
+            "The repository clone exceeded Synara's 30-minute limit. For very large repositories, clone it manually and add the local folder instead.",
+        );
+    }
+    let lower = detail.to_lowercase();
+    if lower.contains("repository not found")
+        || lower.contains("could not resolve to a repository")
+        || lower.contains("http 404")
+    {
+        return provisioning_error(
+            "REPOSITORY_NOT_FOUND",
+            "The GitHub repository was not found, or the current account cannot access it.",
+        );
+    }
+    if lower.contains("authentication failed")
+        || lower.contains("could not read username")
+        || lower.contains("permission denied (publickey)")
+        || lower.contains("not authenticated")
+        || lower.contains("bad credentials")
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("returned error: 401")
+        || lower.contains("returned error: 403")
+        || lower.contains("401 unauthorized")
+        || lower.contains("403 forbidden")
+    {
+        return provisioning_error(
+            "AUTH_REQUIRED",
+            "GitHub authentication is required. Sign in with `gh auth login` or configure Git credentials, then retry.",
+        );
+    }
+    if lower.contains("could not resolve host")
+        || lower.contains("failed to connect")
+        || lower.contains("connection timed out")
+        || lower.contains("network is unreachable")
+        || lower.contains("connection reset")
+        || lower.contains("timed out")
+    {
+        return provisioning_error(
+            "NETWORK_ERROR",
+            "Synara could not reach GitHub. Check the server's network connection and retry.",
+        );
+    }
+    if lower.contains("no space left on device") || lower.contains("disk full") {
+        return provisioning_error(
+            "DISK_FULL",
+            "The repository could not be cloned because the destination disk is full.",
+        );
+    }
+    if lower.contains("permission denied") || lower.contains("operation not permitted") {
+        return provisioning_error(
+            "PERMISSION_DENIED",
+            "Synara does not have permission to write to the selected destination.",
+        );
+    }
+    provisioning_error(
+        "CLONE_FAILED",
+        "The GitHub repository could not be cloned. Check the repository and Git configuration, then retry.",
+    )
+}
+
+fn classify_promotion_failure(error: std::io::Error) -> WsErr {
+    match error.kind() {
+        std::io::ErrorKind::AlreadyExists => provisioning_error(
+            "DESTINATION_CONFLICT",
+            "The destination appeared while the repository was cloning. Choose another folder name or retry after removing it.",
+        ),
+        std::io::ErrorKind::PermissionDenied => provisioning_error(
+            "PERMISSION_DENIED",
+            "Synara does not have permission to move the cloned repository into the selected destination.",
+        ),
+        _ => provisioning_error(
+            "CLONE_FAILED",
+            "The cloned repository could not be moved into the selected destination. Retry or choose another folder.",
+        ),
+    }
+}
+
+fn provisioning_error(code: &'static str, message: &'static str) -> WsErr {
+    WsErr(message.to_string(), Some(code))
+}
+
+fn destination_lock(key: &str) -> Arc<Mutex<()>> {
+    static LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut locks = LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+static CLONE_SLOTS: std::sync::LazyLock<(Mutex<usize>, Condvar)> =
+    std::sync::LazyLock::new(|| (Mutex::new(0), Condvar::new()));
+
+struct CloneSlot;
+
+impl CloneSlot {
+    fn acquire() -> Self {
+        let (lock, condvar) = &*CLONE_SLOTS;
+        let mut used = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *used >= CLONE_SLOTS_LIMIT {
+            used = condvar
+                .wait(used)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *used += 1;
+        Self
+    }
+}
+
+impl Drop for CloneSlot {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*CLONE_SLOTS;
+        if let Ok(mut used) = lock.lock() {
+            *used = used.saturating_sub(1);
+            condvar.notify_one();
+        }
+    }
 }
 
 fn str_req(payload: &Value, k: &str) -> Result<String, WsErr> {
@@ -145,9 +767,28 @@ fn normalize_project_directory_name(value: &str) -> Option<String> {
     let stem = normalized.split('.').next().unwrap_or(normalized);
     if matches!(
         stem.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6"
-            | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6"
-            | "LPT7" | "LPT8" | "LPT9"
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
     ) {
         return None;
     }
@@ -211,7 +852,10 @@ fn expand_home(input: &str) -> String {
     if trimmed == "~" {
         return home_dir();
     }
-    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         return PathBuf::from(home_dir())
             .join(rest)
             .to_string_lossy()
@@ -225,65 +869,4 @@ fn normalize_real_path(path: PathBuf) -> PathBuf {
     text.strip_prefix("\\\\?\\")
         .map(PathBuf::from)
         .unwrap_or(path)
-}
-
-fn verify_existing_destination(dest: &Path, repository: &str) -> Result<&'static str, WsErr> {
-    if !dest.is_dir() {
-        return Err(validation_error(
-            "DESTINATION_CONFLICT",
-            "The destination already exists and is not a directory. Choose another folder name.",
-        ));
-    }
-    let output = Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .current_dir(dest)
-        .output()
-        .map_err(|error| err(format!("git remote get-url failed to launch: {error}")))?;
-    let matches = output.status.success()
-        && crate::pull_requests::repo_from_remote_url(
-            String::from_utf8_lossy(&output.stdout).trim(),
-        )
-        .is_some_and(|actual| actual.eq_ignore_ascii_case(repository));
-    if !matches {
-        return Err(validation_error(
-            "DESTINATION_CONFLICT",
-            "The destination already contains different files or a different repository. Choose another folder name.",
-        ));
-    }
-    Ok("reused")
-}
-
-fn clone(repo: &str, dest: &std::path::Path) -> Result<(), WsErr> {
-    // Prefer gh (authenticated) and fall back to a public git clone.
-    let gh = Command::new("gh")
-        .env("GH_HOST", "github.com")
-        .args(["repo", "clone", repo])
-        .arg(dest)
-        .output();
-    if let Ok(out) = gh {
-        if out.status.success() {
-            return Ok(());
-        }
-        // Fall through to git clone for repos gh cannot reach.
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("Could not resolve") || stderr.contains("not found") {
-            // Try public clone anyway below.
-        }
-    }
-    let url = format!("https://github.com/{repo}.git");
-    let out = Command::new("git")
-        .args(["clone", "--", &url])
-        .arg(dest)
-        .output()
-        .map_err(|e| err(format!("git clone failed to launch: {e}")))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let _ = std::fs::remove_dir_all(dest);
-        Err(err(format!(
-            "clone of {repo} failed: {}",
-            stderr.trim().chars().take(400).collect::<String>()
-        )))
-    }
 }

@@ -5075,6 +5075,10 @@ const MAX_PINNED_PROJECTS: i64 = 3;
 
 /// normalizeWorkspaceRootForComparison: separator + slash-run canonicalization,
 /// trailing-slash strip, macOS /private{,/var,/tmp} alias folding, Windows lowercasing.
+pub(crate) fn normalize_root_pub(value: &str) -> String {
+    normalize_root(value)
+}
+
 fn normalize_root(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.is_empty() {

@@ -53,6 +53,9 @@ impl CliCommandError {
     }
 }
 
+pub(crate) type CliOutputCallback =
+    std::sync::Arc<std::sync::Mutex<dyn FnMut(&str, bool) + Send>>;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CliCommandOptions {
     pub(crate) max_buffer_bytes: usize,
@@ -155,6 +158,7 @@ struct CaptureState {
     run_error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 enum CaptureStream {
     Stdout,
     Stderr,
@@ -210,6 +214,7 @@ fn spawn_capture_reader<R: std::io::Read + Send + 'static>(
     label: String,
     pid: u32,
     options: CliCommandOptions,
+    output_callback: Option<CliOutputCallback>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buffer = [0_u8; 8192];
@@ -231,6 +236,13 @@ fn spawn_capture_reader<R: std::io::Read + Send + 'static>(
                             &label,
                         )
                     };
+                    if let Some(callback) = &output_callback {
+                        let text = decode_output(&buffer[..read]);
+                        let is_stderr = matches!(stream, CaptureStream::Stderr);
+                        if let Ok(mut callback) = callback.lock() {
+                            callback(&text, is_stderr);
+                        }
+                    }
                     if should_kill {
                         terminate_process_id(pid);
                     }
@@ -242,10 +254,20 @@ fn spawn_capture_reader<R: std::io::Read + Send + 'static>(
 }
 
 pub(crate) fn run_command_capture_with_timeout(
+    command: std::process::Command,
+    timeout: std::time::Duration,
+    stdin: Option<String>,
+    options: CliCommandOptions,
+) -> Result<CliCommandCapture, CliCommandError> {
+    run_command_capture_with_timeout_and_output_callback(command, timeout, stdin, options, None)
+}
+
+pub(crate) fn run_command_capture_with_timeout_and_output_callback(
     mut command: std::process::Command,
     timeout: std::time::Duration,
     stdin: Option<String>,
     options: CliCommandOptions,
+    output_callback: Option<CliOutputCallback>,
 ) -> Result<CliCommandCapture, CliCommandError> {
     enum CommandProbeEvent {
         SpawnError(String),
@@ -280,6 +302,7 @@ pub(crate) fn run_command_capture_with_timeout(
                         label.clone(),
                         pid,
                         options,
+                        output_callback.clone(),
                     ));
                 }
                 if let Some(pipe) = child.stderr.take() {
@@ -290,6 +313,7 @@ pub(crate) fn run_command_capture_with_timeout(
                         label.clone(),
                         pid,
                         options,
+                        output_callback.clone(),
                     ));
                 }
 
