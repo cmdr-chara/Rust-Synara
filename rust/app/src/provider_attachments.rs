@@ -7,6 +7,7 @@
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 
 use crate::attachments_http::{
     ensure_managed_schema, inferred_attachment_extension, is_managed_attachment_id,
@@ -426,6 +427,628 @@ pub fn image_blocks(attachments: &[Value]) -> Result<Vec<Value>, WsErr> {
     Ok(images)
 }
 
+const PROVIDER_SEND_TURN_MAX_ATTACHMENTS: usize = 20;
+const PROVIDER_SEND_TURN_MAX_INPUT_CHARS: usize = 120_000;
+const MAX_LOCAL_IMAGE_REFERENCE_UNITS: usize = 4_096;
+const LOCAL_IMAGE_EXTENSIONS: &[&str] = &[
+    ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".tiff",
+    ".webp",
+];
+
+fn utf16_units(value: &str) -> usize {
+    value.encode_utf16().count()
+}
+
+fn is_supported_local_image_path(path: &str) -> bool {
+    let Some(dot) = path.rfind('.') else {
+        return false;
+    };
+    let extension = path[dot..].to_lowercase();
+    LOCAL_IMAGE_EXTENSIONS.contains(&extension.as_str())
+}
+
+fn is_windows_absolute_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    value.starts_with("\\\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
+}
+
+fn has_uri_scheme(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut index = 1;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b':' {
+            return true;
+        }
+        if !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'-')) {
+            return false;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// `decodeURIComponent`: percent triplets become UTF-8 bytes; malformed
+/// sequences and invalid UTF-8 fail instead of producing replacement text.
+fn decode_uri_component(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            out.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        if index + 2 >= bytes.len() {
+            return None;
+        }
+        let high = hex_value(bytes[index + 1])?;
+        let low = hex_value(bytes[index + 2])?;
+        out.push((high << 4) | low);
+        index += 3;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn strip_drive_alias(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && matches!(bytes[3], b'/' | b'\\')
+    {
+        &path[1..]
+    } else {
+        path
+    }
+}
+
+/// Upstream `localImageReference`: trim, accept only local file/image
+/// destinations, and apply exactly one URI decode without rebasing aliases.
+#[allow(dead_code)]
+pub(crate) fn local_image_reference(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let source = if trimmed.starts_with("file://") {
+        let url = reqwest::Url::parse(trimmed).ok()?;
+        let host = url.host_str().unwrap_or("");
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        let decoded = decode_uri_component(url.path())?;
+        strip_drive_alias(&decoded).to_string()
+    } else {
+        if has_uri_scheme(trimmed) && !is_windows_absolute_path(trimmed) {
+            return None;
+        }
+        decode_uri_component(trimmed).unwrap_or_else(|| trimmed.to_string())
+    };
+    if source.is_empty()
+        || utf16_units(&source) > MAX_LOCAL_IMAGE_REFERENCE_UNITS
+        || source.contains('\0')
+        || !is_supported_local_image_path(&source)
+    {
+        None
+    } else {
+        Some(source)
+    }
+}
+
+fn skip_escape(bytes: &[u8], index: usize) -> usize {
+    if index + 1 < bytes.len() && bytes[index + 1].is_ascii_punctuation() {
+        index + 2
+    } else {
+        index + 1
+    }
+}
+
+fn unescape_markdown(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\'
+            && index + 1 < bytes.len()
+            && bytes[index + 1].is_ascii_punctuation()
+        {
+            out.push(bytes[index + 1] as char);
+            index += 2;
+        } else {
+            let ch = value[index..].chars().next().unwrap();
+            out.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn normalize_markdown_label(raw: &str) -> String {
+    let unescaped = unescape_markdown(raw);
+    let mut normalized = String::with_capacity(unescaped.len());
+    let mut pending_space = false;
+    for ch in unescaped.chars() {
+        if matches!(ch, '\t' | '\n' | '\r' | ' ') {
+            if !normalized.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            normalized.push(' ');
+            pending_space = false;
+        }
+        normalized.push(ch);
+    }
+    normalized.to_lowercase()
+}
+
+fn is_link_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn skip_link_whitespace(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && is_link_whitespace(bytes[index]) {
+        index += 1;
+    }
+    index
+}
+
+fn skip_space_tabs(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+        index += 1;
+    }
+    index
+}
+
+fn backtick_run(bytes: &[u8], index: usize) -> usize {
+    let mut end = index;
+    while end < bytes.len() && bytes[end] == b'`' {
+        end += 1;
+    }
+    end - index
+}
+
+fn code_span_end(bytes: &[u8], index: usize) -> Option<usize> {
+    let length = backtick_run(bytes, index);
+    if length == 0 {
+        return None;
+    }
+    let mut cursor = index + length;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'`' {
+            let candidate = backtick_run(bytes, cursor);
+            if candidate == length {
+                return Some(cursor + candidate);
+            }
+            cursor += candidate;
+        } else {
+            cursor += 1;
+        }
+    }
+    None
+}
+
+fn image_description_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut index = start;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = skip_escape(bytes, index),
+            b'`' => {
+                if let Some(end) = code_span_end(bytes, index) {
+                    index = end;
+                } else {
+                    index += backtick_run(bytes, index).max(1);
+                }
+            }
+            b'[' => {
+                depth += 1;
+                index += 1;
+            }
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn reference_label_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = skip_escape(bytes, index),
+            b'`' => {
+                if let Some(end) = code_span_end(bytes, index) {
+                    index = end;
+                } else {
+                    index += backtick_run(bytes, index).max(1);
+                }
+            }
+            b']' => return Some(index),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn parse_link_destination(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if start >= bytes.len() {
+        return None;
+    }
+    if bytes[start] == b'<' {
+        let mut index = start + 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index = skip_escape(bytes, index),
+                b'>' => {
+                    let raw = std::str::from_utf8(&bytes[start + 1..index]).ok()?;
+                    return Some((unescape_markdown(raw), index + 1));
+                }
+                b'\n' | b'\r' => return None,
+                _ => index += 1,
+            }
+        }
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut index = start;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            index = skip_escape(bytes, index);
+            continue;
+        }
+        if is_link_whitespace(byte) || byte < 0x20 {
+            break;
+        }
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    let raw = std::str::from_utf8(&bytes[start..index]).ok()?;
+    Some((unescape_markdown(raw), index))
+}
+
+fn parse_link_title(bytes: &[u8], start: usize) -> Option<usize> {
+    let close = match bytes.get(start)? {
+        b'"' => b'"',
+        b'\'' => b'\'',
+        b'(' => b')',
+        _ => return None,
+    };
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = skip_escape(bytes, index),
+            b'\n' | b'\r' => return None,
+            byte if byte == close => return Some(index + 1),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn parse_inline_image_target(bytes: &[u8], open_paren: usize) -> Option<(String, usize)> {
+    let mut index = skip_link_whitespace(bytes, open_paren + 1);
+    let (destination, after_destination) = parse_link_destination(bytes, index)?;
+    index = skip_link_whitespace(bytes, after_destination);
+    if bytes.get(index) == Some(&b')') {
+        return Some((destination, index + 1));
+    }
+    let after_title = parse_link_title(bytes, index)?;
+    index = skip_link_whitespace(bytes, after_title);
+    (bytes.get(index) == Some(&b')')).then_some((destination, index + 1))
+}
+
+fn leading_spaces(bytes: &[u8]) -> usize {
+    bytes.iter().take_while(|byte| **byte == b' ').count()
+}
+
+fn fence_run(bytes: &[u8], start: usize) -> (u8, usize) {
+    let Some(marker) = bytes.get(start).copied() else {
+        return (0, 0);
+    };
+    if marker != b'`' && marker != b'~' {
+        return (0, 0);
+    }
+    let mut end = start;
+    while end < bytes.len() && bytes[end] == marker {
+        end += 1;
+    }
+    (marker, end - start)
+}
+
+fn is_closing_fence(bytes: &[u8], marker: u8, minimum: usize) -> bool {
+    let indent = leading_spaces(bytes);
+    if indent > 3 {
+        return false;
+    }
+    let (found, length) = fence_run(bytes, indent);
+    found == marker
+        && length >= minimum
+        && bytes[indent + length..]
+            .iter()
+            .all(|byte| matches!(byte, b' ' | b'\t'))
+}
+
+fn starts_block_line(trimmed: &[u8]) -> bool {
+    let Some(first) = trimmed.first().copied() else {
+        return false;
+    };
+    if first == b'#' {
+        let hashes = trimmed.iter().take_while(|byte| **byte == b'#').count();
+        return hashes <= 6
+            && (hashes == trimmed.len() || matches!(trimmed[hashes], b' ' | b'\t'));
+    }
+    if matches!(first, b'>' | b'<') {
+        return true;
+    }
+    if matches!(first, b'-' | b'*' | b'_') && {
+        let mut count = 0;
+        let mut only_marker = true;
+        for byte in trimmed {
+            if *byte == first {
+                count += 1;
+            } else if !matches!(byte, b' ' | b'\t') {
+                only_marker = false;
+                break;
+            }
+        }
+        only_marker && count >= 3
+    } {
+        return true;
+    }
+    if matches!(first, b'-' | b'+' | b'*') {
+        return trimmed.len() == 1 || matches!(trimmed[1], b' ' | b'\t');
+    }
+    if first.is_ascii_digit() {
+        let mut index = 0;
+        while index < trimmed.len() && trimmed[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index > 0
+            && index < trimmed.len()
+            && matches!(trimmed[index], b'.' | b')')
+            && (index + 1 == trimmed.len() || matches!(trimmed[index + 1], b' ' | b'\t'))
+        {
+            return true;
+        }
+    }
+    if matches!(first, b'=' | b'-') {
+        return trimmed
+            .iter()
+            .all(|byte| *byte == first || matches!(byte, b' ' | b'\t'))
+            && trimmed.iter().any(|byte| *byte == first);
+    }
+    false
+}
+
+fn parse_definition_line(trimmed: &[u8]) -> Option<(String, String)> {
+    if trimmed.first() != Some(&b'[') {
+        return None;
+    }
+    let mut index = 1;
+    while index < trimmed.len() {
+        match trimmed[index] {
+            b'\\' => index = skip_escape(trimmed, index),
+            b'[' => return None,
+            b']' => break,
+            _ => index += 1,
+        }
+    }
+    if trimmed.get(index) != Some(&b']') {
+        return None;
+    }
+    let label_raw = std::str::from_utf8(&trimmed[1..index]).ok()?;
+    if label_raw.is_empty() {
+        return None;
+    }
+    index += 1;
+    if trimmed.get(index) != Some(&b':') {
+        return None;
+    }
+    index = skip_space_tabs(trimmed, index + 1);
+    let (destination, _) = parse_link_destination(trimmed, index)?;
+    Some((normalize_markdown_label(label_raw), destination))
+}
+
+struct MarkdownBlocks {
+    definitions: HashMap<String, String>,
+    skip: Vec<(usize, usize)>,
+}
+
+fn scan_markdown_blocks(text: &str) -> MarkdownBlocks {
+    let mut definitions = HashMap::new();
+    let mut skip = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut fence_start = 0usize;
+    let mut paragraph_open = false;
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let line_end = offset;
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        let bytes = content.as_bytes();
+        let indent = leading_spaces(bytes);
+
+        if let Some((marker, length)) = fence {
+            if is_closing_fence(bytes, marker, length) {
+                fence = None;
+                skip.push((fence_start, line_end));
+            }
+            continue;
+        }
+        if indent <= 3 {
+            let (marker, length) = fence_run(bytes, indent);
+            if matches!(marker, b'`' | b'~') && length >= 3 {
+                fence = Some((marker, length));
+                fence_start = line_start;
+                paragraph_open = false;
+                continue;
+            }
+        }
+        let trimmed = &bytes[indent..];
+        if trimmed.is_empty() {
+            paragraph_open = false;
+            continue;
+        }
+        if !paragraph_open {
+            if let Some((identifier, destination)) = parse_definition_line(trimmed) {
+                definitions.entry(identifier).or_insert(destination);
+                skip.push((line_start, line_end));
+                continue;
+            }
+            paragraph_open = !starts_block_line(trimmed);
+        } else if starts_block_line(trimmed) {
+            paragraph_open = false;
+        }
+    }
+    if fence.is_some() {
+        skip.push((fence_start, text.len()));
+    }
+    MarkdownBlocks { definitions, skip }
+}
+
+/// Upstream `imageReferences`: image/imageReference AST nodes only, resolved
+/// through the first matching definition, deduped, and capped before staging.
+#[allow(dead_code)]
+pub(crate) fn assistant_image_references(text: &str) -> Vec<String> {
+    if !text.contains("![") || utf16_units(text) > PROVIDER_SEND_TURN_MAX_INPUT_CHARS {
+        return Vec::new();
+    }
+    let blocks = scan_markdown_blocks(text);
+    let bytes = text.as_bytes();
+    let mut references = Vec::new();
+    let mut seen = HashSet::new();
+    let mut skip_index = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        while skip_index < blocks.skip.len() && index >= blocks.skip[skip_index].1 {
+            skip_index += 1;
+        }
+        if skip_index < blocks.skip.len() && index >= blocks.skip[skip_index].0 {
+            index = blocks.skip[skip_index].1;
+            skip_index += 1;
+            continue;
+        }
+        if references.len() >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS {
+            break;
+        }
+        match bytes[index] {
+            b'\\' => index = skip_escape(bytes, index),
+            b'`' => {
+                let length = backtick_run(bytes, index);
+                if let Some(end) = code_span_end(bytes, index) {
+                    index = end;
+                } else {
+                    index += length.max(1);
+                }
+            }
+            b'!' if bytes.get(index + 1) == Some(&b'[') => {
+                let Some(close) = image_description_end(bytes, index + 2) else {
+                    index += 1;
+                    continue;
+                };
+                let alt = std::str::from_utf8(&bytes[index + 2..close]).unwrap_or("");
+                match bytes.get(close + 1) {
+                    Some(b'(') => {
+                        let Some((destination, after)) =
+                            parse_inline_image_target(bytes, close + 1)
+                        else {
+                            index += 1;
+                            continue;
+                        };
+                        if let Some(reference) = local_image_reference(&destination) {
+                            if seen.insert(reference.clone()) {
+                                references.push(reference);
+                            }
+                        }
+                        index = after;
+                    }
+                    Some(b'[') => {
+                        if let Some(label_end) = reference_label_end(bytes, close + 2) {
+                            let label_raw =
+                                std::str::from_utf8(&bytes[close + 2..label_end]).unwrap_or("");
+                            let identifier = if label_raw.is_empty() {
+                                normalize_markdown_label(alt)
+                            } else {
+                                normalize_markdown_label(label_raw)
+                            };
+                            if let Some(destination) = blocks.definitions.get(&identifier) {
+                                if let Some(reference) = local_image_reference(destination) {
+                                    if seen.insert(reference.clone()) {
+                                        references.push(reference);
+                                    }
+                                }
+                            }
+                            index = label_end + 1;
+                        } else {
+                            let identifier = normalize_markdown_label(alt);
+                            if let Some(destination) = blocks.definitions.get(&identifier) {
+                                if let Some(reference) = local_image_reference(destination) {
+                                    if seen.insert(reference.clone()) {
+                                        references.push(reference);
+                                    }
+                                }
+                            }
+                            index = close + 1;
+                        }
+                    }
+                    _ => {
+                        let identifier = normalize_markdown_label(alt);
+                        if let Some(destination) = blocks.definitions.get(&identifier) {
+                            if let Some(reference) = local_image_reference(destination) {
+                                if seen.insert(reference.clone()) {
+                                    references.push(reference);
+                                }
+                            }
+                        }
+                        index = close + 1;
+                    }
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    references
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,5 +1318,173 @@ mod tests {
         )
         .is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_image_reference_matches_upstream_decode_and_scope() {
+        assert_eq!(
+            local_image_reference("./first image.png").as_deref(),
+            Some("./first image.png")
+        );
+        assert_eq!(
+            local_image_reference("./literal%2520.png").as_deref(),
+            Some("./literal%20.png")
+        );
+        assert_eq!(
+            local_image_reference("./bad%zz.png").as_deref(),
+            Some("./bad%zz.png")
+        );
+        assert_eq!(
+            local_image_reference("../sibling/photo.PNG").as_deref(),
+            Some("../sibling/photo.PNG")
+        );
+        assert_eq!(
+            local_image_reference("  ./padded.png  ").as_deref(),
+            Some("./padded.png")
+        );
+        assert_eq!(
+            local_image_reference("https://example.invalid/image.png"),
+            None
+        );
+        assert_eq!(local_image_reference("data:image/png;base64,AAAA"), None);
+        assert_eq!(local_image_reference("C:relative.png"), None);
+        assert_eq!(
+            local_image_reference("C:/preview/drive shot.png").as_deref(),
+            Some("C:/preview/drive shot.png")
+        );
+        assert_eq!(
+            local_image_reference("C:\\preview\\drive shot.png").as_deref(),
+            Some("C:\\preview\\drive shot.png")
+        );
+        assert_eq!(
+            local_image_reference("\\\\server\\share\\image.png").as_deref(),
+            Some("\\\\server\\share\\image.png")
+        );
+        assert_eq!(
+            local_image_reference("file:///C:/preview/drive%20shot.png").as_deref(),
+            Some("C:/preview/drive shot.png")
+        );
+        assert_eq!(
+            local_image_reference("file://localhost/tmp/a%2520b.png").as_deref(),
+            Some("/tmp/a%20b.png")
+        );
+        assert_eq!(
+            local_image_reference("file:///tmp/a.png?x=1#y").as_deref(),
+            Some("/tmp/a.png")
+        );
+        assert_eq!(local_image_reference("file://server/share/a.png"), None);
+        assert_eq!(local_image_reference("FILE:///tmp/a.png"), None);
+        assert_eq!(local_image_reference("./notes.txt"), None);
+        assert_eq!(local_image_reference("./image\0.png"), None);
+        assert_eq!(
+            local_image_reference(&format!("./{}.png", "a".repeat(4091))),
+            None
+        );
+    }
+
+    #[test]
+    fn assistant_image_references_selects_local_images_only() {
+        let text = [
+            "![legitimate](../sibling/first.png)",
+            "![escaped](./escape.png)",
+            "![URI](file:///tmp/inside%20space.png)",
+            "![drive URI](file:///C:/preview/drive%20shot.png)",
+            "![literal][named]",
+            "[named]: ./literal%2520.png",
+            "`![code](./code-only.png)`",
+            "```md\n![fenced](./code-only.png)\n```",
+            "[ordinary](./code-only.png)",
+            "![network](https://example.invalid/image.png)",
+        ]
+        .join("\n\n");
+        assert_eq!(
+            assistant_image_references(&text),
+            vec![
+                "../sibling/first.png",
+                "./escape.png",
+                "/tmp/inside space.png",
+                "C:/preview/drive shot.png",
+                "./literal%20.png",
+            ]
+        );
+    }
+
+    #[test]
+    fn assistant_image_references_resolves_reference_forms_and_first_definition() {
+        let text = "[Short]: ./short.png\n\n![a][short] ![b][SHORT] ![short][] ![short]\n\n[short]: ./second.png";
+        assert_eq!(
+            assistant_image_references(text),
+            vec!["./short.png".to_string()]
+        );
+    }
+
+    #[test]
+    fn assistant_image_references_uses_angle_destinations_and_ignores_fenced_definitions() {
+        let text = "[angle]: <./angle file.png>\n\n![a][angle]\n\n```\n[fenced]: ./fenced.png\n```\n\n![b][fenced]";
+        assert_eq!(
+            assistant_image_references(text),
+            vec!["./angle file.png".to_string()]
+        );
+    }
+
+    #[test]
+    fn assistant_image_references_excludes_code_and_ordinary_links() {
+        let text = [
+            "\\![escaped](./escaped.png)",
+            "`![inline](./inline.png)`",
+            "``![double](./double.png)``",
+            "~~~\n![fenced](./fenced.png)\n~~~",
+            "[ordinary](./ordinary.png)",
+            "[![inside link](./inside-link.png)](https://example.invalid)",
+            "![kept](./kept.png)",
+        ]
+        .join("\n\n");
+        assert_eq!(
+            assistant_image_references(&text),
+            vec!["./inside-link.png".to_string(), "./kept.png".to_string()]
+        );
+    }
+
+    #[test]
+    fn assistant_image_references_parses_titles_and_balanced_destinations() {
+        let text = r#"![a](./one%20file.png "title") ![b](./two(1).png) ![c](<./three file.png> "t")"#;
+        assert_eq!(
+            assistant_image_references(text),
+            vec![
+                "./one file.png".to_string(),
+                "./two(1).png".to_string(),
+                "./three file.png".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn assistant_image_references_dedupes_and_caps_at_twenty() {
+        let duplicates = "![a](./same.png) ![b](./same%2Epng)";
+        assert_eq!(
+            assistant_image_references(duplicates),
+            vec!["./same.png".to_string()]
+        );
+
+        let mut text = String::new();
+        for index in 0..25 {
+            text.push_str(&format!("![image {index}](./image-{index}.png)\n\n"));
+        }
+        let references = assistant_image_references(&text);
+        assert_eq!(references.len(), 20);
+        assert_eq!(references[0], "./image-0.png");
+        assert_eq!(references[19], "./image-19.png");
+    }
+
+    #[test]
+    fn assistant_image_references_honors_input_limits_and_unsupported_extensions() {
+        assert!(assistant_image_references("no images here").is_empty());
+        assert!(assistant_image_references("![x](./notes.txt)").is_empty());
+        assert!(assistant_image_references("![x]()").is_empty());
+        assert!(assistant_image_references("![x][missing]").is_empty());
+
+        let mut oversized = "a".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+        oversized.push_str("![x](./x.png)");
+        assert!(assistant_image_references(&oversized).is_empty());
     }
 }
