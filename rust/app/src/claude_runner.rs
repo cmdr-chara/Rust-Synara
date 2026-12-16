@@ -1389,6 +1389,12 @@ struct ClaudeStreamingToolUse {
 
 type ClaudeStreamingToolKey = (String, u64);
 
+#[derive(Default)]
+struct ClaudeStreamedToolDelta {
+    parsed: bool,
+    todo_payload: Option<Value>,
+}
+
 fn claude_streaming_parent_key(frame: &Value) -> String {
     frame
         .get("parent_tool_use_id")
@@ -1400,6 +1406,66 @@ fn claude_streaming_parent_key(frame: &Value) -> String {
 
 fn claude_streaming_tool_key(frame: &Value, index: u64) -> ClaudeStreamingToolKey {
     (claude_streaming_parent_key(frame), index)
+}
+
+fn claude_try_parse_complete_json_record(value: &str) -> Option<Value> {
+    if !value.trim_end().ends_with('}') {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(value).ok()?;
+    parsed.is_object().then_some(parsed)
+}
+
+fn claude_tool_input_fingerprint(input: &Value) -> Option<String> {
+    let object = input.as_object()?;
+    if object.is_empty() {
+        return None;
+    }
+    serde_json::to_string(input).ok()
+}
+
+fn claude_todo_tasks_update(
+    tool_use_id: &str,
+    tool_name: &str,
+    input: &Value,
+    last_input_fingerprints: &mut HashMap<String, String>,
+) -> Option<Value> {
+    if tool_name != "TodoWrite" {
+        return None;
+    }
+    let fingerprint = claude_tool_input_fingerprint(input)?;
+    if last_input_fingerprints
+        .get(tool_use_id)
+        .is_some_and(|last| last == &fingerprint)
+    {
+        return None;
+    }
+    last_input_fingerprints.insert(tool_use_id.to_string(), fingerprint);
+    crate::claude_tasks::todo_payload(input)
+}
+
+fn claude_emit_todo_tasks_update(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    turn_id: &str,
+    tool_use_id: &str,
+    tool_name: &str,
+    input: &Value,
+    last_input_fingerprints: &mut HashMap<String, String>,
+) {
+    if let Some(payload) =
+        claude_todo_tasks_update(tool_use_id, tool_name, input, last_input_fingerprints)
+    {
+        let _ = append_activity(
+            conn,
+            thread_id,
+            turn_id,
+            "info",
+            "turn.tasks.updated",
+            "Task list updated",
+            &payload,
+        );
+    }
 }
 
 fn claude_record_streamed_tool_input(
@@ -1489,36 +1555,32 @@ fn claude_apply_streamed_tool_delta(
     streaming_tools: &mut HashMap<ClaudeStreamingToolKey, ClaudeStreamingToolUse>,
     task_state: &mut ClaudeTaskState,
     pending_tools: &mut HashMap<String, (String, Value)>,
+    todo_input_fingerprints: &mut HashMap<String, String>,
     root_thread_id: &str,
     frame: &Value,
     event: &Value,
-) -> bool {
+) -> ClaudeStreamedToolDelta {
     if event.pointer("/delta/type").and_then(Value::as_str) != Some("input_json_delta") {
-        return false;
+        return ClaudeStreamedToolDelta::default();
     }
     let Some(index) = event.get("index").and_then(Value::as_u64) else {
-        return false;
+        return ClaudeStreamedToolDelta::default();
     };
     let Some(partial_json) = event
         .pointer("/delta/partial_json")
         .and_then(Value::as_str)
     else {
-        return false;
+        return ClaudeStreamedToolDelta::default();
     };
     let key = claude_streaming_tool_key(frame, index);
     let parsed = streaming_tools.get_mut(&key).and_then(|tool| {
         tool.partial_json.push_str(partial_json);
-        match serde_json::from_str::<Value>(&tool.partial_json) {
-            Ok(Value::Object(object)) if !object.is_empty() => {
-                let input = Value::Object(object);
-                tool.input = input.clone();
-                Some((tool.tool_use_id.clone(), tool.tool_name.clone(), input))
-            }
-            _ => None,
-        }
+        let input = claude_try_parse_complete_json_record(&tool.partial_json)?;
+        tool.input = input.clone();
+        Some((tool.tool_use_id.clone(), tool.tool_name.clone(), input))
     });
     let Some((tool_use_id, tool_name, input)) = parsed else {
-        return false;
+        return ClaudeStreamedToolDelta::default();
     };
     claude_record_streamed_tool_input(
         task_state,
@@ -1528,7 +1590,12 @@ fn claude_apply_streamed_tool_delta(
         &tool_name,
         &input,
     );
-    true
+    let todo_payload =
+        claude_todo_tasks_update(&tool_use_id, &tool_name, &input, todo_input_fingerprints);
+    ClaudeStreamedToolDelta {
+        parsed: true,
+        todo_payload,
+    }
 }
 
 fn claude_subagent_run_for_task(
@@ -7286,6 +7353,7 @@ fn run_turn(
     let mut tracked_tasks: HashMap<String, crate::claude_tasks::TrackedTask> = HashMap::new();
     let mut pending_tools: HashMap<String, (String, Value)> = HashMap::new();
     let mut streaming_tools: HashMap<ClaudeStreamingToolKey, ClaudeStreamingToolUse> = HashMap::new();
+    let mut todo_input_fingerprints: HashMap<String, String> = HashMap::new();
     let mut final_usage: Option<Value> = None;
     let mut final_result_frame: Option<Value> = None;
     let mut settlement_metrics: Option<(f64, f64)> = None;
@@ -7359,23 +7427,42 @@ fn run_turn(
                             index,
                             block,
                         ) {
+                            claude_emit_todo_tasks_update(
+                                &conn,
+                                thread_id,
+                                &turn_id,
+                                &tool.tool_use_id,
+                                &tool.tool_name,
+                                &tool.input,
+                                &mut todo_input_fingerprints,
+                            );
                             streaming_tools.insert(index, tool);
                         }
                     }
                 } else if ev_type == "content_block_delta" {
                     if let Some(event) = v.get("event") {
-                        let _ = claude_apply_streamed_tool_delta(
+                        let update = claude_apply_streamed_tool_delta(
                             &mut streaming_tools,
                             &mut task_state,
                             &mut pending_tools,
+                            &mut todo_input_fingerprints,
                             thread_id,
                             &v,
                             event,
                         );
-                    }
-                } else if ev_type == "content_block_stop" {
-                    if let Some(index) = v.pointer("/event/index").and_then(Value::as_u64) {
-                        streaming_tools.remove(&claude_streaming_tool_key(&v, index));
+                        if update.parsed {
+                            if let Some(payload) = update.todo_payload {
+                                let _ = append_activity(
+                                    &conn,
+                                    thread_id,
+                                    &turn_id,
+                                    "info",
+                                    "turn.tasks.updated",
+                                    "Task list updated",
+                                    &payload,
+                                );
+                            }
+                        }
                     }
                 }
                 if ev_type == "content_block_delta"
@@ -7864,19 +7951,15 @@ fn run_turn(
                                 }
                             }
                             if name == "TodoWrite" {
-                                if let Some(payload) = crate::claude_tasks::todo_payload(&input) {
-                                    if let Ok(c) = open_state_rw() {
-                                        let _ = append_activity(
-                                            &c,
-                                            thread_id,
-                                            &turn_id,
-                                            "info",
-                                            "turn.tasks.updated",
-                                            "Task list updated",
-                                            &payload,
-                                        );
-                                    }
-                                }
+                                claude_emit_todo_tasks_update(
+                                    &conn,
+                                    thread_id,
+                                    &turn_id,
+                                    block.get("id").and_then(Value::as_str).unwrap_or(""),
+                                    &name,
+                                    &input,
+                                    &mut todo_input_fingerprints,
+                                );
                             }
                         }
                     }
@@ -12085,6 +12168,61 @@ try:
                 "result": "done",
                 "session_id": "fake-claude-session",
             })
+        elif "streamtodowrite" in text:
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {"type": "message_start", "message": {"id": "msg-todo-stream-1"}},
+            })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "tool_use", "id": "toolu_todo_stream",
+                                      "name": "TodoWrite", "input": {}},
+                },
+            })
+            for chunk in (
+                '{"todos":[',
+                '{"content":"first","status":"pending","activeForm":"First"}',
+                ',',
+                '{"content":"second","status":"in_progress","activeForm":"Seconding"}',
+                ']}',
+                '\n',
+            ):
+                emit({
+                    "type": "stream_event",
+                    "session_id": "fake-claude-session",
+                    "event": {
+                        "type": "content_block_delta", "index": 0,
+                        "delta": {"type": "input_json_delta", "partial_json": chunk},
+                    },
+                })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {"type": "content_block_stop", "index": 0},
+            })
+            emit({
+                "type": "assistant",
+                "message": {"id": "msg-todo-stream-2", "model": "claude-opus-5", "content": [
+                    {"type": "text", "text": "Tasks updated."},
+                    {"type": "tool_use", "id": "toolu_todo_stream", "name": "TodoWrite",
+                     "input": {"todos": [
+                         {"content": "first", "status": "pending", "activeForm": "First"},
+                         {"content": "second", "status": "in_progress", "activeForm": "Seconding"},
+                     ]}},
+                    {"type": "tool_use", "id": "toolu_todo_plain", "name": "TodoWrite",
+                     "input": {"todos": [
+                         {"content": "plain frame task", "status": "completed"},
+                     ]}},
+                ]},
+            })
+            emit({
+                "type": "result", "subtype": "success", "result": "done",
+                "session_id": "fake-claude-session",
+            })
         elif "streamtaskownership" in text:
             emit({
                 "type": "stream_event",
@@ -13271,6 +13409,7 @@ finally:
         state.runs.insert("toolu_outer".to_string(), outer);
         let mut pending_tools = std::collections::HashMap::new();
         let mut streaming_tools = std::collections::HashMap::new();
+        let mut todo_input_fingerprints = std::collections::HashMap::new();
         let frame = serde_json::json!({
             "type": "stream_event",
             "parent_tool_use_id": "toolu_outer",
@@ -13293,31 +13432,39 @@ finally:
             state.tool_owners.get("toolu_bg").map(String::as_str),
             Some("toolu_outer")
         );
-        assert!(!super::claude_apply_streamed_tool_delta(
-            &mut streaming_tools,
-            &mut state,
-            &mut pending_tools,
-            "root-thread",
-            &frame,
-            &serde_json::json!({
-                "index": 0,
-                "delta": {"type": "input_json_delta", "partial_json": r#"{"command":"sleep 3"#},
-            }),
-        ));
-        assert!(super::claude_apply_streamed_tool_delta(
-            &mut streaming_tools,
-            &mut state,
-            &mut pending_tools,
-            "root-thread",
-            &frame,
-            &serde_json::json!({
-                "index": 0,
-                "delta": {
-                    "type": "input_json_delta",
-                    "partial_json": r#"","description":"Sleep briefly"}"#,
-                },
-            }),
-        ));
+        assert!(
+            !super::claude_apply_streamed_tool_delta(
+                &mut streaming_tools,
+                &mut state,
+                &mut pending_tools,
+                &mut todo_input_fingerprints,
+                "root-thread",
+                &frame,
+                &serde_json::json!({
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": r#"{"command":"sleep 3"#},
+                }),
+            )
+            .parsed
+        );
+        assert!(
+            super::claude_apply_streamed_tool_delta(
+                &mut streaming_tools,
+                &mut state,
+                &mut pending_tools,
+                &mut todo_input_fingerprints,
+                "root-thread",
+                &frame,
+                &serde_json::json!({
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": r#"","description":"Sleep briefly"}"#,
+                    },
+                }),
+            )
+            .parsed
+        );
         assert_eq!(
             pending_tools["toolu_bg"].1["description"],
             serde_json::json!("Sleep briefly")
@@ -13337,6 +13484,110 @@ finally:
         assert_eq!(
             super::claude_resolve_background_task_owner(&state, &pending_tools, &by_command),
             super::ClaudeTaskTarget::Subagent("toolu_outer".to_string())
+        );
+    }
+
+    #[test]
+    fn claude_streamed_todowrite_deltas_dedupe_by_input_fingerprint() {
+        let mut state = super::ClaudeTaskState::default();
+        let mut pending_tools = std::collections::HashMap::new();
+        let mut streaming_tools = std::collections::HashMap::new();
+        let mut fingerprints = std::collections::HashMap::new();
+        let frame = serde_json::json!({"type": "stream_event"});
+        let block = serde_json::json!({
+            "type": "tool_use", "id": "toolu_todo", "name": "TodoWrite", "input": {},
+        });
+        let (index, tool) = super::claude_track_streamed_tool_start(
+            &mut state,
+            &mut pending_tools,
+            "root-thread",
+            &frame,
+            1,
+            &block,
+        )
+        .expect("streamed TodoWrite");
+        assert!(super::claude_todo_tasks_update(
+            &tool.tool_use_id,
+            &tool.tool_name,
+            &tool.input,
+            &mut fingerprints,
+        )
+        .is_none());
+        streaming_tools.insert(index, tool);
+
+        let incomplete = super::claude_apply_streamed_tool_delta(
+            &mut streaming_tools,
+            &mut state,
+            &mut pending_tools,
+            &mut fingerprints,
+            "root-thread",
+            &frame,
+            &serde_json::json!({
+                "index": 1,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": r#"{"todos":[{"content":"port","status":"in_progress","activeForm":"Porting"}"#,
+                },
+            }),
+        );
+        assert!(!incomplete.parsed);
+        assert!(incomplete.todo_payload.is_none());
+
+        let complete = super::claude_apply_streamed_tool_delta(
+            &mut streaming_tools,
+            &mut state,
+            &mut pending_tools,
+            &mut fingerprints,
+            "root-thread",
+            &frame,
+            &serde_json::json!({
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": r#"]}"#},
+            }),
+        );
+        assert!(complete.parsed);
+        assert_eq!(
+            complete.todo_payload.expect("streamed task payload"),
+            serde_json::json!({"tasks": [{"task": "Porting", "status": "inProgress"}]})
+        );
+
+        let duplicate_delta = super::claude_apply_streamed_tool_delta(
+            &mut streaming_tools,
+            &mut state,
+            &mut pending_tools,
+            &mut fingerprints,
+            "root-thread",
+            &frame,
+            &serde_json::json!({
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": "\n"},
+            }),
+        );
+        assert!(duplicate_delta.parsed);
+        assert!(duplicate_delta.todo_payload.is_none());
+
+        let complete_frame_input = serde_json::json!({
+            "todos": [{"content": "port", "status": "in_progress", "activeForm": "Porting"}],
+        });
+        assert!(super::claude_todo_tasks_update(
+            "toolu_todo",
+            "TodoWrite",
+            &complete_frame_input,
+            &mut fingerprints,
+        )
+        .is_none());
+        assert_eq!(
+            super::claude_todo_tasks_update(
+                "toolu_todo_plain",
+                "TodoWrite",
+                &complete_frame_input,
+                &mut fingerprints,
+            ),
+            Some(serde_json::json!({"tasks": [{"task": "Porting", "status": "inProgress"}]}))
+        );
+        assert_eq!(
+            pending_tools["toolu_todo"].1["todos"][0]["content"],
+            serde_json::json!("port")
         );
     }
 
@@ -13412,6 +13663,50 @@ finally:
             .iter()
             .all(|row| row.payload["taskId"] != serde_json::json!("stream-bash-bg")));
         harness.wait_parked("thread-stream-owner");
+    }
+
+    #[test]
+    fn claude_streamed_todo_write_emits_task_updates_without_assistant_duplicate() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK.lock().unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-stream-todo-write") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+        harness.create_thread("thread-stream-todo");
+        harness.start_turn(
+            "thread-stream-todo",
+            "turn-stream-todo",
+            "streamtodowrite",
+        );
+        assert_eq!(
+            harness.wait_turn_state("thread-stream-todo", "turn-stream-todo"),
+            "completed"
+        );
+        let rows = claude_turn_activity_rows("thread-stream-todo", "turn-stream-todo");
+        let updates: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == "turn.tasks.updated")
+            .collect();
+        assert_eq!(
+            updates.len(),
+            2,
+            "the streamed TodoWrite must emit once and the complete assistant frame must not duplicate it"
+        );
+        assert_eq!(updates[0].summary, "Task list updated");
+        assert_eq!(
+            updates[0].payload,
+            serde_json::json!({"tasks": [
+                {"task": "first", "status": "pending"},
+                {"task": "Seconding", "status": "inProgress"},
+            ]})
+        );
+        assert_eq!(
+            updates[1].payload,
+            serde_json::json!({"tasks": [
+                {"task": "plain frame task", "status": "completed"},
+            ]})
+        );
+        harness.wait_parked("thread-stream-todo");
     }
 
     #[test]
