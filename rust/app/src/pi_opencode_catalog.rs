@@ -9,13 +9,14 @@
 //! built-in provider base. User-defined `models.json` entries always win
 //! collisions, matching upstream's "user registrations still win" ordering.
 //!
-//! Everything fetched is public metadata: no credentials are read, written,
-//! or replayed — `auth.json` credentials are inspected only for the upstream
-//! Pi 1.4.0 configured-auth decision (credential type and key resolvability,
-//! including executing an `api_key` `!command` the way `AuthStorage.read` does
-//! through `resolveConfigValue`, never retaining a usable key value), and
-//! `models.json` provider `apiKey` references are resolved only to the same
-//! boolean gate.
+//! Everything fetched is public metadata: credentials are never replayed to
+//! catalog endpoints — `auth.json` credentials are inspected only for the
+//! upstream Pi 1.4.0 configured-auth decision (credential type, key
+//! resolvability including executing an `api_key` `!command` the way
+//! `AuthStorage.read` does through `resolveConfigValue`, and the OAuth
+//! expiry/refresh lifecycle for the Radius OAuth overlay), never logging or
+//! exposing a usable secret, and `models.json` provider `apiKey` references
+//! are resolved only to the same boolean gate.
 
 use crate::acp_runner::err;
 use crate::process_command::{
@@ -395,6 +396,368 @@ pub(crate) fn credential_is_truthy(value: &Value) -> bool {
         Value::String(text) => !text.is_empty(),
         Value::Array(_) | Value::Object(_) => true,
     }
+}
+
+const PI_OAUTH_MINIMUM_VALIDITY_MS: i64 = 5 * 60 * 1000;
+const PI_OAUTH_TOKEN_EXPIRY_SKEW_MS: i64 = 60_000;
+const PI_OAUTH_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+const PI_OAUTH_TOKEN_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const RADIUS_OAUTH_CLIENT_ID: &str = "pi-gateway";
+
+/// Stored Pi OAuth credential shape (`ReadOnlyAuthStorage` validates the same
+/// required fields). Never derive `Debug`/`Display`: this carries secrets.
+struct OAuthCredential {
+    access: String,
+    refresh: String,
+    expires_ms: f64,
+}
+
+impl OAuthCredential {
+    fn parse(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        if object.get("type").and_then(Value::as_str) != Some("oauth") {
+            return None;
+        }
+        let access = oauth_token_string(object.get("access"))?;
+        let refresh = oauth_token_string(object.get("refresh"))?;
+        let expires_ms = object
+            .get("expires")
+            .and_then(Value::as_f64)
+            .filter(|expires| expires.is_finite())?;
+        Some(Self {
+            access: access.to_string(),
+            refresh: refresh.to_string(),
+            expires_ms,
+        })
+    }
+
+    /// `Models.resolveRefreshCredential`: expired when `Date.now() >= expires`.
+    fn expired_at(&self, now_ms: i64) -> bool {
+        now_ms as f64 >= self.expires_ms
+    }
+
+    /// `resolveStoredOAuth`: refresh when the token has less than the minimum
+    /// validity window remaining (`Date.now() + min >= expires`).
+    fn expires_within(&self, now_ms: i64, minimum_validity_ms: i64) -> bool {
+        now_ms as f64 + minimum_validity_ms as f64 >= self.expires_ms
+    }
+}
+
+fn oauth_token_string(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+}
+
+fn oauth_credential_shape_valid(value: &Value) -> bool {
+    OAuthCredential::parse(value).is_some()
+}
+
+fn oauth_number_value(value: f64) -> Value {
+    if value.fract() == 0.0 && value >= i64::MIN as f64 && value <= i64::MAX as f64 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
+/// Upstream `configureRadiusProviders` strips a trailing `/v1`, then the
+/// gateway token endpoint resolves `/v1/oauth/token` against that origin.
+fn radius_oauth_token_url(base_url: &str) -> Option<String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let gateway = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let scheme_end = gateway.find("://").map(|index| index + 3)?;
+    let (scheme_prefix, rest) = gateway.split_at(scheme_end);
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix("/v1").unwrap_or(rest);
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() {
+        return None;
+    }
+    let base = reqwest::Url::parse(&format!("{scheme_prefix}{rest}")).ok()?;
+    if !matches!(base.scheme(), "http" | "https") {
+        return None;
+    }
+    base.join("/v1/oauth/token")
+        .ok()
+        .map(|url| url.to_string())
+}
+
+/// Return header from a Radius token response, or `None` for any failure.
+/// Error paths deliberately carry no response body or credential material.
+fn post_radius_oauth_refresh(
+    token_url: &str,
+    refresh_token: &str,
+    timeout: Duration,
+) -> Option<Value> {
+    let url = token_url.to_string();
+    let refresh = refresh_token.to_string();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || -> Option<Value> {
+                let client = reqwest::blocking::Client::builder()
+                    .timeout(timeout)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .ok()?;
+                let response = client
+                    .post(&url)
+                    .header("accept", "application/json")
+                    .form(&[
+                        ("grant_type", "refresh_token"),
+                        ("client_id", RADIUS_OAUTH_CLIENT_ID),
+                        ("refresh_token", refresh.as_str()),
+                    ])
+                    .send()
+                    .ok()?;
+                if response.status().as_u16() != 200 {
+                    return None;
+                }
+                let bytes = response.bytes().ok()?;
+                if bytes.len() > PI_OAUTH_TOKEN_MAX_RESPONSE_BYTES {
+                    return None;
+                }
+                serde_json::from_slice(&bytes).ok()
+            })
+            .join()
+            .ok()
+            .flatten()
+    })
+}
+
+/// Match Pi 1.4.0 Radius `requestOAuthToken`: subtract the 60s expiry skew,
+/// require a well-formed rotated token, and preserve only canonical fields.
+fn refresh_credential_from_token_response(response: &Value, now_ms: i64) -> Option<Value> {
+    let object = response.as_object()?;
+    let access = oauth_token_string(object.get("access_token"))?;
+    let refresh = oauth_token_string(object.get("refresh_token"))?;
+    let expires_in = object
+        .get("expires_in")
+        .and_then(Value::as_f64)
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)?;
+    let expires_ms = now_ms as f64 + expires_in * 1000.0 - PI_OAUTH_TOKEN_EXPIRY_SKEW_MS as f64;
+    if !expires_ms.is_finite() {
+        return None;
+    }
+    let mut credential = serde_json::Map::new();
+    credential.insert("type".to_string(), json!("oauth"));
+    credential.insert("access".to_string(), json!(access));
+    credential.insert("refresh".to_string(), json!(refresh));
+    credential.insert("expires".to_string(), oauth_number_value(expires_ms));
+    if let Some(scope) = object.get("scope").and_then(Value::as_str) {
+        credential.insert("scope".to_string(), json!(scope));
+    }
+    Some(Value::Object(credential))
+}
+
+fn refresh_radius_oauth_credential(
+    token_url: &str,
+    refresh_token: &str,
+    now_ms: i64,
+) -> Option<Value> {
+    let response = post_radius_oauth_refresh(
+        token_url,
+        refresh_token,
+        PI_OAUTH_REFRESH_TIMEOUT,
+    )?;
+    refresh_credential_from_token_response(&response, now_ms)
+}
+
+static OAUTH_REFRESH_LOCKS: LazyLock<
+    Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Arc<Mutex<()>>>>,
+> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn oauth_refresh_lock(path: &std::path::Path) -> std::sync::Arc<Mutex<()>> {
+    let mut locks = OAUTH_REFRESH_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(lock) = locks.get(path) {
+        return lock.clone();
+    }
+    let lock = std::sync::Arc::new(Mutex::new(()));
+    locks.insert(path.to_path_buf(), lock.clone());
+    lock
+}
+
+fn update_auth_snapshot(
+    path: &std::path::Path,
+    data: Value,
+    revision: Option<AuthFileRevision>,
+) {
+    let mut snapshots = AUTH_FILE_SNAPSHOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = snapshots
+        .entry(path.to_path_buf())
+        .or_insert_with(|| AuthFileSnapshot {
+            data: json!({}),
+            revision: None,
+        });
+    entry.data = data;
+    entry.revision = revision;
+}
+
+fn write_credential_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("auth.json");
+    let temp = path.with_file_name(format!(
+        ".{file_name}.{}.tmp",
+        crate::orchestration_engine::uuid_v4()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&temp).and_then(|mut file| {
+        file.write_all(content.as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    match std::fs::rename(&temp, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error)
+        }
+    }
+}
+
+/// Match Pi 1.4.0 `AuthStorage.modify`: serialized read-modify-write of one
+/// provider entry from disk (never the cached snapshot). Returning `None` from
+/// `modify` leaves the file untouched and resolves with the current entry. A
+/// successful write preserves all other providers/root fields and invalidates
+/// the cached revision so the next `readLatestData` reloads from disk.
+fn modify_auth_credential<F>(
+    path: &std::path::Path,
+    provider: &str,
+    modify: F,
+) -> Result<Option<Value>, ()>
+where
+    F: FnOnce(Option<&Value>) -> Result<Option<Value>, ()>,
+{
+    ensure_pi_auth_file_exists(path).map_err(|_| ())?;
+    let loaded_revision = auth_file_revision(path);
+    let content = std::fs::read_to_string(path).map_err(|_| ())?;
+    let parsed: Value = if content.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(strip_bom(&content)).map_err(|_| ())?
+    };
+    let Value::Object(mut current_data) = parsed else {
+        return Err(());
+    };
+    let current_credential = current_data.get(provider).cloned();
+    match modify(current_credential.as_ref())? {
+        Some(next_value) => {
+            current_data.insert(provider.to_string(), next_value.clone());
+            let merged = Value::Object(current_data);
+            let serialized = serde_json::to_string_pretty(&merged).map_err(|_| ())?;
+            write_credential_atomic(path, &serialized).map_err(|_| ())?;
+            update_auth_snapshot(path, merged, None);
+            Ok(Some(next_value))
+        }
+        None => {
+            update_auth_snapshot(path, Value::Object(current_data), loaded_revision);
+            Ok(current_credential)
+        }
+    }
+}
+
+/// Match Pi 1.4.0 `resolveProviderAuth`/`resolveStoredOAuth` for one stored
+/// OAuth credential. The stored credential owns the provider: malformed,
+/// unsupported, expired-without-refresh, failed-refresh, or unpersistable
+/// credentials all fail closed and never fall back to ambient auth.
+fn resolve_stored_oauth_credential_with_transport<F>(
+    agent_dir: &std::path::Path,
+    provider: &str,
+    oauth_token_url: Option<&str>,
+    now_ms: i64,
+    minimum_validity_ms: Option<i64>,
+    refresh: F,
+) -> Option<OAuthCredential>
+where
+    F: Fn(&str, &str, i64) -> Option<Value>,
+{
+    let oauth_token_url = oauth_token_url?;
+    let minimum_validity =
+        PI_OAUTH_MINIMUM_VALIDITY_MS.max(minimum_validity_ms.unwrap_or(0));
+    let credential = match read_stored_auth(agent_dir, provider) {
+        StoredAuthRead::Credential(value) if credential_is_truthy(&value) => value,
+        _ => return None,
+    };
+    let credential = OAuthCredential::parse(&credential)?;
+    let expires_soon =
+        |credential: &OAuthCredential| credential.expires_within(now_ms, minimum_validity);
+    if !expires_soon(&credential) {
+        return Some(credential);
+    }
+    let path = agent_dir.join("auth.json");
+    let lock = oauth_refresh_lock(&path);
+    let _refresh_guard = lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let post_value = match modify_auth_credential(&path, provider, |current| {
+        let Some(current_value) = current else {
+            return Ok(None);
+        };
+        let current_credential = OAuthCredential::parse(current_value).ok_or(())?;
+        if !expires_soon(&current_credential) {
+            // Another caller or process already refreshed.
+            return Ok(None);
+        }
+        let refreshed_value =
+            refresh(oauth_token_url, &current_credential.refresh, now_ms).ok_or(())?;
+        let refreshed = OAuthCredential::parse(&refreshed_value).ok_or(())?;
+        if refreshed.expired_at(now_ms) {
+            return Err(());
+        }
+        Ok(Some(refreshed_value))
+    }) {
+        Ok(Some(value)) => value,
+        Ok(None) | Err(()) => return None,
+    };
+    let resolved = OAuthCredential::parse(&post_value)?;
+    if minimum_validity_ms.is_some() && expires_soon(&resolved) {
+        return None;
+    }
+    if resolved.expired_at(now_ms) {
+        return None;
+    }
+    Some(resolved)
+}
+
+fn resolve_stored_oauth_credential(
+    agent_dir: &std::path::Path,
+    provider: &str,
+    oauth_token_url: Option<&str>,
+    now_ms: i64,
+    minimum_validity_ms: Option<i64>,
+) -> Option<OAuthCredential> {
+    resolve_stored_oauth_credential_with_transport(
+        agent_dir,
+        provider,
+        oauth_token_url,
+        now_ms,
+        minimum_validity_ms,
+        refresh_radius_oauth_credential,
+    )
 }
 
 const PI_AUTH_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1395,6 +1758,7 @@ fn opencode_env_configured(env_value: &dyn Fn(&str) -> Option<String>) -> bool {
 struct OpenCodeProviderAuth {
     overlay: bool,
     radius_oauth: bool,
+    base_url: Option<String>,
     api_key: Option<String>,
     api_key_handler: bool,
 }
@@ -1412,7 +1776,11 @@ fn models_opencode_provider(agent_dir: &std::path::Path) -> OpenCodeProviderAuth
         return builtin;
     };
     let radius_oauth = provider.get("oauth").and_then(Value::as_str) == Some("radius");
-    if radius_oauth && provider.get("baseUrl").and_then(Value::as_str).is_none() {
+    let base_url = provider
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if radius_oauth && base_url.is_none() {
         return builtin;
     }
     if !radius_oauth {
@@ -1445,6 +1813,7 @@ fn models_opencode_provider(agent_dir: &std::path::Path) -> OpenCodeProviderAuth
     OpenCodeProviderAuth {
         overlay: true,
         radius_oauth,
+        base_url,
         api_key_handler: !radius_oauth || api_key.is_some(),
         api_key,
     }
@@ -1497,7 +1866,23 @@ fn opencode_configured_auth_present_with_environment(
                 return configured_auth_without_provider_credential(&provider, env_value);
             }
             match credential.get("type").and_then(Value::as_str) {
-                Some("oauth") => provider.radius_oauth,
+                Some("oauth") => {
+                    if !provider.radius_oauth || !oauth_credential_shape_valid(&credential) {
+                        return false;
+                    }
+                    let oauth_token_url = provider
+                        .base_url
+                        .as_deref()
+                        .and_then(radius_oauth_token_url);
+                    resolve_stored_oauth_credential(
+                        agent_dir,
+                        "opencode",
+                        oauth_token_url.as_deref(),
+                        now_ms(),
+                        None,
+                    )
+                    .is_some_and(|credential| !credential.access.is_empty())
+                }
                 Some("api_key") => stored_api_key_configured(
                     &credential,
                     &provider,
@@ -3373,7 +3758,7 @@ mod tests {
         // opencode only gains an OAuth flow through models.json radius config.
         std::fs::write(
             dir.join("auth.json"),
-            r#"{"opencode": {"type": "oauth", "access": "a", "refresh": "r", "expires": 1}}"#,
+            r#"{"opencode": {"type": "oauth", "access": "a", "refresh": "r", "expires": 4102444800000}}"#,
         )
         .unwrap();
         assert!(!opencode_configured_auth_present(
@@ -3524,7 +3909,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("auth.json"),
-            r#"{"opencode":{"type":"oauth","access":"a","refresh":"r","expires":1}}"#,
+            r#"{"opencode":{"type":"oauth","access":"a","refresh":"r","expires":4102444800000}}"#,
         )
         .unwrap();
         assert!(opencode_configured_auth_present(&dir, &no_env));
@@ -3652,7 +4037,7 @@ mod tests {
         assert!(!opencode_configured_auth_present(&dir, &only_opencode_env));
         std::fs::write(
             dir.join("auth.json"),
-            r#"{"opencode": {"type": "oauth", "access": "a", "refresh": "r", "expires": 1}}"#,
+            r#"{"opencode": {"type": "oauth", "access": "a", "refresh": "r", "expires": 4102444800000}}"#,
         )
         .unwrap();
         assert!(opencode_configured_auth_present(&dir, &no_env));
@@ -3674,7 +4059,7 @@ mod tests {
         let dir = temp_auth_dir("pi-catalog-auth-gate");
         std::fs::write(
             dir.join("auth.json"),
-            r#"{"opencode": {"type": "oauth", "access": "a", "refresh": "r", "expires": 1}}"#,
+            r#"{"opencode": {"type": "oauth", "access": "a", "refresh": "r", "expires": 4102444800000}}"#,
         )
         .unwrap();
         std::fs::write(
@@ -4317,5 +4702,481 @@ mod tests {
         assert_eq!(opencode_model_ids(&written), vec!["catalog-model"]);
         assert_eq!(store_model_ids(&read_store(&dir)), vec!["catalog-model"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn oauth_time_ms() -> i64 {
+        1_700_000_000_000
+    }
+
+    fn serve_one_http(
+        status: &str,
+        body: &str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let status = status.to_string();
+        let body = body.to_string();
+        let handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return String::new();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => return String::new(),
+                }
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        request.extend_from_slice(&buffer[..read]);
+                        if let Some(header_end) =
+                            request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                        {
+                            let head = String::from_utf8_lossy(&request[..header_end]);
+                            let content_length = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    if name.eq_ignore_ascii_case("content-length") {
+                                        value.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if request.len() >= header_end + 4 + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let body_bytes = body.as_bytes();
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body_bytes);
+            let _ = stream.flush();
+            String::from_utf8_lossy(&request).to_string()
+        });
+        (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    #[test]
+    fn oauth_credential_shape_and_expiry_detection_match_pi_1_4_0() {
+        let now = oauth_time_ms();
+        let valid = |expires: Value| {
+            json!({"type": "oauth", "access": "access", "refresh": "refresh", "expires": expires})
+        };
+        for malformed in [
+            json!({"type": "oauth"}),
+            json!({"type": "oauth", "access": "a", "refresh": "r"}),
+            json!({"type": "oauth", "access": "a", "refresh": "r", "expires": "soon"}),
+            json!({"type": "oauth", "access": "a", "refresh": "r", "expires": null}),
+            json!({"type": "oauth", "access": "a", "refresh": "r", "expires": true}),
+            json!({"type": "oauth", "access": "", "refresh": "r", "expires": now + 3600_000}),
+            json!({"type": "oauth", "access": "a", "refresh": "", "expires": now + 3600_000}),
+            json!({"type": "api_key", "access": "a", "refresh": "r", "expires": now + 3600_000}),
+        ] {
+            assert!(OAuthCredential::parse(&malformed).is_none(), "{malformed}");
+            assert!(!oauth_credential_shape_valid(&malformed), "{malformed}");
+        }
+        let within = OAuthCredential::parse(&valid(json!(now + 4 * 60 * 1000))).unwrap();
+        assert!(within.expires_within(now, PI_OAUTH_MINIMUM_VALIDITY_MS));
+        assert!(!within.expired_at(now));
+        let outside = OAuthCredential::parse(&valid(json!(now + 6 * 60 * 1000))).unwrap();
+        assert!(!outside.expires_within(now, PI_OAUTH_MINIMUM_VALIDITY_MS));
+        let expired = OAuthCredential::parse(&valid(json!(now))).unwrap();
+        assert!(expired.expired_at(now));
+        assert!(OAuthCredential::parse(&valid(json!(now as f64 + 0.5))).is_some());
+    }
+
+    #[test]
+    fn malformed_and_unsupported_oauth_credentials_fail_closed() {
+        let now = oauth_time_ms();
+        let only_opencode_env = env_with(&[("OPENCODE_API_KEY", "synthetic")]);
+        let dir = temp_auth_dir("pi-catalog-oauth-malformed");
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers":{"opencode":{"oauth":"radius","baseUrl":"http://127.0.0.1:1","apiKey":"synthetic-key"}}}"#,
+        )
+        .unwrap();
+        for content in [
+            json!({"opencode": {"type": "oauth"}}),
+            json!({"opencode": {"type": "oauth", "access": "a", "refresh": "", "expires": now + 3600_000}}),
+            json!({"opencode": {"type": "oauth", "access": "a", "refresh": "r", "expires": "never"}}),
+        ] {
+            std::fs::write(dir.join("auth.json"), content.to_string()).unwrap();
+            assert!(!opencode_configured_auth_present(&dir, &only_opencode_env));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_auth_dir("pi-catalog-oauth-unsupported");
+        std::fs::write(
+            dir.join("auth.json"),
+            json!({
+                "opencode": {
+                    "type": "oauth",
+                    "access": "a",
+                    "refresh": "r",
+                    "expires": now + 3600_000
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        assert!(resolve_stored_oauth_credential_with_transport(
+            &dir,
+            "opencode",
+            None,
+            now,
+            None,
+            |_, _, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            },
+        )
+        .is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oauth_refresh_persists_credential_and_invalidates_snapshot() {
+        let now = oauth_time_ms();
+        let dir = temp_auth_dir("pi-catalog-oauth-persist");
+        let auth_path = dir.join("auth.json");
+        std::fs::write(
+            &auth_path,
+            json!({
+                "unrelated": {"type": "api_key", "key": "keep"},
+                "opencode": {
+                    "type": "oauth",
+                    "access": "old-access",
+                    "refresh": "old-refresh",
+                    "expires": now - 1
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cached = stored_auth_credential(&dir, "opencode").unwrap();
+        assert_eq!(cached["access"], "old-access");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let token_url = "https://radius.example/v1/oauth/token";
+        let resolved = resolve_stored_oauth_credential_with_transport(
+            &dir,
+            "opencode",
+            Some(token_url),
+            now,
+            None,
+            |url, refresh, at| {
+                assert_eq!(url, token_url);
+                assert_eq!(refresh, "old-refresh");
+                assert_eq!(at, now);
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(json!({
+                    "type": "oauth",
+                    "access": "new-access",
+                    "refresh": "new-refresh",
+                    "expires": at + 3600_000,
+                    "scope": "gateway offline_access"
+                }))
+            },
+        )
+        .expect("refreshed credential");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(resolved.access, "new-access");
+        let updated: Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert_eq!(updated["opencode"]["access"], "new-access");
+        assert_eq!(updated["opencode"]["refresh"], "new-refresh");
+        assert_eq!(updated["opencode"]["expires"], json!(now + 3600_000));
+        assert_eq!(updated["opencode"]["scope"], "gateway offline_access");
+        assert_eq!(updated["unrelated"]["key"], "keep");
+        {
+            let snapshots = AUTH_FILE_SNAPSHOTS.lock().unwrap();
+            let snapshot = snapshots.get(&auth_path).expect("cached snapshot");
+            assert!(
+                snapshot.revision.is_none(),
+                "a persisted update must invalidate the cached revision"
+            );
+            assert_eq!(snapshot.data["opencode"]["access"], "new-access");
+        }
+        assert_eq!(
+            stored_auth_credential(&dir, "opencode").unwrap()["access"],
+            "new-access"
+        );
+        let resolved_again = resolve_stored_oauth_credential_with_transport(
+            &dir,
+            "opencode",
+            Some(token_url),
+            now,
+            None,
+            |_, _, _| {
+                calls.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+                None
+            },
+        )
+        .expect("fresh persisted credential");
+        assert_eq!(resolved_again.access, "new-access");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oauth_refresh_failures_and_expired_results_fail_closed() {
+        let now = oauth_time_ms();
+        let dir = temp_auth_dir("pi-catalog-oauth-fail");
+        let auth_path = dir.join("auth.json");
+        let original = json!({
+            "opencode": {
+                "type": "oauth",
+                "access": "old-access",
+                "refresh": "old-refresh",
+                "expires": now - 1
+            }
+        });
+        std::fs::write(&auth_path, original.to_string()).unwrap();
+        let token_url = "https://radius.example/v1/oauth/token";
+        let before = std::fs::read_to_string(&auth_path).unwrap();
+        for outcome in [
+            None,
+            Some(json!({"type": "oauth", "access": "new-access", "refresh": "new-refresh"})),
+            Some(json!({"type": "oauth", "access": "new-access", "refresh": "new-refresh", "expires": "later"})),
+            Some(json!({"type": "oauth", "access": "new-access", "refresh": "new-refresh", "expires": now - 1})),
+        ] {
+            assert!(resolve_stored_oauth_credential_with_transport(
+                &dir,
+                "opencode",
+                Some(token_url),
+                now,
+                None,
+                |_, _, _| outcome.clone(),
+            )
+            .is_none());
+            assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), before);
+        }
+        let resolved = resolve_stored_oauth_credential_with_transport(
+            &dir,
+            "opencode",
+            Some(token_url),
+            now,
+            Some(10 * 60 * 1000),
+            |_, _, at| {
+                Some(json!({
+                    "type": "oauth",
+                    "access": "short",
+                    "refresh": "new-refresh",
+                    "expires": at + 60_000
+                }))
+            },
+        );
+        assert!(resolved.is_none());
+        let updated: Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert_eq!(updated["opencode"]["access"], "short");
+        std::fs::write(&auth_path, r#"{"opencode":{"type":"oauth","access":"a"}}"#).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        assert!(resolve_stored_oauth_credential_with_transport(
+            &dir,
+            "opencode",
+            Some(token_url),
+            now,
+            None,
+            |_, _, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            },
+        )
+        .is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn radius_oauth_gate_refreshes_token_persists_and_reuses_it() {
+        let (base_url, server) = serve_one_http(
+            "200 OK",
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600,"scope":"gateway offline_access"}"#,
+        );
+        let dir = temp_auth_dir("pi-catalog-oauth-http");
+        let auth_path = dir.join("auth.json");
+        std::fs::write(
+            &auth_path,
+            json!({
+                "other": {"type": "api_key", "key": "keep"},
+                "opencode": {
+                    "type": "oauth",
+                    "access": "old-access",
+                    "refresh": "old-refresh",
+                    "expires": 1
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models.json"),
+            json!({"providers": {"opencode": {"oauth": "radius", "baseUrl": base_url}}})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(opencode_configured_auth_present(&dir, &|_| None));
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /v1/oauth/token "), "{request}");
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("content-type: application/x-www-form-urlencoded"));
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
+        assert!(body.contains("grant_type=refresh_token"), "{body}");
+        assert!(body.contains("client_id=pi-gateway"), "{body}");
+        assert!(body.contains("refresh_token=old-refresh"), "{body}");
+        let updated: Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert_eq!(updated["opencode"]["access"], "new-access");
+        assert_eq!(updated["opencode"]["refresh"], "new-refresh");
+        assert_eq!(updated["opencode"]["scope"], "gateway offline_access");
+        assert_eq!(updated["other"]["key"], "keep");
+        assert!(updated["opencode"]["expires"].as_i64().unwrap() > now_ms());
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers":{"opencode":{"oauth":"radius","baseUrl":"http://127.0.0.1:1"}}}"#,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert!(opencode_configured_auth_present(&dir, &|_| None));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn radius_oauth_refresh_failure_fails_closed_without_fallback() {
+        let (base_url, server) = serve_one_http(
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","error_description":"refresh token secret"}"#,
+        );
+        let dir = temp_auth_dir("pi-catalog-oauth-refresh-fail");
+        let auth_path = dir.join("auth.json");
+        let original = json!({
+            "opencode": {
+                "type": "oauth",
+                "access": "old-access",
+                "refresh": "old-refresh",
+                "expires": 1
+            }
+        });
+        std::fs::write(&auth_path, original.to_string()).unwrap();
+        std::fs::write(
+            dir.join("models.json"),
+            json!({"providers":{"opencode":{"oauth":"radius","baseUrl":base_url,"apiKey":"configured-key"}}})
+                .to_string(),
+        )
+        .unwrap();
+        let env = env_with(&[("OPENCODE_API_KEY", "synthetic")]);
+        assert!(!opencode_configured_auth_present_with_environment(
+            &dir,
+            &env,
+            Some(&[])
+        ));
+        let request = server.join().unwrap();
+        assert!(request.contains("refresh_token=old-refresh"));
+        assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), original.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_oauth_resolution_refreshes_the_rotation_once() {
+        let now = oauth_time_ms();
+        let dir = temp_auth_dir("pi-catalog-oauth-concurrent");
+        let auth_path = dir.join("auth.json");
+        std::fs::write(
+            &auth_path,
+            json!({
+                "opencode": {
+                    "type": "oauth",
+                    "access": "old-access",
+                    "refresh": "old-refresh",
+                    "expires": now - 1
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let token_url = "https://radius.example/v1/oauth/token";
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        resolve_stored_oauth_credential_with_transport(
+                            &dir,
+                            "opencode",
+                            Some(token_url),
+                            now,
+                            None,
+                            |_, _, at| {
+                                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                Some(json!({
+                                    "type": "oauth",
+                                    "access": "new-access",
+                                    "refresh": "new-refresh",
+                                    "expires": at + 3600_000
+                                }))
+                            },
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            results
+                .iter()
+                .all(|result| result
+                    .as_ref()
+                    .is_some_and(|credential| credential.access == "new-access"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn radius_oauth_token_url_strips_v1_and_uses_gateway_origin() {
+        assert_eq!(
+            radius_oauth_token_url("https://radius.example").as_deref(),
+            Some("https://radius.example/v1/oauth/token")
+        );
+        assert_eq!(
+            radius_oauth_token_url("https://radius.example/v1/").as_deref(),
+            Some("https://radius.example/v1/oauth/token")
+        );
+        assert_eq!(
+            radius_oauth_token_url("radius.example:8443").as_deref(),
+            Some("https://radius.example:8443/v1/oauth/token")
+        );
+        assert_eq!(
+            radius_oauth_token_url("https://radius.example/prefix/v1").as_deref(),
+            Some("https://radius.example/v1/oauth/token")
+        );
+        assert!(radius_oauth_token_url("https://").is_none());
+        assert!(radius_oauth_token_url("   ").is_none());
     }
 }
