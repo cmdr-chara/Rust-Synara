@@ -2612,6 +2612,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             "updatedAt": now,
         }),
     )?;
+    if !crate::orchestration_engine::usage_limit_provider_turn_started(
+        &conn, thread_id, &turn_id,
+    ) {
+        return Ok(());
+    }
 
     let cwd = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
         cwd.to_string()
@@ -3344,6 +3349,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     "updatedAt": iso_now_ms(),
                 }),
             )?;
+            crate::orchestration_engine::usage_limit_provider_turn_ended(
+                &conn, thread_id, &turn_id, state,
+            );
             crate::orchestration_engine::continue_queued_turn(thread_id);
             Ok(())
         }
@@ -3371,6 +3379,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     "updatedAt": iso_now_ms(),
                 }),
             )?;
+            crate::orchestration_engine::usage_limit_provider_turn_ended(
+                &conn, thread_id, &turn_id, state,
+            );
             if cancelled_flag {
                 crate::orchestration_engine::continue_queued_turn(thread_id);
             }

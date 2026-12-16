@@ -6699,6 +6699,20 @@ fn thread_simple(command: &Map<String, Value>, event_type: &'static str) -> Resu
     // usage-limit recovery target.
     let mut events: Vec<OutEvent> = Vec::new();
     let requested_turn_id = s(command, "turnId");
+    let now = iso_now_ms();
+    let stop_fence = if event_type == "thread.turn-interrupt-requested" {
+        plan_usage_limit_stop_fence(
+            &conn,
+            &thread_id,
+            &command_id,
+            requested_turn_id.as_deref(),
+            true,
+            &now,
+        )?
+    } else {
+        None
+    };
+    let mut separate_cancel: Option<(Map<String, Value>, String)> = None;
     if event_type == "thread.turn-interrupt-requested"
         && let Some(pause_at) = turn_interrupt_goal_pause_at(
             &conn,
@@ -6707,24 +6721,123 @@ fn thread_simple(command: &Map<String, Value>, event_type: &'static str) -> Resu
             requested_turn_id.as_deref(),
         )?
     {
+        let mut pause_payload = Map::new();
+        pause_payload.insert("threadId".into(), json!(thread_id));
+        pause_payload.insert("goalPausedAt".into(), json!(pause_at));
+        pause_payload.insert("updatedAt".into(), json!(pause_at));
+        let mut sets: Vec<(&'static str, Value)> = vec![
+            ("goal_paused_at", json!(pause_at)),
+            ("updated_at", json!(pause_at)),
+        ];
+        if let Some(fence) = stop_fence.as_ref() {
+            pause_payload.insert("usageLimitRecovery".into(), Value::Null);
+            pause_payload.insert(
+                "usageLimitRecoveryCancelledAt".into(),
+                json!(fence.cancelled_at),
+            );
+            pause_payload.insert(
+                "usageLimitRecoveryCancelledTurnId".into(),
+                fence
+                    .cancelled_turn_id
+                    .as_deref()
+                    .map_or(Value::Null, |id| json!(id)),
+            );
+            sets.push(("usage_limit_recovery_json", Value::Null));
+            sets.push((
+                "usage_limit_recovery_cancelled_at",
+                json!(fence.cancelled_at),
+            ));
+            sets.push((
+                "usage_limit_recovery_cancelled_turn_id",
+                fence
+                    .cancelled_turn_id
+                    .as_deref()
+                    .map_or(Value::Null, |id| json!(id)),
+            ));
+        }
         let pause = out_event(
             "thread.meta-updated",
             &thread_id,
             &pause_at,
-            json!({"threadId": thread_id, "goalPausedAt": pause_at, "updatedAt": pause_at}),
+            Value::Object(pause_payload),
         );
         events.push(pause.clone_shallow());
         ev.causation_event_id = Some(pause.event_id);
-        update_projection(
-            &conn,
-            &thread_id,
-            &[
-                ("goal_paused_at", json!(pause_at)),
-                ("updated_at", json!(pause_at)),
-            ],
-        )?;
+        update_projection(&conn, &thread_id, &sets)?;
+    } else if let Some(fence) = stop_fence {
+        if fence.recovery_present {
+            let mut patch = Map::new();
+            patch.insert("usageLimitRecovery".into(), Value::Null);
+            patch.insert(
+                "usageLimitRecoveryCancelledAt".into(),
+                json!(fence.cancelled_at),
+            );
+            patch.insert(
+                "usageLimitRecoveryCancelledTurnId".into(),
+                fence
+                    .cancelled_turn_id
+                    .as_deref()
+                    .map_or(Value::Null, |id| json!(id)),
+            );
+            update_projection(
+                &conn,
+                &thread_id,
+                &[
+                    ("usage_limit_recovery_json", Value::Null),
+                    (
+                        "usage_limit_recovery_cancelled_at",
+                        json!(fence.cancelled_at),
+                    ),
+                    (
+                        "usage_limit_recovery_cancelled_turn_id",
+                        fence
+                            .cancelled_turn_id
+                            .as_deref()
+                            .map_or(Value::Null, |id| json!(id)),
+                    ),
+                    ("updated_at", json!(fence.cancelled_at)),
+                ],
+            )?;
+            separate_cancel = Some((patch, fence.cancelled_at));
+        } else {
+            let fields = ev
+                .payload
+                .as_object_mut()
+                .ok_or_else(|| err("interrupt payload must be an object"))?;
+            fields.insert(
+                "usageLimitRecoveryCancelledAt".into(),
+                json!(fence.cancelled_at),
+            );
+            fields.insert(
+                "usageLimitRecoveryCancelledTurnId".into(),
+                fence
+                    .cancelled_turn_id
+                    .as_deref()
+                    .map_or(Value::Null, |id| json!(id)),
+            );
+            update_projection(
+                &conn,
+                &thread_id,
+                &[
+                    (
+                        "usage_limit_recovery_cancelled_at",
+                        json!(fence.cancelled_at),
+                    ),
+                    (
+                        "usage_limit_recovery_cancelled_turn_id",
+                        fence
+                            .cancelled_turn_id
+                            .as_deref()
+                            .map_or(Value::Null, |id| json!(id)),
+                    ),
+                ],
+            )?;
+        }
     }
     events.push(ev);
+    if let Some((patch, at)) = separate_cancel {
+        events.push(usage_limit_meta_event(&thread_id, &at, &patch));
+    }
     let seq = commit_events(&conn, &events, command)?;
     if event_type == "thread.approval-response-requested"
         || event_type == "thread.user-input-response-requested"
@@ -9025,14 +9138,57 @@ fn session_stop(command: &Map<String, Value>) -> Result<Value, WsErr> {
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
     let thread = require_thread(&conn, &thread_id)?;
+    let occurred_at = iso_now_ms();
+    let fence = plan_usage_limit_stop_fence(
+        &conn,
+        &thread_id,
+        &command_id,
+        None,
+        false,
+        &occurred_at,
+    )?;
     let stop = out_event(
         "thread.session-stop-requested",
         &thread_id,
         &created_at,
         json!({"threadId": thread_id, "createdAt": created_at}),
     );
+    let mut stop_ev = stop;
+    if let Some(fence) = fence.as_ref().filter(|fence| !fence.recovery_present) {
+        if let Some(fields) = stop_ev.payload.as_object_mut() {
+            fields.insert(
+                "usageLimitRecoveryCancelledAt".into(),
+                json!(fence.cancelled_at),
+            );
+            fields.insert(
+                "usageLimitRecoveryCancelledTurnId".into(),
+                fence
+                    .cancelled_turn_id
+                    .as_deref()
+                    .map_or(Value::Null, |id| json!(id)),
+            );
+        }
+    }
     let mut events: Vec<OutEvent> = Vec::new();
-    if thread.claude_cache_review.is_some() {
+    if let Some(fence) = fence.as_ref().filter(|fence| fence.recovery_present) {
+        let mut patch = Map::new();
+        patch.insert("usageLimitRecovery".into(), Value::Null);
+        patch.insert(
+            "usageLimitRecoveryCancelledAt".into(),
+            json!(fence.cancelled_at),
+        );
+        patch.insert(
+            "usageLimitRecoveryCancelledTurnId".into(),
+            fence
+                .cancelled_turn_id
+                .as_deref()
+                .map_or(Value::Null, |id| json!(id)),
+        );
+        events.push(usage_limit_meta_event(&thread_id, &fence.cancelled_at, &patch));
+    }
+    let had_review = thread.claude_cache_review.is_some();
+    let mut cache_event_id: Option<String> = None;
+    if had_review {
         let mut cache = out_event(
             "thread.claude-cache-set",
             &thread_id,
@@ -9040,24 +9196,54 @@ fn session_stop(command: &Map<String, Value>) -> Result<Value, WsErr> {
             json!({"threadId": thread_id, "review": null, "updatedAt": created_at}),
         );
         cache.causation_event_id = None;
+        cache_event_id = Some(cache.event_id.clone());
         events.push(cache);
     }
-    let mut stop_ev = stop;
-    if let Some(first) = events.last() {
-        stop_ev.causation_event_id = Some(first.event_id.clone());
+    if let Some(id) = cache_event_id {
+        stop_ev.causation_event_id = Some(id);
     }
     events.push(stop_ev);
-    let had_review = events.len() == 2;
     let seq = commit_events(&conn, &events, command)?;
+    let mut sets: Vec<(&'static str, Value)> = Vec::new();
     if had_review {
-        update_projection(
-            &conn,
-            &thread_id,
-            &[
-                ("claude_cache_review_json", Value::Null),
-                ("updated_at", json!(created_at)),
-            ],
-        )?;
+        sets.push(("claude_cache_review_json", Value::Null));
+    }
+    let mut updated_at_set = false;
+    if let Some(fence) = fence.as_ref() {
+        if fence.recovery_present {
+            sets.push(("usage_limit_recovery_json", Value::Null));
+            sets.push((
+                "usage_limit_recovery_cancelled_at",
+                json!(fence.cancelled_at),
+            ));
+            sets.push((
+                "usage_limit_recovery_cancelled_turn_id",
+                fence
+                    .cancelled_turn_id
+                    .as_deref()
+                    .map_or(Value::Null, |id| json!(id)),
+            ));
+            sets.push(("updated_at", json!(fence.cancelled_at)));
+            updated_at_set = true;
+        } else {
+            sets.push((
+                "usage_limit_recovery_cancelled_at",
+                json!(fence.cancelled_at),
+            ));
+            sets.push((
+                "usage_limit_recovery_cancelled_turn_id",
+                fence
+                    .cancelled_turn_id
+                    .as_deref()
+                    .map_or(Value::Null, |id| json!(id)),
+            ));
+        }
+    }
+    if had_review && !updated_at_set {
+        sets.push(("updated_at", json!(created_at)));
+    }
+    if !sets.is_empty() {
+        update_projection(&conn, &thread_id, &sets)?;
     }
     Ok(json!({ "sequence": seq }))
 }
@@ -12651,6 +12837,400 @@ fn dispatch_usage_limit_admission(
     let _ = usage_limit_dispatch_with_conn(conn, &admit);
 }
 
+/// Upstream `OrchestrationEventStore.hasThreadStopAfter`: a Stop event (or a
+/// turn-targeted interrupt that is untargeted or matches the turn) recorded
+/// strictly after `sequence_exclusive`. A Stop committed after admission must
+/// fence that accepted turn before it can arm a later usage-limit wait.
+pub(crate) fn has_thread_stop_after(
+    conn: &Connection,
+    thread_id: &str,
+    sequence_exclusive: i64,
+    turn_id: Option<&str>,
+) -> bool {
+    let result = match turn_id {
+        Some(turn_id) => conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM orchestration_events
+                 WHERE aggregate_kind = 'thread'
+                   AND stream_id = ?1
+                   AND sequence > ?2
+                   AND (
+                     event_type = 'thread.session-stop-requested'
+                     OR (
+                       event_type = 'thread.turn-interrupt-requested'
+                       AND (
+                         json_extract(payload_json, '$.turnId') IS NULL
+                         OR json_extract(payload_json, '$.turnId') = ?3
+                       )
+                     )
+                   )
+             )",
+            params![thread_id, sequence_exclusive, turn_id],
+            |row| row.get::<_, i64>(0),
+        ),
+        None => conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM orchestration_events
+                 WHERE aggregate_kind = 'thread'
+                   AND stream_id = ?1
+                   AND sequence > ?2
+                   AND event_type IN (
+                     'thread.session-stop-requested',
+                     'thread.turn-interrupt-requested'
+                   )
+             )",
+            params![thread_id, sequence_exclusive],
+            |row| row.get::<_, i64>(0),
+        ),
+    };
+    result.map(|value| value != 0).unwrap_or(false)
+}
+
+/// Opaque, non-secret fingerprint for the launch scope that owns a recovery
+/// wait. Upstream folds native account identity, executable and launch config
+/// into this value; the native engine approximates that identity with the
+/// provider instance and workspace scope (which still invalidates on route or
+/// workspace change). Only providers with usage-limit detection support a
+/// binding, matching upstream's refusal to prove identity for the rest.
+fn usage_limit_recovery_binding_key(
+    provider: &str,
+    instance_id: &str,
+    working_directory: Option<&str>,
+    project_root: Option<&str>,
+) -> Option<String> {
+    if !matches!(provider, "codex" | "claudeAgent") {
+        return None;
+    }
+    let material = json!({
+        "provider": provider,
+        "instanceId": instance_id,
+        "workingDirectory": working_directory,
+        "projectRoot": project_root,
+    })
+    .to_string();
+    let digest = crate::attachments_http::sha256_hex(material.as_bytes());
+    Some(digest.chars().take(18).collect())
+}
+
+/// Dispatch one engine-owned usage-limit lifecycle command on an existing
+/// connection. Deterministic command ids keep retried boundaries idempotent:
+/// an already accepted receipt short-circuits instead of colliding on the
+/// receipts primary key.
+fn dispatch_usage_limit_lifecycle(
+    conn: &Connection,
+    command_id: &str,
+    command_type: &str,
+    thread_id: &str,
+    fields: &[(&str, Value)],
+) -> bool {
+    let already_accepted: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_command_receipts WHERE command_id = ?1)",
+            params![command_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)
+        .unwrap_or(false);
+    if already_accepted {
+        return true;
+    }
+    let mut command = Map::new();
+    command.insert("type".into(), json!(command_type));
+    command.insert("commandId".into(), json!(command_id));
+    command.insert("threadId".into(), json!(thread_id));
+    command.insert("createdAt".into(), json!(iso_now_ms()));
+    for (key, value) in fields {
+        command.insert((*key).into(), value.clone());
+    }
+    usage_limit_dispatch_with_conn(conn, &command).is_ok()
+}
+
+enum UsageLimitTurnStart {
+    Continue,
+    Fenced,
+}
+
+fn usage_limit_provider_turn_started_inner(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    auto_resume: bool,
+    policy_epoch: i64,
+) -> UsageLimitTurnStart {
+    let mut ctx = match usage_ctx(conn, thread_id) {
+        Ok(ctx) => ctx,
+        Err(_) => return UsageLimitTurnStart::Continue,
+    };
+    usage_ctx_session(conn, thread_id, &mut ctx);
+    let (provider_name, runtime_mode, workspace_root): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT \
+               (SELECT provider_name FROM projection_thread_sessions WHERE thread_id = ?1), \
+               (SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), \
+               (SELECT p.workspace_root FROM projection_projects p \
+                 JOIN projection_threads t ON t.project_id = p.project_id \
+                WHERE t.thread_id = ?1)",
+            params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap_or((None, None, None));
+    let provider = provider_name
+        .clone()
+        .or_else(|| {
+            ctx.model_selection
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let instance_id = ctx
+        .model_selection
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or(provider.as_str())
+        .to_string();
+    let recovery_resuming = ctx
+        .recovery
+        .get("state")
+        .and_then(Value::as_str)
+        == Some("resuming");
+    let recovery_id = ctx
+        .recovery
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let admission_sequence = ctx
+        .recovery_source
+        .get("admissionSequence")
+        .and_then(Value::as_i64)
+        .filter(|sequence| *sequence >= 0);
+    let cancelled_for_turn = ctx.cancelled_turn_id.as_deref() == Some(turn_id);
+    let stop_after = admission_sequence
+        .map(|sequence| has_thread_stop_after(conn, thread_id, sequence, Some(turn_id)))
+        .unwrap_or(false);
+
+    if cancelled_for_turn || stop_after {
+        let (command_recovery_id, source_turn_id) = if recovery_resuming {
+            (
+                recovery_id.clone().unwrap_or_else(|| {
+                    format!("normal:{}", admission_sequence.unwrap_or(0))
+                }),
+                ctx.recovery
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| latest_turn(conn, thread_id).map(|(id, ..)| id))
+                    .unwrap_or_else(|| turn_id.to_string()),
+            )
+        } else {
+            (
+                format!("normal:{}", admission_sequence.unwrap_or(0)),
+                latest_turn(conn, thread_id)
+                    .map(|(id, ..)| id)
+                    .unwrap_or_else(|| turn_id.to_string()),
+            )
+        };
+        let _ = dispatch_usage_limit_lifecycle(
+            conn,
+            &format!("ul-cancel-turn:{thread_id}:{turn_id}"),
+            "thread.usage-limit.cancel-turn",
+            thread_id,
+            &[
+                ("recoveryId", json!(command_recovery_id)),
+                ("sourceTurnId", json!(source_turn_id)),
+                ("turnId", json!(turn_id)),
+            ],
+        );
+        let _ = settle_usage_limit_fenced_turn(
+            conn,
+            thread_id,
+            turn_id,
+            &provider,
+            runtime_mode.as_deref().unwrap_or("full-access"),
+        );
+        return UsageLimitTurnStart::Fenced;
+    }
+
+    if auto_resume
+        && let Some(sequence) = admission_sequence
+        && ctx
+            .recovery_source
+            .get("turnId")
+            .and_then(Value::as_str)
+            != Some(turn_id)
+        && crate::usage_limit::policy_epoch_matches(
+            &ctx.recovery_source
+                .get("policyEpoch")
+                .cloned()
+                .unwrap_or(Value::Null),
+            &json!(policy_epoch),
+        )
+        && let Some(expected_binding) = ctx
+            .recovery_source
+            .get("bindingKey")
+            .and_then(Value::as_str)
+            .filter(|binding| !binding.is_empty())
+    {
+        // Freeze the admitted source against the exact native turn before
+        // resolving its provider binding. A failed resolution leaves the
+        // source at "pending", which the schedule decider keeps manual.
+        let _ = dispatch_usage_limit_lifecycle(
+            conn,
+            &format!("ul-source-pending:{thread_id}:{turn_id}"),
+            "thread.usage-limit.source",
+            thread_id,
+            &[
+                ("expectedBindingKey", json!(expected_binding)),
+                (
+                    "source",
+                    json!({
+                        "turnId": turn_id,
+                        "admissionSequence": sequence,
+                        "bindingKey": "pending",
+                        "policyEpoch": policy_epoch,
+                    }),
+                ),
+            ],
+        );
+        if let Some(binding_key) = usage_limit_recovery_binding_key(
+            &provider,
+            &instance_id,
+            workspace_root.as_deref(),
+            workspace_root.as_deref(),
+        ) {
+            let _ = dispatch_usage_limit_lifecycle(
+                conn,
+                &format!("ul-source:{thread_id}:{turn_id}"),
+                "thread.usage-limit.source",
+                thread_id,
+                &[
+                    ("expectedBindingKey", json!("pending")),
+                    (
+                        "source",
+                        json!({
+                            "turnId": turn_id,
+                            "admissionSequence": sequence,
+                            "bindingKey": binding_key,
+                            "policyEpoch": policy_epoch,
+                        }),
+                    ),
+                ],
+            );
+        }
+    }
+
+    if recovery_resuming && let Some(recovery_id) = recovery_id {
+        let _ = dispatch_usage_limit_lifecycle(
+            conn,
+            &format!("ul-started:{thread_id}:{turn_id}"),
+            "thread.usage-limit.started",
+            thread_id,
+            &[
+                ("recoveryId", json!(recovery_id)),
+                ("turnId", json!(turn_id)),
+            ],
+        );
+    }
+    UsageLimitTurnStart::Continue
+}
+
+/// True when the provider turn continues normally after the lifecycle seam.
+/// A fenced turn emits `thread.usage-limit.cancel-turn`, settles interrupted
+/// state and returns false so the runner never spawns provider work for it.
+pub(crate) fn usage_limit_provider_turn_started(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+) -> bool {
+    let (auto_resume, policy_epoch) = crate::server_settings::usage_limit_recovery_policy();
+    matches!(
+        usage_limit_provider_turn_started_inner(
+            conn,
+            thread_id,
+            turn_id,
+            auto_resume,
+            policy_epoch,
+        ),
+        UsageLimitTurnStart::Continue
+    )
+}
+
+pub(crate) fn settle_usage_limit_fenced_turn(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    provider: &str,
+    runtime_mode: &str,
+) -> Result<(), WsErr> {
+    crate::acp_runner::set_turn_state(conn, thread_id, turn_id, "interrupted", true)?;
+    crate::acp_runner::set_session(conn, thread_id, "interrupted", Some(""), None, None)?;
+    crate::acp_runner::session_set_event(
+        conn,
+        thread_id,
+        &json!({
+            "threadId": thread_id,
+            "status": "interrupted",
+            "providerName": provider,
+            "activeTurnId": null,
+            "runtimeMode": runtime_mode,
+            "lastError": null,
+            "updatedAt": iso_now_ms(),
+        }),
+    )
+}
+
+/// Emit the terminal usage-limit lifecycle command for a finished provider
+/// turn. A completed resumed turn finishes (clears) the owned recovery wait;
+/// an interrupted/failed resumed turn settles that wait with the same cancel
+/// command upstream's terminal session-set cancellation decides. Any recovery
+/// that no longer matches the turn (or was already replaced by a new wait) is
+/// left untouched, so completion clears finished state exactly once.
+pub(crate) fn usage_limit_provider_turn_ended(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    state: &str,
+) {
+    let Ok(ctx) = usage_ctx(conn, thread_id) else {
+        return;
+    };
+    if ctx.recovery.get("state").and_then(Value::as_str) != Some("resuming") {
+        return;
+    }
+    if let Some(existing) = ctx.recovery.get("resumedTurnId").and_then(Value::as_str) {
+        if existing != turn_id {
+            return;
+        }
+    }
+    let Some(recovery_id) = ctx.recovery.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    if state == "completed" {
+        let _ = dispatch_usage_limit_lifecycle(
+            conn,
+            &format!("ul-finish:{thread_id}:{turn_id}"),
+            "thread.usage-limit.finish",
+            thread_id,
+            &[
+                ("recoveryId", json!(recovery_id)),
+                ("turnId", json!(turn_id)),
+            ],
+        );
+    } else {
+        let _ = dispatch_usage_limit_lifecycle(
+            conn,
+            &format!("ul-cancel:{thread_id}:{turn_id}"),
+            "thread.usage-limit.cancel",
+            thread_id,
+            &[("recoveryId", json!(recovery_id))],
+        );
+    }
+}
+
 /// Provider-runner detection may only arm a wait when the current turn was
 /// admitted under the current policy epoch. Returns the binding key the live
 /// source was frozen with so the runner can replace it with the terminal
@@ -12680,10 +13260,13 @@ pub(crate) fn usage_limit_detection_source_binding(
     }
     let source: Value = source_raw.and_then(|raw| serde_json::from_str(&raw).ok())?;
     let source = source.as_object()?;
-    source
+    let admission_sequence = source
         .get("admissionSequence")
         .and_then(Value::as_i64)
         .filter(|sequence| *sequence >= 0)?;
+    if has_thread_stop_after(conn, thread_id, admission_sequence, Some(turn_id)) {
+        return None;
+    }
     let source_turn_id = source.get("turnId").and_then(Value::as_str)?;
     if source_turn_id != turn_id && !source_turn_id.starts_with("pending:") {
         return None;
@@ -12698,6 +13281,157 @@ pub(crate) fn usage_limit_detection_source_binding(
         return None;
     }
     Some(binding.to_string())
+}
+
+/// Shared terminal detection dispatch: freeze the detection source under the
+/// binding the turn start established, then schedule the waiting recovery with
+/// that same binding so `thread.usage-limit.schedule` accepts it.
+pub(crate) fn dispatch_usage_limit_detection(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    reset_at: &str,
+    fallback_provider: &str,
+) -> bool {
+    let (auto_resume, policy_epoch) = crate::server_settings::usage_limit_recovery_policy();
+    dispatch_usage_limit_detection_with_policy(
+        conn,
+        thread_id,
+        turn_id,
+        reset_at,
+        fallback_provider,
+        auto_resume,
+        policy_epoch,
+    )
+}
+
+fn dispatch_usage_limit_detection_with_policy(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    reset_at: &str,
+    fallback_provider: &str,
+    auto_resume: bool,
+    policy_epoch: i64,
+) -> bool {
+    if !auto_resume {
+        return false;
+    }
+    let Some(binding_key) =
+        usage_limit_detection_source_binding(conn, thread_id, turn_id, policy_epoch)
+    else {
+        return false;
+    };
+    let admission_sequence: Option<i64> = conn
+        .query_row(
+            "SELECT json_extract(usage_limit_recovery_source_json, '$.admissionSequence') \
+             FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten();
+    let model_sel: Value = conn
+        .query_row(
+            "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
+    let provider = model_sel
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_provider);
+    let provider_instance = model_sel
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or(provider);
+    let mut source_object = Map::new();
+    source_object.insert("turnId".into(), json!(turn_id));
+    source_object.insert("bindingKey".into(), json!(binding_key));
+    source_object.insert("policyEpoch".into(), json!(policy_epoch));
+    if let Some(sequence) = admission_sequence {
+        source_object.insert("admissionSequence".into(), json!(sequence));
+    }
+    if !dispatch_usage_limit_lifecycle(
+        conn,
+        &format!("ul-source:{turn_id}"),
+        "thread.usage-limit.source",
+        thread_id,
+        &[
+            ("expectedBindingKey", json!(binding_key)),
+            ("source", Value::Object(source_object)),
+        ],
+    ) {
+        return false;
+    }
+    dispatch_usage_limit_lifecycle(
+        conn,
+        &format!("ul-schedule:{turn_id}"),
+        "thread.usage-limit.schedule",
+        thread_id,
+        &[(
+            "recovery",
+            json!({
+                "id": format!("ul-{turn_id}"),
+                "turnId": turn_id,
+                "bindingKey": binding_key,
+                "policyEpoch": policy_epoch,
+                "resetAt": reset_at,
+                "provider": provider,
+                "providerInstanceId": provider_instance,
+                "model": model_sel.get("model").cloned().unwrap_or(Value::Null),
+            }),
+        )],
+    )
+}
+
+struct UsageLimitStopFence {
+    recovery_present: bool,
+    cancelled_at: String,
+    cancelled_turn_id: Option<String>,
+}
+
+/// Upstream's generic `thread.turn.interrupt` / `thread.session.stop`
+/// cancellation fence: every Stop that is not explicitly aimed elsewhere
+/// clears an owned recovery wait and records which turn was cancelled so a
+/// later quota refusal of that same turn cannot arm recovery.
+fn plan_usage_limit_stop_fence(
+    conn: &Connection,
+    thread_id: &str,
+    command_id: &str,
+    requested_turn_id: Option<&str>,
+    is_interrupt: bool,
+    now: &str,
+) -> Result<Option<UsageLimitStopFence>, WsErr> {
+    let mut ctx = usage_ctx(conn, thread_id)?;
+    usage_ctx_session(conn, thread_id, &mut ctx);
+    if is_interrupt
+        && (is_mate_delegation_stop_command(command_id)
+            || is_different_usage_limit_stop_target(
+                conn,
+                thread_id,
+                requested_turn_id,
+                &ctx.recovery,
+                &ctx.recovery_source,
+            ))
+    {
+        return Ok(None);
+    }
+    let latest = latest_turn(conn, thread_id).map(|(id, ..)| id);
+    let cancelled_turn_id = requested_turn_id
+        .map(str::to_string)
+        .or_else(|| ctx.session_active_turn_id.clone())
+        .or(latest)
+        .or_else(|| ctx.latest_turn_id.clone());
+    Ok(Some(UsageLimitStopFence {
+        recovery_present: ctx.recovery.is_object(),
+        cancelled_at: now.to_string(),
+        cancelled_turn_id,
+    }))
 }
 
 fn usage_limit_meta_event(
@@ -15874,6 +16608,36 @@ fn replay_projection_event_with_command(
                 }
             }
             update_projection(conn, stream_id, &sets)?;
+        }
+        "thread.session-stop-requested" | "thread.turn-interrupt-requested" => {
+            if payload
+                .get("usageLimitRecoveryCancelledAt")
+                .is_some_and(|value| !value.is_null())
+            {
+                let mut sets: Vec<(&str, Value)> = vec![(
+                    "usage_limit_recovery_cancelled_at",
+                    pg("usageLimitRecoveryCancelledAt"),
+                )];
+                if payload.get("usageLimitRecoveryCancelledTurnId").is_some() {
+                    sets.push((
+                        "usage_limit_recovery_cancelled_turn_id",
+                        pg("usageLimitRecoveryCancelledTurnId"),
+                    ));
+                }
+                update_projection(conn, stream_id, &sets)?;
+            } else if payload
+                .get("usageLimitRecoveryCancelledTurnId")
+                .is_some_and(|value| !value.is_null())
+            {
+                update_projection(
+                    conn,
+                    stream_id,
+                    &[(
+                        "usage_limit_recovery_cancelled_turn_id",
+                        pg("usageLimitRecoveryCancelledTurnId"),
+                    )],
+                )?;
+            }
         }
         "thread.runtime-mode-set" => {
             update_projection(
@@ -21033,3 +21797,11 @@ mod pending_interaction_settlement_tests {
         assert_eq!(row(&conn, "approval", "req-1").status, "responding");
     }
 }
+
+#[cfg(test)]
+#[path = "usage_limit_lifecycle_tests.rs"]
+mod usage_limit_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "usage_limit_stop_command_tests.rs"]
+mod usage_limit_stop_command_tests;
