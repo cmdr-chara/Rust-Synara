@@ -679,6 +679,7 @@ pub(crate) async fn intercept_todo_pub(
     stream_namespace: &str,
     desktop_update_authority: Option<&str>,
     session_role: &str,
+    attachment_principal: &crate::attachments_http::ManagedAttachmentPrincipal,
 ) -> Option<Option<ClientMessage>> {
     intercept_todo(
         text,
@@ -688,6 +689,7 @@ pub(crate) async fn intercept_todo_pub(
         stream_namespace,
         desktop_update_authority,
         session_role,
+        attachment_principal,
     )
     .await
 }
@@ -722,6 +724,7 @@ async fn intercept_todo(
     stream_namespace: &str,
     desktop_update_authority: Option<&str>,
     session_role: &str,
+    attachment_principal: &crate::attachments_http::ManagedAttachmentPrincipal,
 ) -> Option<Option<ClientMessage>> {
     if !text.contains("\"todo.")
         && !text.contains("\"mind.")
@@ -2251,9 +2254,13 @@ async fn intercept_todo(
             .map(Some)
             .map_err(error_json)
     } else if crate::orchestration_engine::handles(tag) {
-        crate::orchestration_engine::handle(tag, &payload)
-            .map(Some)
-            .map_err(error_json)
+        crate::orchestration_engine::handle_with_principal(
+            tag,
+            &payload,
+            attachment_principal.clone(),
+        )
+        .map(Some)
+        .map_err(error_json)
     } else if tag.starts_with("mind.") {
         crate::mind::handle_rpc(tag, &payload).map_err(error_json)
     } else if crate::design_canvas_rpc::handles(tag) {
@@ -2429,6 +2436,7 @@ async fn serve_native_socket(
     todos: std::sync::Arc<crate::todo::TodoStore>,
     desktop_update_authority: Option<String>,
     session_role: String,
+    attachment_principal: crate::attachments_http::ManagedAttachmentPrincipal,
 ) {
     // No usable original is running: serve every frame natively. Handled tags get
     // their normal reply; anything else answers an Exit failure so callers
@@ -2495,6 +2503,7 @@ async fn serve_native_socket(
                     &stream_namespace,
                     desktop_update_authority.as_deref(),
                     session_role.as_str(),
+                    &attachment_principal,
                 )
                 .await
                 {
@@ -2571,6 +2580,12 @@ async fn relay(
         .as_ref()
         .map(|session| session.role.clone())
         .unwrap_or_else(|| "owner".to_string());
+    let attachment_principal = authenticated_session
+        .as_ref()
+        .map(|session| {
+            crate::attachments_http::ManagedAttachmentPrincipal::session(session.session_id.clone())
+        })
+        .unwrap_or_else(crate::attachments_http::ManagedAttachmentPrincipal::local_loopback);
     let desktop_update_authority = authenticated_session.and_then(|session| {
         (session.role == "owner").then(|| format!("owner:{}", session.session_id))
     });
@@ -2579,6 +2594,7 @@ async fn relay(
         todos,
         desktop_update_authority,
         session_role.clone(),
+        attachment_principal,
     )
     .await;
 }
@@ -2698,10 +2714,13 @@ mod admission_tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let streams = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let request = r#"{"_tag":"Request","id":"cv-list","tag":"canvas.list","payload":{}}"#;
-        let reply = super::intercept_todo(request, &todos, &tx, &streams, "test", None, "owner")
-            .await
-            .flatten()
-            .expect("canvas.list should be handled natively");
+        let principal = crate::attachments_http::ManagedAttachmentPrincipal::local_loopback();
+        let reply = super::intercept_todo(
+            request, &todos, &tx, &streams, "test", None, "owner", &principal,
+        )
+        .await
+        .flatten()
+        .expect("canvas.list should be handled natively");
         let text = match reply {
             super::ClientMessage::Text(text) => text.to_string(),
             _ => panic!("expected text reply"),
@@ -2724,10 +2743,13 @@ mod admission_tests {
         let streams = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let request =
             r#"{"_tag":"Request","id":"ag-status","tag":"server.getAutoGateStatus","payload":{}}"#;
-        let reply = super::intercept_todo(request, &todos, &tx, &streams, "test", None, "owner")
-            .await
-            .flatten()
-            .expect("auto gate status should be handled natively");
+        let principal = crate::attachments_http::ManagedAttachmentPrincipal::local_loopback();
+        let reply = super::intercept_todo(
+            request, &todos, &tx, &streams, "test", None, "owner", &principal,
+        )
+        .await
+        .flatten()
+        .expect("auto gate status should be handled natively");
         let text = match reply {
             super::ClientMessage::Text(text) => text.to_string(),
             _ => panic!("expected text reply"),
@@ -2747,7 +2769,11 @@ mod admission_tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let streams = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let request = r#"{"_tag":"Request","id":"ag-download","tag":"server.downloadAutoGateModel","payload":{}}"#;
-        let reply = super::intercept_todo(request, &todos, &tx, &streams, "test", None, "owner").await;
+        let principal = crate::attachments_http::ManagedAttachmentPrincipal::local_loopback();
+        let reply = super::intercept_todo(
+            request, &todos, &tx, &streams, "test", None, "owner", &principal,
+        )
+        .await;
         assert!(matches!(reply, Some(None)));
         if let Ok(mut map) = streams.lock() {
             for (_, task) in map.drain() {
@@ -2769,10 +2795,13 @@ mod admission_tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let streams = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let request = r#"{"_tag":"Request","id":"1","tag":"account.status","payload":{}}"#;
-        let reply = super::intercept_todo(request, &todos, &tx, &streams, "test", None, "client")
-            .await
-            .flatten()
-            .expect("owner-only RPC should produce a refusal");
+        let principal = crate::attachments_http::ManagedAttachmentPrincipal::local_loopback();
+        let reply = super::intercept_todo(
+            request, &todos, &tx, &streams, "test", None, "client", &principal,
+        )
+        .await
+        .flatten()
+        .expect("owner-only RPC should produce a refusal");
         let text = match reply {
             super::ClientMessage::Text(text) => text.to_string(),
             _ => panic!("expected text refusal"),

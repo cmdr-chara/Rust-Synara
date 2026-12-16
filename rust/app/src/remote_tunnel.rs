@@ -316,6 +316,8 @@ pub async fn serve_inner(
     }
     let mut session_registration: Option<(String, tokio::sync::mpsc::UnboundedReceiver<u16>)> =
         None;
+    let mut attachment_principal =
+        crate::attachments_http::ManagedAttachmentPrincipal::local_loopback();
     // In-band session handshake, port of upstream remoteSessions/gateway.ts:
     // the upgrade stays open and the first frames authenticate — a mint
     // request (proof of possession of a trusted device key) earns a fresh
@@ -483,6 +485,10 @@ pub async fn serve_inner(
             }
             let (session_id, close_rx) =
                 crate::remote_sessions::add(&verified.device_jkt, &verified.user_id, "direct");
+            attachment_principal =
+                crate::attachments_http::ManagedAttachmentPrincipal::remote_device(
+                    &verified.device_jkt,
+                );
             session_registration = Some((session_id, close_rx));
             let client = parsed
                 .get("client")
@@ -615,6 +621,7 @@ pub async fn serve_inner(
                     &stream_namespace,
                     desktop_update_authority.as_deref(),
                     "client",
+                    &attachment_principal,
                 )
                 .await
                 {

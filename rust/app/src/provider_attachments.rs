@@ -12,7 +12,8 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use crate::attachments_http::{
-    ensure_managed_schema, inferred_attachment_extension, is_managed_attachment_id,
+    current_principal, ensure_managed_schema, inferred_attachment_extension,
+    is_managed_attachment_id,
 };
 use crate::orchestration_engine::open_state_rw;
 use crate::todo::{WsErr, state_dir};
@@ -1342,10 +1343,6 @@ pub(crate) fn assistant_image_references(text: &str) -> Vec<String> {
 const MANAGED_ATTACHMENT_STAGING_TTL_MS: i64 = 60 * 60 * 1_000;
 #[allow(dead_code)]
 const ASSISTANT_IMAGE_CANCEL_REASON: &str = "assistant-image-completion-not-committed";
-#[allow(dead_code)]
-const LOCAL_LOOPBACK_OWNER_KIND: &str = "local-loopback";
-#[allow(dead_code)]
-const LOCAL_LOOPBACK_OWNER_ID: &str = "local-loopback";
 
 #[allow(dead_code)]
 pub(crate) struct StageAssistantImageAttachmentsInput<'a> {
@@ -1391,14 +1388,16 @@ fn assistant_image_mime_for_path(source_path: &str) -> Option<&'static str> {
 fn cancel_assistant_image_attachments_at(
     conn: &rusqlite::Connection,
     attachment_ids: &[String],
+    owner_kind: &str,
+    owner_id: &str,
     requested_at: &str,
 ) {
     for attachment_id in attachment_ids {
         let _ = crate::attachments_http::cancel_staged(
             conn,
             attachment_id,
-            LOCAL_LOOPBACK_OWNER_KIND,
-            LOCAL_LOOPBACK_OWNER_ID,
+            owner_kind,
+            owner_id,
             ASSISTANT_IMAGE_CANCEL_REASON,
             requested_at,
         );
@@ -1411,13 +1410,22 @@ pub(crate) fn cancel_assistant_image_attachments(
     attachment_ids: &[String],
 ) {
     let now = crate::todo::iso_now_ms();
-    cancel_assistant_image_attachments_at(conn, attachment_ids, &now);
+    let principal = current_principal();
+    cancel_assistant_image_attachments_at(
+        conn,
+        attachment_ids,
+        principal.owner_kind(),
+        principal.owner_id(),
+        &now,
+    );
 }
 
 #[allow(dead_code)]
 struct ReservedAssistantImage {
     attachment_id: String,
     thread_id: String,
+    owner_kind: String,
+    owner_id: String,
     original_name: String,
     mime_type: String,
     reserved_bytes: i64,
@@ -1466,8 +1474,8 @@ fn persist_reserved_assistant_image(
         let _ = crate::attachments_http::cancel_staged(
             conn,
             &reservation.attachment_id,
-            LOCAL_LOOPBACK_OWNER_KIND,
-            LOCAL_LOOPBACK_OWNER_ID,
+            &reservation.owner_kind,
+            &reservation.owner_id,
             "upload-size-mismatch",
             now,
         );
@@ -1547,8 +1555,8 @@ fn persist_reserved_assistant_image(
         let _ = crate::attachments_http::cancel_staged(
             conn,
             &reservation.attachment_id,
-            LOCAL_LOOPBACK_OWNER_KIND,
-            LOCAL_LOOPBACK_OWNER_ID,
+            &reservation.owner_kind,
+            &reservation.owner_id,
             "upload-write-failed",
             now,
         );
@@ -1572,8 +1580,8 @@ fn persist_reserved_assistant_image(
                 sha256,
                 staging_expires_at,
                 now,
-                LOCAL_LOOPBACK_OWNER_KIND,
-                LOCAL_LOOPBACK_OWNER_ID,
+                &reservation.owner_kind,
+                &reservation.owner_id,
             ],
         )
         .unwrap_or(0);
@@ -1581,8 +1589,8 @@ fn persist_reserved_assistant_image(
         let _ = crate::attachments_http::cancel_staged(
             conn,
             &reservation.attachment_id,
-            LOCAL_LOOPBACK_OWNER_KIND,
-            LOCAL_LOOPBACK_OWNER_ID,
+            &reservation.owner_kind,
+            &reservation.owner_id,
             "upload-finalize-failed",
             now,
         );
@@ -1633,6 +1641,7 @@ pub(crate) fn stage_assistant_image_attachments(
         });
     }
     crate::attachments_http::ensure_managed_schema(conn);
+    let principal = current_principal();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -1671,8 +1680,8 @@ pub(crate) fn stage_assistant_image_attachments(
                     conn,
                     &attachment_id,
                     input.thread_id,
-                    LOCAL_LOOPBACK_OWNER_KIND,
-                    LOCAL_LOOPBACK_OWNER_ID,
+                    principal.owner_kind(),
+                    principal.owner_id(),
                     &now,
                 ) {
                     let eligible = blob.kind == "image"
@@ -1758,8 +1767,8 @@ pub(crate) fn stage_assistant_image_attachments(
                     conn,
                     &attachment_id,
                     input.thread_id,
-                    LOCAL_LOOPBACK_OWNER_KIND,
-                    LOCAL_LOOPBACK_OWNER_ID,
+                    principal.owner_kind(),
+                    principal.owner_id(),
                     "image",
                     &name,
                     &mime_type,
@@ -1785,6 +1794,8 @@ pub(crate) fn stage_assistant_image_attachments(
                 let reservation = ReservedAssistantImage {
                     attachment_id: attachment_id.clone(),
                     thread_id: input.thread_id.to_string(),
+                    owner_kind: principal.owner_kind().to_string(),
+                    owner_id: principal.owner_id().to_string(),
                     original_name: name,
                     mime_type,
                     reserved_bytes,
@@ -1811,7 +1822,13 @@ pub(crate) fn stage_assistant_image_attachments(
                 Ok(Some(attachment)) => attachments.push(attachment),
                 Ok(None) => {}
                 Err(_) => {
-                    cancel_assistant_image_attachments_at(conn, &created_ids, &now);
+                    cancel_assistant_image_attachments_at(
+                        conn,
+                        &created_ids,
+                        principal.owner_kind(),
+                        principal.owner_id(),
+                        &now,
+                    );
                 }
             }
         }
@@ -1834,7 +1851,13 @@ pub(crate) fn stage_assistant_image_attachments(
             })
         }
         Err(error) => {
-            cancel_assistant_image_attachments_at(conn, &attempted_ids, &now);
+            cancel_assistant_image_attachments_at(
+                conn,
+                &attempted_ids,
+                principal.owner_kind(),
+                principal.owner_id(),
+                &now,
+            );
             Err(error)
         }
     }
@@ -2197,6 +2220,7 @@ pub(crate) fn claim_assistant_image_attachments(
     if ids.is_empty() {
         return Ok(());
     }
+    let principal = current_principal();
     let now = crate::todo::iso_now_ms();
     for id in &ids {
         let updated = conn
@@ -2222,8 +2246,8 @@ pub(crate) fn claim_assistant_image_attachments(
                     now,
                     id,
                     thread_id,
-                    LOCAL_LOOPBACK_OWNER_KIND,
-                    LOCAL_LOOPBACK_OWNER_ID,
+                    principal.owner_kind(),
+                    principal.owner_id(),
                 ],
             )
             .map_err(|error| err(format!("claim managed attachments: {error}")))?;
@@ -3609,5 +3633,86 @@ mod tests {
         conn.execute("UPDATE projection_projects SET kind='chat'", [])
             .unwrap();
         assert_eq!(thread_workspace_cwd(&conn, "thread"), None);
+    }
+
+    #[test]
+    fn assistant_image_staging_and_claim_follow_principal() {
+        use crate::attachments_http::{with_principal, ManagedAttachmentPrincipal};
+        let root = test_root("principal");
+        let bytes = sample_image_bytes();
+        std::fs::write(root.join("photo.png"), &bytes).unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let source_roots = vec![root.clone()];
+        let attachments_dir = root.join("attachments");
+        let staged = with_principal(ManagedAttachmentPrincipal::session("session-a"), || {
+            stage_assistant_image_attachments(
+                &conn,
+                &StageAssistantImageAttachmentsInput {
+                    text: "![shot](./photo.png)",
+                    thread_id: "principal-thread",
+                    message_id: "principal-message",
+                    command_id: "principal-complete",
+                    cwd: &root,
+                    source_roots: &source_roots,
+                    additional_source_roots: None,
+                    attachments_dir: &attachments_dir,
+                    existing_attachments: &[],
+                },
+            )
+            .expect("stage")
+        });
+        assert_eq!(staged.attachments.len(), 1);
+        let attachment_id = staged.attachment_ids[0].clone();
+        let owner: (String, String) = conn
+            .query_row(
+                "SELECT owner_kind, owner_id FROM managed_attachment_blobs WHERE attachment_id=?1",
+                params![attachment_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(owner, ("session".into(), "session-a".into()));
+        with_principal(ManagedAttachmentPrincipal::session("session-b"), || {
+            assert_eq!(
+                crate::attachments_http::cancel_staged(
+                    &conn,
+                    &attachment_id,
+                    "session",
+                    "session-b",
+                    "test-cancel",
+                    "now",
+                ),
+                "not-found"
+            );
+        });
+        with_principal(ManagedAttachmentPrincipal::local_loopback(), || {
+            assert!(claim_assistant_image_attachments(
+                &conn,
+                "principal-complete",
+                "principal-thread",
+                "principal-message",
+                &staged.attachments,
+            )
+            .is_err());
+        });
+        with_principal(ManagedAttachmentPrincipal::session("session-a"), || {
+            claim_assistant_image_attachments(
+                &conn,
+                "principal-complete",
+                "principal-thread",
+                "principal-message",
+                &staged.attachments,
+            )
+            .unwrap();
+        });
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM managed_attachment_blobs WHERE attachment_id=?1",
+                params![attachment_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "claimed");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

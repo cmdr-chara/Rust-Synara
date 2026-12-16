@@ -38,6 +38,82 @@ const HOME_QUOTA_COUNT: i64 = 20_000;
 const PRINCIPAL_STAGING_QUOTA_BYTES: i64 = 500 * 1024 * 1024;
 const PRINCIPAL_STAGING_QUOTA_COUNT: i64 = 40;
 
+pub(crate) const LOCAL_LOOPBACK_OWNER_KIND: &str = "local-loopback";
+pub(crate) const LOCAL_LOOPBACK_OWNER_ID: &str = "local-loopback";
+
+/// Upstream ManagedAttachmentPrincipal: request-scoped ownership identity for
+/// managed binary staging/claim. Local callers keep the loopback default while
+/// authenticated sessions and remote-device leases carry their own owner id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ManagedAttachmentPrincipal {
+    pub(crate) owner_kind: String,
+    pub(crate) owner_id: String,
+}
+
+impl ManagedAttachmentPrincipal {
+    pub(crate) fn local_loopback() -> Self {
+        Self {
+            owner_kind: LOCAL_LOOPBACK_OWNER_KIND.to_string(),
+            owner_id: LOCAL_LOOPBACK_OWNER_ID.to_string(),
+        }
+    }
+
+    pub(crate) fn session(owner_id: impl Into<String>) -> Self {
+        Self {
+            owner_kind: "session".to_string(),
+            owner_id: owner_id.into(),
+        }
+    }
+
+    pub(crate) fn remote_device(device_jkt: &str) -> Self {
+        Self::session(format!("remote-device:{device_jkt}"))
+    }
+
+    pub(crate) fn owner_kind(&self) -> &str {
+        &self.owner_kind
+    }
+
+    pub(crate) fn owner_id(&self) -> &str {
+        &self.owner_id
+    }
+
+    pub(crate) fn into_parts(self) -> (String, String) {
+        (self.owner_kind, self.owner_id)
+    }
+}
+
+thread_local! {
+    static CURRENT_ATTACHMENT_PRINCIPAL: std::cell::RefCell<ManagedAttachmentPrincipal> =
+        std::cell::RefCell::new(ManagedAttachmentPrincipal::local_loopback());
+}
+
+/// Principal for the current synchronous dispatch scope. Background and direct
+/// server-initiated work defaults to local-loopback, matching upstream's
+/// CurrentManagedAttachmentPrincipal default.
+pub(crate) fn current_principal() -> ManagedAttachmentPrincipal {
+    CURRENT_ATTACHMENT_PRINCIPAL.with(|cell| cell.borrow().clone())
+}
+
+pub(crate) fn with_principal<T>(
+    principal: ManagedAttachmentPrincipal,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<ManagedAttachmentPrincipal>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                CURRENT_ATTACHMENT_PRINCIPAL.with(|cell| {
+                    *cell.borrow_mut() = previous;
+                });
+            }
+        }
+    }
+    let previous = CURRENT_ATTACHMENT_PRINCIPAL
+        .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), principal));
+    let _restore = Restore(Some(previous));
+    operation()
+}
+
 // Exact upstream attachmentStore.ts ATTACHMENT_FILENAME_EXTENSIONS order:
 // SAFE_IMAGE_FILE_EXTENSIONS followed by ".bin".
 const SERVE_EXTENSIONS: &[&str] = &[
@@ -805,6 +881,8 @@ fn claim_staged(
     conn: &rusqlite::Connection,
     attachment_id: &str,
     thread_id: &str,
+    owner_kind: &str,
+    owner_id: &str,
     message_id: &str,
     now: &str,
 ) -> bool {
@@ -812,16 +890,18 @@ fn claim_staged(
     // on claimed rows. Dispatch-time command ids are not threaded into the
     // projection layer, so the message id stands in as the command linkage —
     // the audit trail still resolves the exact message and turn. Claims are
-    // thread-scoped and cannot resurrect an expired staging row.
+    // thread- and principal-scoped and cannot resurrect an expired staging row.
     conn.execute(
-        "UPDATE managed_attachment_blobs SET state='claimed', claim_command_id=?3, claim_message_id=?3, claimed_at=?4, staging_expires_at=NULL, updated_at=?4 WHERE attachment_id=?1 AND owner_thread_id=?2 AND state='staged' AND (staging_expires_at IS NULL OR staging_expires_at >= ?4)",
-        params![attachment_id, thread_id, message_id, now],
+        "UPDATE managed_attachment_blobs SET state='claimed', claim_command_id=?3, claim_message_id=?3, claimed_at=?4, staging_expires_at=NULL, updated_at=?4 WHERE attachment_id=?1 AND owner_thread_id=?2 AND owner_kind=?5 AND owner_id=?6 AND state='staged' AND (staging_expires_at IS NULL OR staging_expires_at >= ?4)",
+        params![attachment_id, thread_id, message_id, now, owner_kind, owner_id],
     ).unwrap_or(0) == 1
 }
 
 pub(crate) fn claim_attachments_for_message(
     message_id: &str,
     thread_id: &str,
+    owner_kind: &str,
+    owner_id: &str,
     attachment_ids: &[String],
 ) {
     if attachment_ids.is_empty() {
@@ -838,7 +918,7 @@ pub(crate) fn claim_attachments_for_message(
         // path by this point, so a duplicate is conservatively ignored after
         // its first valid claim instead of claiming the row twice.
         if seen.insert(id.as_str()) {
-            let _ = claim_staged(&conn, id, thread_id, message_id, &now);
+            let _ = claim_staged(&conn, id, thread_id, owner_kind, owner_id, message_id, &now);
         }
     }
 }
@@ -1668,17 +1748,23 @@ pub fn start_cleanup_worker() {
     });
 }
 
-fn attachment_principal(headers: &axum::http::HeaderMap) -> (String, String) {
+pub(crate) fn principal_from_headers(
+    headers: &axum::http::HeaderMap,
+) -> ManagedAttachmentPrincipal {
     if let Some(device_jkt) = headers
         .get("x-synara-remote-device-jkt")
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty() && value.len() <= 256)
     {
-        return ("session".to_string(), format!("remote-device:{device_jkt}"));
+        return ManagedAttachmentPrincipal::remote_device(device_jkt);
     }
     crate::auth_http::authenticate(headers)
-        .map(|session| ("session".to_string(), session.session_id))
-        .unwrap_or_else(|| ("local-loopback".to_string(), "local-loopback".to_string()))
+        .map(|session| ManagedAttachmentPrincipal::session(session.session_id))
+        .unwrap_or_else(ManagedAttachmentPrincipal::local_loopback)
+}
+
+fn attachment_principal(headers: &axum::http::HeaderMap) -> (String, String) {
+    principal_from_headers(headers).into_parts()
 }
 
 pub(crate) fn cancel_staged(
@@ -2195,7 +2281,9 @@ pub async fn serve(
     let root = attachments_root();
     // Managed blobs resolve only through a claimed lifecycle row, matching
     // upstream findClaimedById: staged, deleting, and deleted rows never serve,
-    // and the stored size must still match the object on disk.
+    // and the stored size must still match the object on disk. Serving stays
+    // request-authenticated, not owner-filtered, so a controller and its paired
+    // remote surface can stream the same committed thread attachment.
     if id.starts_with("att_v2_") {
         if is_managed_attachment_id(&id) {
             if let Some((kind, rel, size_bytes)) = lookup_claimed_blob(&id) {
@@ -2407,6 +2495,8 @@ mod tests {
             &conn,
             "att-live",
             "thread-1",
+            LOCAL_LOOPBACK_OWNER_KIND,
+            LOCAL_LOOPBACK_OWNER_ID,
             "message-1",
             now
         ));
@@ -2414,6 +2504,8 @@ mod tests {
             &conn,
             "att-wrong-thread",
             "thread-1",
+            LOCAL_LOOPBACK_OWNER_KIND,
+            LOCAL_LOOPBACK_OWNER_ID,
             "message-1",
             now
         ));
@@ -2421,6 +2513,71 @@ mod tests {
             &conn,
             "att-expired",
             "thread-1",
+            LOCAL_LOOPBACK_OWNER_KIND,
+            LOCAL_LOOPBACK_OWNER_ID,
+            "message-1",
+            now
+        ));
+    }
+
+    #[test]
+    fn claims_are_principal_scoped() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        for (id, owner_kind, owner_id) in [
+            ("att-session-a", "session", "session-a"),
+            ("att-remote-a", "session", "remote-device:device-a"),
+        ] {
+            conn.execute(
+                "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, size_bytes, sha256, relative_path, state, staging_expires_at, created_at, updated_at) VALUES (?1,'thread-1',?2,?3,'image','a.png','image/png',1,1,'x','objects/aa/' || ?1 || '.png','staged','2999-01-01T00:00:00Z','now','now')",
+                params![id, owner_kind, owner_id],
+            )
+            .unwrap();
+        }
+        let now = "2026-01-01T00:00:00Z";
+        // Another session or the local-loopback principal cannot claim.
+        assert!(!claim_staged(
+            &conn,
+            "att-session-a",
+            "thread-1",
+            "session",
+            "session-b",
+            "message-1",
+            now
+        ));
+        assert!(!claim_staged(
+            &conn,
+            "att-session-a",
+            "thread-1",
+            LOCAL_LOOPBACK_OWNER_KIND,
+            LOCAL_LOOPBACK_OWNER_ID,
+            "message-1",
+            now
+        ));
+        assert!(!claim_staged(
+            &conn,
+            "att-remote-a",
+            "thread-1",
+            "session",
+            "remote-device:device-b",
+            "message-1",
+            now
+        ));
+        assert!(claim_staged(
+            &conn,
+            "att-session-a",
+            "thread-1",
+            "session",
+            "session-a",
+            "message-1",
+            now
+        ));
+        assert!(claim_staged(
+            &conn,
+            "att-remote-a",
+            "thread-1",
+            "session",
+            "remote-device:device-a",
             "message-1",
             now
         ));

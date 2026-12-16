@@ -189,6 +189,7 @@ fn normalize_command_attachments(
         return Ok(Some(Value::Array(Vec::new())));
     }
     crate::attachments_http::ensure_managed_schema(conn);
+    let principal = crate::attachments_http::current_principal();
     let now = iso_now_ms();
     let mut normalized = Vec::with_capacity(attachments.len());
     for attachment in attachments {
@@ -202,8 +203,8 @@ fn normalize_command_attachments(
             conn,
             id,
             thread_id,
-            "local-loopback",
-            "local-loopback",
+            principal.owner_kind(),
+            principal.owner_id(),
             &now,
         ) else {
             return Err(err(format!(
@@ -244,6 +245,7 @@ fn validate_accepted_attachment_retry(
     let Some((requested_ids, thread_id, message_id)) = command_attachment_claim(command) else {
         return Ok(());
     };
+    let principal = crate::attachments_http::current_principal();
     let mut exact_identity = true;
     let mut claimed_count = 0usize;
     if requested_ids.is_empty() {
@@ -265,8 +267,8 @@ fn validate_accepted_attachment_retry(
         };
         claimed_count += 1;
         if owner_thread_id != thread_id
-            || owner_kind != "local-loopback"
-            || owner_id != "local-loopback"
+            || owner_kind != principal.owner_kind()
+            || owner_id != principal.owner_id()
             || claim_message_id.as_deref() != Some(message_id.as_str())
         {
             exact_identity = false;
@@ -346,8 +348,11 @@ fn classify_attachment_claim_rejection(
     if rows.len() != attachment_ids.len() {
         return Ok("missing");
     }
+    let principal = crate::attachments_http::current_principal();
     if rows.iter().any(|(thread, kind, owner, _, _)| {
-        thread != owner_thread_id || kind != "local-loopback" || owner != "local-loopback"
+        thread != owner_thread_id
+            || kind != principal.owner_kind()
+            || owner != principal.owner_id()
     }) {
         return Ok("owner-mismatch");
     }
@@ -406,8 +411,11 @@ fn validate_attachment_claim_available(
     if rows.len() != attachment_ids.len() {
         return Err(attachment_claim_invariant("missing"));
     }
+    let principal = crate::attachments_http::current_principal();
     if rows.iter().any(|(thread, kind, owner, _, _, _)| {
-        thread != &thread_id || kind != "local-loopback" || owner != "local-loopback"
+        thread != &thread_id
+            || kind != principal.owner_kind()
+            || owner != principal.owner_id()
     }) {
         return Err(attachment_claim_invariant("owner-mismatch"));
     }
@@ -506,6 +514,7 @@ fn claim_attachments_for_accepted_command(
         first_ids = attachment_placeholders(first_ids_start, count),
         second_ids = attachment_placeholders(second_ids_start, count),
     );
+    let principal = crate::attachments_http::current_principal();
     let mut values: Vec<rusqlite::types::Value> = vec![
         command_id.into(),
         message_id.clone().into(),
@@ -514,14 +523,14 @@ fn claim_attachments_for_accepted_command(
     ];
     values.extend(attachment_ids.iter().cloned().map(Into::into));
     values.push(thread_id.clone().into());
-    values.push("local-loopback".to_string().into());
-    values.push("local-loopback".to_string().into());
+    values.push(principal.owner_kind().to_string().into());
+    values.push(principal.owner_id().to_string().into());
     values.push(now.clone().into());
     values.push(message_id.clone().into());
     values.extend(attachment_ids.iter().cloned().map(Into::into));
     values.push(thread_id.clone().into());
-    values.push("local-loopback".to_string().into());
-    values.push("local-loopback".to_string().into());
+    values.push(principal.owner_kind().to_string().into());
+    values.push(principal.owner_id().to_string().into());
     values.push(now.clone().into());
     values.push(message_id.into());
     values.push((count as i64).into());
@@ -1544,6 +1553,84 @@ mod command_fingerprint_tests {
     }
 
     #[test]
+    fn managed_attachment_claims_follow_the_dispatch_principal() {
+        use crate::attachments_http::{with_principal, ManagedAttachmentPrincipal};
+        let conn = Connection::open_in_memory().unwrap();
+        crate::attachments_http::ensure_managed_schema(&conn);
+        let id = "att_v2_0123456789abcdef0123456789abcdef";
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, size_bytes, sha256, relative_path, state, staging_expires_at, created_at, updated_at) VALUES (?1,'thread-a','session','session-a','image','a.png','image/png',4,4,'x',?2,'staged','2999-01-01T00:00:00Z','now','now')",
+            params![id, format!("objects/01/{id}.png")],
+        )
+        .unwrap();
+        let command = json!({
+            "type": "thread.turn.start",
+            "commandId": "cmd-principal",
+            "threadId": "thread-a",
+            "message": {
+                "messageId": "message-a",
+                "text": "inspect",
+                "attachments": [{"type": "image", "id": id}]
+            }
+        });
+        let command = command.as_object().unwrap();
+        with_principal(ManagedAttachmentPrincipal::session("session-b"), || {
+            assert_eq!(
+                normalize_command_attachments(&conn, command, "thread-a")
+                    .unwrap_err()
+                    .0,
+                format!(
+                    "Managed attachment {id} is unavailable, expired, or owned by another session/thread."
+                )
+            );
+            assert_eq!(
+                validate_attachment_claim_available(&conn, command)
+                    .unwrap_err()
+                    .0,
+                "Managed attachment claim was rejected: owner-mismatch."
+            );
+            assert_eq!(
+                claim_attachments_for_accepted_command(&conn, command)
+                    .unwrap_err()
+                    .0,
+                "Managed attachment claim was rejected: owner-mismatch."
+            );
+        });
+        with_principal(ManagedAttachmentPrincipal::local_loopback(), || {
+            assert_eq!(
+                validate_attachment_claim_available(&conn, command)
+                    .unwrap_err()
+                    .0,
+                "Managed attachment claim was rejected: owner-mismatch."
+            );
+        });
+        with_principal(ManagedAttachmentPrincipal::session("session-a"), || {
+            assert!(normalize_command_attachments(&conn, command, "thread-a")
+                .unwrap()
+                .is_some());
+            validate_attachment_claim_available(&conn, command).unwrap();
+            claim_attachments_for_accepted_command(&conn, command).unwrap();
+        });
+        let claimed: (String, String, String) = conn
+            .query_row(
+                "SELECT state, owner_kind, owner_id FROM managed_attachment_blobs WHERE attachment_id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            claimed,
+            ("claimed".into(), "session".into(), "session-a".into())
+        );
+        with_principal(ManagedAttachmentPrincipal::session("session-b"), || {
+            assert!(validate_accepted_attachment_retry(&conn, command).is_err());
+        });
+        with_principal(ManagedAttachmentPrincipal::session("session-a"), || {
+            validate_accepted_attachment_retry(&conn, command).unwrap();
+        });
+    }
+
+    #[test]
     fn command_attachment_normalization_uses_owned_blob_metadata() {
         let conn = Connection::open_in_memory().unwrap();
         crate::attachments_http::ensure_managed_schema(&conn);
@@ -2548,6 +2635,17 @@ fn import_thread(payload: &Value) -> Result<Value, WsErr> {
     )
     .map_err(|e| err(format!("imported session binding: {e}")))?;
     Ok(json!({ "threadId": thread_id }))
+}
+
+/// Dispatch one RPC with an explicit request-scoped managed-attachment
+/// principal. Mirrors upstream OrchestrationEngine.dispatch({ attachmentPrincipal })
+/// without leaking the identity into persisted commands or events.
+pub(crate) fn handle_with_principal(
+    tag: &str,
+    payload: &Value,
+    principal: crate::attachments_http::ManagedAttachmentPrincipal,
+) -> Result<Value, WsErr> {
+    crate::attachments_http::with_principal(principal, || handle(tag, payload))
 }
 
 pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
