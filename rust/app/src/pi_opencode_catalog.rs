@@ -221,16 +221,168 @@ pub(crate) fn fetch_json(url: &str) -> Result<Value, WsErr> {
     })
 }
 
-/// Match Pi 1.4.0 `AuthStorage.read` for one provider: a BOM-tolerant parse of
-/// `auth.json` returning the stored credential untouched. A malformed or
-/// missing snapshot behaves like the SDK's fail-closed reload (no credential).
+/// Pi 1.4.0 `getFileRevision`: process-local stat identity for `auth.json`.
+/// `AuthStorage` skips a reload while this value is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuthFileRevision {
+    len: u64,
+    modified_ns: Option<u128>,
+    created_ns: Option<u128>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+fn time_nanos(value: Result<std::time::SystemTime, std::io::Error>) -> Option<u128> {
+    value
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+}
+
+fn auth_file_revision(path: &std::path::Path) -> Option<AuthFileRevision> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(AuthFileRevision {
+            len: metadata.len(),
+            modified_ns: time_nanos(metadata.modified()),
+            created_ns: time_nanos(metadata.created()),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mtime_sec: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime_sec: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(AuthFileRevision {
+            len: metadata.len(),
+            modified_ns: time_nanos(metadata.modified()),
+            created_ns: time_nanos(metadata.created()),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct AuthFileSnapshot {
+    data: Value,
+    revision: Option<AuthFileRevision>,
+}
+
+/// Pi 1.4.0 `AuthStorage` caches one parsed `auth.json` per path across
+/// instances and only reloads when the file revision changes.
+static AUTH_FILE_SNAPSHOTS: LazyLock<
+    Mutex<std::collections::HashMap<std::path::PathBuf, AuthFileSnapshot>>,
+> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// `FileAuthStorageBackend.withLock` creates a missing auth file as `{}` before
+/// reading. The mode applies only on creation so managed permissions survive.
+fn ensure_pi_auth_file_exists(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if path.exists() {
+        return Ok(());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(b"{}")
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Read the cached `AuthStorage` data, reloading on a revision change. Like
+/// `AuthStorage.reload`/`readLatestData`, a missing or empty file is `{}`, and
+/// a malformed reload preserves the cached data/revision while reporting an
+/// error to the credential reader (fail closed).
+fn read_auth_snapshot(path: &std::path::Path) -> Result<Value, ()> {
+    let mut snapshots = AUTH_FILE_SNAPSHOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = snapshots
+        .entry(path.to_path_buf())
+        .or_insert_with(|| AuthFileSnapshot {
+            data: json!({}),
+            revision: None,
+        });
+    let revision = auth_file_revision(path);
+    if revision.is_some() && revision == entry.revision {
+        return Ok(entry.data.clone());
+    }
+    ensure_pi_auth_file_exists(path).map_err(|_| ())?;
+    let content = std::fs::read_to_string(path).map_err(|_| ())?;
+    let loaded_revision = auth_file_revision(path);
+    let parsed: Value = if content.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(strip_bom(&content)).map_err(|_| ())?
+    };
+    entry.data = parsed;
+    entry.revision = loaded_revision;
+    Ok(entry.data.clone())
+}
+
+enum StoredAuthRead {
+    Missing,
+    Credential(Value),
+    /// The file exists but cannot be read/parsed, or its root is `null`, which
+    /// makes `AuthStorage.read` reject (and blocks environment fallback).
+    Invalid,
+}
+
+/// Match Pi 1.4.0 `AuthStorage.read` for one provider: cached BOM-tolerant
+/// snapshot lookup that resolves a stored `api_key` value later in the gate.
+fn read_stored_auth(agent_dir: &std::path::Path, provider: &str) -> StoredAuthRead {
+    let path = agent_dir.join("auth.json");
+    let data = match read_auth_snapshot(&path) {
+        Ok(data) => data,
+        Err(()) => return StoredAuthRead::Invalid,
+    };
+    match data {
+        Value::Null => StoredAuthRead::Invalid,
+        Value::Object(mut credentials) => match credentials.remove(provider) {
+            Some(credential) => StoredAuthRead::Credential(credential),
+            None => StoredAuthRead::Missing,
+        },
+        _ => StoredAuthRead::Missing,
+    }
+}
+
+/// Match Pi 1.4.0 `AuthStorage.read` for one provider: a snapshot from the
+/// BOM-tolerant parse of `auth.json` returning the stored credential untouched.
 pub(crate) fn stored_auth_credential(
     agent_dir: &std::path::Path,
     provider: &str,
 ) -> Option<Value> {
-    let text = std::fs::read_to_string(agent_dir.join("auth.json")).ok()?;
-    let parsed: Value = serde_json::from_str(strip_bom(&text)).ok()?;
-    parsed.as_object()?.get(provider).cloned()
+    match read_stored_auth(agent_dir, provider) {
+        StoredAuthRead::Credential(credential) => Some(credential),
+        StoredAuthRead::Missing | StoredAuthRead::Invalid => None,
+    }
 }
 
 /// JavaScript truthiness for a stored credential: the SDK treats `null`,
@@ -511,30 +663,30 @@ pub(crate) fn auth_key_resolves(
     })
 }
 
-/// Match upstream `composeApiKeyAuth.check` with a stored credential: a
-/// non-empty `key` wins, otherwise resolution falls back to the provider's
-/// built-in `OPENCODE_API_KEY` lookup. Only `oauth` is handled separately.
-fn stored_credential_configured(
+/// Match Pi 1.4.0 `AuthStorage.read` + `Models.checkAuth` for a stored
+/// `api_key` credential after its key has been resolved (including `!command`
+/// execution). A resolved key wins; otherwise the built-in provider falls back
+/// to `OPENCODE_API_KEY`, except a Radius overlay without an inherited API-key
+/// handler.
+fn stored_api_key_configured(
     credential: &Value,
+    provider: &OpenCodeProviderAuth,
     env_value: &dyn Fn(&str) -> Option<String>,
     command_environment: Option<&[(String, String)]>,
 ) -> bool {
-    let api_key_type = credential.get("type").and_then(Value::as_str) == Some("api_key");
-    match credential.get("key") {
-        None => opencode_env_configured(env_value),
+    let resolved = match credential.get("key") {
+        None => false,
         Some(Value::String(raw)) => {
-            if api_key_type {
-                auth_key_resolves(raw, credential, env_value, command_environment)
-                    || opencode_env_configured(env_value)
-            } else {
-                !raw.is_empty() || opencode_env_configured(env_value)
-            }
+            auth_key_resolves(raw, credential, env_value, command_environment)
         }
         // `AuthStorage.read` resolves a defined `api_key.key` and throws for a
-        // non-string, so an unusable key fails closed instead of reaching env.
-        Some(_) if api_key_type => false,
-        Some(value) => credential_is_truthy(value) || opencode_env_configured(env_value),
+        // non-string before provider composition is checked.
+        Some(_) => return false,
+    };
+    if !provider.api_key_handler {
+        return false;
     }
+    resolved || (!provider.radius_oauth && opencode_env_configured(env_value))
 }
 
 fn strip_bom(content: &str) -> &str {
@@ -1235,46 +1387,89 @@ fn opencode_env_configured(env_value: &dyn Fn(&str) -> Option<String>) -> bool {
     env_value("OPENCODE_API_KEY").is_some_and(|value| !value.trim().is_empty())
 }
 
-/// The effective `models.json` provider `apiKey`, mirroring Pi 1.4.0
-/// `composeModelProvider`. A composition failure discards the `models.json`
-/// overlay and keeps the built-in provider, so its `apiKey` cannot gate auth;
-/// for a schema-valid provider the only reachable failure is `oauth` without
-/// `baseUrl`.
-fn models_provider_api_key(agent_dir: &std::path::Path) -> Option<String> {
+/// Effective `models.json` provider auth shape from Pi 1.4.0
+/// `composeModelProvider`. A composition failure leaves the built-in provider,
+/// whose API-key handler is always present. A Radius OAuth overlay replaces
+/// that built-in auth and only has an API-key handler when it supplies `apiKey`.
+#[derive(Clone, Debug, Default)]
+struct OpenCodeProviderAuth {
+    overlay: bool,
+    radius_oauth: bool,
+    api_key: Option<String>,
+    api_key_handler: bool,
+}
+
+fn models_opencode_provider(agent_dir: &std::path::Path) -> OpenCodeProviderAuth {
+    let builtin = OpenCodeProviderAuth {
+        api_key_handler: true,
+        ..Default::default()
+    };
     let existing = read_models_json(agent_dir);
-    let provider = existing.pointer("/providers/opencode")?.as_object()?;
-    if provider.get("oauth").and_then(Value::as_str) == Some("radius")
-        && provider.get("baseUrl").and_then(Value::as_str).is_none()
-    {
-        return None;
+    let Some(provider) = existing
+        .pointer("/providers/opencode")
+        .and_then(Value::as_object)
+    else {
+        return builtin;
+    };
+    let radius_oauth = provider.get("oauth").and_then(Value::as_str) == Some("radius");
+    if radius_oauth && provider.get("baseUrl").and_then(Value::as_str).is_none() {
+        return builtin;
     }
-    provider
+    if !radius_oauth {
+        let models = provider
+            .get("models")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
+        let overrides = provider
+            .get("modelOverrides")
+            .and_then(Value::as_object)
+            .is_some_and(|map| !map.is_empty());
+        let configured_field = [
+            "baseUrl",
+            "headers",
+            "compat",
+            "apiKey",
+            "oauth",
+            "authHeader",
+        ]
+        .iter()
+        .any(|key| provider.contains_key(*key));
+        if !models && !overrides && !configured_field {
+            return builtin;
+        }
+    }
+    let api_key = provider
         .get("apiKey")
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .map(str::to_string);
+    OpenCodeProviderAuth {
+        overlay: true,
+        radius_oauth,
+        api_key_handler: !radius_oauth || api_key.is_some(),
+        api_key,
+    }
+}
+
+fn configured_auth_without_provider_credential(
+    provider: &OpenCodeProviderAuth,
+    env_value: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    match &provider.api_key {
+        Some(api_key) => configured_provider_api_key_present(api_key, env_value),
+        None if provider.api_key_handler => opencode_env_configured(env_value),
+        None => false,
+    }
 }
 
 /// Upstream `composeApiKeyAuth.check` without a stored credential: a
 /// `models.json` `apiKey` owns the provider, so a missing referenced variable
 /// does not fall back to `OPENCODE_API_KEY`; only an absent key does.
+#[cfg(test)]
 fn configured_auth_without_credential(
     agent_dir: &std::path::Path,
     env_value: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    match models_provider_api_key(agent_dir) {
-        Some(api_key) => configured_provider_api_key_present(&api_key, env_value),
-        None => opencode_env_configured(env_value),
-    }
-}
-
-fn opencode_radius_oauth_configured(agent_dir: &std::path::Path) -> bool {
-    read_models_json(agent_dir)
-        .pointer("/providers/opencode")
-        .and_then(Value::as_object)
-        .is_some_and(|provider| {
-            provider.get("oauth").and_then(Value::as_str) == Some("radius")
-                && provider.get("baseUrl").and_then(Value::as_str).is_some()
-        })
+    configured_auth_without_provider_credential(&models_opencode_provider(agent_dir), env_value)
 }
 
 /// Match upstream `runtime.hasConfiguredAuth("opencode")`, which is the Pi
@@ -1291,14 +1486,33 @@ fn opencode_configured_auth_present_with_environment(
     env_value: &dyn Fn(&str) -> Option<String>,
     command_environment: Option<&[(String, String)]>,
 ) -> bool {
-    match stored_auth_credential(agent_dir, "opencode") {
-        Some(credential) if credential_is_truthy(&credential) => {
-            if credential.get("type").and_then(Value::as_str) == Some("oauth") {
-                return opencode_radius_oauth_configured(agent_dir);
-            }
-            stored_credential_configured(&credential, env_value, command_environment)
+    let provider = models_opencode_provider(agent_dir);
+    match read_stored_auth(agent_dir, "opencode") {
+        StoredAuthRead::Invalid => false,
+        StoredAuthRead::Missing => {
+            configured_auth_without_provider_credential(&provider, env_value)
         }
-        _ => configured_auth_without_credential(agent_dir, env_value),
+        StoredAuthRead::Credential(credential) => {
+            if !credential_is_truthy(&credential) {
+                return configured_auth_without_provider_credential(&provider, env_value);
+            }
+            match credential.get("type").and_then(Value::as_str) {
+                Some("oauth") => provider.radius_oauth,
+                Some("api_key") => stored_api_key_configured(
+                    &credential,
+                    &provider,
+                    env_value,
+                    command_environment,
+                ),
+                _ => {
+                    if provider.overlay && provider.api_key_handler {
+                        configured_auth_without_provider_credential(&provider, env_value)
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3183,26 +3397,45 @@ mod tests {
         assert!(!opencode_configured_auth_present(&dir, &no_env));
         let _ = std::fs::remove_file(dir.join("models.json"));
 
-        // Entries without a key follow the SDK's key-then-env path instead of
-        // counting on presence alone.
-        for content in [
+        // Only the canonical `oauth`/`api_key` discriminators are credentials.
+        // With the built-in provider, any other truthy stored value blocks the
+        // environment resolver instead of counting as configured.
+        let unsupported_entries = [
             r#"{"opencode": "redacted"}"#,
             r#"{"opencode": {}}"#,
             r#"{"opencode": {"type": "other"}}"#,
-        ] {
+            r#"{"opencode": {"type": "other", "key": "x"}}"#,
+            r#"{"opencode": ["x"]}"#,
+        ];
+        let only_opencode_env = env_with(&[("OPENCODE_API_KEY", "synthetic")]);
+        for content in unsupported_entries {
             std::fs::write(dir.join("auth.json"), content).unwrap();
             assert!(
                 !opencode_configured_auth_present(&dir, &no_env),
                 "{content}"
             );
             assert!(
-                opencode_configured_auth_present(
-                    &dir,
-                    &env_with(&[("OPENCODE_API_KEY", "synthetic")])
-                ),
+                !opencode_configured_auth_present(&dir, &only_opencode_env),
                 "{content}"
             );
         }
+
+        // An effective models.json overlay composes `composeApiKeyAuth.check`,
+        // which only passes `type === "api_key"` credentials through, so those
+        // other truthy entries behave like no stored credential.
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers": {"opencode": {"baseUrl": "https://opencode.ai/zen/v1"}}}"#,
+        )
+        .unwrap();
+        for content in unsupported_entries {
+            std::fs::write(dir.join("auth.json"), content).unwrap();
+            assert!(
+                opencode_configured_auth_present(&dir, &only_opencode_env),
+                "{content}"
+            );
+        }
+        let _ = std::fs::remove_file(dir.join("models.json"));
 
         // JS-falsy entries are indistinguishable from no stored credential.
         for content in [r#"{"opencode": null}"#, r#"{"opencode": false}"#] {
@@ -3220,13 +3453,118 @@ mod tests {
             );
         }
 
-        // Malformed snapshots fail closed to the environment path.
+        // Malformed snapshots reject the credential read and fail closed,
+        // blocking both environment and models.json auth fallback.
         std::fs::write(dir.join("auth.json"), "{\"opencode\": ").unwrap();
         assert!(!opencode_configured_auth_present(&dir, &no_env));
-        assert!(opencode_configured_auth_present(
+        assert!(!opencode_configured_auth_present(
             &dir,
             &env_with(&[("OPENCODE_API_KEY", "synthetic")])
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_snapshot_tracks_revision_persists_empty_file_and_fails_closed() {
+        let no_env = |_: &str| -> Option<String> { None };
+        let opencode_env = env_with(&[("OPENCODE_API_KEY", "synthetic")]);
+        let dir = temp_auth_dir("pi-catalog-auth-snapshot");
+        let auth_path = dir.join("auth.json");
+
+        // A missing auth.json is created as `{}` by the AuthStorage backend.
+        assert!(!opencode_configured_auth_present(&dir, &no_env));
+        assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), "{}");
+
+        // Revision changes invalidate the cached snapshot.
+        std::fs::write(
+            &auth_path,
+            r#"{"opencode":{"type":"api_key","key":"synthetic"}}"#,
+        )
+        .unwrap();
+        assert!(opencode_configured_auth_present(&dir, &no_env));
+
+        // AuthStorage.reload preserves the last valid data, but a changed
+        // Revision reload rejects in readLatestData; the configured gate fails
+        // closed instead of reusing the stale credential or env fallback.
+        std::fs::write(&auth_path, "{\"opencode\":").unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &no_env));
+        assert!(!opencode_configured_auth_present(&dir, &opencode_env));
+
+        // Valid empty content clears the credential and restores env fallback.
+        std::fs::write(&auth_path, "{}").unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &no_env));
+        assert!(opencode_configured_auth_present(&dir, &opencode_env));
+        std::fs::write(&auth_path, "").unwrap();
+        assert!(opencode_configured_auth_present(&dir, &opencode_env));
+
+        // A null root throws property lookup upstream and blocks fallback;
+        // other non-object roots behave like a missing provider entry.
+        std::fs::write(&auth_path, "null").unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &opencode_env));
+        std::fs::write(&auth_path, "[]").unwrap();
+        assert!(opencode_configured_auth_present(&dir, &opencode_env));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oauth_and_api_key_schema_normalization_matches_pi_1_4_0() {
+        let no_env = |_: &str| -> Option<String> { None };
+        let only_opencode_env = env_with(&[("OPENCODE_API_KEY", "synthetic")]);
+        let dir = temp_auth_dir("pi-catalog-auth-schema");
+
+        // Radius overlay replaces the built-in provider and has no API-key
+        // handler without an explicit apiKey, so stored api_key entries and
+        // unsupported schemas are not configured, while oauth is.
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers":{"opencode":{"oauth":"radius","baseUrl":"https://radius.example"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode":{"type":"oauth","access":"a","refresh":"r","expires":1}}"#,
+        )
+        .unwrap();
+        assert!(opencode_configured_auth_present(&dir, &no_env));
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode":{"type":"api_key","key":"synthetic"}}"#,
+        )
+        .unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &no_env));
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode":{"type":"other","key":"synthetic"}}"#,
+        )
+        .unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &only_opencode_env));
+
+        // Adding an apiKey gives the Radius overlay an API-key handler.
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers":{"opencode":{"oauth":"radius","baseUrl":"https://radius.example","apiKey":"synthetic-key"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode":{"type":"api_key","key":"stored-key"}}"#,
+        )
+        .unwrap();
+        assert!(opencode_configured_auth_present(&dir, &no_env));
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode":{"type":"api_key","key":""}}"#,
+        )
+        .unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &only_opencode_env));
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode":{"type":"other","key":"stored-key"}}"#,
+        )
+        .unwrap();
+        assert!(opencode_configured_auth_present(&dir, &no_env));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
