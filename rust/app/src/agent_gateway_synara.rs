@@ -3370,7 +3370,8 @@ fn dispatch_command(command: Value) -> Result<Value, String> {
 /// read from `turn.completed` activities. Powers the gateway cost surface.
 fn thread_cost_summary(conn: &rusqlite::Connection, thread_id: &str) -> Value {
     let mut stmt = match conn.prepare(
-        "SELECT payload_json FROM projection_thread_activities WHERE thread_id = ?1 AND kind = 'turn.completed'",
+        "SELECT payload_json FROM projection_thread_activities WHERE thread_id = ?1 AND kind = 'turn.completed' \
+         ORDER BY (CASE WHEN sequence IS NULL THEN 0 ELSE 1 END), sequence, created_at, activity_id",
     ) {
         Ok(s) => s,
         Err(_) => return Value::Null,
@@ -3387,12 +3388,33 @@ fn thread_cost_summary(conn: &rusqlite::Connection, thread_id: &str) -> Value {
     let mut output = 0.0_f64;
     let mut providers: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut turns = 0_i64;
+    let mut latest_cumulative_cost: std::collections::HashMap<String, f64> =
+        std::collections::HashMap::new();
     for raw in rows {
         let Ok(p) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
         turns += 1;
-        if let Some(c) = p.get("totalCostUsd").and_then(Value::as_f64) {
+        let payload_provider = p
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cost_delta = if let Some(cumulative) = p
+            .get("cumulativeCostUsd")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+        {
+            let delta = match latest_cumulative_cost.get(&payload_provider) {
+                Some(previous) if cumulative >= *previous => cumulative - *previous,
+                _ => cumulative,
+            };
+            latest_cumulative_cost.insert(payload_provider, cumulative);
+            Some(delta)
+        } else {
+            p.get("totalCostUsd").and_then(Value::as_f64)
+        };
+        if let Some(c) = cost_delta {
             cost += c;
         }
         if let Some(pr) = p.get("provider").and_then(Value::as_str) {

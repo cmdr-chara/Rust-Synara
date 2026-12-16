@@ -7708,6 +7708,9 @@ pub(crate) fn write_turn_completed_activity(
         if let Some(c) = usage.get("totalCostUsd").filter(|v| !v.is_null()) {
             payload.insert("totalCostUsd".into(), c.clone());
         }
+        if let Some(c) = usage.get("cumulativeCostUsd").filter(|v| !v.is_null()) {
+            payload.insert("cumulativeCostUsd".into(), c.clone());
+        }
         for key in [
             "usage",
             "stopReason",

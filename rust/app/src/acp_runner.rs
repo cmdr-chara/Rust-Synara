@@ -1599,6 +1599,7 @@ impl AcpReasoningTracker {
 struct LateAcpAssistant {
     session_id: String,
     provider: String,
+    lifecycle_generation: Option<String>,
     tracker: Arc<AssistantTextTracker>,
     reasoning: Option<Arc<AcpReasoningTracker>>,
 }
@@ -1613,6 +1614,7 @@ pub(crate) fn register_late_acp_assistant(
     thread_id: &str,
     session_id: &str,
     provider: &str,
+    lifecycle_generation: Option<&str>,
     tracker: Arc<AssistantTextTracker>,
     reasoning: Option<Arc<AcpReasoningTracker>>,
 ) {
@@ -1622,6 +1624,7 @@ pub(crate) fn register_late_acp_assistant(
             LateAcpAssistant {
                 session_id: session_id.to_string(),
                 provider: provider.to_string(),
+                lifecycle_generation: lifecycle_generation.map(str::to_string),
                 tracker,
                 reasoning,
             },
@@ -1661,6 +1664,7 @@ fn apply_late_acp_update(
     tracker: &AssistantTextTracker,
     provider: &str,
     session_id: &str,
+    lifecycle_generation: Option<&str>,
     reasoning: Option<&AcpReasoningTracker>,
     update: &Value,
     runtime_sequence: i64,
@@ -1699,6 +1703,7 @@ fn apply_late_acp_update(
             tracker.turn_id(),
             provider,
             session_id,
+            lifecycle_generation,
             update,
             None,
             false,
@@ -1742,12 +1747,13 @@ fn route_late_acp_notification(v: &Value) -> bool {
                 (
                     thread_id.clone(),
                     entry.provider.clone(),
+                    entry.lifecycle_generation.clone(),
                     entry.tracker.clone(),
                     entry.reasoning.clone(),
                 )
             })
     });
-    let Some((thread_id, provider, tracker, reasoning)) = entry else {
+    let Some((thread_id, provider, lifecycle_generation, tracker, reasoning)) = entry else {
         return false;
     };
     let Ok(conn) = open_state_rw() else {
@@ -1760,6 +1766,7 @@ fn route_late_acp_notification(v: &Value) -> bool {
         &tracker,
         &provider,
         session_id,
+        lifecycle_generation.as_deref(),
         reasoning.as_deref(),
         update,
         sequence,
@@ -2610,6 +2617,26 @@ pub(crate) fn append_activity(
     )
 }
 
+/// Upstream `buildContextWindowActivityPayload` usage-session identity:
+/// Cursor and Codex use the native provider thread id verbatim; every other
+/// provider scopes it by the session's lifecycle generation when one exists.
+/// The caller supplies `provider_thread_id` only when the runtime event
+/// carries `providerRefs.providerThreadId`.
+pub(crate) fn usage_session_id(
+    provider: &str,
+    provider_thread_id: Option<&str>,
+    lifecycle_generation: Option<&str>,
+) -> Option<String> {
+    let provider_thread_id = provider_thread_id?;
+    if provider == "cursor" || provider == "codex" {
+        return Some(provider_thread_id.to_string());
+    }
+    match lifecycle_generation.filter(|generation| !generation.is_empty()) {
+        Some(generation) => Some(format!("{provider_thread_id}:{generation}")),
+        None => Some(provider_thread_id.to_string()),
+    }
+}
+
 /// Upstream `buildContextWindowActivityPayload`: flatten a normalized usage
 /// snapshot into the context-window activity payload, stamping the emitting
 /// provider and optional usage session. Snapshots without any token signal are
@@ -2635,10 +2662,7 @@ pub(crate) fn context_window_activity_payload(
     }
     let mut payload = object.clone();
     payload.insert("provider".to_string(), json!(provider));
-    if let Some(session_id) = usage_session_id
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(session_id) = usage_session_id {
         payload.insert("usageSessionId".to_string(), json!(session_id));
     }
     Some(Value::Object(payload))
@@ -5314,6 +5338,7 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
                 } else {
                     None
                 };
+
             let parked = ParkedSession {
                 child,
                 rpc,
@@ -6124,63 +6149,76 @@ fn acp_usage_snapshot(update: &Value) -> Option<Value> {
     Some(usage)
 }
 
-/// ACP `cost` is a patch field: an object replaces the cumulative session
-/// cost, explicit null clears it, and omission keeps the last reported value.
-fn apply_acp_cost_patch(usage: &mut Value, update: &Value, previous: Option<&Value>) {
-    if update
-        .as_object()
-        .is_some_and(|object| object.contains_key("cost"))
-    {
-        match update.get("cost") {
-            Some(cost) if cost.is_object() => {
-                if let (Some(amount), Some(currency)) = (
-                    cost.get("amount").and_then(Value::as_f64),
-                    cost.get("currency").and_then(Value::as_str),
-                ) {
-                    usage["costAmount"] = json!(amount);
-                    usage["costCurrency"] = json!(currency);
-                }
-            }
-            Some(_) => {
-                if let Some(object) = usage.as_object_mut() {
-                    object.remove("costAmount");
-                    object.remove("costCurrency");
-                }
-            }
-            None => {}
-        }
-    } else if let Some(previous) = previous {
-        for key in ["costAmount", "costCurrency"] {
-            if let Some(value) = previous.get(key) {
-                usage[key] = value.clone();
-            }
-        }
+/// Upstream `readAcpUsdCost`: accept only finite, non-negative USD totals.
+fn read_acp_usd_cost(update: &Value) -> Option<f64> {
+    let cost = update.get("cost")?.as_object()?;
+    let currency = cost.get("currency")?.as_str()?;
+    if !currency.eq_ignore_ascii_case("USD") {
+        return None;
     }
+    let amount = cost.get("amount")?.as_f64()?;
+    (amount.is_finite() && amount >= 0.0).then_some(amount)
 }
 
-fn acp_total_cost_usd(usage: Option<&Value>) -> Value {
-    usage
-        .filter(|usage| {
-            usage
-                .get("costCurrency")
-                .and_then(Value::as_str)
-                .is_some_and(|currency| currency.eq_ignore_ascii_case("USD"))
+/// Reconstruct the latest valid cumulative session cost the way upstream keeps
+/// it on the live ACP session context (`latestSessionCostUsd`). The provider's
+/// raw `usage_update` payload is persisted with each usage event, so a late
+/// update or the next parked turn can carry the session total forward. The
+/// lifecycle generation scopes the total to one live provider process so a
+/// fresh session starts without a prior total.
+fn acp_session_cost_usd(
+    conn: &Connection,
+    thread_id: &str,
+    session_id: &str,
+    lifecycle_generation: Option<&str>,
+) -> Option<f64> {
+    if session_id.is_empty() {
+        return None;
+    }
+    let generation = lifecycle_generation.filter(|generation| !generation.is_empty());
+    let mut statement = conn
+        .prepare(
+            "SELECT payload_json FROM orchestration_events \
+             WHERE aggregate_kind = 'thread' AND stream_id = ?1 \
+               AND event_type = 'thread.token-usage.updated' \
+               AND json_extract(payload_json, '$.raw.payload.sessionId') = ?2 \
+               AND ((?3 IS NULL AND json_extract(payload_json, '$.lifecycleGeneration') IS NULL) \
+                    OR json_extract(payload_json, '$.lifecycleGeneration') = ?3) \
+             ORDER BY sequence DESC",
+        )
+        .ok()?;
+    let rows = statement
+        .query_map(params![thread_id, session_id, generation], |row| {
+            row.get::<_, String>(0)
         })
-        .and_then(|usage| usage.get("costAmount").cloned())
-        .unwrap_or(Value::Null)
+        .ok()?;
+    for raw in rows.flatten() {
+        let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(update) = payload.pointer("/raw/payload/update") else {
+            continue;
+        };
+        if let Some(cost) = read_acp_usd_cost(update) {
+            return Some(cost);
+        }
+    }
+    None
 }
 
 /// Project one ACP `usage_update` through the upstream context-window
-/// pipeline: normalize, stamp provider/session, suppress consecutive identical
-/// snapshots, and keep live turns' cost-patched usage for `turn.completed`.
-/// Late updates for finalized turns only append durable activity/events; they
-/// never reopen a settled message or turn row.
+/// pipeline: normalize, stamp provider/session, keep consecutive identical
+/// activities deduped, and persist the raw usage payload (including any
+/// session cost) for `turn.completed` and later late updates. Late updates
+/// for finalized turns only append durable activity/events; they never reopen
+/// a settled message or turn row.
 fn apply_acp_usage_update(
     conn: &Connection,
     thread_id: &str,
     turn_id: &str,
     provider: &str,
     session_id: &str,
+    lifecycle_generation: Option<&str>,
     update: &Value,
     raw_params: Option<&Value>,
     track_turn_usage: bool,
@@ -6188,28 +6226,22 @@ fn apply_acp_usage_update(
     let Some(base_usage) = acp_usage_snapshot(update) else {
         return Ok(false);
     };
-    let mut usage = base_usage.clone();
-    let mut turn_usage_updated = false;
     if track_turn_usage {
         if let Ok(mut map) = TURN_USAGE.lock() {
-            let previous = map.get(turn_id).cloned();
-            apply_acp_cost_patch(&mut usage, update, previous.as_ref());
-            map.insert(turn_id.to_string(), usage.clone());
-            turn_usage_updated = true;
+            map.insert(turn_id.to_string(), base_usage.clone());
         }
     }
-    if !turn_usage_updated {
-        apply_acp_cost_patch(&mut usage, update, None);
-    }
-    let projectable =
-        context_window_activity_payload(provider, &base_usage, Some(session_id)).is_some();
-    let changed = match append_context_window_updated(
+    // Upstream ACP adapters only attach providerRefs.providerThreadId to
+    // usage runtime events for Cursor; other ACP adapters emit none.
+    let provider_thread_id = (provider == "cursor").then_some(session_id);
+    let usage_session = usage_session_id(provider, provider_thread_id, lifecycle_generation);
+    let _ = match append_context_window_updated(
         conn,
         thread_id,
         turn_id,
         provider,
         &base_usage,
-        Some(session_id),
+        usage_session.as_deref(),
     ) {
         Ok(changed) => changed,
         Err(error) => {
@@ -6217,29 +6249,41 @@ fn apply_acp_usage_update(
             true
         }
     };
-    if changed || !projectable {
-        let raw_payload = raw_params
-            .cloned()
-            .unwrap_or_else(|| json!({"sessionId": session_id, "update": update}));
-        let payload = json!({
-            "threadId": thread_id,
-            "turnId": turn_id,
-            "usage": usage,
-            "raw": {
-                "source": "acp.jsonrpc",
-                "method": "session/update",
-                "payload": raw_payload,
-            },
-        });
-        if let Err(error) = append_event(
-            conn,
-            thread_id,
-            "thread.token-usage.updated",
-            &iso_now_ms(),
-            payload,
-        ) {
-            eprintln!("acp_runner: usage event failed: {}", error.0);
+    let mut raw_payload = match raw_params {
+        Some(raw) if raw.is_object() => raw.clone(),
+        _ => json!({"sessionId": session_id, "update": update}),
+    };
+    if let Some(object) = raw_payload.as_object_mut() {
+        if object.get("sessionId").and_then(Value::as_str).is_none() {
+            object.insert("sessionId".to_string(), json!(session_id));
         }
+        if object.get("update").is_none() {
+            object.insert("update".to_string(), update.clone());
+        }
+    }
+    let mut payload = json!({
+        "threadId": thread_id,
+        "turnId": turn_id,
+        "usage": base_usage,
+        "raw": {
+            "source": "acp.jsonrpc",
+            "method": "session/update",
+            "payload": raw_payload,
+        },
+    });
+    if let Some(generation) = lifecycle_generation.filter(|generation| !generation.is_empty())
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert("lifecycleGeneration".to_string(), json!(generation));
+    }
+    if let Err(error) = append_event(
+        conn,
+        thread_id,
+        "thread.token-usage.updated",
+        &iso_now_ms(),
+        payload,
+    ) {
+        eprintln!("acp_runner: usage event failed: {}", error.0);
     }
     Ok(true)
 }
@@ -8433,6 +8477,7 @@ fn run_turn(
                                 &t_id,
                                 provider,
                                 &session_id,
+                                session_generation.as_deref(),
                                 &update,
                                 Some(&raw_params),
                                 true,
@@ -8602,6 +8647,7 @@ fn run_turn(
                 thread_id,
                 &session_id_out,
                 provider,
+                session_generation.as_deref(),
                 text_tracker.clone(),
                 Some(reasoning.clone()),
             );
@@ -8689,12 +8735,23 @@ fn run_turn(
     } else {
         None
     };
-    let activity_usage = if captured_usage.is_some() || prompt_model_usage.is_some() {
-        Some(json!({
-            "usage": captured_usage.clone().unwrap_or(Value::Null),
-            "modelUsage": prompt_model_usage.clone().unwrap_or(Value::Null),
-            "totalCostUsd": acp_total_cost_usd(captured_usage.as_ref()),
-        }))
+    let session_cost_usd =
+        acp_session_cost_usd(&conn, thread_id, &session_id_out, session_generation.as_deref());
+    let activity_usage = if captured_usage.is_some()
+        || prompt_model_usage.is_some()
+        || session_cost_usd.is_some()
+    {
+        let mut usage = serde_json::Map::new();
+        if let Some(captured) = captured_usage.clone() {
+            usage.insert("usage".to_string(), captured);
+        }
+        if let Some(model_usage) = prompt_model_usage.clone() {
+            usage.insert("modelUsage".to_string(), model_usage);
+        }
+        if let Some(cost) = session_cost_usd {
+            usage.insert("cumulativeCostUsd".to_string(), json!(cost));
+        }
+        Some(Value::Object(usage))
     } else {
         None
     };
@@ -8850,26 +8907,59 @@ mod tests {
     }
 
     #[test]
-    fn acp_cost_patch_replaces_retains_and_clears() {
-        let first_update = json!({
-            "used": 10,
-            "size": 100,
-            "cost": {"amount": 0.045, "currency": "USD"},
-        });
-        let mut first = acp_usage_snapshot(&first_update).unwrap();
-        apply_acp_cost_patch(&mut first, &first_update, None);
-        assert_eq!(first["costAmount"], json!(0.045));
-        assert_eq!(acp_total_cost_usd(Some(&first)), json!(0.045));
+    fn acp_cost_reads_only_finite_non_negative_usd_totals() {
+        assert_eq!(
+            read_acp_usd_cost(&json!({"cost": {"amount": 0.045, "currency": "USD"}})),
+            Some(0.045)
+        );
+        assert_eq!(
+            read_acp_usd_cost(&json!({"cost": {"amount": 0.0, "currency": "usd"}})),
+            Some(0.0)
+        );
+        assert_eq!(
+            read_acp_usd_cost(&json!({"cost": {"amount": 99, "currency": "EUR"}})),
+            None
+        );
+        assert_eq!(
+            read_acp_usd_cost(&json!({"cost": {"amount": -1, "currency": "USD"}})),
+            None
+        );
+        assert_eq!(
+            read_acp_usd_cost(&json!({"cost": {"amount": "x", "currency": "USD"}})),
+            None
+        );
+        assert_eq!(read_acp_usd_cost(&json!({"cost": {"amount": 1}})), None);
+        assert_eq!(read_acp_usd_cost(&json!({"cost": null})), None);
+        assert_eq!(read_acp_usd_cost(&json!({"used": 20})), None);
+    }
 
-        let second_update = json!({"used": 20, "size": 100});
-        let mut second = acp_usage_snapshot(&second_update).unwrap();
-        apply_acp_cost_patch(&mut second, &second_update, Some(&first));
-        assert_eq!(second["costAmount"], json!(0.045));
-
-        let cleared_update = json!({"used": 30, "size": 100, "cost": null});
-        let mut cleared = acp_usage_snapshot(&cleared_update).unwrap();
-        apply_acp_cost_patch(&mut cleared, &cleared_update, Some(&second));
-        assert!(cleared.get("costAmount").is_none());
+    #[test]
+    fn usage_session_id_follows_upstream_provider_refs_rule() {
+        assert_eq!(
+            usage_session_id("cursor", Some("native-session"), Some("generation-1")),
+            Some("native-session".to_string())
+        );
+        assert_eq!(
+            usage_session_id("codex", Some("native-session"), Some("generation-1")),
+            Some("native-session".to_string())
+        );
+        assert_eq!(
+            usage_session_id("antigravity", Some("native-session"), Some("generation-1")),
+            Some("native-session:generation-1".to_string())
+        );
+        assert_eq!(
+            usage_session_id("devin", Some("native-session"), None),
+            Some("native-session".to_string())
+        );
+        assert_eq!(
+            usage_session_id("antigravity", Some("native-session"), Some("")),
+            Some("native-session".to_string())
+        );
+        assert_eq!(usage_session_id("cursor", None, Some("generation-1")), None);
+        assert_eq!(
+            usage_session_id("devin", Some(""), Some("generation-1")),
+            Some(":generation-1".to_string())
+        );
     }
 
     #[cfg(windows)]
@@ -10827,6 +10917,7 @@ mod tests {
             "cursor",
             "late-acp-session-test",
             None,
+            None,
             &update,
             532
         ));
@@ -10841,6 +10932,7 @@ mod tests {
             key,
             "late-acp-session-test",
             "cursor",
+            None,
             tracker.clone(),
             None,
         );
@@ -11236,6 +11328,7 @@ mod tests {
             &tracker,
             "cursor",
             "late-acp-reasoning-session",
+            None,
             Some(&reasoning),
             &update,
             701
@@ -11252,6 +11345,7 @@ mod tests {
             key,
             "late-acp-reasoning-session",
             "cursor",
+            None,
             tracker.clone(),
             Some(reasoning.clone()),
         );
@@ -11319,6 +11413,7 @@ mod tests {
                 turn,
                 "cursor",
                 "session-1",
+                Some("gen-usage"),
                 &first,
                 None,
                 true,
@@ -11340,9 +11435,13 @@ mod tests {
         assert_eq!(rows[0].1["usageSessionId"], json!("session-1"));
         assert_eq!(activity_event_count(&conn), 1);
         assert_eq!(event_count(&conn, "thread.token-usage.updated"), 1);
+        assert_eq!(
+            acp_session_cost_usd(&conn, "thread", "session-1", Some("gen-usage")),
+            Some(0.2)
+        );
 
-        // Identical consecutive snapshots emit neither another activity nor
-        // another usage event.
+        // Identical consecutive snapshots keep the projected activity deduped
+        // while still journaling the runtime usage event upstream.
         assert!(
             apply_acp_usage_update(
                 &conn,
@@ -11350,6 +11449,7 @@ mod tests {
                 turn,
                 "cursor",
                 "session-1",
+                Some("gen-usage"),
                 &first,
                 None,
                 true,
@@ -11358,10 +11458,10 @@ mod tests {
         );
         assert_eq!(context_window_rows(&conn).len(), 1);
         assert_eq!(activity_event_count(&conn), 1);
-        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 1);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 2);
 
-        // A changed snapshot appends a new row; the cost patch carries forward
-        // to the turn's live usage state.
+        // A changed snapshot appends a new row; the session cost carries
+        // forward even though this update omits the cost field.
         let changed = json!({"sessionUpdate": "usage_update", "size": 1_000_000, "used": 43_000});
         assert!(
             apply_acp_usage_update(
@@ -11370,6 +11470,7 @@ mod tests {
                 turn,
                 "cursor",
                 "session-1",
+                Some("gen-usage"),
                 &changed,
                 None,
                 true,
@@ -11381,14 +11482,19 @@ mod tests {
         assert_eq!(rows[1].1["usedTokens"], json!(43_000));
         assert_eq!(rows[1].1["usageSessionId"], json!("session-1"));
         assert_eq!(activity_event_count(&conn), 2);
-        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 2);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 3);
+        assert_eq!(
+            acp_session_cost_usd(&conn, "thread", "session-1", Some("gen-usage")),
+            Some(0.2)
+        );
         let live_usage = TURN_USAGE
             .lock()
             .unwrap()
             .get(turn)
             .cloned()
             .expect("live turn usage cached");
-        assert_eq!(live_usage["costAmount"], json!(0.2));
+        assert_eq!(live_usage["usedTokens"], json!(43_000));
+        assert!(live_usage.get("costAmount").is_none());
         TURN_USAGE.lock().unwrap().remove(turn);
 
         // A zero-percent snapshot with a known window is still projected.
@@ -11400,6 +11506,7 @@ mod tests {
                 turn,
                 "cursor",
                 "session-1",
+                Some("gen-usage"),
                 &zero,
                 None,
                 true,
@@ -11438,6 +11545,7 @@ mod tests {
             &tracker,
             "cursor",
             "late-usage-session",
+            Some("gen-late-usage"),
             None,
             &update,
             812,
@@ -11455,13 +11563,15 @@ mod tests {
             usage_events_before + 1
         );
 
-        // Duplicate late usage preserves the settled message and emits nothing.
+        // Duplicate late usage preserves the settled message and projection
+        // activity while still journaling the runtime usage event.
         assert!(apply_late_acp_update(
             &conn,
             "thread",
             &tracker,
             "cursor",
             "late-usage-session",
+            Some("gen-late-usage"),
             None,
             &update,
             813,
@@ -11470,9 +11580,238 @@ mod tests {
         assert_eq!(activity_event_count(&conn), activities_before + 1);
         assert_eq!(
             event_count(&conn, "thread.token-usage.updated"),
-            usage_events_before + 1
+            usage_events_before + 2
         );
         assert_eq!(message_sent_payloads(&conn), settled_messages);
         assert_eq!(message_row(&conn, "late-usage-msg").unwrap(), settled_row);
+    }
+
+    #[test]
+    fn acp_usage_session_id_is_omitted_for_non_cursor_acp_providers() {
+        let conn = assistant_completion_test_conn();
+        let update = json!({"sessionUpdate": "usage_update", "size": 1_000, "used": 400});
+        assert!(
+            apply_acp_usage_update(
+                &conn,
+                "thread",
+                "turn-antigravity",
+                "antigravity",
+                "native-session",
+                Some("generation-after-restart"),
+                &update,
+                None,
+                true,
+            )
+            .unwrap()
+        );
+        let rows = context_window_rows(&conn);
+        assert!(rows.last().unwrap().1.get("usageSessionId").is_none());
+        assert!(
+            apply_acp_usage_update(
+                &conn,
+                "thread",
+                "turn-cursor",
+                "cursor",
+                "native-session",
+                Some("generation-after-restart"),
+                &update,
+                None,
+                true,
+            )
+            .unwrap()
+        );
+        let rows = context_window_rows(&conn);
+        assert_eq!(rows.last().unwrap().1["usageSessionId"], json!("native-session"));
+        TURN_USAGE.lock().unwrap().remove("turn-antigravity");
+        TURN_USAGE.lock().unwrap().remove("turn-cursor");
+    }
+
+    #[test]
+    fn acp_session_cost_carries_forward_and_ignores_non_usd_updates() {
+        let conn = assistant_completion_test_conn();
+        let turn = "turn-cost-carry";
+        let generation = "gen-cost";
+        let paid = json!({
+            "sessionUpdate": "usage_update",
+            "size": 1_000,
+            "used": 100,
+            "cost": {"amount": 0.2, "currency": "USD"},
+        });
+        assert!(
+            apply_acp_usage_update(
+                &conn,
+                "thread",
+                turn,
+                "cursor",
+                "cost-session",
+                Some(generation),
+                &paid,
+                None,
+                true,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            acp_session_cost_usd(&conn, "thread", "cost-session", Some(generation)),
+            Some(0.2)
+        );
+
+        let carried = json!({"sessionUpdate": "usage_update", "size": 1_000, "used": 200});
+        let carried_raw = json!({"sessionId": "cost-session", "update": carried});
+        assert!(
+            apply_acp_usage_update(
+                &conn,
+                "thread",
+                turn,
+                "cursor",
+                "cost-session",
+                Some(generation),
+                &carried,
+                Some(&carried_raw),
+                true,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            acp_session_cost_usd(&conn, "thread", "cost-session", Some(generation)),
+            Some(0.2)
+        );
+
+        // Non-USD and negative costs are ignored, not treated as a reset.
+        let eur = json!({
+            "sessionUpdate": "usage_update",
+            "size": 1_000,
+            "used": 300,
+            "cost": {"amount": 99, "currency": "EUR"},
+        });
+        assert!(
+            apply_acp_usage_update(
+                &conn,
+                "thread",
+                turn,
+                "cursor",
+                "cost-session",
+                Some(generation),
+                &eur,
+                None,
+                true,
+            )
+            .unwrap()
+        );
+        let negative = json!({
+            "sessionUpdate": "usage_update",
+            "size": 1_000,
+            "used": 400,
+            "cost": {"amount": -1, "currency": "USD"},
+        });
+        assert!(
+            apply_acp_usage_update(
+                &conn,
+                "thread",
+                turn,
+                "cursor",
+                "cost-session",
+                Some(generation),
+                &negative,
+                None,
+                true,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            acp_session_cost_usd(&conn, "thread", "cost-session", Some(generation)),
+            Some(0.2)
+        );
+
+        // A late update can advance the session cost, and a cost-less late
+        // update keeps it.
+        let tracker = AssistantTextTracker::new(false, "thread", "cost-msg", "turn");
+        let late_cost = json!({
+            "sessionUpdate": "usage_update",
+            "size": 1_000,
+            "used": 500,
+            "cost": {"amount": 0.45, "currency": "USD"},
+        });
+        assert!(apply_late_acp_update(
+            &conn,
+            "thread",
+            &tracker,
+            "cursor",
+            "cost-session",
+            Some(generation),
+            None,
+            &late_cost,
+            901,
+        ));
+        assert_eq!(
+            acp_session_cost_usd(&conn, "thread", "cost-session", Some(generation)),
+            Some(0.45)
+        );
+        let late_no_cost = json!({"sessionUpdate": "usage_update", "size": 1_000, "used": 600});
+        assert!(apply_late_acp_update(
+            &conn,
+            "thread",
+            &tracker,
+            "cursor",
+            "cost-session",
+            Some(generation),
+            None,
+            &late_no_cost,
+            902,
+        ));
+        assert_eq!(
+            acp_session_cost_usd(&conn, "thread", "cost-session", Some(generation)),
+            Some(0.45)
+        );
+
+        // A fresh lifecycle generation starts without the old session total.
+        let fresh = json!({"sessionUpdate": "usage_update", "size": 1_000, "used": 700});
+        assert!(
+            apply_acp_usage_update(
+                &conn,
+                "thread",
+                "turn-cost-fresh",
+                "cursor",
+                "cost-session",
+                Some("gen-fresh"),
+                &fresh,
+                None,
+                true,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            acp_session_cost_usd(&conn, "thread", "cost-session", Some("gen-fresh")),
+            None
+        );
+        TURN_USAGE.lock().unwrap().remove(turn);
+        TURN_USAGE.lock().unwrap().remove("turn-cost-fresh");
+    }
+
+    #[test]
+    fn acp_turn_completed_activity_preserves_cumulative_session_cost() {
+        let conn = assistant_completion_test_conn();
+        crate::claude_runner::write_turn_completed_activity(
+            &conn,
+            "thread",
+            "turn-cost-done",
+            "completed",
+            "cursor",
+            Some(&json!({"usage": {"usedTokens": 10}, "cumulativeCostUsd": 0.45})),
+            None,
+        );
+        let payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM projection_thread_activities \
+                 WHERE thread_id = 'thread' AND kind = 'turn.completed' \
+                 ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let payload: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["provider"], json!("cursor"));
+        assert_eq!(payload["cumulativeCostUsd"], json!(0.45));
+        assert!(payload.get("totalCostUsd").is_none());
     }
 }

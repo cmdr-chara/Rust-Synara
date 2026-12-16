@@ -25,7 +25,7 @@ use crate::acp_runner::{
     next_provider_runtime_sequence, readable_reasoning_detail, redact_sensitive_json_fields,
     requested_mcp_tool_call_presentation, requested_permission_profile, session_set_event,
     set_session, set_turn_state, truncate_activity_detail, turn_start_delivery_mode,
-    upsert_reasoning_activity,
+    upsert_reasoning_activity, usage_session_id,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
@@ -1120,33 +1120,37 @@ fn apply_codex_live_token_usage(
     let Some(usage) = normalize_codex_token_usage(source) else {
         return Ok(false);
     };
-    if append_context_window_updated(
+    let usage_session = usage_session_id(
+        "codex",
+        (!provider_thread_id.is_empty()).then_some(provider_thread_id),
+        None,
+    );
+    let _activity_changed = append_context_window_updated(
         conn,
         thread_id,
         turn_id,
         "codex",
         &usage,
-        Some(provider_thread_id),
-    )? {
-        let payload = json!({
-            "threadId": thread_id,
-            "turnId": turn_id,
-            "usage": usage,
-            "raw": {
-                "source": "codex.app-server.notification",
-                "method": "thread/tokenUsage/updated",
-                "payload": params,
-            },
-        });
-        if let Err(error) = append_event(
-            conn,
-            thread_id,
-            "thread.token-usage.updated",
-            &iso_now_ms(),
-            payload,
-        ) {
-            eprintln!("codex_runner: usage event failed: {}", error.0);
-        }
+        usage_session.as_deref(),
+    )?;
+    let payload = json!({
+        "threadId": thread_id,
+        "turnId": turn_id,
+        "usage": usage,
+        "raw": {
+            "source": "codex.app-server.notification",
+            "method": "thread/tokenUsage/updated",
+            "payload": params,
+        },
+    });
+    if let Err(error) = append_event(
+        conn,
+        thread_id,
+        "thread.token-usage.updated",
+        &iso_now_ms(),
+        payload,
+    ) {
+        eprintln!("codex_runner: usage event failed: {}", error.0);
     }
     Ok(true)
 }
@@ -1611,14 +1615,38 @@ fn try_apply_codex_late_runtime_event(
         let Some(usage) = normalize_codex_token_usage(source) else {
             return Ok(false);
         };
-        append_context_window_updated(
+        let usage_session = usage_session_id(
+            "codex",
+            (!provider_thread_id.is_empty()).then_some(provider_thread_id.as_str()),
+            None,
+        );
+        let _activity_changed = append_context_window_updated(
             conn,
             thread_id,
             tracker.turn_id(),
             "codex",
             &usage,
-            Some(&provider_thread_id),
+            usage_session.as_deref(),
         )?;
+        let payload = json!({
+            "threadId": thread_id,
+            "turnId": tracker.turn_id(),
+            "usage": usage,
+            "raw": {
+                "source": "codex.app-server.notification",
+                "method": method,
+                "payload": params,
+            },
+        });
+        if let Err(error) = append_event(
+            conn,
+            thread_id,
+            "thread.token-usage.updated",
+            &iso_now_ms(),
+            payload,
+        ) {
+            eprintln!("codex_runner: late usage event failed: {}", error.0);
+        }
         return Ok(true);
     }
     let attachments_dir = crate::provider_attachments::attachments_dir();
@@ -5933,8 +5961,8 @@ exec python3 '{}' \"$@\"
         assert_eq!(activity_event_count(&conn), 1);
         assert_eq!(event_count(&conn, "thread.token-usage.updated"), 1);
 
-        // Repeating the same snapshot appends neither another activity nor
-        // another usage event.
+        // Repeating the same snapshot keeps the projected activity deduped
+        // while still journaling the runtime usage event upstream.
         assert!(super::apply_codex_live_token_usage(
             &conn,
             "thread",
@@ -5945,7 +5973,7 @@ exec python3 '{}' \"$@\"
         .unwrap());
         assert_eq!(context_window_rows(&conn, "thread").len(), 1);
         assert_eq!(activity_event_count(&conn), 1);
-        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 1);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 2);
 
         let mut changed = params.clone();
         changed["tokenUsage"]["last"]["totalTokens"] = json!(200);
@@ -5961,7 +5989,7 @@ exec python3 '{}' \"$@\"
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].1["usedTokens"], json!(200));
         assert_eq!(activity_event_count(&conn), 2);
-        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 2);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 3);
     }
 
     #[test]
@@ -6016,6 +6044,7 @@ exec python3 '{}' \"$@\"
         assert_eq!(rows[0].1["provider"], json!("codex"));
         assert_eq!(rows[0].1["usageSessionId"], json!("provider-thread-1"));
         assert_eq!(activity_event_count(&conn), 1);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 1);
         assert!(assistant_delivery_test_payloads(&conn).is_empty());
         assert_eq!(
             assistant_delivery_test_row(&conn, "late-codex-msg").unwrap(),
@@ -6035,8 +6064,10 @@ exec python3 '{}' \"$@\"
         .unwrap());
         assert_eq!(context_window_rows(&conn, "thread").len(), 1);
         assert_eq!(activity_event_count(&conn), 1);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 1);
 
-        // Repeating the snapshot leaves the settled message and activity intact.
+        // Repeating the snapshot leaves the settled message and activity intact,
+        // while the runtime usage event is still journaled upstream.
         assert!(super::try_apply_codex_late_runtime_event(
             &conn,
             key,
@@ -6047,6 +6078,7 @@ exec python3 '{}' \"$@\"
         .unwrap());
         assert_eq!(context_window_rows(&conn, "thread").len(), 1);
         assert_eq!(activity_event_count(&conn), 1);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 2);
         assert_eq!(
             assistant_delivery_test_row(&conn, "late-codex-msg").unwrap(),
             ("Settled.".to_string(), 0)
@@ -6066,6 +6098,7 @@ exec python3 '{}' \"$@\"
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].1["usedTokens"], json!(260));
         assert_eq!(activity_event_count(&conn), 2);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 3);
         assert_eq!(
             assistant_delivery_test_row(&conn, "late-codex-msg").unwrap(),
             ("Settled.".to_string(), 0)

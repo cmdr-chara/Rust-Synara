@@ -1370,6 +1370,7 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
         }
     }
     let mut cost_rows: Vec<Value> = Vec::new();
+    let mut latest_cumulative_cost: HashMap<(String, String), f64> = HashMap::new();
     for row in query_rows(
         conn,
         "SELECT thread_id AS threadId, turn_id AS turnId, created_at AS createdAt, payload_json \
@@ -1388,16 +1389,31 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
         let (pid, title) = project_of(&thread);
         let key = format!("{}\u{0}{}", thread, s(member(&row, "turnId")).unwrap_or(""));
         let ms = turn_sel.get(&key).cloned().unwrap_or(Value::Null);
-        // Reported cost rows (any provider emitting totalCostUsd).
-        if let Some(cost) = member(&payload, "totalCostUsd").as_f64()
-            && cost > 0.0
+        let payload_provider = s(member(&payload, "provider")).unwrap_or("").to_string();
+        let provider = s(member(&payload, "provider"))
+            .map(str::to_string)
+            .or_else(|| str_field(&ms, "provider"))
+            .unwrap_or_else(|| "unknown".into());
+        // `totalCostUsd` is one turn's cost; `cumulativeCostUsd` (ACP, Cursor)
+        // is a running session total, so each turn costs its increase over the
+        // same provider's previous total in the thread.
+        let cost = if let Some(cumulative) = member(&payload, "cumulativeCostUsd")
+            .as_f64()
+            .filter(|value| value.is_finite())
         {
+            let cost_key = (thread.clone(), payload_provider);
+            let delta = match latest_cumulative_cost.get(&cost_key) {
+                Some(previous) if cumulative >= *previous => cumulative - *previous,
+                _ => cumulative,
+            };
+            latest_cumulative_cost.insert(cost_key, cumulative);
+            Some(delta)
+        } else {
+            member(&payload, "totalCostUsd").as_f64()
+        };
+        if let Some(cost) = cost.filter(|cost| cost.is_finite() && *cost > 0.0) {
             let hour_ms = date_parse_ms(&created_at);
             if hour_ms.is_finite() {
-                let provider = s(member(&payload, "provider"))
-                    .map(str::to_string)
-                    .or_else(|| str_field(&ms, "provider"))
-                    .unwrap_or_else(|| "unknown".into());
                 cost_rows.push(json!({
                     "hour": hour_bucket(hour_ms),
                     "provider": provider,
@@ -1597,6 +1613,7 @@ fn get_thread_costs(payload: &Value) -> Result<Value, WsErr> {
         last_at: String,
     }
     let mut by_thread: std::collections::HashMap<String, Agg> = std::collections::HashMap::new();
+    let mut latest_cumulative_cost: HashMap<(String, String), f64> = HashMap::new();
     for row in rows {
         let Some(thread) = s(member(&row, "thread_id")).map(str::to_string) else {
             continue;
@@ -1611,6 +1628,21 @@ fn get_thread_costs(payload: &Value) -> Result<Value, WsErr> {
             s(member(&row, "payload_json")).and_then(|t| serde_json::from_str::<Value>(t).ok())
         else {
             continue;
+        };
+        let payload_provider = s(member(&p, "provider")).unwrap_or("").to_string();
+        let cost = if let Some(cumulative) = member(&p, "cumulativeCostUsd")
+            .as_f64()
+            .filter(|value| value.is_finite())
+        {
+            let cost_key = (thread.clone(), payload_provider);
+            let delta = match latest_cumulative_cost.get(&cost_key) {
+                Some(previous) if cumulative >= *previous => cumulative - *previous,
+                _ => cumulative,
+            };
+            latest_cumulative_cost.insert(cost_key, cumulative);
+            Some(delta)
+        } else {
+            member(&p, "totalCostUsd").as_f64()
         };
         let agg = by_thread.entry(thread.clone()).or_insert_with(|| Agg {
             cost: 0.0,
@@ -1627,7 +1659,7 @@ fn get_thread_costs(payload: &Value) -> Result<Value, WsErr> {
         if let Some(provider) = s(member(&p, "provider")) {
             agg.providers.insert(provider.to_string());
         }
-        if let Some(cost) = member(&p, "totalCostUsd").as_f64() {
+        if let Some(cost) = cost {
             agg.cost += cost;
         }
         if let Some(usage) = member(&p, "modelUsage").as_object() {
