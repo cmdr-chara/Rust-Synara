@@ -1334,7 +1334,15 @@ async fn intercept_todo(
             {
                 return;
             }
-            while let Ok(event) = rx.recv().await {
+            loop {
+                let event = match rx.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Dropped live events are repaired by resending a fresh snapshot.
+                        crate::projects_devserver::current_snapshot()
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                };
                 let chunk =
                     serde_json::json!({"_tag": "Chunk", "requestId": rid, "values": [event]});
                 if tx

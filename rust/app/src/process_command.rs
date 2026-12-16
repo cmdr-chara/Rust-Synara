@@ -250,6 +250,117 @@ pub(crate) fn terminate_process_id(pid: u32) {
     }
 }
 
+/// Terminate a background process and its descendants. Windows uses
+/// `taskkill /T /F`; Unix walks the live process tree before killing leaves so
+/// shell children cannot be reparented out of reach.
+pub(crate) fn terminate_process_tree_id(pid: u32) {
+    #[cfg(windows)]
+    {
+        terminate_process_id(pid);
+    }
+    #[cfg(not(windows))]
+    {
+        let mut system = sysinfo::System::new();
+        system.refresh_processes();
+        let mut children: std::collections::HashMap<u32, Vec<u32>> =
+            std::collections::HashMap::new();
+        for (child_pid, process) in system.processes() {
+            let parent = process.parent().map(|parent| parent.as_u32()).unwrap_or(0);
+            children.entry(parent).or_default().push(child_pid.as_u32());
+        }
+        let mut stack = vec![pid];
+        let mut order = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            order.push(current);
+            if let Some(descendants) = children.get(&current) {
+                stack.extend(descendants.iter().copied());
+            }
+        }
+        for target in order.into_iter().rev() {
+            unsafe {
+                libc::kill(target as i32, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Spawn a detached background shell command. Windows follows the terminal
+/// default shell (PowerShell, then ComSpec/cmd.exe fallback); Unix uses sh -c.
+pub(crate) fn spawn_shell_child(
+    command: &str,
+    cwd: &std::path::Path,
+    env: &[(String, String)],
+) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let comspec = std::env::var("ComSpec")
+            .ok()
+            .or_else(|| std::env::var("COMSPEC").ok());
+        let mut attempts: Vec<(String, Vec<String>)> = Vec::new();
+        let mut push_attempt = |program: String, args: Vec<String>| {
+            if !attempts
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(&program))
+            {
+                attempts.push((program, args));
+            }
+        };
+        push_attempt(
+            "powershell.exe".to_string(),
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                command.to_string(),
+            ],
+        );
+        if let Some(comspec) = comspec {
+            push_attempt(comspec, vec!["/C".to_string(), command.to_string()]);
+        }
+        push_attempt(
+            "cmd.exe".to_string(),
+            vec!["/C".to_string(), command.to_string()],
+        );
+        let mut last_error = None;
+        for (program, args) in attempts {
+            let mut cmd = std::process::Command::new(&program);
+            cmd.args(&args);
+            cmd.current_dir(cwd);
+            for (key, value) in env {
+                cmd.env(key, value);
+            }
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            match cmd.spawn() {
+                Ok(child) => return Ok(child),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| std::io::Error::other("no shell available for dev server")))
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(command);
+        cmd.current_dir(cwd);
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    }
+}
+
 pub(crate) fn run_command_with_timeout(
     command: std::process::Command,
     timeout: std::time::Duration,
