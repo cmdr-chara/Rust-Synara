@@ -323,15 +323,32 @@ fn provision_checkout(
     provisioning_result
 }
 
-fn canonicalize_project_workspace_root(workspace_root: &str) -> Result<String, WsErr> {
+pub(crate) fn canonicalize_project_workspace_root(
+    workspace_root: &str,
+    create_if_missing: bool,
+) -> Result<String, WsErr> {
     let expanded = expand_home(workspace_root.trim());
     let resolved = resolve_upstream_path(&expanded);
     let normalized = resolved.to_string_lossy().to_string();
     if !resolved.exists() {
-        return Err(WsErr(
-            format!("Project directory does not exist: {normalized}"),
-            None,
-        ));
+        if !create_if_missing {
+            return Err(WsErr(
+                format!("Project directory does not exist: {normalized}"),
+                None,
+            ));
+        }
+        std::fs::create_dir_all(&resolved).map_err(|_| {
+            WsErr(
+                format!("Failed to create project directory: {normalized}"),
+                None,
+            )
+        })?;
+        if !resolved.exists() {
+            return Err(WsErr(
+                format!("Failed to create project directory: {normalized}"),
+                None,
+            ));
+        }
     }
     if !resolved.is_dir() {
         return Err(WsErr(
@@ -360,7 +377,7 @@ fn register_checkout(
     );
     let mut registration_committed = false;
     let registration = (|| {
-        let workspace_root = canonicalize_project_workspace_root(&checkout.workspace_root)?;
+        let workspace_root = canonicalize_project_workspace_root(&checkout.workspace_root, false)?;
         let existing = find_registered_project_id(&workspace_root)?;
         let project_id = if let Some(existing) = existing {
             existing
@@ -1387,10 +1404,11 @@ fn current_drive() -> Option<String> {
 fn resolve_upstream_path(input: &str) -> PathBuf {
     if cfg!(target_os = "windows") && is_drive_rooted_without_drive(input) {
         if let Some(drive) = current_drive() {
-            return PathBuf::from(format!("{drive}{input}"));
+            return std::path::absolute(format!("{drive}{input}"))
+                .unwrap_or_else(|_| PathBuf::from(format!("{drive}{input}")));
         }
     }
-    PathBuf::from(input)
+    std::path::absolute(input).unwrap_or_else(|_| PathBuf::from(input))
 }
 
 fn home_dir() -> String {

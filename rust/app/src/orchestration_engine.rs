@@ -1419,7 +1419,8 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             .get("command")
             .and_then(Value::as_object)
             .ok_or_else(|| err("orchestration.settleTurnDispatch expects a command object"))?;
-        return settle_turn_dispatch(command);
+        let normalized_project_command = normalize_project_command_workspace(command)?;
+        return settle_turn_dispatch(normalized_project_command.as_ref().unwrap_or(command));
     }
     let command = payload
         .as_object()
@@ -1428,6 +1429,8 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| err("orchestration.dispatchCommand payload is missing type"))?;
+    let normalized_project_command = normalize_project_command_workspace(command)?;
+    let command = normalized_project_command.as_ref().unwrap_or(command);
     match command_type {
         "thread.create" => thread_create(command),
         "thread.handoff.create" => lineage_create(command, true),
@@ -5066,6 +5069,66 @@ fn pinned_message(command: &Map<String, Value>, op: &str) -> Result<Value, WsErr
         ],
     )?;
     Ok(json!({ "sequence": seq }))
+}
+
+// ---- dispatch command project workspace normalization ----
+
+fn canonicalize_additional_project_folders(
+    command: &Map<String, Value>,
+    normalized: &mut Map<String, Value>,
+) -> Result<(), WsErr> {
+    let Some(folders) = command.get("additionalFolders").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut canonical = Vec::with_capacity(folders.len());
+    for folder in folders {
+        if let Some(folder) = folder.as_str() {
+            canonical.push(json!(
+                crate::projects_provision::canonicalize_project_workspace_root(folder, false)?
+            ));
+        } else {
+            canonical.push(folder.clone());
+        }
+    }
+    normalized.insert("additionalFolders".into(), Value::Array(canonical));
+    Ok(())
+}
+
+/// First upstream normalizeDispatchCommand slice: project workspace roots and
+/// extra folders entering through the public dispatch boundary are canonical
+/// before validation or journaling. Group-root derivation, managed workspace
+/// scaffolding, and attachment normalization are separate upstream slices.
+fn normalize_project_command_workspace(
+    command: &Map<String, Value>,
+) -> Result<Option<Map<String, Value>>, WsErr> {
+    let command_type = command.get("type").and_then(Value::as_str);
+    let is_create = command_type == Some("project.create");
+    let is_meta = command_type == Some("project.meta.update");
+    if !is_create && !is_meta {
+        return Ok(None);
+    }
+    if is_meta
+        && !command.contains_key("workspaceRoot")
+        && !command.contains_key("additionalFolders")
+    {
+        return Ok(None);
+    }
+
+    let mut normalized = command.clone();
+    if let Some(workspace_root) = s(command, "workspaceRoot") {
+        let create_if_missing = command
+            .get("createWorkspaceRootIfMissing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let canonical = crate::projects_provision::canonicalize_project_workspace_root(
+            &workspace_root,
+            create_if_missing,
+        )?;
+        normalized.insert("workspaceRoot".into(), json!(canonical));
+        normalized.insert("createWorkspaceRootIfMissing".into(), json!(create_if_missing));
+    }
+    canonicalize_additional_project_folders(command, &mut normalized)?;
+    Ok(Some(normalized))
 }
 
 // ---- project.create ----
@@ -12811,6 +12874,92 @@ mod claude_cache_review_assessment_tests {
         assert!(claude_cache_compaction_message_unavailable(&conn, "t", &review));
         let wrong_message = json!({"sourceEventSequence": 1, "messageId": "other"});
         assert!(!claude_cache_source_event_valid(&conn, "t", &wrong_message));
+    }
+
+    #[test]
+    fn project_dispatch_workspace_normalization_matches_upstream_create_and_meta() {
+        fn display(path: &std::path::Path) -> String {
+            let text = path
+                .canonicalize()
+                .unwrap_or_else(|_| path.to_path_buf())
+                .to_string_lossy()
+                .to_string();
+            text.strip_prefix("\\\\?\\")
+                .map(str::to_string)
+                .unwrap_or(text)
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("synara-project-normalize-{}", uuid_v4()));
+        let extra = base.join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        let create_root_input = base
+            .join("missing")
+            .join("..")
+            .join("created")
+            .to_string_lossy()
+            .to_string();
+        let create_extra_input = base
+            .join("extra")
+            .join("..")
+            .join("extra")
+            .to_string_lossy()
+            .to_string();
+        let create = json!({
+            "type": "project.create",
+            "workspaceRoot": create_root_input,
+            "additionalFolders": [create_extra_input],
+            "createWorkspaceRootIfMissing": true,
+        });
+        let normalized = normalize_project_command_workspace(create.as_object().unwrap())
+            .unwrap()
+            .expect("project.create must be normalized");
+        let created = base.join("created");
+        assert_eq!(
+            normalized.get("workspaceRoot").and_then(Value::as_str),
+            Some(display(&created).as_str())
+        );
+        assert!(created.is_dir());
+        assert_eq!(
+            normalized
+                .get("additionalFolders")
+                .and_then(Value::as_array)
+                .and_then(|folders| folders.first())
+                .and_then(Value::as_str),
+            Some(display(&extra).as_str())
+        );
+        assert_eq!(
+            normalized.get("createWorkspaceRootIfMissing").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let missing_input = base
+            .join("missing")
+            .join("..")
+            .join("missing-no-create")
+            .to_string_lossy()
+            .to_string();
+        let missing = json!({
+            "type": "project.meta.update",
+            "workspaceRoot": missing_input,
+        });
+        let error = normalize_project_command_workspace(missing.as_object().unwrap())
+            .expect_err("missing meta workspace must fail before dispatch");
+        let expected = std::path::absolute(base.join("missing-no-create"))
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            error.0,
+            format!("Project directory does not exist: {expected}")
+        );
+        assert!(!base.join("missing-no-create").exists());
+
+        let unrelated = json!({"type": "thread.create"});
+        assert!(normalize_project_command_workspace(unrelated.as_object().unwrap())
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
