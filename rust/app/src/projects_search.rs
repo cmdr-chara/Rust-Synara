@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
@@ -24,6 +24,7 @@ const LOCAL_DEFAULT_LIMIT: usize = 50;
 const INDEX_TTL: Duration = Duration::from_secs(30);
 const WORKSPACE_INDEX_MAX_ENTRIES: usize = 25_000;
 const WORKSPACE_GIT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const GIT_CHECK_IGNORE_MAX_STDIN_BYTES: usize = 256 * 1024;
 const WORKSPACE_GIT_HARDENED_CONFIG_ARGS: [&str; 4] = [
     "-c",
     "core.fsmonitor=false",
@@ -81,16 +82,7 @@ struct GitOutput {
     stdout_truncated: bool,
 }
 
-fn run_git_bounded(root: &Path, args: &[&str]) -> Option<GitOutput> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().ok()?;
+fn finish_git_process(mut child: std::process::Child) -> Option<GitOutput> {
     let mut stdout = Vec::new();
     let mut stdout_truncated = false;
     if let Some(mut pipe) = child.stdout.take() {
@@ -121,6 +113,114 @@ fn run_git_bounded(root: &Path, args: &[&str]) -> Option<GitOutput> {
         stdout,
         stdout_truncated,
     })
+}
+
+fn run_git_bounded(root: &Path, args: &[&str]) -> Option<GitOutput> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let child = command.spawn().ok()?;
+    finish_git_process(child)
+}
+
+fn run_git_bounded_with_stdin(root: &Path, args: &[&str], stdin: Vec<u8>) -> Option<GitOutput> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let writer = child.stdin.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&stdin);
+        })
+    });
+    let output = finish_git_process(child);
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
+    output
+}
+
+/// Drop `relative_paths` that git considers ignored by any `.gitignore` rule
+/// (including tracked files matching an ignore pattern), using
+/// `git check-ignore --no-index -z --stdin` in bounded stdin chunks. On any
+/// subprocess failure the original list is returned unfiltered.
+fn filter_git_ignored_paths(root: &Path, relative_paths: Vec<String>) -> Vec<String> {
+    if relative_paths.is_empty() {
+        return relative_paths;
+    }
+
+    let flush = |chunk: &mut Vec<usize>,
+                 chunk_bytes: &mut usize,
+                 ignored: &mut HashSet<String>|
+     -> bool {
+        if chunk.is_empty() {
+            return true;
+        }
+        let mut stdin = Vec::new();
+        for &index in chunk.iter() {
+            stdin.extend_from_slice(relative_paths[index].as_bytes());
+            stdin.push(0);
+        }
+        chunk.clear();
+        *chunk_bytes = 0;
+
+        let mut args = Vec::from(WORKSPACE_GIT_HARDENED_CONFIG_ARGS);
+        args.extend(["check-ignore", "--no-index", "-z", "--stdin"]);
+        let Some(output) = run_git_bounded_with_stdin(root, &args, stdin) else {
+            return false;
+        };
+        // git-check-ignore exits with 1 when no paths match.
+        match output.status.code() {
+            Some(0) | Some(1) => {}
+            _ => return false,
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for ignored_path in split_null_separated_paths(&stdout, output.stdout_truncated) {
+            ignored.insert(ignored_path);
+        }
+        true
+    };
+
+    let mut ignored: HashSet<String> = HashSet::new();
+    let mut chunk: Vec<usize> = Vec::new();
+    let mut chunk_bytes: usize = 0;
+
+    for (index, relative_path) in relative_paths.iter().enumerate() {
+        let relative_path_bytes = relative_path.len() + 1;
+        if !chunk.is_empty()
+            && chunk_bytes + relative_path_bytes > GIT_CHECK_IGNORE_MAX_STDIN_BYTES
+            && !flush(&mut chunk, &mut chunk_bytes, &mut ignored)
+        {
+            return relative_paths;
+        }
+        chunk.push(index);
+        chunk_bytes += relative_path_bytes;
+        if chunk_bytes >= GIT_CHECK_IGNORE_MAX_STDIN_BYTES
+            && !flush(&mut chunk, &mut chunk_bytes, &mut ignored)
+        {
+            return relative_paths;
+        }
+    }
+    if !flush(&mut chunk, &mut chunk_bytes, &mut ignored) {
+        return relative_paths;
+    }
+    if ignored.is_empty() {
+        return relative_paths;
+    }
+    relative_paths
+        .into_iter()
+        .filter(|relative_path| !ignored.contains(relative_path))
+        .collect()
 }
 
 fn git_entry_list(root: &Path) -> Option<(Vec<IndexEntry>, bool)> {
@@ -164,6 +264,7 @@ fn git_entry_list(root: &Path) -> Option<(Vec<IndexEntry>, bool)> {
             file_paths.push(path);
         }
     }
+    let mut file_paths = filter_git_ignored_paths(root, file_paths);
     let mut directory_set: HashSet<String> = HashSet::new();
     for file_path in &file_paths {
         let segments: Vec<&str> = file_path
@@ -579,6 +680,74 @@ mod tests {
         assert!(!truncated);
         assert!(rels.contains(&"src/keep.ts"));
         assert!(!rels.iter().any(|rel| *rel == "dist" || rel.starts_with("dist/")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn git_index_filters_arbitrary_gitignore_rules() {
+        let dir = temp_dir("gitignore-rules");
+        std::fs::write(dir.join(".gitignore"), "*.log\nignored-dir/\n").expect("write gitignore");
+        write_file(&dir, "src/.gitignore");
+        std::fs::write(dir.join("src/.gitignore"), "generated.ts\n").expect("write nested gitignore");
+        write_file(&dir, "src/keep.ts");
+        write_file(&dir, "tracked.log");
+        write_file(&dir, "ignored-dir/tracked.txt");
+        write_file(&dir, "src/generated.ts");
+        if !run_git(&dir, &["init", "-q"]) {
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        if !run_git(
+            &dir,
+            &[
+                "add",
+                "-f",
+                ".gitignore",
+                "src/.gitignore",
+                "src/keep.ts",
+                "tracked.log",
+                "ignored-dir/tracked.txt",
+                "src/generated.ts",
+            ],
+        ) {
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let (entries, truncated) = git_entry_list(&dir).expect("git index");
+        let rels: Vec<&str> = entries.iter().map(|entry| entry.rel.as_str()).collect();
+        assert!(!truncated);
+        assert!(rels.contains(&"src/keep.ts"));
+        assert!(rels.contains(&"src"));
+        assert!(rels.contains(&".gitignore"));
+        assert!(rels.contains(&"src/.gitignore"));
+        assert!(!rels.contains(&"tracked.log"));
+        assert!(!rels.contains(&"src/generated.ts"));
+        assert!(!rels
+            .iter()
+            .any(|rel| *rel == "ignored-dir" || rel.starts_with("ignored-dir/")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn filter_git_ignored_paths_chunks_large_stdin() {
+        let dir = temp_dir("gitignore-chunk");
+        std::fs::write(dir.join(".gitignore"), "ignored/\n").expect("write gitignore");
+        if !run_git(&dir, &["init", "-q"]) {
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let mut paths: Vec<String> = (0..5000)
+            .map(|index| format!("ignored/{index:05}/{}.ts", "x".repeat(80)))
+            .collect();
+        paths.push("src/keep.ts".to_string());
+        paths.push("docs/readme.md".to_string());
+        let total_bytes: usize = paths.iter().map(|path| path.len() + 1).sum();
+        assert!(total_bytes > GIT_CHECK_IGNORE_MAX_STDIN_BYTES);
+        let filtered = filter_git_ignored_paths(&dir, paths);
+        assert_eq!(
+            filtered,
+            vec!["src/keep.ts".to_string(), "docs/readme.md".to_string()]
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
