@@ -155,6 +155,7 @@ mod units;
 mod usage_limit;
 mod voice_transcription;
 mod web_static;
+mod workspace_scaffold;
 mod ws_relay;
 
 use std::net::SocketAddr;

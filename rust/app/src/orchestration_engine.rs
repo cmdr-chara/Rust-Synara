@@ -1431,7 +1431,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         .ok_or_else(|| err("orchestration.dispatchCommand payload is missing type"))?;
     let normalized_project_command = normalize_project_command_workspace(command)?;
     let command = normalized_project_command.as_ref().unwrap_or(command);
-    match command_type {
+    let result = match command_type {
         "thread.create" => thread_create(command),
         "thread.handoff.create" => lineage_create(command, true),
         "thread.fork.create" => lineage_create(command, false),
@@ -1594,7 +1594,11 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         other => Err(err(format!(
             "orchestration.dispatchCommand {other} is not ported yet (native engine slice)"
         ))),
+    };
+    if result.is_ok() {
+        prepare_workspace_root_after_dispatch(command)?;
     }
+    result
 }
 
 /// One event a decider emits; sequence and stream_version are assigned at commit.
@@ -5179,6 +5183,45 @@ fn resolve_group_workspace_root(
         }
     }
     unreachable!()
+}
+
+fn prepare_workspace_root_after_dispatch(command: &Map<String, Value>) -> Result<(), WsErr> {
+    let command_type = command.get("type").and_then(Value::as_str);
+    if command_type != Some("project.create") && command_type != Some("project.meta.update") {
+        return Ok(());
+    }
+    if command.get("createWorkspaceRootIfMissing").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    let Some(kind) = s(command, "kind") else {
+        return Ok(());
+    };
+    let Some(workspace_root) = s(command, "workspaceRoot") else {
+        return Ok(());
+    };
+    let (_, chat_root, studio_root, groups_root) = crate::server_lifecycle::canonical_workspace_roots();
+    let (configured_root, prepare_when_equal) = match kind.as_str() {
+        "chat" => (chat_root.to_string_lossy().to_string(), false),
+        "studio" => (studio_root.to_string_lossy().to_string(), true),
+        "group" => (groups_root.to_string_lossy().to_string(), false),
+        _ => return Ok(()),
+    };
+    let is_within = root_within(&workspace_root, &configured_root);
+    let is_equal = normalize_root(&workspace_root) == normalize_root(&configured_root);
+    let should_prepare = if prepare_when_equal {
+        is_within
+    } else {
+        is_within && !is_equal
+    };
+    if !should_prepare {
+        return Ok(());
+    }
+    crate::workspace_scaffold::with_workspace_prepare_retry(|| match kind.as_str() {
+        "chat" => crate::workspace_scaffold::prepare_chat_workspace_root(&workspace_root),
+        "studio" => crate::workspace_scaffold::prepare_studio_workspace_root(&workspace_root),
+        "group" => crate::workspace_scaffold::prepare_group_workspace_root(&workspace_root),
+        _ => Ok(()),
+    })
 }
 
 fn canonicalize_additional_project_folders(
