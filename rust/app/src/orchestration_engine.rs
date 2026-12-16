@@ -2601,22 +2601,31 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         "thread.turn.start" => thread_turn_start(command),
         "thread.turn.resume" => thread_turn_resume(command),
         "thread.turn.interrupt" => {
-            let command_id = s(command, "commandId").unwrap_or_default();
-            let requested_turn_id = s(command, "turnId");
-            let exact_mate_stop =
-                is_exact_mate_delegation_turn_stop(&command_id, requested_turn_id.as_deref());
-            if let Some(t) = s(command, "threadId") {
-                let should_cancel = match open_state_rw() {
-                    Ok(conn) => {
-                        should_cancel_active_turn(&conn, &t, requested_turn_id.as_deref())
+            if let Some(recovery_id) =
+                command.get("usageLimitRecoveryId").and_then(Value::as_str)
+            {
+                // Upstream `decideOrchestrationCommand` intercepts a
+                // recovery-scoped Stop before the ordinary interrupt path, so
+                // it can cancel exactly the wait the user is looking at.
+                turn_interrupt_usage_limit_recovery(command, recovery_id)
+            } else {
+                let command_id = s(command, "commandId").unwrap_or_default();
+                let requested_turn_id = s(command, "turnId");
+                let exact_mate_stop =
+                    is_exact_mate_delegation_turn_stop(&command_id, requested_turn_id.as_deref());
+                if let Some(t) = s(command, "threadId") {
+                    let should_cancel = match open_state_rw() {
+                        Ok(conn) => {
+                            should_cancel_active_turn(&conn, &t, requested_turn_id.as_deref())
+                        }
+                        Err(_) => !exact_mate_stop && requested_turn_id.is_none(),
+                    };
+                    if should_cancel {
+                        cancel_any_provider_turn(&t);
                     }
-                    Err(_) => !exact_mate_stop && requested_turn_id.is_none(),
-                };
-                if should_cancel {
-                    cancel_any_provider_turn(&t);
                 }
+                thread_simple(command, "thread.turn-interrupt-requested")
             }
-            thread_simple(command, "thread.turn-interrupt-requested")
         }
         "thread.task.stop" => thread_simple(command, "thread.task-stop-requested"),
         "thread.task.background" => thread_simple(command, "thread.task-background-requested"),
@@ -5992,6 +6001,182 @@ fn turn_interrupt_goal_pause_at(
         return Ok(None);
     }
     Ok(Some(iso_now_ms()))
+}
+
+/// Upstream `decideOrchestrationCommand` intercept for a `thread.turn.interrupt`
+/// that names a usage-limit recovery episode. The marker ties the Stop to the
+/// wait the user is actually looking at: it cancels that episode without
+/// touching a replacement wait or a different turn.
+#[derive(Debug, PartialEq)]
+enum UsageLimitInterruptPlan {
+    /// The live wait belongs to another episode. Accept a metadata-only no-op
+    /// so the command receipt stays durable while the replacement wait stands.
+    Noop,
+    /// Cancel the owned episode. `stop_turn_id` is set when the ordinary
+    /// interrupt must additionally target the recorded resumed turn.
+    Cancel {
+        patch: Map<String, Value>,
+        stop_turn_id: Option<String>,
+    },
+}
+
+fn plan_usage_limit_interrupt(
+    recovery: &Value,
+    recovery_id: &str,
+    goal: Option<&str>,
+    goal_paused_at: Option<&str>,
+    now: &str,
+) -> UsageLimitInterruptPlan {
+    if recovery.get("id").and_then(Value::as_str) != Some(recovery_id) {
+        return UsageLimitInterruptPlan::Noop;
+    }
+    let resumed_turn_id = recovery.get("resumedTurnId").and_then(Value::as_str);
+    let cancelled_turn_id =
+        resumed_turn_id.or_else(|| recovery.get("turnId").and_then(Value::as_str));
+    let mut patch = Map::new();
+    patch.insert("usageLimitRecovery".into(), Value::Null);
+    patch.insert("usageLimitRecoverySource".into(), Value::Null);
+    patch.insert("usageLimitRecoveryCancelledAt".into(), json!(now));
+    patch.insert(
+        "usageLimitRecoveryCancelledTurnId".into(),
+        cancelled_turn_id.map_or(Value::Null, |turn| json!(turn)),
+    );
+    let goal_active = goal.is_some_and(|g| !g.trim().is_empty());
+    if goal_active && goal_paused_at.is_none() {
+        patch.insert("goalPausedAt".into(), json!(now));
+    }
+    // Upstream returns the cancel alone unless the episode is actively
+    // resuming a recorded turn; only then does the ordinary interrupt follow.
+    let stop_turn_id = if recovery.get("state").and_then(Value::as_str) == Some("resuming") {
+        resumed_turn_id.map(str::to_string)
+    } else {
+        None
+    };
+    UsageLimitInterruptPlan::Cancel {
+        patch,
+        stop_turn_id,
+    }
+}
+
+/// Build the `thread.turn-interrupt-requested` event the upstream decider emits
+/// for the resumed turn, without leaking the recovery marker into the payload.
+fn usage_limit_interrupt_requested_event(
+    command: &Map<String, Value>,
+    thread_id: &str,
+    created_at: &str,
+    turn_id: &str,
+) -> OutEvent {
+    let mut payload = Map::new();
+    payload.insert("threadId".into(), json!(thread_id));
+    payload.insert("turnId".into(), json!(turn_id));
+    if let Some(requested_by) = command.get("requestedBy") {
+        payload.insert("requestedBy".into(), requested_by.clone());
+    }
+    payload.insert("createdAt".into(), json!(created_at));
+    out_event(
+        "thread.turn-interrupt-requested",
+        thread_id,
+        created_at,
+        Value::Object(payload),
+    )
+}
+
+/// Upstream `decideOrchestrationCommand` recovery cancellation path. A foreign
+/// recovery id is an accepted no-op that preserves the replacement wait; an
+/// owned id clears the wait/bookkeeping and, while resuming, also emits the
+/// ordinary interrupt targeted at the recorded resumed turn.
+fn turn_interrupt_usage_limit_recovery(
+    command: &Map<String, Value>,
+    recovery_id: &str,
+) -> Result<Value, WsErr> {
+    let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
+    let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
+    let created_at = s(command, "createdAt").ok_or_else(|| err("missing createdAt"))?;
+    let conn = open_state_rw()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    require_thread(&conn, &thread_id)?;
+    let mut ctx = usage_ctx(&conn, &thread_id)?;
+    usage_ctx_session(&conn, &thread_id, &mut ctx);
+    let occurred_at = iso_now_ms();
+    match plan_usage_limit_interrupt(
+        &ctx.recovery,
+        recovery_id,
+        ctx.goal.as_deref(),
+        ctx.goal_paused_at.as_deref(),
+        &occurred_at,
+    ) {
+        UsageLimitInterruptPlan::Noop => {
+            let meta = usage_limit_meta_event(&thread_id, &occurred_at, &Map::new());
+            let seq = commit_events(&conn, &[meta], command)?;
+            update_projection(&conn, &thread_id, &[("updated_at", json!(occurred_at))])?;
+            Ok(json!({ "sequence": seq }))
+        }
+        UsageLimitInterruptPlan::Cancel {
+            patch,
+            stop_turn_id,
+        } => {
+            let cancelled_turn_id = patch
+                .get("usageLimitRecoveryCancelledTurnId")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut goal_paused_at = patch.get("goalPausedAt").cloned();
+            let mut events = vec![usage_limit_meta_event(&thread_id, &occurred_at, &patch)];
+            if let Some(resumed_turn_id) = stop_turn_id {
+                // Keep the ordinary exact-turn guard: only cancel the provider
+                // when the recorded resumed turn is the live active turn.
+                if should_cancel_active_turn(&conn, &thread_id, Some(&resumed_turn_id)) {
+                    cancel_any_provider_turn(&thread_id);
+                }
+                let mut interrupt = usage_limit_interrupt_requested_event(
+                    command,
+                    &thread_id,
+                    &created_at,
+                    &resumed_turn_id,
+                );
+                // Upstream's plain interrupt decision re-evaluates the goal
+                // pause against the pre-command projection and links the
+                // interrupt to that pause event.
+                if let Some(pause_at) = turn_interrupt_goal_pause_at(
+                    &conn,
+                    &thread_id,
+                    &command_id,
+                    Some(&resumed_turn_id),
+                )? {
+                    let pause = out_event(
+                        "thread.meta-updated",
+                        &thread_id,
+                        &pause_at,
+                        json!({
+                            "threadId": thread_id,
+                            "goalPausedAt": pause_at,
+                            "updatedAt": pause_at,
+                        }),
+                    );
+                    interrupt.causation_event_id = Some(pause.event_id.clone());
+                    goal_paused_at = Some(json!(pause_at));
+                    events.push(pause);
+                }
+                events.push(interrupt);
+            }
+            let mut sets = vec![
+                ("usage_limit_recovery_json", Value::Null),
+                ("usage_limit_recovery_source_json", Value::Null),
+                (
+                    "usage_limit_recovery_cancelled_at",
+                    json!(occurred_at.clone()),
+                ),
+                ("usage_limit_recovery_cancelled_turn_id", cancelled_turn_id),
+                ("updated_at", json!(occurred_at)),
+            ];
+            if let Some(pause) = goal_paused_at {
+                sets.push(("goal_paused_at", pause));
+            }
+            let seq = commit_events(&conn, &events, command)?;
+            update_projection(&conn, &thread_id, &sets)?;
+            Ok(json!({ "sequence": seq }))
+        }
+    }
 }
 
 fn cancel_any_provider_turn(thread_id: &str) {
@@ -15214,5 +15399,153 @@ mod turn_interrupt_tests {
             )
             .unwrap();
         assert_eq!(deleted_at, "2026-01-01T01:00:00.000Z");
+    }
+
+    #[test]
+    fn usage_limit_interrupt_rejects_foreign_recovery_episode() {
+        let recovery = json!({"id":"r1","state":"waiting","turnId":"turn-limit"});
+        assert_eq!(
+            plan_usage_limit_interrupt(
+                &recovery,
+                "other-episode",
+                Some("Ship it"),
+                None,
+                "2026-01-01T00:00:00.000Z",
+            ),
+            UsageLimitInterruptPlan::Noop
+        );
+    }
+
+    #[test]
+    fn usage_limit_interrupt_waiting_recovery_cancels_owner_without_stop() {
+        let recovery = json!({"id":"r1","state":"waiting","turnId":"turn-limit"});
+        match plan_usage_limit_interrupt(
+            &recovery,
+            "r1",
+            None,
+            None,
+            "2026-01-01T00:00:00.000Z",
+        ) {
+            UsageLimitInterruptPlan::Cancel {
+                patch,
+                stop_turn_id,
+            } => {
+                assert!(stop_turn_id.is_none());
+                assert_eq!(patch.get("usageLimitRecovery"), Some(&Value::Null));
+                assert_eq!(patch.get("usageLimitRecoverySource"), Some(&Value::Null));
+                assert_eq!(
+                    patch.get("usageLimitRecoveryCancelledAt"),
+                    Some(&json!("2026-01-01T00:00:00.000Z"))
+                );
+                assert_eq!(
+                    patch.get("usageLimitRecoveryCancelledTurnId"),
+                    Some(&json!("turn-limit"))
+                );
+                assert!(patch.get("goalPausedAt").is_none());
+            }
+            UsageLimitInterruptPlan::Noop => panic!("expected cancel"),
+        }
+    }
+
+    #[test]
+    fn usage_limit_interrupt_resuming_recovery_targets_resumed_turn() {
+        let recovery = json!({
+            "id":"r1","state":"resuming","turnId":"turn-limit","resumedTurnId":"turn-resumed"
+        });
+        match plan_usage_limit_interrupt(
+            &recovery,
+            "r1",
+            None,
+            None,
+            "2026-01-01T00:00:00.000Z",
+        ) {
+            UsageLimitInterruptPlan::Cancel {
+                patch,
+                stop_turn_id,
+            } => {
+                assert_eq!(stop_turn_id.as_deref(), Some("turn-resumed"));
+                assert_eq!(
+                    patch.get("usageLimitRecoveryCancelledTurnId"),
+                    Some(&json!("turn-resumed"))
+                );
+            }
+            UsageLimitInterruptPlan::Noop => panic!("expected cancel"),
+        }
+    }
+
+    #[test]
+    fn usage_limit_interrupt_resuming_without_resumed_turn_cancels_only() {
+        let recovery = json!({"id":"r1","state":"resuming","turnId":"turn-limit"});
+        match plan_usage_limit_interrupt(
+            &recovery,
+            "r1",
+            None,
+            None,
+            "2026-01-01T00:00:00.000Z",
+        ) {
+            UsageLimitInterruptPlan::Cancel {
+                patch,
+                stop_turn_id,
+            } => {
+                assert!(stop_turn_id.is_none());
+                assert_eq!(
+                    patch.get("usageLimitRecoveryCancelledTurnId"),
+                    Some(&json!("turn-limit"))
+                );
+            }
+            UsageLimitInterruptPlan::Noop => panic!("expected cancel"),
+        }
+    }
+
+    #[test]
+    fn usage_limit_interrupt_pauses_only_unpaused_active_goal() {
+        let recovery = json!({"id":"r1","state":"waiting","turnId":"turn-limit"});
+        let cancel = |goal: Option<&str>, paused: Option<&str>| {
+            match plan_usage_limit_interrupt(
+                &recovery,
+                "r1",
+                goal,
+                paused,
+                "2026-01-01T00:00:00.000Z",
+            ) {
+                UsageLimitInterruptPlan::Cancel { patch, .. } => patch,
+                UsageLimitInterruptPlan::Noop => panic!("expected cancel"),
+            }
+        };
+        assert_eq!(
+            cancel(Some("Ship it"), None).get("goalPausedAt"),
+            Some(&json!("2026-01-01T00:00:00.000Z"))
+        );
+        assert!(cancel(Some("Ship it"), Some("2026-01-01T00:00:00.000Z"))
+            .get("goalPausedAt")
+            .is_none());
+        assert!(cancel(Some("  "), None).get("goalPausedAt").is_none());
+        assert!(cancel(None, None).get("goalPausedAt").is_none());
+    }
+
+    #[test]
+    fn usage_limit_interrupt_event_overrides_turn_and_omits_recovery_marker() {
+        let mut command = Map::new();
+        command.insert("commandId".into(), json!("stop-owned-continuation"));
+        command.insert("usageLimitRecoveryId".into(), json!("r1"));
+        command.insert("turnId".into(), json!("stale-turn"));
+        command.insert("requestedBy".into(), json!("user"));
+        let event = usage_limit_interrupt_requested_event(
+            &command,
+            "t",
+            "2026-01-01T00:00:00.000Z",
+            "turn-resumed",
+        );
+        assert_eq!(event.event_type, "thread.turn-interrupt-requested");
+        assert_eq!(
+            event.payload,
+            json!({
+                "threadId": "t",
+                "turnId": "turn-resumed",
+                "requestedBy": "user",
+                "createdAt": "2026-01-01T00:00:00.000Z",
+            })
+        );
+        assert!(event.payload.get("usageLimitRecoveryId").is_none());
     }
 }
