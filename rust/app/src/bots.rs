@@ -2701,6 +2701,178 @@ fn delegation_state_words(state: &str) -> &'static str {
     }
 }
 
+fn report_mate_name(conn: &Connection, bot_id: &str) -> String {
+    conn.query_row(
+        "SELECT COALESCE((SELECT title FROM projection_projects WHERE project_id=b.project_id), b.project_id) \
+         FROM bot_profiles b WHERE b.project_id=?1",
+        [bot_id],
+        |row| row.get::<_, String>(0),
+    )
+    .unwrap_or_else(|_| "A removed mate".to_string())
+}
+
+fn report_task_outcome(
+    conn: &Connection,
+    result_summary: Option<&str>,
+    worker_thread_id: Option<&str>,
+) -> Option<String> {
+    if let Some(summary) = result_summary
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(summary.to_string());
+    }
+    let worker = worker_thread_id.filter(|value| !value.is_empty())?;
+    conn.query_row(
+        "SELECT text FROM projection_thread_messages \
+         WHERE thread_id=?1 AND role='assistant' AND TRIM(COALESCE(text,''))<>'' \
+         ORDER BY rowid DESC LIMIT 1",
+        [worker],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .map(|text| clip_chars(text.trim(), 1_200))
+    .filter(|value| !value.is_empty())
+}
+
+fn report_task_pr_url(conn: &Connection, worker_thread_id: Option<&str>) -> Option<String> {
+    let worker = worker_thread_id.filter(|value| !value.is_empty())?;
+    let raw = conn
+        .query_row(
+            "SELECT last_known_pr_json FROM projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",
+            [worker],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|value| !value.is_empty())?;
+    let pr: Value = serde_json::from_str(&raw).ok()?;
+    pr.get("url")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn report_task_branch(conn: &Connection, worker_thread_id: Option<&str>) -> Option<String> {
+    let worker = worker_thread_id.filter(|value| !value.is_empty())?;
+    conn.query_row(
+        "SELECT branch FROM projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",
+        [worker],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .filter(|value| !value.is_empty())
+}
+
+fn render_delegation_report(conn: &Connection, records: &[DelegationReportRecord]) -> String {
+    let mut report_lines = vec!["SynBot report for work you delegated:".to_string()];
+    for record in records {
+        let target_name = report_mate_name(conn, &record.to_bot_id);
+        report_lines.push(format!(
+            "- {target_name} {} (delegation {}).",
+            delegation_state_words(&record.state),
+            record.id
+        ));
+        let summary = record.result_summary.as_deref().unwrap_or("");
+        if !summary.is_empty() {
+            report_lines.push(format!("  Result: {}", clip_chars(summary, 1_200)));
+        }
+        if let Some(contract_raw) = conn
+            .query_row(
+                "SELECT contract_json FROM bot_delegations WHERE delegation_id=?1",
+                [&record.id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+        {
+            if let Some(contract) = serde_json::from_str::<Vec<String>>(&contract_raw)
+                .ok()
+                .filter(|contract| !contract.is_empty())
+            {
+                let (pass, fail, missing) = contract_verdicts(summary, contract.len());
+                if fail.is_empty() && missing.is_empty() {
+                    report_lines.push(format!(
+                        "  Contract: {}/{} assertions verified.",
+                        pass.len(),
+                        contract.len()
+                    ));
+                } else {
+                    let mut gaps = Vec::new();
+                    if !fail.is_empty() {
+                        gaps.push(format!(
+                            "failed {}",
+                            fail.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+                        ));
+                    }
+                    if !missing.is_empty() {
+                        gaps.push(format!(
+                            "unreported {}",
+                            missing.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+                        ));
+                    }
+                    report_lines.push(format!(
+                        "  Contract INCOMPLETE: {}/{} verified — {}. Treat the work as unfinished: re-delegate the gaps or verify them yourself before recapping success.",
+                        pass.len(),
+                        contract.len(),
+                        gaps.join("; ")
+                    ));
+                }
+            }
+        }
+        for task_id in &record.task_ids {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT state,record_json FROM project_agent_work_items WHERE work_item_id=?1",
+                    [task_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .ok();
+            if let Some((task_state, raw)) = row {
+                let task_record = serde_json::from_str::<Value>(&raw).unwrap_or(json!({}));
+                let title = task_record
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Hub task");
+                let worker = task_record
+                    .get("workerThreadId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let state = if task_state == "idle" {
+                    "finished"
+                } else {
+                    task_state.as_str()
+                };
+                let outcome = report_task_outcome(
+                    conn,
+                    task_record.get("resultSummary").and_then(Value::as_str),
+                    Some(worker),
+                );
+                let pr_url = report_task_pr_url(conn, Some(worker));
+                let branch = report_task_branch(conn, Some(worker));
+                let mut line = format!("  Task \"{title}\": {state}");
+                if let Some(result) = outcome.as_deref() {
+                    line.push_str(&format!(" — {}", clip_chars(result, 400)));
+                }
+                if let Some(pr_url) = pr_url.as_deref() {
+                    line.push_str(&format!(" (PR {pr_url})"));
+                }
+                if let Some(branch) = branch.as_deref() {
+                    line.push_str(&format!(" (branch {branch})"));
+                }
+                if !worker.is_empty() {
+                    line.push_str(&format!(" [thread://{worker}]"));
+                }
+                report_lines.push(line);
+            }
+        }
+    }
+    report_lines.push("Give the user one short recap of the outcome (at most 3 lines, with PR links), then anything that needs their decision. Do not repeat this report verbatim.".to_string());
+    report_lines.join("\n")
+}
+
 fn deliver_report(conn: &Connection, records: &[DelegationReportRecord]) {
     if records.is_empty() {
         return;
@@ -2777,104 +2949,10 @@ fn deliver_report(conn: &Connection, records: &[DelegationReportRecord]) {
         acknowledge_delegation_report(conn, &message_id, &now());
         return;
     }
-    let mut report_lines = vec!["SynBot report for work you delegated:".to_string()];
-    for record in records {
-        let target_name = conn
-            .query_row(
-                "SELECT title FROM projection_projects WHERE project_id=?1",
-                [&record.to_bot_id],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap_or_else(|_| record.to_bot_id.clone());
-        report_lines.push(format!(
-            "- {target_name} {} (delegation {}).",
-            delegation_state_words(&record.state),
-            record.id
-        ));
-        let summary = record.result_summary.as_deref().unwrap_or("");
-        if !summary.is_empty() {
-            report_lines.push(format!("  Result: {}", clip_chars(summary, 1_200)));
-        }
-        if let Some(contract_raw) = conn
-            .query_row(
-                "SELECT contract_json FROM bot_delegations WHERE delegation_id=?1",
-                [&record.id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten()
-        {
-            if let Some(contract) = serde_json::from_str::<Vec<String>>(&contract_raw)
-                .ok()
-                .filter(|contract| !contract.is_empty())
-            {
-                let (pass, fail, missing) = contract_verdicts(summary, contract.len());
-                if fail.is_empty() && missing.is_empty() {
-                    report_lines.push(format!(
-                        "  Contract: {}/{} assertions verified.",
-                        pass.len(),
-                        contract.len()
-                    ));
-                } else {
-                    let mut gaps = Vec::new();
-                    if !fail.is_empty() {
-                        gaps.push(format!(
-                            "failed {}",
-                            fail.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
-                        ));
-                    }
-                    if !missing.is_empty() {
-                        gaps.push(format!(
-                            "unreported {}",
-                            missing.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
-                        ));
-                    }
-                    report_lines.push(format!(
-                        "  Contract INCOMPLETE: {}/{} verified — {}. Treat the work as unfinished: re-delegate the gaps or verify them yourself before recapping success.",
-                        pass.len(),
-                        contract.len(),
-                        gaps.join("; ")
-                    ));
-                }
-            }
-        }
-        for task_id in &record.task_ids {
-            let row: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT state,record_json FROM project_agent_work_items WHERE work_item_id=?1",
-                    [task_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .ok();
-            if let Some((task_state, raw)) = row {
-                let task_record = serde_json::from_str::<Value>(&raw).unwrap_or(json!({}));
-                let title = task_record
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Hub task");
-                let result = task_record
-                    .get("resultSummary")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let worker = task_record
-                    .get("workerThreadId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let mut line = format!("  Task \"{title}\": {task_state}");
-                if !result.is_empty() {
-                    line.push_str(&format!(" — {}", clip_chars(result, 400)));
-                }
-                if !worker.is_empty() {
-                    line.push_str(&format!(" [thread://{worker}]"));
-                }
-                report_lines.push(line);
-            }
-        }
-    }
-    report_lines.push("Give the user one short recap of the outcome (at most 3 lines, with PR links), then anything that needs their decision. Do not repeat this report verbatim.".to_string());
+    let report = render_delegation_report(conn, records);
     if send_turn(
         &requester.from_thread_id,
-        &report_lines.join("\n"),
+        &report,
         "synbot",
         &message_id,
     )
@@ -5645,6 +5723,92 @@ mod tests {
             )
             .unwrap();
         assert_eq!(activity_count, 0);
+    }
+
+    #[test]
+    fn delegation_report_renders_mate_name_state_tasks_pr_branch_and_thread_link() {
+        let conn = settlement_test_conn();
+        conn.execute_batch(
+            "INSERT INTO bot_profiles (project_id,kind) VALUES ('main-proj','main'),('qa-proj','bot');
+             INSERT INTO projection_projects (project_id,title) VALUES ('main-proj','SynBot'),('qa-proj','QA');
+             INSERT INTO projection_threads
+               (thread_id,deleted_at,branch,associated_worktree_branch,last_known_pr_json) VALUES
+               ('worker-thread',NULL,'feature/x','worktree/x','{\"number\":12,\"url\":\"https://github.com/acme/repo/pull/12\"}'),
+               ('idle-worker',NULL,'feature/idle',NULL,NULL);
+             INSERT INTO projection_thread_messages (message_id,thread_id,role,text,created_at) VALUES
+               ('m1','worker-thread','assistant','  Final answer  ','2026-11-05T12:00:00.000Z'),
+               ('m2','worker-thread','user','later user message','2026-11-05T12:01:00.000Z');
+             INSERT INTO project_agent_work_items
+               (work_item_id,project_id,state,worker_thread_id,record_json) VALUES
+               ('t1','qa-proj','idle','worker-thread',
+                '{\"title\":\"Build\",\"resultSummary\":null,\"workerThreadId\":\"worker-thread\"}'),
+               ('t2','qa-proj','waiting','idle-worker',
+                '{\"title\":\"Review\",\"resultSummary\":\"  Done reviewing  \",\"workerThreadId\":\"idle-worker\"}');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bot_delegations (delegation_id,request_id,root_id,depth,chain_json,\
+             from_project_id,from_thread_id,from_turn_id,to_project_id,to_thread_id,message_id,brief,\
+             source_messages_json,human_rooted,state,result_summary,task_ids_json,\
+             created_at,settled_at,updated_at) VALUES \
+             ('d1','req','d1',1,'[]','main-proj','main-thread','turn-main','qa-proj','qa-thread',\
+              'synbot:delegation:d1','brief','[]',1,'completed','Delegation result','[\"t1\",\"t2\"]',\
+              '2026-11-05T12:00:00.000Z','2026-11-05T12:00:00.000Z','2026-11-05T12:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        let records = load_owed_reports(&conn);
+        assert_eq!(
+            render_delegation_report(&conn, &records),
+            [
+                "SynBot report for work you delegated:",
+                "- QA finished (delegation d1).",
+                "  Result: Delegation result",
+                "  Task \"Build\": finished — Final answer (PR https://github.com/acme/repo/pull/12) (branch feature/x) [thread://worker-thread]",
+                "  Task \"Review\": waiting — Done reviewing (branch feature/idle) [thread://idle-worker]",
+                "Give the user one short recap of the outcome (at most 3 lines, with PR links), then anything that needs their decision. Do not repeat this report verbatim.",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn delegation_report_clips_summaries_and_falls_back_for_removed_mate() {
+        let conn = settlement_test_conn();
+        let long_result = "y".repeat(1_300);
+        let long_task = "z".repeat(500);
+        conn.execute(
+            "INSERT INTO project_agent_work_items (work_item_id,project_id,state,worker_thread_id,record_json) \
+             VALUES ('lt1','gone-proj','idle',NULL,?1)",
+            [json!({"title":"Long","resultSummary":long_task}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bot_delegations (delegation_id,request_id,root_id,depth,chain_json,\
+             from_project_id,from_thread_id,from_turn_id,to_project_id,to_thread_id,message_id,brief,\
+             source_messages_json,human_rooted,state,result_summary,task_ids_json,\
+             created_at,settled_at,updated_at) VALUES \
+             ('d-gone','req','d-gone',1,'[]','main-proj','main-thread','turn-main','gone-proj','qa-thread',\
+              'synbot:delegation:d-gone','brief','[]',1,'working',?1,'[\"lt1\"]',\
+              '2026-11-05T12:00:00.000Z','2026-11-05T12:00:00.000Z','2026-11-05T12:00:00.000Z')",
+            [&long_result],
+        )
+        .unwrap();
+        let records = load_owed_reports(&conn);
+        let report = render_delegation_report(&conn, &records);
+        let expected_result = format!("  Result: {}…", "y".repeat(1_199));
+        let expected_task = format!("  Task \"Long\": finished — {}…", "z".repeat(399));
+        assert_eq!(
+            report,
+            [
+                "SynBot report for work you delegated:",
+                "- A removed mate working (delegation d-gone).",
+                expected_result.as_str(),
+                expected_task.as_str(),
+                "Give the user one short recap of the outcome (at most 3 lines, with PR links), then anything that needs their decision. Do not repeat this report verbatim.",
+            ]
+            .join("\n")
+        );
     }
 
     #[test]
