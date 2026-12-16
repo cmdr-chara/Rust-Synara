@@ -4,8 +4,9 @@
 //! The index is a cached entry list per root: `git ls-files` (tracked +
 //! untracked, gitignore-aware) when the root is a worktree, otherwise a
 //! breadth-first recursive walk that skips `IGNORED_DIRECTORY_NAMES`.
-//! Queries are ranked fuzzy matches: case-insensitive subsequence on the
-//! entry path, best score first.
+//! Queries rank name matches ahead of ancestry-only matches, with shallow
+//! entries winning score ties. Local filesystem search keeps its own walk and
+//! dotfile normalizer.
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -24,6 +25,37 @@ const QUERY_MAX: usize = 256;
 const SEARCH_ENTRIES_MAX_LIMIT: usize = 200;
 const SEARCH_LOCAL_MAX_LIMIT: usize = 100;
 const LOCAL_DEFAULT_LIMIT: usize = 50;
+const LOCAL_SEARCH_MAX_DEPTH: usize = 6;
+const LOCAL_SEARCH_TIME_BUDGET: Duration = Duration::from_millis(600);
+const LOCAL_SEARCH_READDIR_CONCURRENCY: usize = 16;
+const LOCAL_SEARCH_IGNORED_DIRECTORY_NAMES: [&str; 26] = [
+    ".git",
+    ".hg",
+    ".svn",
+    ".DS_Store",
+    ".Trash",
+    "node_modules",
+    ".next",
+    ".turbo",
+    ".cache",
+    ".convex",
+    ".pnpm-store",
+    ".yarn",
+    ".gradle",
+    ".m2",
+    ".nuget",
+    ".bundle",
+    "Library",
+    "Pods",
+    "dist",
+    "build",
+    "out",
+    "target",
+    "vendor",
+    "__pycache__",
+    ".venv",
+    "venv",
+];
 const INDEX_TTL: Duration = Duration::from_secs(15);
 const WORKSPACE_CACHE_MAX_KEYS: usize = 4;
 const WORKSPACE_INDEX_MAX_ENTRIES: usize = 25_000;
@@ -356,7 +388,7 @@ fn scan_directory_candidates(
             )
         })
         .collect();
-    dirents.sort_by(|a, b| compare_directory_entry_names(&a.0, &b.0));
+    dirents.sort_by(|a, b| localeish_compare(&a.0, &b.0));
     let mut candidates: Vec<(PathBuf, String, bool)> = Vec::new();
     for (name, path) in dirents {
         if name.is_empty() || name == "." || name == ".." {
@@ -485,7 +517,7 @@ fn walk_entry_list(root: &Path) -> Result<(Vec<IndexEntry>, bool), WsErr> {
     Ok((entries, truncated))
 }
 
-fn compare_directory_entry_names(left: &str, right: &str) -> std::cmp::Ordering {
+fn localeish_compare(left: &str, right: &str) -> std::cmp::Ordering {
     left.to_lowercase()
         .cmp(&right.to_lowercase())
         .then_with(|| right.cmp(left))
@@ -641,26 +673,116 @@ pub fn index_entries(root: &Path) -> Vec<IndexEntry> {
         .collect()
 }
 
-/// Rank a query against a candidate path: `Some(score)` when every query
-/// character appears in order (case-insensitive subsequence); lower is better.
-/// Contiguous and earlier matches outrank scattered and late ones.
-fn fuzzy_score(query: &[char], candidate: &[char]) -> Option<u64> {
-    let mut score: u64 = 0;
-    let mut qi = 0;
-    for (ci, &c) in candidate.iter().enumerate() {
-        if qi < query.len() && c == query[qi] {
-            score += (ci as u64) * 4;
-            qi += 1;
-        }
-    }
-    if qi < query.len() {
-        return None;
-    }
-    Some(score + candidate.len() as u64)
+fn normalize_workspace_entry_search_query(input: &str) -> String {
+    input
+        .trim()
+        .trim_start_matches(|c| matches!(c, '@' | '.' | '/'))
+        .to_lowercase()
 }
 
-fn norm_chars(s: &str) -> Vec<char> {
-    s.to_lowercase().chars().collect()
+fn normalize_local_search_query(input: &str) -> String {
+    let mut query = input.trim();
+    while let Some(rest) = query
+        .strip_prefix("./")
+        .or_else(|| query.strip_prefix('@'))
+        .or_else(|| query.strip_prefix('/'))
+    {
+        query = rest;
+    }
+    query.to_lowercase()
+}
+
+fn basename_of(input: &str) -> &str {
+    match input.rfind('/') {
+        Some(index) => &input[index + 1..],
+        None => input,
+    }
+}
+
+fn parent_path_of(input: &str) -> Option<&str> {
+    input.rfind('/').map(|index| &input[..index])
+}
+
+fn score_subsequence_match(value: &str, query: &str) -> Option<u64> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let value_chars: Vec<char> = value.chars().collect();
+    let query_chars: Vec<char> = query.chars().collect();
+    let mut query_index = 0usize;
+    let mut first_match_index: Option<usize> = None;
+    let mut previous_match_index: Option<usize> = None;
+    let mut gap_penalty = 0usize;
+    for (value_index, &value_char) in value_chars.iter().enumerate() {
+        if value_char != query_chars[query_index] {
+            continue;
+        }
+        if first_match_index.is_none() {
+            first_match_index = Some(value_index);
+        }
+        if let Some(previous_index) = previous_match_index {
+            gap_penalty += value_index - previous_index - 1;
+        }
+        previous_match_index = Some(value_index);
+        query_index += 1;
+        if query_index == query_chars.len() {
+            let first_index = first_match_index.unwrap_or(value_index);
+            let span_penalty = value_index - first_index + 1 - query_chars.len();
+            let length_penalty = 64usize.min(value_chars.len() - query_chars.len());
+            let score = first_index * 2 + gap_penalty * 3 + span_penalty + length_penalty;
+            return Some(score as u64);
+        }
+    }
+    None
+}
+
+fn score_entry(normalized_path: &str, kind: &str, query: &str, slash_query: &str) -> Option<u64> {
+    if query.is_empty() {
+        return Some(if kind == "directory" { 0 } else { 1 });
+    }
+    let normalized_name = basename_of(normalized_path);
+    if normalized_name == query {
+        return Some(0);
+    }
+    if normalized_path == query {
+        return Some(1);
+    }
+    if normalized_name.starts_with(query) {
+        return Some(2);
+    }
+    if normalized_name.contains(query) {
+        return Some(3);
+    }
+    if let Some(score) = score_subsequence_match(normalized_name, query) {
+        return Some(100 + score);
+    }
+    if normalized_path.starts_with(query) {
+        return Some(1000);
+    }
+    if !slash_query.is_empty() && normalized_path.contains(slash_query) {
+        return Some(1001);
+    }
+    if normalized_path.contains(query) {
+        return Some(1002);
+    }
+    if let Some(score) = score_subsequence_match(normalized_path, query) {
+        return Some(1100 + score);
+    }
+    None
+}
+
+fn score_local_name(name: &str, query: &str) -> Option<u64> {
+    let normalized_name = name.to_lowercase();
+    if normalized_name == query {
+        return Some(0);
+    }
+    if normalized_name.starts_with(query) {
+        return Some(2);
+    }
+    if normalized_name.contains(query) {
+        return Some(5);
+    }
+    score_subsequence_match(&normalized_name, query).map(|score| 100 + score)
 }
 
 fn validated_query(payload: &Value, min_len: usize) -> Result<String, WsErr> {
@@ -686,22 +808,286 @@ fn required_cwd(payload: &Value) -> Result<PathBuf, WsErr> {
     Ok(PathBuf::from(cwd))
 }
 
+struct RankedWorkspaceEntry {
+    path: String,
+    kind: &'static str,
+    depth: usize,
+    score: u64,
+}
+
+fn compare_ranked_workspace_entries(
+    left: &RankedWorkspaceEntry,
+    right: &RankedWorkspaceEntry,
+) -> std::cmp::Ordering {
+    left.score
+        .cmp(&right.score)
+        .then_with(|| left.depth.cmp(&right.depth))
+        .then_with(|| localeish_compare(&left.path, &right.path))
+}
+
+fn insert_ranked_workspace_entry(
+    ranked: &mut Vec<RankedWorkspaceEntry>,
+    candidate: RankedWorkspaceEntry,
+    limit: usize,
+) {
+    if limit == 0 {
+        return;
+    }
+    if ranked.len() >= limit {
+        let worst = &ranked[limit - 1];
+        if candidate.score > worst.score {
+            return;
+        }
+        if candidate.score == worst.score {
+            if candidate.depth > worst.depth {
+                return;
+            }
+            if candidate.depth == worst.depth
+                && localeish_compare(&candidate.path, &worst.path) != std::cmp::Ordering::Less
+            {
+                return;
+            }
+        }
+    }
+    let mut low = 0usize;
+    let mut high = ranked.len();
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if compare_ranked_workspace_entries(&candidate, &ranked[middle])
+            == std::cmp::Ordering::Less
+        {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    if ranked.len() < limit {
+        ranked.insert(low, candidate);
+        return;
+    }
+    if low >= limit {
+        return;
+    }
+    ranked.insert(low, candidate);
+    ranked.pop();
+}
+
 fn search_ranked(
     root: &Path,
     query: &str,
-) -> Result<(Vec<(u64, String, &'static str)>, bool), WsErr> {
+    kind_filter: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<RankedWorkspaceEntry>, bool), WsErr> {
     let index = get_workspace_index(root)?;
-    let query_chars = norm_chars(query);
-    let mut scored: Vec<(u64, String, &'static str)> = index
-        .entries
-        .iter()
-        .filter_map(|e| {
-            fuzzy_score(&query_chars, &norm_chars(&e.rel))
-                .map(|score| (score, e.rel.clone(), e.kind))
-        })
-        .collect();
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    Ok((scored, index.truncated))
+    let normalized_query = normalize_workspace_entry_search_query(query);
+    let slash_query = if normalized_query.is_empty() {
+        String::new()
+    } else {
+        format!("/{normalized_query}")
+    };
+    let mut ranked: Vec<RankedWorkspaceEntry> = Vec::new();
+    let mut matched_entry_count = 0usize;
+    for entry in &index.entries {
+        if kind_filter.is_some_and(|kind| entry.kind != kind) {
+            continue;
+        }
+        let normalized_path = entry.rel.to_lowercase();
+        let Some(score) = score_entry(
+            &normalized_path,
+            entry.kind,
+            &normalized_query,
+            &slash_query,
+        ) else {
+            continue;
+        };
+        matched_entry_count += 1;
+        let depth = 1 + normalized_path.matches('/').count();
+        insert_ranked_workspace_entry(
+            &mut ranked,
+            RankedWorkspaceEntry {
+                path: entry.rel.clone(),
+                kind: entry.kind,
+                depth,
+                score,
+            },
+            limit,
+        );
+    }
+    Ok((ranked, index.truncated || matched_entry_count > limit))
+}
+
+struct RankedLocalSearchEntry {
+    path: String,
+    parent_path: String,
+    name: String,
+    kind: &'static str,
+    score: u64,
+}
+
+fn compare_ranked_local_search_entries(
+    left: &RankedLocalSearchEntry,
+    right: &RankedLocalSearchEntry,
+) -> std::cmp::Ordering {
+    left.score
+        .cmp(&right.score)
+        .then_with(|| localeish_compare(&left.path, &right.path))
+}
+
+fn insert_ranked_local_entry(
+    ranked: &mut Vec<RankedLocalSearchEntry>,
+    candidate: RankedLocalSearchEntry,
+    limit: usize,
+) {
+    if limit == 0 {
+        return;
+    }
+    let mut low = 0usize;
+    let mut high = ranked.len();
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if compare_ranked_local_search_entries(&candidate, &ranked[middle])
+            == std::cmp::Ordering::Less
+        {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    if ranked.len() < limit {
+        ranked.insert(low, candidate);
+        return;
+    }
+    if low >= limit {
+        return;
+    }
+    ranked.insert(low, candidate);
+    ranked.pop();
+}
+
+struct LocalDirectoryScan {
+    ranked: Vec<RankedLocalSearchEntry>,
+    next_directories: Vec<(PathBuf, usize)>,
+}
+
+fn scan_local_directory(
+    absolute_path: &Path,
+    depth: usize,
+    query: &str,
+    include_files: bool,
+    include_dotfiles: bool,
+    limit: usize,
+) -> LocalDirectoryScan {
+    let mut result = LocalDirectoryScan {
+        ranked: Vec::new(),
+        next_directories: Vec::new(),
+    };
+    let Ok(read) = std::fs::read_dir(absolute_path) else {
+        return result;
+    };
+    let parent_path = absolute_path.to_string_lossy().to_string();
+    for child in read.flatten() {
+        let name = child.file_name().to_string_lossy().to_string();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        if LOCAL_SEARCH_IGNORED_DIRECTORY_NAMES.contains(&name.as_str()) {
+            continue;
+        }
+        if !include_dotfiles && name.starts_with('.') {
+            continue;
+        }
+        let child_path = absolute_path.join(&name);
+        let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
+            continue;
+        };
+        let is_directory = meta.is_dir();
+        let is_file = meta.is_file();
+        if !is_directory && !is_file {
+            continue;
+        }
+        if !include_files && !is_directory {
+            continue;
+        }
+        if let Some(score) = score_local_name(&name, query) {
+            insert_ranked_local_entry(
+                &mut result.ranked,
+                RankedLocalSearchEntry {
+                    path: child_path.to_string_lossy().to_string(),
+                    parent_path: parent_path.clone(),
+                    name,
+                    kind: if is_directory { "directory" } else { "file" },
+                    score,
+                },
+                limit,
+            );
+        }
+        if is_directory && depth + 1 < LOCAL_SEARCH_MAX_DEPTH {
+            result.next_directories.push((child_path, depth + 1));
+        }
+    }
+    result
+}
+
+fn scan_local_directories_with_bounded_concurrency(
+    directories: Vec<(PathBuf, usize)>,
+    query: &str,
+    include_files: bool,
+    include_dotfiles: bool,
+    limit: usize,
+    deadline: Instant,
+) -> Vec<LocalDirectoryScan> {
+    let count = directories.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let worker_count = LOCAL_SEARCH_READDIR_CONCURRENCY.min(count);
+    let next_index = AtomicUsize::new(0);
+    let results_by_worker = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let index = next_index.fetch_add(1, Ordering::Relaxed);
+                    if index >= count {
+                        break;
+                    }
+                    let (absolute_path, depth) = &directories[index];
+                    let result = if Instant::now() > deadline {
+                        LocalDirectoryScan {
+                            ranked: Vec::new(),
+                            next_directories: Vec::new(),
+                        }
+                    } else {
+                        scan_local_directory(
+                            absolute_path,
+                            *depth,
+                            query,
+                            include_files,
+                            include_dotfiles,
+                            limit,
+                        )
+                    };
+                    local.push((index, result));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("local search worker panicked"))
+            .collect::<Vec<_>>()
+    });
+    let mut ordered: Vec<Option<LocalDirectoryScan>> = (0..count).map(|_| None).collect();
+    for worker_results in results_by_worker {
+        for (index, result) in worker_results {
+            ordered[index] = Some(result);
+        }
+    }
+    ordered
+        .into_iter()
+        .map(|result| result.expect("local search directory result missing"))
+        .collect()
 }
 
 pub fn prewarm_search_index(payload: &Value) -> Result<Value, WsErr> {
@@ -749,24 +1135,18 @@ pub fn search_entries(payload: &Value) -> Result<Value, WsErr> {
             Some("FS_BROWSE_FAILED"),
         ));
     }
-    let (scored, index_truncated) = search_ranked(&root, &query)?;
-    let filtered: Vec<Value> = scored
-        .iter()
-        .filter(|(_, _, kind)| kind_filter.as_deref().map(|k| k == *kind).unwrap_or(true))
-        .take(limit + 1)
-        .map(|(_, rel, kind)| {
-            let parent = Path::new(rel).parent().map(|p| p.to_string_lossy());
-            let mut entry = json!({ "path": rel, "kind": kind });
+    let (ranked, truncated) = search_ranked(&root, &query, kind_filter.as_deref(), limit)?;
+    let entries: Vec<Value> = ranked
+        .into_iter()
+        .map(|candidate| {
+            let parent = parent_path_of(&candidate.path).map(str::to_string);
+            let mut entry = json!({ "path": candidate.path, "kind": candidate.kind });
             if let Some(parent) = parent {
-                if !parent.is_empty() {
-                    entry["parentPath"] = json!(parent);
-                }
+                entry["parentPath"] = json!(parent);
             }
             entry
         })
         .collect();
-    let truncated = index_truncated || filtered.len() > limit;
-    let entries: Vec<Value> = filtered.into_iter().take(limit).collect();
     Ok(json!({ "entries": entries, "truncated": truncated }))
 }
 
@@ -783,44 +1163,54 @@ pub fn search_local_entries(payload: &Value) -> Result<Value, WsErr> {
         .and_then(|v| v.as_u64())
         .filter(|l| *l >= 1 && *l <= SEARCH_LOCAL_MAX_LIMIT as u64)
         .map(|l| l as usize)
-        .unwrap_or(LOCAL_DEFAULT_LIMIT);
+        .unwrap_or(LOCAL_DEFAULT_LIMIT)
+        .min(LOCAL_DEFAULT_LIMIT);
     let include_files = payload
         .get("includeFiles")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    if !root.is_dir() {
-        return Err(WsErr(
-            format!("No such directory: {}", root.display()),
-            Some("FS_BROWSE_FAILED"),
-        ));
+    let normalized_query = normalize_local_search_query(&query);
+    if normalized_query.is_empty() {
+        return Ok(json!({ "entries": [], "truncated": false }));
     }
-    // Upstream local search walks the root directly and skips unreadable
-    // directories, so an unreadable root yields no matches rather than an error.
-    let (scored, index_truncated) =
-        search_ranked(&root, &query).unwrap_or_else(|_| (Vec::new(), false));
-    let filtered: Vec<Value> = scored
-        .iter()
-        .filter(|(_, _, kind)| include_files || *kind == "directory")
-        .take(limit + 1)
-        .map(|(_, rel, kind)| {
-            let abs = root.join(rel);
-            let name = Path::new(rel)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| rel.clone());
-            let mut entry = json!({
-                "path": abs.to_string_lossy(),
-                "name": name,
-                "kind": kind,
-            });
-            if let Some(parent) = abs.parent() {
-                entry["parentPath"] = json!(parent.to_string_lossy());
+    let include_dotfiles = normalized_query.starts_with('.');
+    let deadline = Instant::now() + LOCAL_SEARCH_TIME_BUDGET;
+    let mut ranked: Vec<RankedLocalSearchEntry> = Vec::new();
+    let mut truncated = false;
+    let mut current_level: Vec<(PathBuf, usize)> = vec![(root, 0)];
+    while !current_level.is_empty() {
+        if Instant::now() > deadline {
+            truncated = true;
+            break;
+        }
+        let results = scan_local_directories_with_bounded_concurrency(
+            current_level,
+            &normalized_query,
+            include_files,
+            include_dotfiles,
+            limit,
+            deadline,
+        );
+        let mut next_level: Vec<(PathBuf, usize)> = Vec::new();
+        for result in results {
+            for candidate in result.ranked {
+                insert_ranked_local_entry(&mut ranked, candidate, limit);
             }
-            entry
+            next_level.extend(result.next_directories);
+        }
+        current_level = next_level;
+    }
+    let entries: Vec<Value> = ranked
+        .into_iter()
+        .map(|candidate| {
+            json!({
+                "path": candidate.path,
+                "name": candidate.name,
+                "kind": candidate.kind,
+                "parentPath": candidate.parent_path,
+            })
         })
         .collect();
-    let truncated = index_truncated || filtered.len() > limit;
-    let entries: Vec<Value> = filtered.into_iter().take(limit).collect();
     Ok(json!({ "entries": entries, "truncated": truncated }))
 }
 
@@ -1254,6 +1644,349 @@ mod tests {
         let result = prewarm_search_index(&json!({ "cwd": root })).expect("prewarm result");
         assert_eq!(result, json!({ "started": true }));
         clear_workspace_index_cache(&root);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn result_entries(result: &Value) -> &Vec<Value> {
+        result["entries"].as_array().expect("entries array")
+    }
+
+    fn result_field(result: &Value, key: &str) -> Vec<String> {
+        result_entries(result)
+            .iter()
+            .map(|entry| entry[key].as_str().expect("string field").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn normalizes_workspace_entry_search_queries() {
+        assert_eq!(
+            normalize_workspace_entry_search_query("  Composer "),
+            "composer"
+        );
+        assert_eq!(normalize_workspace_entry_search_query("./comp"), "comp");
+        assert_eq!(normalize_workspace_entry_search_query("@Composer"), "composer");
+        assert_eq!(
+            normalize_workspace_entry_search_query("/apps/web"),
+            "apps/web"
+        );
+        assert_eq!(normalize_workspace_entry_search_query(".././x"), "x");
+        assert_eq!(
+            normalize_workspace_entry_search_query("apps/web.ts"),
+            "apps/web.ts"
+        );
+        assert_eq!(normalize_workspace_entry_search_query("./"), "");
+        assert_eq!(normalize_workspace_entry_search_query("   "), "");
+    }
+
+    #[test]
+    fn normalizes_local_search_queries_without_eating_dotfiles() {
+        assert_eq!(normalize_local_search_query("  Projects "), "projects");
+        assert_eq!(normalize_local_search_query("@.env"), ".env");
+        assert_eq!(normalize_local_search_query("./proj"), "proj");
+        assert_eq!(normalize_local_search_query("/apps/web"), "apps/web");
+        assert_eq!(normalize_local_search_query(".././x"), ".././x");
+        assert_eq!(normalize_local_search_query("@./"), "");
+    }
+
+    #[test]
+    fn scores_workspace_entry_categories_and_fuzzy_subsequences() {
+        assert_eq!(score_entry("central-icons.tsx", "file", "", ""), Some(1));
+        assert_eq!(score_entry("src", "directory", "", ""), Some(0));
+        assert_eq!(
+            score_entry(
+                "central-icons.tsx",
+                "file",
+                "central-icons.tsx",
+                "/central-icons.tsx"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            score_entry("src/config.ts", "file", "src/config.ts", "/src/config.ts"),
+            Some(1)
+        );
+        assert_eq!(
+            score_entry("src/composer.tsx", "file", "comp", "/comp"),
+            Some(2)
+        );
+        assert_eq!(
+            score_entry("src/xcomposer.tsx", "file", "comp", "/comp"),
+            Some(3)
+        );
+        let name_fuzzy = score_entry("src/c-o-m-p.ts", "file", "comp", "/comp")
+            .expect("name fuzzy match");
+        assert!((100..1000).contains(&name_fuzzy));
+
+        assert_eq!(
+            score_entry("src/components/foo.ts", "file", "src/comp", "/src/comp"),
+            Some(1000)
+        );
+        assert_eq!(
+            score_entry(
+                "apps/web/public/central-icons-fill/3d.svg",
+                "file",
+                "cent",
+                "/cent"
+            ),
+            Some(1001)
+        );
+        assert_eq!(
+            score_entry("src/foo.ts", "file", "c/foo", "/c/foo"),
+            Some(1002)
+        );
+        let path_fuzzy = score_entry("src/foo.ts", "file", "sft", "/sft")
+            .expect("path fuzzy match");
+        assert!((1100..1200).contains(&path_fuzzy));
+        assert_eq!(
+            score_entry("src/foo.ts", "file", "zzz", "/zzz"),
+            None
+        );
+    }
+
+    #[test]
+    fn subsequence_scoring_matches_upstream_penalties() {
+        assert_eq!(score_subsequence_match("central-icons.tsx", "cent"), Some(13));
+        assert_eq!(score_subsequence_match("abc", "ac"), Some(5));
+        assert_eq!(score_subsequence_match("abc", "ca"), None);
+        assert_eq!(score_subsequence_match("anything", ""), Some(0));
+    }
+
+    #[test]
+    fn search_entries_ranks_name_matches_above_ancestor_matches() {
+        let dir = temp_dir("name-first");
+        write_file(&dir, "apps/web/src/lib/central-icons.tsx");
+        write_file(&dir, "apps/web/public/central-icons-fill/3d.svg");
+        write_file(&dir, "apps/web/public/central-icons-fill/4k.svg");
+        write_file(&dir, "apps/web/public/central-icons-reversed/at.svg");
+
+        let result = search_entries(&json!({
+            "cwd": dir,
+            "query": "cent",
+            "kind": "file",
+            "limit": 10
+        }))
+        .expect("search result");
+        let paths = result_field(&result, "path");
+
+        assert_eq!(paths[0], "apps/web/src/lib/central-icons.tsx");
+        assert!(paths.contains(&"apps/web/public/central-icons-fill/3d.svg".to_string()));
+        clear_workspace_index_cache(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn search_entries_breaks_score_ties_towards_shallower_entries() {
+        let dir = temp_dir("depth-tiebreak");
+        write_file(&dir, "zz/deep/nested/config.ts");
+        write_file(&dir, "config.ts");
+
+        let result = search_entries(&json!({
+            "cwd": dir,
+            "query": "config.ts",
+            "limit": 10
+        }))
+        .expect("search result");
+        let paths = result_field(&result, "path");
+
+        assert_eq!(paths[0], "config.ts");
+        clear_workspace_index_cache(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn search_entries_orders_equal_scores_and_depth_by_localeish_path() {
+        let dir = temp_dir("equal-path-order");
+        write_file(&dir, "Beta.ts");
+        write_file(&dir, "alpha.ts");
+
+        let result = search_entries(&json!({
+            "cwd": dir,
+            "query": "ts",
+            "limit": 10
+        }))
+        .expect("search result");
+        let paths = result_field(&result, "path");
+
+        assert_eq!(paths, vec!["alpha.ts", "Beta.ts"]);
+        clear_workspace_index_cache(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn search_entries_normalizes_prefixes_and_empty_normalized_query() {
+        let dir = temp_dir("normalized-search");
+        write_file(&dir, "src/components/Composer.tsx");
+        write_file(&dir, "README.md");
+
+        let prefixed = search_entries(&json!({
+            "cwd": dir,
+            "query": "@./Composer",
+            "limit": 10
+        }))
+        .expect("prefixed search");
+        let prefixed_paths = result_field(&prefixed, "path");
+        assert!(prefixed_paths.contains(&"src/components/Composer.tsx".to_string()));
+
+        let empty = search_entries(&json!({
+            "cwd": dir,
+            "query": "./",
+            "limit": 10
+        }))
+        .expect("empty normalized search");
+        let kinds = result_field(&empty, "kind");
+        assert!(kinds.contains(&"directory".to_string()));
+        assert!(kinds.contains(&"file".to_string()));
+        let first_file = kinds.iter().position(|kind| kind == "file").expect("file kind");
+        assert!(kinds[..first_file].iter().all(|kind| kind == "directory"));
+        clear_workspace_index_cache(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn search_entries_filters_kind_before_ranking_and_truncation() {
+        let dir = temp_dir("kind-before-ranking");
+        write_file(&dir, "composer.tsx");
+        std::fs::create_dir_all(dir.join("compo-dir1")).expect("create dir");
+        std::fs::create_dir_all(dir.join("compo-dir2")).expect("create dir");
+
+        let result = search_entries(&json!({
+            "cwd": dir,
+            "query": "compo",
+            "kind": "file",
+            "limit": 1
+        }))
+        .expect("search result");
+        let paths = result_field(&result, "path");
+
+        assert_eq!(paths, vec!["composer.tsx"]);
+        assert_eq!(result["truncated"], json!(false));
+        clear_workspace_index_cache(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn search_entries_reports_truncated_when_matches_exceed_limit() {
+        let dir = temp_dir("search-limit");
+        write_file(&dir, "src/components/Composer.tsx");
+        write_file(&dir, "src/components/composePrompt.ts");
+        write_file(&dir, "docs/composition.md");
+
+        let result = search_entries(&json!({
+            "cwd": dir,
+            "query": "cmp",
+            "limit": 1
+        }))
+        .expect("search result");
+
+        assert_eq!(result_entries(&result).len(), 1);
+        assert_eq!(result["truncated"], json!(true));
+        clear_workspace_index_cache(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn search_local_entries_surfaces_dotfiles_when_query_keeps_leading_dot() {
+        let root = temp_dir("local-dotfiles");
+        write_file(&root, ".env");
+        write_file(&root, "envelope.txt");
+
+        let dot = search_local_entries(&json!({ "rootPath": root, "query": ".env" }))
+            .expect("dot search");
+        assert!(result_field(&dot, "name").contains(&".env".to_string()));
+
+        let plain = search_local_entries(&json!({ "rootPath": root, "query": "env" }))
+            .expect("plain search");
+        let names = result_field(&plain, "name");
+        assert!(!names.contains(&".env".to_string()));
+        assert!(names.contains(&"envelope.txt".to_string()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn search_local_entries_strips_mention_and_path_noise() {
+        let root = temp_dir("local-prefix");
+        write_file(&root, ".env");
+        write_file(&root, "projects/demo.txt");
+
+        let mention = search_local_entries(&json!({ "rootPath": root, "query": "@.env" }))
+            .expect("mention search");
+        assert!(result_field(&mention, "name").contains(&".env".to_string()));
+
+        let path = search_local_entries(&json!({ "rootPath": root, "query": "./proj" }))
+            .expect("path search");
+        assert!(result_field(&path, "name").contains(&"projects".to_string()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn search_local_entries_walks_with_ranking_ignored_dirs_and_include_files() {
+        let root = temp_dir("local-walk");
+        write_file(&root, "project.ts");
+        write_file(&root, "myproject.ts");
+        write_file(&root, "beta/alpha.ts");
+        write_file(&root, "node_modules/pkg/alpha.js");
+        write_file(&root, "dist/alpha.js");
+        write_file(&root, ".hidden-alpha");
+
+        let result = search_local_entries(&json!({ "rootPath": root, "query": "project.ts" }))
+            .expect("ranked local search");
+        let names = result_field(&result, "name");
+        assert_eq!(names.first().map(String::as_str), Some("project.ts"));
+        assert!(names.contains(&"myproject.ts".to_string()));
+
+        let alpha = search_local_entries(&json!({ "rootPath": root, "query": "alpha" }))
+            .expect("filtered local search");
+        let alpha_paths = result_field(&alpha, "path");
+        assert!(alpha_paths.iter().all(|path| !path.contains("node_modules")));
+        assert!(alpha_paths.iter().all(|path| !path.contains("dist")));
+        assert!(alpha_paths.iter().all(|path| !path.contains(".hidden-alpha")));
+
+        let dirs_only = search_local_entries(&json!({
+            "rootPath": root,
+            "query": "beta",
+            "includeFiles": false
+        }))
+        .expect("directories-only search");
+        let entries = result_entries(&dirs_only);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["name"], json!("beta"));
+        assert_eq!(entries[0]["kind"], json!("directory"));
+        assert_eq!(
+            entries[0]["path"],
+            json!(root.join("beta").to_string_lossy().to_string())
+        );
+        assert_eq!(
+            entries[0]["parentPath"],
+            json!(root.to_string_lossy().to_string())
+        );
+
+        let empty = search_local_entries(&json!({ "rootPath": root, "query": "@" }))
+            .expect("empty normalized search");
+        assert_eq!(empty, json!({ "entries": [], "truncated": false }));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn search_local_entries_stops_recursing_below_max_depth() {
+        let root = temp_dir("local-depth");
+        write_file(&root, "d1/d2/d3/d4/d5/target.txt");
+        write_file(&root, "d1/d2/d3/d4/d5/d6/target.txt");
+
+        let result = search_local_entries(&json!({ "rootPath": root, "query": "target.txt" }))
+            .expect("depth search");
+        let paths = result_field(&result, "path");
+
+        let in_depth = root
+            .join("d1")
+            .join("d2")
+            .join("d3")
+            .join("d4")
+            .join("d5")
+            .join("target.txt");
+        let too_deep = in_depth.with_file_name("d6").join("target.txt");
+        assert!(paths.contains(&in_depth.to_string_lossy().to_string()));
+        assert!(!paths.contains(&too_deep.to_string_lossy().to_string()));
         std::fs::remove_dir_all(&root).ok();
     }
 }
