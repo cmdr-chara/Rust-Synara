@@ -1561,6 +1561,125 @@ fn claude_take_utf16(value: &str, limit: usize) -> String {
     out
 }
 
+const CLAUDE_MAX_BUFFERED_TOOL_OUTPUT_CHARS: usize = 24_000;
+const CLAUDE_BUFFERED_TEXT_TRUNCATION_MARKER: &str = "... [truncated]";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ClaudeBufferedToolOutput {
+    text: String,
+    truncated: bool,
+}
+
+/// Upstream `appendCappedBufferedText`: cap in UTF-16 units (JS string length),
+/// keeping the trailing truncation marker visible when the buffer grows past
+/// the limit.
+fn claude_append_capped_buffered_text(existing: &str, delta: &str, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let existing_len = claude_utf16_len(existing);
+    let delta_len = claude_utf16_len(delta);
+    if existing_len + delta_len <= limit {
+        let mut combined = String::with_capacity(existing.len() + delta.len());
+        combined.push_str(existing);
+        combined.push_str(delta);
+        return combined;
+    }
+    let marker_len = claude_utf16_len(CLAUDE_BUFFERED_TEXT_TRUNCATION_MARKER);
+    if limit <= marker_len {
+        return claude_take_utf16(CLAUDE_BUFFERED_TEXT_TRUNCATION_MARKER, limit);
+    }
+    let mut combined = String::with_capacity(existing.len() + delta.len());
+    combined.push_str(existing);
+    combined.push_str(delta);
+    let mut capped = claude_take_utf16(&combined, limit - marker_len);
+    capped.push_str(CLAUDE_BUFFERED_TEXT_TRUNCATION_MARKER);
+    capped
+}
+
+/// Upstream `appendBufferedToolOutput`: accumulate streamed tool output and
+/// remember whether any part was dropped by the cap.
+fn claude_append_buffered_tool_output(
+    existing: &ClaudeBufferedToolOutput,
+    delta: &str,
+) -> ClaudeBufferedToolOutput {
+    let combined_len = claude_utf16_len(&existing.text) + claude_utf16_len(delta);
+    let truncated = existing.truncated || combined_len > CLAUDE_MAX_BUFFERED_TOOL_OUTPUT_CHARS;
+    ClaudeBufferedToolOutput {
+        text: claude_append_capped_buffered_text(
+            &existing.text,
+            delta,
+            CLAUDE_MAX_BUFFERED_TOOL_OUTPUT_CHARS,
+        ),
+        truncated,
+    }
+}
+
+/// Upstream `toolResultStreamKind`: only command runs and file changes stream
+/// their tool result text as a content delta.
+fn claude_tool_result_stream_kind(item_type: &str) -> Option<&'static str> {
+    match item_type {
+        "command_execution" => Some("command_output"),
+        "file_change" => Some("file_change_output"),
+        _ => None,
+    }
+}
+
+/// Upstream ClaudeAdapter emits a `content.delta` carrying the extracted
+/// tool_result text after the result `item.updated`; ingestion buffers it for
+/// the matching item until completion.
+fn claude_buffered_tool_output_from_result(
+    item_type: &str,
+    block: &Value,
+) -> Option<ClaudeBufferedToolOutput> {
+    claude_tool_result_stream_kind(item_type)?;
+    let text = extract_claude_text_content(block.get("content").unwrap_or(&Value::Null));
+    if text.is_empty() {
+        return None;
+    }
+    Some(claude_append_buffered_tool_output(
+        &ClaudeBufferedToolOutput::default(),
+        &text,
+    ))
+}
+
+fn claude_has_non_empty_string(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty())
+}
+
+/// Upstream `mergeBufferedToolOutputData`: attach the buffered output as
+/// `rawOutput.output` unless structured output already exists, preserving any
+/// existing `rawOutput` fields and adding the truncation flag when the cap hit.
+fn claude_merge_buffered_tool_output_data(
+    data: Value,
+    buffered: &ClaudeBufferedToolOutput,
+) -> Value {
+    let mut base = data.as_object().cloned().unwrap_or_default();
+    let existing_raw_output = match base.get("rawOutput") {
+        Some(Value::Object(object)) => object.clone(),
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            let mut object = serde_json::Map::new();
+            object.insert("output".to_string(), Value::String(text.clone()));
+            object
+        }
+        _ => serde_json::Map::new(),
+    };
+    let has_structured_output = ["output", "stdout", "stderr"]
+        .iter()
+        .any(|key| claude_has_non_empty_string(existing_raw_output.get(*key)));
+    let mut raw_output = existing_raw_output;
+    if !has_structured_output {
+        raw_output.insert("output".to_string(), Value::String(buffered.text.clone()));
+    }
+    if buffered.truncated {
+        raw_output.insert("truncated".to_string(), Value::Bool(true));
+    }
+    base.insert("rawOutput".to_string(), Value::Object(raw_output));
+    Value::Object(base)
+}
+
 /// Upstream `summarizeToolRequest`.
 fn claude_tool_request_detail(tool_name: &str, input: &Value) -> String {
     let command_value = input
@@ -8569,6 +8688,16 @@ fn run_turn(
                                     );
                                     let completed_status =
                                         if is_error { "failed" } else { "completed" };
+                                    let completed_data = if let Some(buffered) =
+                                        claude_buffered_tool_output_from_result(
+                                            &tool.item_type,
+                                            block,
+                                        )
+                                    {
+                                        claude_merge_buffered_tool_output_data(data, &buffered)
+                                    } else {
+                                        data
+                                    };
                                     append_claude_tool_item_activity(
                                         &conn,
                                         &task_state,
@@ -8578,7 +8707,7 @@ fn run_turn(
                                         "tool.completed",
                                         &tool,
                                         completed_status,
-                                        data,
+                                        completed_data,
                                     );
                                 }
                             }
@@ -12804,6 +12933,54 @@ try:
                 "type": "result", "subtype": "success", "result": "done",
                 "session_id": "fake-claude-session",
             })
+        elif "streamtooloutput" in text:
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {"type": "message_start", "message": {"id": "msg-output-1"}},
+            })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "tool_use", "id": "toolu_output_bash",
+                                      "name": "Bash", "input": {"command": "echo hi"}},
+                },
+            })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {
+                    "type": "content_block_start", "index": 1,
+                    "content_block": {"type": "tool_use", "id": "toolu_output_write",
+                                      "name": "Write", "input": {"file_path": "C:/tmp/out.txt"}},
+                },
+            })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {"type": "content_block_stop", "index": 0},
+            })
+            emit({
+                "type": "stream_event",
+                "session_id": "fake-claude-session",
+                "event": {"type": "content_block_stop", "index": 1},
+            })
+            emit({
+                "type": "user",
+                "session_id": "fake-claude-session",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_output_bash",
+                     "content": "command output"},
+                    {"type": "tool_result", "tool_use_id": "toolu_output_write",
+                     "content": "x" * 25000},
+                ]},
+            })
+            emit({
+                "type": "result", "subtype": "success", "result": "done",
+                "session_id": "fake-claude-session",
+            })
         elif "streamtodowrite" in text:
             emit({
                 "type": "stream_event",
@@ -14346,6 +14523,168 @@ finally:
     }
 
     #[test]
+    fn claude_tool_output_buffering_projects_raw_output_into_completion_data() {
+        assert_eq!(
+            super::claude_tool_result_stream_kind("command_execution"),
+            Some("command_output")
+        );
+        assert_eq!(
+            super::claude_tool_result_stream_kind("file_change"),
+            Some("file_change_output")
+        );
+        assert_eq!(
+            super::claude_tool_result_stream_kind("dynamic_tool_call"),
+            None
+        );
+
+        let bash_block = serde_json::json!({
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": "hello",
+        });
+        let buffered = super::claude_buffered_tool_output_from_result(
+            "command_execution",
+            &bash_block,
+        )
+        .expect("command output buffered");
+        assert_eq!(buffered.text, "hello");
+        assert!(!buffered.truncated);
+        assert!(
+            super::claude_buffered_tool_output_from_result("dynamic_tool_call", &bash_block)
+                .is_none()
+        );
+        assert!(super::claude_buffered_tool_output_from_result(
+            "command_execution",
+            &serde_json::json!({"content": ""}),
+        )
+        .is_none());
+
+        let array_block = serde_json::json!({
+            "content": [
+                {"type": "text", "text": "first\n"},
+                {"type": "text", "text": "second"},
+            ],
+        });
+        let buffered_array = super::claude_buffered_tool_output_from_result(
+            "file_change",
+            &array_block,
+        )
+        .expect("file change output buffered");
+        assert_eq!(buffered_array.text, "first\nsecond");
+        assert!(!buffered_array.truncated);
+
+        let first = super::claude_buffered_tool_output_from_result(
+            "command_execution",
+            &serde_json::json!({"content": "first line\n"}),
+        )
+        .expect("first delta");
+        let second = super::claude_append_buffered_tool_output(&first, "second line\n");
+        assert_eq!(second.text, "first line\nsecond line\n");
+        assert!(!second.truncated);
+
+        let marker = super::CLAUDE_BUFFERED_TEXT_TRUNCATION_MARKER;
+        let limit = super::CLAUDE_MAX_BUFFERED_TOOL_OUTPUT_CHARS;
+        let exactly = "a".repeat(limit);
+        let exact_buffered = super::claude_buffered_tool_output_from_result(
+            "command_execution",
+            &serde_json::json!({"content": exactly}),
+        )
+        .expect("exact limit output");
+        assert_eq!(exact_buffered.text, exactly);
+        assert!(!exact_buffered.truncated);
+
+        let overflow_text = format!("{}{}", "a".repeat(limit), "tail");
+        let overflow = super::claude_buffered_tool_output_from_result(
+            "command_execution",
+            &serde_json::json!({"content": overflow_text}),
+        )
+        .expect("overflow output");
+        assert_eq!(
+            overflow.text,
+            format!("{}{}", "a".repeat(limit - marker.len()), marker)
+        );
+        assert!(overflow.truncated);
+        assert_eq!(overflow.text.encode_utf16().count(), limit);
+        assert_eq!(
+            super::claude_append_capped_buffered_text("", "abcdef", 5),
+            &marker[..5]
+        );
+        assert_eq!(super::claude_append_capped_buffered_text("", "abcdef", 0), "");
+
+        let data = serde_json::json!({
+            "toolCallId": "toolu_1",
+            "result": {"content": "hello"},
+        });
+        let merged =
+            super::claude_merge_buffered_tool_output_data(data.clone(), &buffered);
+        assert_eq!(
+            merged.get("rawOutput"),
+            Some(&serde_json::json!({"output": "hello"}))
+        );
+        assert_eq!(merged["toolCallId"], serde_json::json!("toolu_1"));
+        assert_eq!(merged["result"], data["result"]);
+
+        let empty_structured = serde_json::json!({
+            "rawOutput": {"stdout": "", "stderr": ""},
+        });
+        let merged = super::claude_merge_buffered_tool_output_data(
+            empty_structured,
+            &buffered,
+        );
+        assert_eq!(
+            merged["rawOutput"],
+            serde_json::json!({"stdout": "", "stderr": "", "output": "hello"})
+        );
+
+        let structured = serde_json::json!({
+            "rawOutput": {"stdout": "provider output", "stderr": ""},
+        });
+        let merged =
+            super::claude_merge_buffered_tool_output_data(structured, &buffered);
+        assert_eq!(
+            merged["rawOutput"],
+            serde_json::json!({"stdout": "provider output", "stderr": ""})
+        );
+
+        let string_output = serde_json::json!({"rawOutput": "provider output"});
+        let merged =
+            super::claude_merge_buffered_tool_output_data(string_output, &buffered);
+        assert_eq!(
+            merged["rawOutput"],
+            serde_json::json!({"output": "provider output"})
+        );
+        let blank_output = serde_json::json!({"rawOutput": "  "});
+        let merged =
+            super::claude_merge_buffered_tool_output_data(blank_output, &buffered);
+        assert_eq!(
+            merged["rawOutput"],
+            serde_json::json!({"output": "hello"})
+        );
+
+        let truncated = super::ClaudeBufferedToolOutput {
+            text: "capped".to_string(),
+            truncated: true,
+        };
+        let provider_output = serde_json::json!({"rawOutput": {"output": "provider"}});
+        let merged = super::claude_merge_buffered_tool_output_data(
+            provider_output,
+            &truncated,
+        );
+        assert_eq!(
+            merged["rawOutput"],
+            serde_json::json!({"output": "provider", "truncated": true})
+        );
+        let scalar = super::claude_merge_buffered_tool_output_data(
+            serde_json::json!("scalar"),
+            &buffered,
+        );
+        assert_eq!(
+            scalar,
+            serde_json::json!({"rawOutput": {"output": "hello"}})
+        );
+    }
+
+    #[test]
     fn claude_streamed_tool_items_classify_details_and_dedupe_updates() {
         assert_eq!(super::claude_tool_item_type("Bash"), "command_execution");
         assert_eq!(super::claude_tool_item_type("Write"), "file_change");
@@ -14638,6 +14977,10 @@ finally:
             bash_updates[1].payload["data"]["result"]["content"],
             serde_json::json!("hi")
         );
+        assert!(
+            bash_updates[1].payload["data"].get("rawOutput").is_none(),
+            "result update must not attach buffered output before completion"
+        );
 
         let bash_completed: Vec<_> = tool_rows
             .iter()
@@ -14659,6 +15002,10 @@ finally:
         assert_eq!(
             bash_completed[0].payload["data"]["result"]["content"],
             serde_json::json!("hi")
+        );
+        assert_eq!(
+            bash_completed[0].payload["data"]["rawOutput"],
+            serde_json::json!({"output": "hi"})
         );
 
         let read_started = tool_starts("toolu_stream_read");
@@ -14701,6 +15048,92 @@ finally:
         assert!(read_completed.sequence > bash_completed[0].sequence);
         assert!(read_completed.payload["data"].get("result").is_none());
         harness.wait_parked("thread-stream-tool-items");
+    }
+
+    #[test]
+    fn claude_streamed_tool_output_projects_raw_output_only_on_completion() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK.lock().unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-stream-tool-output") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+        harness.create_thread("thread-stream-output");
+        harness.start_turn(
+            "thread-stream-output",
+            "turn-stream-output",
+            "streamtooloutput",
+        );
+        assert_eq!(
+            harness.wait_turn_state("thread-stream-output", "turn-stream-output"),
+            "completed"
+        );
+        let rows = claude_turn_activity_rows("thread-stream-output", "turn-stream-output");
+        let tool_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind.starts_with("tool."))
+            .collect();
+        let rows_for = |tool_call_id: &str, kind: &str| -> Vec<_> {
+            tool_rows
+                .iter()
+                .filter(|row| {
+                    row.kind == kind
+                        && row.payload["data"]["toolCallId"] == serde_json::json!(tool_call_id)
+                })
+                .collect()
+        };
+
+        let bash_updates = rows_for("toolu_output_bash", "tool.updated");
+        assert_eq!(bash_updates.len(), 1);
+        assert_eq!(
+            bash_updates[0].payload["data"]["result"]["content"],
+            serde_json::json!("command output")
+        );
+        assert!(bash_updates[0].payload["data"].get("rawOutput").is_none());
+        let bash_completed = rows_for("toolu_output_bash", "tool.completed");
+        assert_eq!(bash_completed.len(), 1);
+        assert_eq!(
+            bash_completed[0].payload["data"]["rawOutput"],
+            serde_json::json!({"output": "command output"})
+        );
+        assert_eq!(
+            bash_completed[0].payload["data"]["result"]["content"],
+            serde_json::json!("command output")
+        );
+
+        let write_updates = rows_for("toolu_output_write", "tool.updated");
+        assert_eq!(write_updates.len(), 1);
+        assert!(write_updates[0].payload["data"].get("rawOutput").is_none());
+        let write_completed = rows_for("toolu_output_write", "tool.completed");
+        assert_eq!(write_completed.len(), 1);
+        assert_eq!(write_completed[0].payload["itemType"], "file_change");
+        assert_eq!(
+            write_completed[0].payload["data"]["result"]["content"],
+            serde_json::json!("x".repeat(25_000))
+        );
+        assert_eq!(
+            write_completed[0].payload["data"]["rawOutput"]["truncated"],
+            serde_json::json!(true)
+        );
+        let write_output = write_completed[0].payload["data"]["rawOutput"]["output"]
+            .as_str()
+            .expect("write raw output");
+        assert_eq!(write_output.encode_utf16().count(), 24_000);
+        assert!(write_output.ends_with("... [truncated]"));
+        assert_eq!(
+            write_output,
+            format!(
+                "{}... [truncated]",
+                "x".repeat(24_000 - "... [truncated]".len())
+            )
+        );
+        assert_eq!(
+            tool_rows
+                .iter()
+                .filter(|row| row.kind == "tool.started")
+                .count(),
+            2
+        );
+        harness.wait_parked("thread-stream-output");
     }
 
     #[test]
