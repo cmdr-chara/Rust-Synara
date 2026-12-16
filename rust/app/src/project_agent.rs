@@ -2592,7 +2592,7 @@ fn save_goal(conn: &Connection, g: &Value, expected_revision: Option<i64>) -> Re
         )
         .map_err(|e| err(e.to_string()))?;
     if changed != 1 {
-        return Err(err("Failed to update project goal."));
+        return Err(WsErr("revision mismatch".into(), None));
     }
     Ok(())
 }
@@ -3617,63 +3617,161 @@ fn start_goal(payload: &Value) -> Result<Value, WsErr> {
     Ok(goal)
 }
 
-fn update_goal(payload: &Value) -> Result<Value, WsErr> {
-    let project_id = payload["projectId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let goal_id = payload["goalId"].as_str().unwrap_or_default().to_string();
-    let request_id = payload["requestId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let conn = crate::orchestration_engine::open_state_rw()
-        .map_err(|_| err("Failed to update project goal."))?;
-    if let Some(r) = replay_receipt(&conn, &request_id, &project_id) {
-        return Ok(r);
+#[derive(Clone)]
+struct UpdateGoalInput {
+    request_id: String,
+    project_id: String,
+    goal_id: String,
+    expected_revision: i64,
+    objective: Option<String>,
+    acceptance_criteria: Option<Option<String>>,
+    scope_version: Option<i64>,
+}
+
+fn update_goal_required_int(payload: &Value, key: &str, min: i64) -> Result<i64, WsErr> {
+    let Some(Value::Number(number)) = payload.get(key) else {
+        return Err(err(format!("Invalid tool input: {key}")));
+    };
+    let value = number.as_i64().or_else(|| {
+        number
+            .as_f64()
+            .filter(|value| value.is_finite() && value.fract() == 0.0)
+            .and_then(|value| {
+                (value >= i64::MIN as f64 && value <= i64::MAX as f64)
+                    .then_some(value as i64)
+            })
+    });
+    match value {
+        Some(value) if value >= min => Ok(value),
+        _ => Err(err(format!("Invalid tool input: {key}"))),
     }
-    require_hub_project(&conn, &project_id)?;
-    let current = get_goal(&conn, &goal_id)
-        .map_err(|_| err("Failed to load project goal."))?
-        .ok_or_else(|| err("Goal was not found."))?;
-    if current["projectId"].as_str() != Some(project_id.as_str()) {
-        return Err(err("Goal does not belong to this project."));
+}
+
+fn parse_update_goal_input(payload: &Value) -> Result<UpdateGoalInput, WsErr> {
+    let request_id = create_task_required_string(payload, "requestId", Some(256))?;
+    let project_id = create_task_required_string(payload, "projectId", None)?;
+    let goal_id = create_task_required_string(payload, "goalId", None)?;
+    let expected_revision = update_goal_required_int(payload, "expectedRevision", 0)?;
+    let objective = match payload.get("objective") {
+        None => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 16_000 {
+                return Err(err("Invalid tool input: objective"));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => return Err(err("Invalid tool input: objective")),
+    };
+    let acceptance_criteria =
+        update_task_optional_nullable_string(payload, "acceptanceCriteria", 16_000)?;
+    let scope_version = match payload.get("scopeVersion") {
+        None => None,
+        Some(_) => Some(update_goal_required_int(payload, "scopeVersion", 1)?),
+    };
+    Ok(UpdateGoalInput {
+        request_id,
+        project_id,
+        goal_id,
+        expected_revision,
+        objective,
+        acceptance_criteria,
+        scope_version,
+    })
+}
+
+fn update_goal_with_principal(
+    conn: &Connection,
+    input: &UpdateGoalInput,
+    principal: &ProjectAgentThreadPrincipal,
+) -> Result<Value, WsErr> {
+    if principal.kind != "user" {
+        return Err(WsErr(
+            "Changing authorized goal scope is a user action.".into(),
+            Some("forbidden"),
+        ));
+    }
+    if let Some(existing) = replay_task_receipt(conn, &input.request_id, &input.project_id)? {
+        return Ok(existing);
+    }
+    require_hub_project(conn, &input.project_id)?;
+    let current = get_goal(conn, &input.goal_id)
+        .map_err(|_| WsErr("Failed to load project goal.".into(), Some("invalid")))?
+        .ok_or_else(|| WsErr("Goal was not found.".into(), Some("not-found")))?;
+    if current["projectId"].as_str() != Some(input.project_id.as_str()) {
+        return Err(WsErr(
+            "Goal does not belong to this project.".into(),
+            Some("forbidden"),
+        ));
     }
     let now = crate::todo::iso_now_ms();
     let mut updated = current.clone();
-    let o = updated.as_object_mut().unwrap();
-    if let Some(v) = payload["objective"].as_str() {
-        o.insert("objective".into(), Value::String(v.to_string()));
+    {
+        let object = updated.as_object_mut().unwrap();
+        if let Some(objective) = &input.objective {
+            object.insert("objective".into(), Value::String(objective.clone()));
+        }
+        match &input.acceptance_criteria {
+            None => {}
+            Some(None) => {
+                object.insert("acceptanceCriteria".into(), Value::Null);
+            }
+            Some(Some(criteria)) => {
+                object.insert(
+                    "acceptanceCriteria".into(),
+                    Value::String(criteria.clone()),
+                );
+            }
+        }
+        if let Some(scope_version) = input.scope_version {
+            object.insert("scopeVersion".into(), json!(scope_version));
+        }
+        object.insert(
+            "revision".into(),
+            json!(current["revision"].as_i64().unwrap_or(0) + 1),
+        );
+        object.insert("updatedAt".into(), Value::String(now));
     }
-    if let Some(v) = payload.get("acceptanceCriteria") {
-        o.insert("acceptanceCriteria".into(), v.clone());
-    }
-    if let Some(v) = payload["scopeVersion"].as_i64() {
-        o.insert("scopeVersion".into(), json!(v));
-    }
-    o.insert(
-        "revision".into(),
-        json!(current["revision"].as_i64().unwrap_or(0) + 1),
-    );
-    o.insert("updatedAt".into(), Value::String(now));
-    let expected = payload["expectedRevision"].as_i64();
-    save_goal(&conn, &updated, expected).map_err(|_| err("Failed to update project goal."))?;
+    save_goal(conn, &updated, Some(input.expected_revision)).map_err(|error| {
+        if is_revision_mismatch(&error) {
+            revision_conflict_error()
+        } else {
+            WsErr("Failed to update project goal.".into(), Some("invalid"))
+        }
+    })?;
     append_activity(
-        &conn,
-        &project_id,
+        conn,
+        &input.project_id,
         "goal-updated",
         "user",
         None,
-        Some(&goal_id),
+        Some(&input.goal_id),
         None,
         "Updated authorized goal scope.",
-        &updated["updatedAt"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-    )?;
-    store_receipt(&conn, &request_id, &project_id, "updateGoal", &updated);
+        updated["updatedAt"].as_str().unwrap_or_default(),
+    )
+    .map_err(|_| WsErr("Failed to record project activity.".into(), Some("invalid")))?;
+    save_receipt_row(
+        conn,
+        &input.request_id,
+        &input.project_id,
+        "updateGoal",
+        &updated,
+    )
+    .map_err(|_| WsErr("Failed to persist request receipt.".into(), Some("invalid")))?;
     Ok(updated)
+}
+
+fn update_goal(payload: &Value) -> Result<Value, WsErr> {
+    let input = parse_update_goal_input(payload)?;
+    let conn = crate::orchestration_engine::open_state_rw()
+        .map_err(|_| err("Failed to update project goal."))?;
+    let principal = ProjectAgentThreadPrincipal {
+        kind: "user".to_string(),
+        project_id: String::new(),
+        task_id: None,
+    };
+    update_goal_with_principal(&conn, &input, &principal)
 }
 
 fn update_goal_status(
@@ -11558,5 +11656,512 @@ mod update_task_tests {
             update_task_with_principal(&conn, &unarchive, &user_principal(), None).unwrap();
         assert_eq!(restored["archivedAt"], json!(null));
         assert_eq!(restored["revision"], json!(4));
+    }
+}
+
+#[cfg(test)]
+mod update_goal_tests {
+    use super::*;
+
+    fn update_goal_test_conn() -> (Connection, String) {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY, kind TEXT, title TEXT,
+                workspace_root TEXT, deleted_at TEXT
+            );
+            CREATE TABLE project_agent_goals (
+                goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
+                authorization_source TEXT NOT NULL, scope_version INTEGER NOT NULL,
+                acceptance_criteria TEXT, limits_json TEXT NOT NULL, status TEXT NOT NULL,
+                continuation_count INTEGER NOT NULL, worker_creation_count INTEGER NOT NULL,
+                authorized_at TEXT NOT NULL, revision INTEGER NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_activity (
+                activity_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+                kind TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_thread_id TEXT,
+                goal_id TEXT, task_id TEXT, source_json TEXT, summary TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_receipts (
+                request_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, operation TEXT NOT NULL,
+                result_json TEXT NOT NULL, created_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let (_, _, _, groups) = crate::server_lifecycle::canonical_workspace_roots();
+        let hub_id = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        let hub_root = groups.join(&hub_id);
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'group','Hub',?2,NULL)",
+            rusqlite::params![hub_id, hub_root.to_string_lossy()],
+        )
+        .unwrap();
+        (conn, hub_id)
+    }
+
+    fn insert_goal(conn: &Connection, id: &str, project_id: &str, status: &str) {
+        conn.execute(
+            "INSERT INTO project_agent_goals
+                (goal_id, project_id, objective, authorization_source, scope_version,
+                 acceptance_criteria, limits_json, status, continuation_count,
+                 worker_creation_count, authorized_at, revision, created_at, updated_at)
+             VALUES (?1, ?2, 'Old objective', 'user', 1, 'Old criteria',
+                     '{\"maxConcurrentWorkers\":8}', ?3, 0, 0,
+                     '2026-01-01T00:00:00.000Z', 1,
+                     '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            rusqlite::params![id, project_id, status],
+        )
+        .unwrap();
+    }
+
+    fn user_principal() -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: "user".to_string(),
+            project_id: String::new(),
+            task_id: None,
+        }
+    }
+
+    fn non_user_principal(kind: &str, project_id: &str) -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: kind.to_string(),
+            project_id: project_id.to_string(),
+            task_id: None,
+        }
+    }
+
+    fn update_goal_input(project_id: &str, goal_id: &str, request_id: &str) -> UpdateGoalInput {
+        UpdateGoalInput {
+            request_id: request_id.to_string(),
+            project_id: project_id.to_string(),
+            goal_id: goal_id.to_string(),
+            expected_revision: 1,
+            objective: None,
+            acceptance_criteria: None,
+            scope_version: None,
+        }
+    }
+
+    fn error_of(result: Result<Value, WsErr>) -> (String, Option<&'static str>) {
+        match result {
+            Ok(value) => panic!("expected an error, got {value}"),
+            Err(WsErr(message, code)) => (message, code),
+        }
+    }
+
+    fn count_rows(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn parse_update_goal_input_matches_contract_validation() {
+        let parsed = parse_update_goal_input(&json!({
+            "requestId": " req-1 ",
+            "projectId": " hub-1 ",
+            "goalId": " goal-1 ",
+            "expectedRevision": 3,
+            "objective": " Refined objective ",
+            "acceptanceCriteria": null,
+            "scopeVersion": 2
+        }))
+        .unwrap();
+        assert_eq!(parsed.request_id, "req-1");
+        assert_eq!(parsed.project_id, "hub-1");
+        assert_eq!(parsed.goal_id, "goal-1");
+        assert_eq!(parsed.expected_revision, 3);
+        assert_eq!(parsed.objective.as_deref(), Some("Refined objective"));
+        assert_eq!(parsed.acceptance_criteria, Some(None));
+        assert_eq!(parsed.scope_version, Some(2));
+
+        let minimal = parse_update_goal_input(&json!({
+            "requestId": "req-2",
+            "projectId": "hub-1",
+            "goalId": "goal-1",
+            "expectedRevision": 0
+        }))
+        .unwrap();
+        assert_eq!(minimal.objective, None);
+        assert_eq!(minimal.acceptance_criteria, None);
+        assert_eq!(minimal.scope_version, None);
+
+        let criteria = parse_update_goal_input(&json!({
+            "requestId": "req-3",
+            "projectId": "hub-1",
+            "goalId": "goal-1",
+            "expectedRevision": 1,
+            "acceptanceCriteria": " criteria "
+        }))
+        .unwrap();
+        assert_eq!(
+            criteria.acceptance_criteria,
+            Some(Some(" criteria ".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_update_goal_input_rejects_invalid_payloads() {
+        let base = json!({
+            "requestId": "req-1",
+            "projectId": "hub-1",
+            "goalId": "goal-1",
+            "expectedRevision": 1
+        });
+        for key in ["requestId", "projectId", "goalId", "expectedRevision"] {
+            let mut missing = base.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(
+                parse_update_goal_input(&missing).is_err(),
+                "expected missing {key} rejection"
+            );
+        }
+        let invalid_cases = vec![
+            json!({"requestId": "   "}),
+            json!({"requestId": "x".repeat(257)}),
+            json!({"projectId": "   "}),
+            json!({"goalId": "   "}),
+            json!({"expectedRevision": -1}),
+            json!({"expectedRevision": 1.5}),
+            json!({"expectedRevision": "1"}),
+            json!({"expectedRevision": null}),
+            json!({"objective": "   "}),
+            json!({"objective": "x".repeat(16_001)}),
+            json!({"objective": null}),
+            json!({"objective": 5}),
+            json!({"acceptanceCriteria": 5}),
+            json!({"acceptanceCriteria": "x".repeat(16_001)}),
+            json!({"acceptanceCriteria": false}),
+            json!({"scopeVersion": 0}),
+            json!({"scopeVersion": -1}),
+            json!({"scopeVersion": 1.5}),
+            json!({"scopeVersion": "1"}),
+            json!({"scopeVersion": null}),
+        ];
+        for patch in invalid_cases {
+            let mut payload = base.clone();
+            let object = payload.as_object_mut().unwrap();
+            for (key, value) in patch.as_object().unwrap() {
+                object.insert(key.clone(), value.clone());
+            }
+            assert!(
+                parse_update_goal_input(&payload).is_err(),
+                "expected rejection for {patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_goal_shape_activity_and_receipt() {
+        let (conn, hub_id) = update_goal_test_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        let input = UpdateGoalInput {
+            request_id: "req-goal-update".to_string(),
+            project_id: hub_id.clone(),
+            goal_id: "goal-1".to_string(),
+            expected_revision: 1,
+            objective: Some("New objective".to_string()),
+            acceptance_criteria: Some(Some("New criteria".to_string())),
+            scope_version: Some(3),
+        };
+        let updated = update_goal_with_principal(&conn, &input, &user_principal()).unwrap();
+        assert_eq!(updated["id"], json!("goal-1"));
+        assert_eq!(updated["projectId"], json!(hub_id));
+        assert_eq!(updated["objective"], json!("New objective"));
+        assert_eq!(updated["authorizationSource"], json!("user"));
+        assert_eq!(updated["scopeVersion"], json!(3));
+        assert_eq!(updated["acceptanceCriteria"], json!("New criteria"));
+        assert_eq!(
+            updated["limits"],
+            json!({"maxConcurrentWorkers": 8})
+        );
+        assert_eq!(updated["status"], json!("active"));
+        assert_eq!(updated["continuationCount"], json!(0));
+        assert_eq!(updated["workerCreationCount"], json!(0));
+        assert_eq!(
+            updated["authorizedAt"],
+            json!("2026-01-01T00:00:00.000Z")
+        );
+        assert_eq!(updated["revision"], json!(2));
+        assert_eq!(updated["createdAt"], json!("2026-01-01T00:00:00.000Z"));
+        assert_ne!(updated["updatedAt"], json!("2026-01-01T00:00:00.000Z"));
+        assert_eq!(get_goal(&conn, "goal-1").unwrap().unwrap(), updated);
+
+        let activity = conn
+            .query_row(
+                "SELECT kind, actor_kind, actor_thread_id, goal_id, task_id, source_json, \
+                 summary, created_at FROM project_agent_activity WHERE project_id = ?1",
+                [&hub_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(activity.0, "goal-updated");
+        assert_eq!(activity.1, "user");
+        assert_eq!(activity.2, None);
+        assert_eq!(activity.3.as_deref(), Some("goal-1"));
+        assert_eq!(activity.4, None);
+        assert_eq!(activity.5.as_deref(), Some("null"));
+        assert_eq!(activity.6, "Updated authorized goal scope.");
+        assert_eq!(activity.7, updated["updatedAt"].as_str().unwrap());
+
+        let receipt = conn
+            .query_row(
+                "SELECT project_id, operation, result_json FROM project_agent_receipts \
+                 WHERE request_id = 'req-goal-update'",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt.0, hub_id);
+        assert_eq!(receipt.1, "updateGoal");
+        let stored: Value = serde_json::from_str(&receipt.2).unwrap();
+        assert_eq!(stored, updated);
+
+        let mut clear = input.clone();
+        clear.request_id = "req-goal-clear".to_string();
+        clear.expected_revision = 2;
+        clear.objective = None;
+        clear.acceptance_criteria = Some(None);
+        clear.scope_version = None;
+        let cleared = update_goal_with_principal(&conn, &clear, &user_principal()).unwrap();
+        assert_eq!(cleared["objective"], json!("New objective"));
+        assert_eq!(cleared["acceptanceCriteria"], json!(null));
+        assert_eq!(cleared["scopeVersion"], json!(3));
+        assert_eq!(cleared["revision"], json!(3));
+
+        insert_goal(&conn, "paused-goal", &hub_id, "paused");
+        let paused_input = UpdateGoalInput {
+            request_id: "req-paused".to_string(),
+            project_id: hub_id.clone(),
+            goal_id: "paused-goal".to_string(),
+            expected_revision: 1,
+            objective: Some("Paused objective".to_string()),
+            acceptance_criteria: None,
+            scope_version: None,
+        };
+        let paused = update_goal_with_principal(&conn, &paused_input, &user_principal()).unwrap();
+        assert_eq!(paused["status"], json!("paused"));
+        assert_eq!(paused["objective"], json!("Paused objective"));
+    }
+
+    #[test]
+    fn update_goal_enforces_principal_then_replays_receipt_before_access() {
+        let (conn, hub_id) = update_goal_test_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        let mut first_input = update_goal_input(&hub_id, "goal-1", "req-replay");
+        first_input.objective = Some("First objective".to_string());
+        let first = update_goal_with_principal(&conn, &first_input, &user_principal()).unwrap();
+
+        let mut replay_input = first_input.clone();
+        replay_input.objective = Some("Changed objective".to_string());
+        replay_input.expected_revision = 99;
+        let replay = update_goal_with_principal(&conn, &replay_input, &user_principal()).unwrap();
+        assert_eq!(replay, first);
+        assert_eq!(
+            get_goal(&conn, "goal-1").unwrap().unwrap()["objective"],
+            json!("First objective")
+        );
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 1);
+
+        for kind in ["coordinator", "worker", "group-member", "unmanaged"] {
+            let principal = non_user_principal(kind, &hub_id);
+            assert_eq!(
+                error_of(update_goal_with_principal(
+                    &conn,
+                    &replay_input,
+                    &principal
+                )),
+                (
+                    "Changing authorized goal scope is a user action.".to_string(),
+                    Some("forbidden")
+                ),
+                "expected rejection for {kind}"
+            );
+        }
+
+        conn.execute("DELETE FROM projection_projects", []).unwrap();
+        assert_eq!(
+            update_goal_with_principal(&conn, &replay_input, &user_principal()).unwrap(),
+            first
+        );
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 1);
+    }
+
+    #[test]
+    fn update_goal_revision_conflict_leaves_goal_activity_and_receipts_untouched() {
+        let (conn, hub_id) = update_goal_test_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        for expected in [0, 2] {
+            let mut input = update_goal_input(&hub_id, "goal-1", &format!("req-conflict-{expected}"));
+            input.expected_revision = expected;
+            input.objective = Some("Changed".to_string());
+            assert_eq!(
+                error_of(update_goal_with_principal(
+                    &conn,
+                    &input,
+                    &user_principal()
+                )),
+                (
+                    "This project record changed. Reload and retry with the latest revision."
+                        .to_string(),
+                    Some("conflict")
+                )
+            );
+        }
+        let stored = get_goal(&conn, "goal-1").unwrap().unwrap();
+        assert_eq!(stored["objective"], json!("Old objective"));
+        assert_eq!(stored["revision"], json!(1));
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 0);
+        assert_eq!(count_rows(&conn, "project_agent_receipts"), 0);
+    }
+
+    #[test]
+    fn update_goal_reports_missing_cross_project_and_non_hub_errors() {
+        let (conn, hub_id) = update_goal_test_conn();
+
+        let missing = update_goal_input(&hub_id, "missing-goal", "req-missing");
+        assert_eq!(
+            error_of(update_goal_with_principal(
+                &conn,
+                &missing,
+                &user_principal()
+            )),
+            ("Goal was not found.".to_string(), Some("not-found"))
+        );
+
+        insert_goal(&conn, "foreign-goal", "other-hub", "active");
+        let foreign = update_goal_input(&hub_id, "foreign-goal", "req-foreign");
+        assert_eq!(
+            error_of(update_goal_with_principal(
+                &conn,
+                &foreign,
+                &user_principal()
+            )),
+            (
+                "Goal does not belong to this project.".to_string(),
+                Some("forbidden")
+            )
+        );
+
+        let ordinary = "ordinary-project".to_string();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'project','Ordinary',?2,NULL)",
+            rusqlite::params![ordinary, std::env::temp_dir().to_string_lossy()],
+        )
+        .unwrap();
+        insert_goal(&conn, "ordinary-goal", &ordinary, "active");
+        let non_hub = update_goal_input(&ordinary, "ordinary-goal", "req-non-hub");
+        assert_eq!(
+            error_of(update_goal_with_principal(
+                &conn,
+                &non_hub,
+                &user_principal()
+            )),
+            (
+                "The coordinator is only available on hubs.".to_string(),
+                Some("forbidden")
+            )
+        );
+
+        let missing_project = update_goal_input("no-such-hub", "goal-1", "req-no-hub");
+        assert_eq!(
+            error_of(update_goal_with_principal(
+                &conn,
+                &missing_project,
+                &user_principal()
+            )),
+            (
+                "Project \"no-such-hub\" was not found.".to_string(),
+                Some("not-found")
+            )
+        );
+        let forbidden_first = update_goal_input("no-such-hub", "goal-1", "req-forbidden-first");
+        assert_eq!(
+            error_of(update_goal_with_principal(
+                &conn,
+                &forbidden_first,
+                &non_user_principal("coordinator", &hub_id)
+            )),
+            (
+                "Changing authorized goal scope is a user action.".to_string(),
+                Some("forbidden")
+            )
+        );
+    }
+
+    #[test]
+    fn update_goal_reports_activity_and_receipt_persist_failures() {
+        let (conn, hub_id) = update_goal_test_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        conn.execute("DROP TABLE project_agent_activity", []).unwrap();
+        let input = update_goal_input(&hub_id, "goal-1", "req-activity-fail");
+        assert_eq!(
+            error_of(update_goal_with_principal(
+                &conn,
+                &input,
+                &user_principal()
+            )),
+            (
+                "Failed to record project activity.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(count_rows(&conn, "project_agent_receipts"), 0);
+
+        let (conn, hub_id) = update_goal_test_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_receipt_insert BEFORE INSERT ON project_agent_receipts
+             BEGIN SELECT RAISE(ABORT, 'receipt insert failed'); END;",
+        )
+        .unwrap();
+        let input = update_goal_input(&hub_id, "goal-1", "req-receipt-fail");
+        assert_eq!(
+            error_of(update_goal_with_principal(
+                &conn,
+                &input,
+                &user_principal()
+            )),
+            (
+                "Failed to persist request receipt.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 1);
+
+        let (conn, hub_id) = update_goal_test_conn();
+        insert_goal(&conn, "goal-1", &hub_id, "active");
+        conn.execute("DROP TABLE project_agent_receipts", []).unwrap();
+        let input = update_goal_input(&hub_id, "goal-1", "req-receipt-load-fail");
+        assert_eq!(
+            error_of(update_goal_with_principal(
+                &conn,
+                &input,
+                &user_principal()
+            )),
+            (
+                "Failed to load request receipt.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(count_rows(&conn, "project_agent_activity"), 0);
     }
 }
