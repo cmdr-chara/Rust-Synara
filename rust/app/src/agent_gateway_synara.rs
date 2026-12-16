@@ -556,6 +556,12 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                 json!({
                     "threadId": {"type": "string"},
                     "message": {"type": "string"},
+                    "contextMessageIds": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {"type": "string"},
+                        "description": "IDs of original human messages in this coordinator conversation. Omit only when delegating the current human turn. Synara forwards their canonical text and attachments.",
+                    },
                     "mode": {"type": "string", "enum": ["queue", "steer"]},
                 }),
                 &["threadId", "message"],
@@ -2555,16 +2561,16 @@ fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value,
     if mode != "queue" && mode != "steer" {
         return Err(format!("Unknown mode \"{mode}\": use queue or steer."));
     }
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
-    conn.query_row(
-        "SELECT 1 FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
-        [&thread_id],
-        |_| Ok(()),
-    )
-    .map_err(|_| format!("Thread \"{thread_id}\" was not found."))?;
     {
+        let conn = state_conn()?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT 1 FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
+            [&thread_id],
+            |_| Ok(()),
+        )
+        .map_err(|_| format!("Thread \"{thread_id}\" was not found."))?;
         let target_env: Option<String> = conn
             .query_row(
                 "SELECT env_mode FROM projection_threads WHERE thread_id = ?1",
@@ -2574,27 +2580,179 @@ fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value,
             .ok()
             .flatten();
         let target_is_local = target_env.as_deref() != Some("worktree");
-        let synbot_control = caller_thread.is_some_and(|caller| crate::bots::full_control_for(caller, &thread_id));
+        let synbot_control =
+            caller_thread.is_some_and(|caller| crate::bots::full_control_for(caller, &thread_id));
         if !synbot_control {
             assert_may_drive_local(&conn, caller_thread, target_is_local)?;
         }
     }
-    let key = crate::orchestration_engine::uuid_v4();
-    dispatch_command(json!({
+    let is_coordinator = caller_thread.is_some_and(|caller| {
+        state_conn().ok().is_some_and(|conn| {
+            conn.query_row(
+                "SELECT 1 FROM project_agent_configs WHERE coordinator_thread_id = ?1",
+                [caller],
+                |_| Ok(()),
+            )
+            .is_ok()
+        })
+    });
+    let source_messages = if is_coordinator {
+        let caller = caller_thread.expect("coordinator caller");
+        let context_message_ids = match args.get("contextMessageIds") {
+            None => None,
+            Some(Value::Array(items)) => {
+                let mut ids = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(id) = item.as_str() else {
+                        return Err("contextMessageIds must be an array of message IDs.".into());
+                    };
+                    ids.push(id.to_string());
+                }
+                Some(ids)
+            }
+            Some(_) => {
+                return Err("contextMessageIds must be an array of message IDs.".into());
+            }
+        };
+        let caller_turn = active_caller_turn(caller);
+        crate::hub_work::resolve_hub_work_source(
+            caller,
+            caller_turn.as_deref(),
+            context_message_ids.as_deref(),
+        )
+        .map_err(|e| e.0)?
+    } else {
+        Vec::new()
+    };
+    let source_present = !source_messages.is_empty();
+    let suffix = if source_present {
+        crate::hub_work::stable_gateway_digest(
+            &json!({
+                "sourceMessages": source_messages,
+                "targetThreadId": thread_id,
+                "message": message,
+                "dispatchMode": mode,
+            }),
+            40,
+        )
+    } else {
+        crate::orchestration_engine::uuid_v4()
+    };
+    let message_id = format!("agent:{suffix}:message");
+    let followup_command_id = format!("agent:{suffix}:send");
+    if source_present {
+        if let Ok(conn) = state_conn() {
+            let replayed = conn
+                .query_row(
+                    "SELECT 1 FROM projection_thread_messages \
+                     WHERE thread_id = ?1 AND message_id = ?2",
+                    rusqlite::params![&thread_id, &message_id],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if replayed {
+                return Ok(json!({
+                    "threadId": thread_id,
+                    "dispatched": mode,
+                    "replayed": true,
+                }));
+            }
+        }
+    }
+    let admission = if source_present {
+        crate::hub_work::admit_followup(&thread_id, &followup_command_id, &message_id)
+            .map_err(|e| e.0)?
+    } else {
+        None
+    };
+    let text = if source_present {
+        crate::hub_work::render_hub_work_prompt(&message, &source_messages)
+    } else {
+        message
+    };
+    let created_at = admission
+        .as_ref()
+        .and_then(|record| record.get("admittedAt"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(crate::todo::iso_now_ms);
+    let command = json!({
         "type": "thread.turn.start",
-        "commandId": format!("gateway-mcp-{key}-turn-start"),
+        "commandId": followup_command_id,
         "threadId": thread_id,
-        "createdAt": crate::todo::iso_now_ms(),
+        "createdAt": created_at,
         "dispatchMode": mode,
         "dispatchOrigin": "agent",
         "message": {
-            "messageId": format!("gateway-mcp-{key}-message"),
-            "text": message,
+            "messageId": message_id,
+            "text": text,
             "attachments": [],
         },
-    }))?;
-    if let Some(caller) = caller_thread { crate::bots::note_control(caller, &thread_id, "message"); }
-    Ok(json!({"threadId": thread_id, "mode": mode, "sent": true}))
+    });
+    let mut dispatched = dispatch_command(command.clone());
+    if let Err(error) = &dispatched {
+        if admission.is_none()
+            && source_present
+            && error.contains("already bound to different command content")
+        {
+            if let Some(accepted_at) =
+                accepted_thread_receipt_time(&thread_id, &followup_command_id)
+            {
+                let mut retry = command.clone();
+                if let Some(object) = retry.as_object_mut() {
+                    object.insert("createdAt".into(), json!(accepted_at));
+                }
+                dispatched = dispatch_command(retry);
+            }
+        }
+    }
+    if let Err(error) = dispatched {
+        if let Some(record) = admission.as_ref() {
+            let work_item_id = record
+                .get("workItemId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let admitted_at = record.get("admittedAt").and_then(Value::as_str);
+            let revision = record
+                .get("revision")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            crate::hub_work::release_failed_followup(
+                work_item_id,
+                admitted_at,
+                revision,
+                &followup_command_id,
+            )
+            .map_err(|e| format!("{error}; release follow-up admission: {}", e.0))?;
+        }
+        return Err(error);
+    }
+    if let Some(caller) = caller_thread {
+        crate::bots::note_control(caller, &thread_id, "message");
+    }
+    Ok(json!({"threadId": thread_id, "dispatched": mode}))
+}
+
+fn accepted_thread_receipt_time(thread_id: &str, command_id: &str) -> Option<String> {
+    let conn = state_conn().ok()?;
+    conn.query_row(
+        "SELECT status, aggregate_kind, aggregate_id, accepted_at \
+         FROM orchestration_command_receipts WHERE command_id = ?1",
+        [command_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        },
+    )
+    .ok()
+    .and_then(|(status, kind, aggregate_id, accepted_at)| {
+        (status == "accepted" && kind == "thread" && aggregate_id == thread_id)
+            .then_some(accepted_at)
+    })
 }
 
 fn interrupt_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
