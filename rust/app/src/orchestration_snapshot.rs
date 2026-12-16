@@ -4,6 +4,7 @@
 //! snake_case; `*_json` columns embed JSON sub-objects, INTEGER 0/1 columns
 //! are booleans on the wire.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OpenFlags};
@@ -341,6 +342,190 @@ fn load_pending_interactions(conn: &Connection, thread_id: &str) -> Vec<Value> {
     )
 }
 
+fn decode_json_string(raw: &str) -> Option<String> {
+    serde_json::from_str::<String>(raw).ok()
+}
+
+/// Message-body chunks ordered by causal event sequence. `text_json` stores a
+/// JSON-encoded string so embedded NULs and UTF-16 code units survive SQLite.
+fn load_message_text_chunks(
+    conn: &Connection,
+    thread_id: &str,
+) -> (HashMap<String, Vec<String>>, HashMap<(String, i64), Vec<String>>) {
+    let mut body_chunks: HashMap<String, Vec<String>> = HashMap::new();
+    let mut segment_chunks: HashMap<(String, i64), Vec<String>> = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT message_id, segment_sequence, text_json FROM message_text_chunks \
+         WHERE thread_id = ?1 ORDER BY message_id, event_sequence",
+    ) else {
+        return (body_chunks, segment_chunks);
+    };
+    let Ok(mut rows) = stmt.query([thread_id]) else {
+        return (body_chunks, segment_chunks);
+    };
+    while let Ok(Some(row)) = rows.next() {
+        let (Ok(message_id), Ok(raw)) =
+            (row.get::<_, String>(0), row.get::<_, String>(2))
+        else {
+            continue;
+        };
+        let text = decode_json_string(&raw).unwrap_or(raw);
+        body_chunks
+            .entry(message_id.clone())
+            .or_default()
+            .push(text.clone());
+        if let Ok(Some(sequence)) = row.get::<_, Option<i64>>(1) {
+            segment_chunks
+                .entry((message_id, sequence))
+                .or_default()
+                .push(text);
+        }
+    }
+    (body_chunks, segment_chunks)
+}
+
+/// Grouped `message_text_segments` for one thread, each segment's text joined
+/// from its JSON-encoded body and streaming chunks in causal order.
+fn load_message_segments(
+    conn: &Connection,
+    thread_id: &str,
+    segment_chunks: &HashMap<(String, i64), Vec<String>>,
+) -> HashMap<String, Vec<Value>> {
+    let mut by_message: HashMap<String, Vec<Value>> = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT s.message_id, s.sequence, s.started_at, \
+           COALESCE((SELECT c.updated_at FROM message_text_chunks AS c \
+             WHERE c.thread_id = s.thread_id AND c.message_id = s.message_id \
+               AND c.segment_sequence = s.sequence \
+             ORDER BY c.event_sequence DESC LIMIT 1), s.ended_at), \
+           s.text, s.text_json \
+         FROM message_text_segments AS s WHERE s.thread_id = ?1 \
+         ORDER BY s.sequence ASC, s.message_id ASC",
+    ) else {
+        return by_message;
+    };
+    let Ok(mut rows) = stmt.query([thread_id]) else {
+        return by_message;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        let Ok(message_id) = row.get::<_, String>(0) else {
+            continue;
+        };
+        let sequence = row.get::<_, Option<i64>>(1).ok().flatten().unwrap_or(0);
+        let started_at = row.get::<_, Option<String>>(2).ok().flatten().unwrap_or_default();
+        let ended_at = row.get::<_, Option<String>>(3).ok().flatten().unwrap_or_default();
+        let text_column = row.get::<_, Option<String>>(4).ok().flatten().unwrap_or_default();
+        let encoded = row.get::<_, Option<String>>(5).ok().flatten();
+        let mut text = encoded
+            .as_deref()
+            .and_then(decode_json_string)
+            .unwrap_or(text_column);
+        if let Some(chunks) = segment_chunks.get(&(message_id.clone(), sequence)) {
+            for chunk in chunks {
+                text.push_str(chunk);
+            }
+        }
+        by_message.entry(message_id).or_default().push(json!({
+            "sequence": sequence,
+            "startedAt": started_at,
+            "endedAt": ended_at,
+            "text": text,
+        }));
+    }
+    by_message
+}
+
+fn load_thread_messages(conn: &Connection, thread_id: &str) -> Vec<Value> {
+    let mut messages = query_objects(
+        conn,
+        &format!(
+            "SELECT message_id AS id, turn_id, role, text, is_streaming, created_at, \
+             updated_at, attachments_json, source, skills_json, mentions_json, \
+             dispatch_mode, dispatch_origin, sequence, starts_new_turn, \
+             async_user_input_json, text_json AS encoded_text \
+             FROM projection_thread_messages \
+             WHERE thread_id = '{}' ORDER BY CASE WHEN sequence IS NULL THEN 0 ELSE 1 END, \
+             sequence, created_at, message_id",
+            thread_id.replace('\'', "''")
+        ),
+        &[("is_streaming", "streaming"), ("sequence", "")],
+        &[],
+        &["is_streaming", "starts_new_turn"],
+    );
+    let (body_chunks, segment_chunks) = load_message_text_chunks(conn, thread_id);
+    let segments_by_message = load_message_segments(conn, thread_id, &segment_chunks);
+    // Client detail snapshots link a user message to the turn accepted for
+    // it even before `thread.message.user.bind-turn` rewrites the message
+    // row. Without this, a provider that fails before launch leaves the
+    // transcript waiting for attribution that can never arrive.
+    let mut requested_turn_by_message = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT pending_message_id, turn_id FROM projection_turns \
+         WHERE thread_id = ?1 AND turn_id IS NOT NULL AND pending_message_id IS NOT NULL",
+    ) && let Ok(mut rows) = stmt.query([thread_id])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            if let (Ok(message_id), Ok(turn_id)) =
+                (row.get::<_, String>(0), row.get::<_, String>(1))
+            {
+                requested_turn_by_message.insert(message_id, turn_id);
+            }
+        }
+    }
+    for message in &mut messages {
+        let Some(obj) = message.as_object_mut() else {
+            continue;
+        };
+        // Legacy gateway rows predate the contract literal set
+        // (user|automation|agent); normalize so the wire decodes.
+        if obj.get("dispatchOrigin").and_then(Value::as_str) == Some("agentGateway") {
+            obj.insert("dispatchOrigin".into(), json!("agent"));
+        }
+        let message_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let streaming = obj.get("streaming").and_then(Value::as_bool).unwrap_or(false);
+        let text_column = obj
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let encoded = obj
+            .remove("encodedText")
+            .and_then(|v| v.as_str().map(str::to_string));
+        let mut joined = encoded
+            .as_deref()
+            .and_then(decode_json_string)
+            .unwrap_or(text_column);
+        // Streaming rows persist their body as deltas in message_text_chunks;
+        // settled rows keep the full body in `text`/`text_json`.
+        if streaming && let Some(chunks) = body_chunks.get(&message_id) {
+            for chunk in chunks {
+                joined.push_str(chunk);
+            }
+        }
+        obj.insert("text".into(), json!(joined));
+        if let Some(segments) = segments_by_message.get(&message_id)
+            && !segments.is_empty()
+        {
+            obj.insert("textSegments".into(), json!(segments));
+        }
+        let missing_turn = obj.get("turnId").is_none_or(Value::is_null);
+        let starts_new_turn_false =
+            obj.get("startsNewTurn").and_then(Value::as_bool) == Some(false);
+        if obj.get("role").and_then(Value::as_str) == Some("user")
+            && missing_turn
+            && !starts_new_turn_false
+            && let Some(turn_id) = requested_turn_by_message.get(&message_id)
+        {
+            obj.insert("turnId".into(), json!(turn_id));
+        }
+    }
+    messages
+}
+
 fn load_threads(conn: &Connection) -> Vec<Value> {
     let cols = "thread_id AS id, project_id, title, branch, worktree_path, latest_turn_id, \
         runtime_mode, interaction_mode, model_selection_json, handoff_json, env_mode, \
@@ -462,58 +647,10 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
                 &[],
             )),
         );
-        let mut messages = query_objects(
-            conn,
-            &format!(
-                "SELECT message_id AS id, turn_id, role, text, is_streaming, created_at, \
-                 updated_at, attachments_json, source, skills_json, mentions_json, \
-                 dispatch_mode, dispatch_origin, sequence, text_event_sequence, text_json, \
-                 starts_new_turn, async_user_input_json \
-                 FROM projection_thread_messages \
-                 WHERE thread_id = '{}' ORDER BY CASE WHEN sequence IS NULL THEN 0 ELSE 1 END, \
-                 sequence, created_at, message_id",
-                tid.replace('\'', "''")
-            ),
-            &[("is_streaming", "streaming"), ("text_json", "textSegments")],
-            &[],
-            &["is_streaming", "starts_new_turn"],
+        tobj.insert(
+            "messages".into(),
+            json!(load_thread_messages(conn, &tid)),
         );
-        // Client detail snapshots link a user message to the turn accepted for
-        // it even before `thread.message.user.bind-turn` rewrites the message
-        // row. Without this, a provider that fails before launch leaves the
-        // transcript waiting for attribution that can never arrive.
-        let mut requested_turn_by_message = std::collections::HashMap::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT pending_message_id, turn_id FROM projection_turns \
-             WHERE thread_id = ?1 AND turn_id IS NOT NULL AND pending_message_id IS NOT NULL",
-        ) && let Ok(mut rows) = stmt.query([tid.as_str()])
-        {
-            while let Ok(Some(row)) = rows.next() {
-                if let (Ok(message_id), Ok(turn_id)) =
-                    (row.get::<_, String>(0), row.get::<_, String>(1))
-                {
-                    requested_turn_by_message.insert(message_id, turn_id);
-                }
-            }
-        }
-        for message in &mut messages {
-            let Some(obj) = message.as_object_mut() else {
-                continue;
-            };
-            // Legacy gateway rows predate the contract literal set
-            // (user|automation|agent); normalize so the wire decodes.
-            if obj.get("dispatchOrigin").and_then(Value::as_str) == Some("agentGateway") {
-                obj.insert("dispatchOrigin".into(), json!("agent"));
-            }
-            let missing_turn = obj.get("turnId").is_none_or(Value::is_null);
-            if missing_turn
-                && let Some(message_id) = obj.get("id").and_then(Value::as_str)
-                && let Some(turn_id) = requested_turn_by_message.get(message_id)
-            {
-                obj.insert("turnId".into(), json!(turn_id));
-            }
-        }
-        tobj.insert("messages".into(), json!(messages));
         tobj.insert(
             "pendingInteractions".into(),
             json!(load_pending_interactions(conn, &tid)),
@@ -1308,5 +1445,154 @@ mod tests {
         assert_eq!(history_revision_sequence(&conn, "thread-1", 8), 8);
         assert_eq!(history_revision_sequence(&conn, "thread-1", 0), 0);
         assert_eq!(history_revision_sequence(&conn, "missing", 8), 0);
+    }
+
+    fn message_fixture() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_messages (
+                message_id TEXT, thread_id TEXT, turn_id TEXT, role TEXT, text TEXT,
+                is_streaming INTEGER, created_at TEXT, updated_at TEXT,
+                attachments_json TEXT, source TEXT, skills_json TEXT, mentions_json TEXT,
+                dispatch_mode TEXT, dispatch_origin TEXT, sequence INTEGER,
+                starts_new_turn INTEGER, async_user_input_json TEXT, text_json TEXT
+            );
+            CREATE TABLE message_text_chunks (
+                thread_id TEXT, message_id TEXT, event_sequence INTEGER,
+                segment_sequence INTEGER, text_json TEXT, updated_at TEXT
+            );
+            CREATE TABLE message_text_segments (
+                thread_id TEXT, message_id TEXT, sequence INTEGER,
+                started_at TEXT, ended_at TEXT, text TEXT, text_json TEXT
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn messages_project_encoded_text_chunks_and_text_segments() {
+        let conn = message_fixture();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, \
+              updated_at, source, sequence, starts_new_turn, text_json) \
+             VALUES ('m-encoded', 'thread-1', NULL, 'user', '', 0, \
+              '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:01.000Z', 'native', 1, 1, ?1)",
+            rusqlite::params![r#""encoded\u0000body""#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, \
+              updated_at, source, sequence, starts_new_turn, text_json) \
+             VALUES ('m-stream', 'thread-1', NULL, 'assistant', '', 1, \
+              '2026-01-01T00:00:02.000Z', '2026-01-01T00:00:02.000Z', 'native', 5, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        let insert_chunk = |event_sequence: i64, segment_sequence: Option<i64>, text_json: &str, updated_at: &str| {
+            conn.execute(
+                "INSERT INTO message_text_chunks \
+                 (thread_id, message_id, event_sequence, segment_sequence, text_json, updated_at) \
+                 VALUES ('thread-1', 'm-stream', ?1, ?2, ?3, ?4)",
+                rusqlite::params![event_sequence, segment_sequence, text_json, updated_at],
+            )
+            .unwrap();
+        };
+        // A repeated boundary detaches the earlier chunk from its segment, but
+        // it still contributes to the complete message body.
+        insert_chunk(4, None, r#""old""#, "2026-01-01T00:00:04.000Z");
+        insert_chunk(6, Some(5), r#""Hel""#, "2026-01-01T00:00:05.000Z");
+        insert_chunk(7, Some(5), r#""lo""#, "2026-01-01T00:00:07.000Z");
+        conn.execute_batch(
+            "INSERT INTO message_text_segments \
+             (thread_id, message_id, sequence, started_at, ended_at, text, text_json)
+             VALUES
+               ('thread-1', 'm-stream', 5, '2026-01-01T00:00:02.500Z',
+                '2026-01-01T00:00:02.600Z', '', NULL),
+               ('thread-1', 'm-stream', 6, '2026-01-01T00:00:03.000Z',
+                '2026-01-01T00:00:03.500Z', 'fallback', '\" encoded\"');",
+        )
+        .unwrap();
+
+        let messages = load_thread_messages(&conn, "thread-1");
+        assert_eq!(messages.len(), 2);
+
+        let encoded = &messages[0];
+        assert_eq!(encoded.get("id").and_then(Value::as_str), Some("m-encoded"));
+        assert_eq!(
+            encoded.get("text").and_then(Value::as_str),
+            Some("encoded\0body")
+        );
+        assert!(!encoded.as_object().unwrap().contains_key("textSegments"));
+        assert!(!encoded.as_object().unwrap().contains_key("encodedText"));
+        assert!(!encoded.as_object().unwrap().contains_key("sequence"));
+        assert!(!encoded.as_object().unwrap().contains_key("textEventSequence"));
+
+        let streamed = &messages[1];
+        assert_eq!(streamed.get("id").and_then(Value::as_str), Some("m-stream"));
+        assert_eq!(streamed.get("text").and_then(Value::as_str), Some("oldHello"));
+        let segments = streamed
+            .get("textSegments")
+            .and_then(Value::as_array)
+            .expect("streaming segments");
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0]["sequence"], json!(5));
+        assert_eq!(segments[0]["text"], json!("Hello"));
+        assert_eq!(
+            segments[0]["endedAt"],
+            json!("2026-01-01T00:00:07.000Z")
+        );
+        assert_eq!(segments[1]["sequence"], json!(6));
+        assert_eq!(segments[1]["text"], json!(" encoded"));
+        assert_eq!(
+            segments[1]["endedAt"],
+            json!("2026-01-01T00:00:03.500Z")
+        );
+    }
+
+    #[test]
+    fn messages_bind_requested_turns_only_for_user_turn_starts() {
+        let conn = message_fixture();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+                thread_id TEXT, turn_id TEXT, pending_message_id TEXT
+            );",
+        )
+        .unwrap();
+        let insert_message = |id: &str, role: &str, starts_new_turn: Option<i64>| {
+            conn.execute(
+                "INSERT INTO projection_thread_messages \
+                 (message_id, thread_id, turn_id, role, text, is_streaming, created_at, \
+                  updated_at, source, sequence, starts_new_turn) \
+                 VALUES (?1, 'thread-1', NULL, ?2, 'body', 0, ?3, ?3, 'native', 1, ?4)",
+                rusqlite::params![id, role, "2026-01-01T00:00:00.000Z", starts_new_turn],
+            )
+            .unwrap();
+        };
+        insert_message("m-user", "user", Some(1));
+        insert_message("m-continued", "user", Some(0));
+        insert_message("m-assistant", "assistant", None);
+        conn.execute_batch(
+            "INSERT INTO projection_turns (thread_id, turn_id, pending_message_id) VALUES
+               ('thread-1', 't1', 'm-user'),
+               ('thread-1', 't2', 'm-continued'),
+               ('thread-1', 't3', 'm-assistant');",
+        )
+        .unwrap();
+
+        let messages = load_thread_messages(&conn, "thread-1");
+        let turn_id = |id: &str| {
+            messages
+                .iter()
+                .find(|m| m.get("id").and_then(Value::as_str) == Some(id))
+                .and_then(|m| m.get("turnId"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        assert_eq!(turn_id("m-user"), Some("t1".to_string()));
+        assert_eq!(turn_id("m-continued"), None);
+        assert_eq!(turn_id("m-assistant"), None);
     }
 }
