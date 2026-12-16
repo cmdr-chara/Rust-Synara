@@ -12123,89 +12123,590 @@ fn sidechat_expire(command: &Map<String, Value>) -> Result<Value, WsErr> {
 
 // ---- thread.messages.import / message.* ----
 
-fn project_message_sent(conn: &Connection, thread_id: &str, p: &Value) -> Result<(), WsErr> {
-    let g = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
-    let message_id = g("messageId");
-    let role = g("role");
-    let streaming = g("streaming").as_bool().unwrap_or(false);
-    let delta_mode = role.as_str() == Some("assistant") && streaming;
-    let existing: Option<(String, Option<String>, i64)> = conn
+fn decode_json_string(raw: &str) -> Option<String> {
+    serde_json::from_str::<String>(raw).ok()
+}
+
+/// Mirror upstream `encodeMessageTextFallback` for the NUL hazard that SQLite
+/// text readers truncate on; Rust strings cannot carry lone UTF-16 surrogates.
+fn encode_message_text_fallback(text: &str) -> Option<String> {
+    if text.contains('\0') {
+        serde_json::to_string(text).ok()
+    } else {
+        None
+    }
+}
+
+fn optional_json_text_param(p: &Value, key: &str) -> rusqlite::types::Value {
+    match p.get(key) {
+        None | Some(Value::Null) => rusqlite::types::Value::Null,
+        Some(Value::String(value)) => rusqlite::types::Value::Text(value.clone()),
+        Some(other) => rusqlite::types::Value::Text(other.to_string()),
+    }
+}
+
+/// Resolve a stored message body the same way upstream's message repository
+/// does: `text_json` wins over `text`, and streaming rows append their ordered
+/// delta chunks. Returns `None` when no message row exists.
+fn load_message_text(conn: &Connection, thread_id: &str, message_id: &str) -> Option<String> {
+    let row: Option<(Option<String>, Option<String>, i64)> = conn
         .query_row(
-            "SELECT text, turn_id, is_streaming FROM projection_thread_messages \
+            "SELECT text, text_json, is_streaming FROM projection_thread_messages \
              WHERE thread_id = ?1 AND message_id = ?2",
-            params![thread_id, json_to_sql(&message_id)],
+            params![thread_id, message_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .ok();
-    let text = if delta_mode {
-        match &existing {
-            Some((t, _, _)) => {
-                json!(format!("{}{}", t, g("text").as_str().unwrap_or("")))
+        .optional()
+        .ok()?;
+    let (text_col, encoded, streaming) = row?;
+    let mut out = encoded
+        .as_deref()
+        .and_then(decode_json_string)
+        .unwrap_or_else(|| text_col.unwrap_or_default());
+    if streaming == 1
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT text_json FROM message_text_chunks \
+             WHERE thread_id = ?1 AND message_id = ?2 ORDER BY event_sequence",
+        )
+        && let Ok(mut rows) = stmt.query(params![thread_id, message_id])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(raw) = row.get::<_, String>(0) {
+                out.push_str(&decode_json_string(&raw).unwrap_or(raw));
             }
-            _ => g("text"),
         }
+    }
+    Some(out)
+}
+
+fn load_message_chunks_joined(conn: &Connection, thread_id: &str, message_id: &str) -> String {
+    let mut out = String::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT text_json FROM message_text_chunks \
+         WHERE thread_id = ?1 AND message_id = ?2 ORDER BY event_sequence",
+    ) && let Ok(mut rows) = stmt.query(params![thread_id, message_id])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(raw) = row.get::<_, String>(0) {
+                out.push_str(&decode_json_string(&raw).unwrap_or(raw));
+            }
+        }
+    }
+    out
+}
+
+fn load_existing_message_text(conn: &Connection, thread_id: &str, message_id: &str) -> String {
+    load_message_text(conn, thread_id, message_id)
+        .unwrap_or_else(|| load_message_chunks_joined(conn, thread_id, message_id))
+}
+
+struct ExistingTextSegment {
+    sequence: i64,
+    ended_at: String,
+    text: String,
+}
+
+/// Segments joined with their ordered chunks, matching upstream's repository
+/// read used when settling a multi-segment assistant message.
+fn load_message_segments_for_message(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: &str,
+) -> Vec<ExistingTextSegment> {
+    let mut segment_chunks: HashMap<i64, Vec<String>> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT segment_sequence, text_json FROM message_text_chunks \
+         WHERE thread_id = ?1 AND message_id = ?2 AND segment_sequence IS NOT NULL \
+         ORDER BY event_sequence",
+    ) && let Ok(mut rows) = stmt.query(params![thread_id, message_id])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            if let (Ok(Some(sequence)), Ok(raw)) =
+                (row.get::<_, Option<i64>>(0), row.get::<_, String>(1))
+            {
+                segment_chunks
+                    .entry(sequence)
+                    .or_default()
+                    .push(decode_json_string(&raw).unwrap_or(raw));
+            }
+        }
+    }
+    let mut segments = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT s.sequence, \
+           COALESCE((SELECT c.updated_at FROM message_text_chunks AS c \
+             WHERE c.thread_id = s.thread_id AND c.message_id = s.message_id \
+               AND c.segment_sequence = s.sequence \
+             ORDER BY c.event_sequence DESC LIMIT 1), s.ended_at), \
+           s.text, s.text_json \
+         FROM message_text_segments AS s \
+         WHERE s.thread_id = ?1 AND s.message_id = ?2 \
+         ORDER BY s.sequence ASC",
+    ) && let Ok(mut rows) = stmt.query(params![thread_id, message_id])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(sequence) = row.get::<_, i64>(0) else {
+                continue;
+            };
+            let ended_at = row
+                .get::<_, Option<String>>(1)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let text_col = row
+                .get::<_, Option<String>>(2)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let encoded = row.get::<_, Option<String>>(3).ok().flatten();
+            let mut text = encoded
+                .as_deref()
+                .and_then(decode_json_string)
+                .unwrap_or(text_col);
+            if let Some(chunks) = segment_chunks.get(&sequence) {
+                for chunk in chunks {
+                    text.push_str(chunk);
+                }
+            }
+            segments.push(ExistingTextSegment {
+                sequence,
+                ended_at,
+                text,
+            });
+        }
+    }
+    segments
+}
+
+fn persisted_event_sequence(conn: &Connection, event_id: &str) -> Result<i64, WsErr> {
+    conn.query_row(
+        "SELECT sequence FROM orchestration_events WHERE event_id = ?1",
+        params![event_id],
+        |r| r.get(0),
+    )
+    .map_err(|e| err(format!("resolve persisted event sequence: {e}")))
+}
+
+fn consolidate_message_segments(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: &str,
+    resolved_text: &str,
+    last_updated_at: &str,
+) -> Result<(), WsErr> {
+    let segments = load_message_segments_for_message(conn, thread_id, message_id);
+    if segments.len() > 1 {
+        let joined: String = segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect();
+        if joined == resolved_text {
+            let last_index = segments.len() - 1;
+            for (index, segment) in segments.iter().enumerate() {
+                let ended_at = if index == last_index {
+                    last_updated_at
+                } else {
+                    segment.ended_at.as_str()
+                };
+                let segment_text_json = encode_message_text_fallback(&segment.text);
+                conn.execute(
+                    "UPDATE message_text_segments SET text = ?1, text_json = ?2, ended_at = ?3 \
+                     WHERE thread_id = ?4 AND message_id = ?5 AND sequence = ?6",
+                    params![
+                        segment.text,
+                        segment_text_json,
+                        ended_at,
+                        thread_id,
+                        message_id,
+                        segment.sequence
+                    ],
+                )
+                .map_err(|e| err(format!("materialize message segment: {e}")))?;
+            }
+            return Ok(());
+        }
+    }
+    conn.execute(
+        "DELETE FROM message_text_segments WHERE thread_id = ?1 AND message_id = ?2",
+        params![thread_id, message_id],
+    )
+    .map_err(|e| err(format!("delete message segments: {e}")))?;
+    Ok(())
+}
+
+fn settle_orphaned_streaming_messages(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    updated_at: &str,
+) -> Result<(), WsErr> {
+    let message_ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_id FROM projection_thread_messages \
+                 WHERE thread_id = ?1 AND turn_id = ?2 AND is_streaming = 1",
+            )
+            .map_err(|e| err(format!("orphaned streaming messages: {e}")))?;
+        let rows = stmt
+            .query_map(params![thread_id, turn_id], |r| r.get::<_, String>(0))
+            .map_err(|e| err(format!("orphaned streaming messages: {e}")))?;
+        rows.filter_map(Result::ok).collect()
+    };
+    for message_id in message_ids {
+        let text = load_message_text(conn, thread_id, &message_id).unwrap_or_default();
+        let text_json = encode_message_text_fallback(&text);
+        conn.execute(
+            "UPDATE projection_thread_messages SET text = ?3, text_json = ?4, \
+             is_streaming = 0, updated_at = ?5 WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id, text, text_json, updated_at],
+        )
+        .map_err(|e| err(format!("settle orphaned message: {e}")))?;
+        consolidate_message_segments(conn, thread_id, &message_id, &text, updated_at)?;
+        conn.execute(
+            "DELETE FROM message_text_chunks WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+        )
+        .map_err(|e| err(format!("settle orphaned message chunks: {e}")))?;
+    }
+    Ok(())
+}
+
+fn append_message_text_chunk(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: &str,
+    p: &Value,
+    event_sequence: i64,
+) -> Result<(), WsErr> {
+    let state: Option<(i64, Option<String>, Option<i64>, String, String, i64)> = conn
+        .query_row(
+            "SELECT COALESCE(text_event_sequence, 0), turn_id, sequence, role, source, \
+               CASE WHEN text <> '' OR text_json IS NOT NULL THEN 1 ELSE 0 END \
+             FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| err(format!("message chunk state: {e}")))?;
+    if let Some((text_event_sequence, _, _, _, _, _)) = &state
+        && *text_event_sequence >= event_sequence
+    {
+        return Ok(());
+    }
+    let has_body = state.as_ref().map(|row| row.5 == 1).unwrap_or(false);
+    let role = p.get("role").and_then(Value::as_str).unwrap_or("assistant");
+    let source = p.get("source").and_then(Value::as_str).unwrap_or("native");
+    let created_at = p.get("createdAt").cloned().unwrap_or(Value::Null);
+    let updated_at = p.get("updatedAt").cloned().unwrap_or(Value::Null);
+    let turn_id = p.get("turnId").cloned().unwrap_or(Value::Null);
+
+    match &state {
+        None => {
+            conn.execute(
+                "INSERT INTO projection_thread_messages \
+                 (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+                  attachments_json, source, skills_json, mentions_json, dispatch_mode, \
+                  dispatch_origin, sequence, text_event_sequence) \
+                 VALUES (?1, ?2, ?3, ?4, '', 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                params![
+                    message_id,
+                    thread_id,
+                    json_to_sql(&turn_id),
+                    role,
+                    json_to_sql(&created_at),
+                    json_to_sql(&updated_at),
+                    optional_json_text_param(p, "attachments"),
+                    source,
+                    optional_json_text_param(p, "skills"),
+                    optional_json_text_param(p, "mentions"),
+                    optional_json_text_param(p, "dispatchMode"),
+                    optional_json_text_param(p, "dispatchOrigin"),
+                    event_sequence,
+                ],
+            )
+            .map_err(|e| err(format!("message chunk insert: {e}")))?;
+        }
+        Some(_) => {
+            if has_body {
+                // A resumed/imported body leaves the hot row as a detached
+                // prefix chunk so the full message keeps it exactly once.
+                conn.execute(
+                    "INSERT INTO message_text_chunks \
+                     (thread_id, message_id, event_sequence, segment_sequence, text_json, updated_at) \
+                     SELECT thread_id, message_id, -1, NULL, \
+                       COALESCE(text_json, json_quote(text)), updated_at \
+                     FROM projection_thread_messages \
+                     WHERE thread_id = ?1 AND message_id = ?2 \
+                     ON CONFLICT (thread_id, message_id, event_sequence) DO NOTHING",
+                    params![thread_id, message_id],
+                )
+                .map_err(|e| err(format!("legacy message chunk move: {e}")))?;
+            }
+            conn.execute(
+                "UPDATE projection_thread_messages SET \
+                   updated_at = ?3, \
+                   is_streaming = 1, \
+                   text_event_sequence = ?4, \
+                   text = CASE WHEN ?5 THEN '' ELSE text END, \
+                   text_json = CASE WHEN ?5 THEN NULL ELSE text_json END, \
+                   turn_id = COALESCE(turn_id, ?6), \
+                   sequence = COALESCE(sequence, ?7), \
+                   role = ?8, \
+                   source = ?9, \
+                   attachments_json = COALESCE(?10, attachments_json), \
+                   skills_json = COALESCE(?11, skills_json), \
+                   mentions_json = COALESCE(?12, mentions_json), \
+                   dispatch_mode = COALESCE(?13, dispatch_mode), \
+                   dispatch_origin = COALESCE(?14, dispatch_origin) \
+                 WHERE thread_id = ?1 AND message_id = ?2",
+                params![
+                    thread_id,
+                    message_id,
+                    json_to_sql(&updated_at),
+                    event_sequence,
+                    if has_body { 1i64 } else { 0i64 },
+                    json_to_sql(&turn_id),
+                    event_sequence,
+                    role,
+                    source,
+                    optional_json_text_param(p, "attachments"),
+                    optional_json_text_param(p, "skills"),
+                    optional_json_text_param(p, "mentions"),
+                    optional_json_text_param(p, "dispatchMode"),
+                    optional_json_text_param(p, "dispatchOrigin"),
+                ],
+            )
+            .map_err(|e| err(format!("message chunk update: {e}")))?;
+        }
+    }
+
+    let started_at = p
+        .get("segmentStartedAt")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let max_segment: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(sequence) FROM message_text_segments \
+             WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .map_err(|e| err(format!("message segment sequence: {e}")))?;
+    let opens_segment = started_at.is_some() || max_segment.is_none();
+    let segment_sequence = if opens_segment {
+        p.get("segmentSequence")
+            .and_then(Value::as_i64)
+            .unwrap_or(event_sequence)
     } else {
-        match (&existing, g("text").as_str().unwrap_or("").is_empty()) {
-            (Some((t, _, _)), true) => json!(t),
-            _ => g("text"),
+        max_segment.unwrap_or(event_sequence)
+    };
+    if opens_segment {
+        conn.execute(
+            "UPDATE message_text_chunks SET segment_sequence = NULL \
+             WHERE thread_id = ?1 AND message_id = ?2 AND segment_sequence = ?3",
+            params![thread_id, message_id, segment_sequence],
+        )
+        .map_err(|e| err(format!("message segment detach: {e}")))?;
+        let segment_started = started_at.unwrap_or_else(|| {
+            p.get("createdAt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        });
+        let segment_ended = p
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        conn.execute(
+            "INSERT INTO message_text_segments \
+             (thread_id, message_id, sequence, started_at, ended_at, text) \
+             VALUES (?1, ?2, ?3, ?4, ?5, '') \
+             ON CONFLICT (thread_id, message_id, sequence) DO UPDATE SET \
+               text = '', text_json = NULL, \
+               started_at = excluded.started_at, ended_at = excluded.ended_at",
+            params![
+                thread_id,
+                message_id,
+                segment_sequence,
+                segment_started,
+                segment_ended
+            ],
+        )
+        .map_err(|e| err(format!("message segment upsert: {e}")))?;
+    }
+
+    let chunk_text = p.get("text").and_then(Value::as_str).unwrap_or("");
+    let text_json =
+        serde_json::to_string(chunk_text).map_err(|e| err(format!("encode message chunk: {e}")))?;
+    let chunk_updated_at = p
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    conn.execute(
+        "INSERT INTO message_text_chunks \
+         (thread_id, message_id, event_sequence, segment_sequence, text_json, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            thread_id,
+            message_id,
+            event_sequence,
+            segment_sequence,
+            text_json,
+            chunk_updated_at
+        ],
+    )
+    .map_err(|e| err(format!("message chunk append: {e}")))?;
+    Ok(())
+}
+
+fn project_message_sent(
+    conn: &Connection,
+    thread_id: &str,
+    p: &Value,
+    event_sequence: i64,
+) -> Result<(), WsErr> {
+    let g = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
+    let message_id = p
+        .get("messageId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let role = p.get("role").and_then(Value::as_str).unwrap_or("");
+    let streaming = p.get("streaming").and_then(Value::as_bool).unwrap_or(false);
+    let is_assistant = role == "assistant";
+
+    if is_assistant && streaming {
+        return append_message_text_chunk(conn, thread_id, &message_id, p, event_sequence);
+    }
+    if is_assistant {
+        let applied: Option<i64> = conn
+            .query_row(
+                "SELECT text_event_sequence FROM projection_thread_messages \
+                 WHERE thread_id = ?1 AND message_id = ?2",
+                params![thread_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| err(format!("message text sequence: {e}")))?;
+        if let Some(sequence) = applied
+            && sequence >= event_sequence
+        {
+            return Ok(());
         }
+    }
+
+    let existing_meta: Option<(Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT turn_id, sequence FROM projection_thread_messages \
+             WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| err(format!("message projection state: {e}")))?;
+    let existing_text = load_message_text(conn, thread_id, &message_id);
+    let payload_text = p.get("text").and_then(Value::as_str).unwrap_or("");
+    let resolved_text = if streaming {
+        format!("{}{}", existing_text.unwrap_or_default(), payload_text)
+    } else if payload_text.is_empty() {
+        existing_text.unwrap_or_else(|| load_message_chunks_joined(conn, thread_id, &message_id))
+    } else {
+        payload_text.to_string()
     };
-    let turn_id = match &existing {
-        Some((_, Some(t), _)) => json!(t),
-        _ => g("turnId"),
+    let turn_id = match existing_meta
+        .as_ref()
+        .and_then(|(turn_id, _)| turn_id.clone())
+    {
+        Some(turn_id) => json!(turn_id),
+        None => g("turnId"),
     };
+    let sequence = existing_meta
+        .as_ref()
+        .and_then(|(_, sequence)| *sequence)
+        .unwrap_or(event_sequence);
+
+    if is_assistant && !streaming {
+        let last_updated_at = p
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        consolidate_message_segments(
+            conn,
+            thread_id,
+            &message_id,
+            &resolved_text,
+            last_updated_at,
+        )?;
+    }
+
+    let text_json = encode_message_text_fallback(&resolved_text);
     conn.execute(
         "INSERT INTO projection_thread_messages \
          (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
           attachments_json, source, skills_json, mentions_json, dispatch_mode, dispatch_origin, \
-          starts_new_turn, async_user_input_json) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+          starts_new_turn, async_user_input_json, sequence, text_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18) \
          ON CONFLICT(thread_id, message_id) DO UPDATE SET \
-          turn_id=excluded.turn_id, text=excluded.text, is_streaming=excluded.is_streaming, \
-          updated_at=excluded.updated_at, \
-          attachments_json=COALESCE(excluded.attachments_json, projection_thread_messages.attachments_json), \
-          skills_json=COALESCE(excluded.skills_json, projection_thread_messages.skills_json), \
-          mentions_json=COALESCE(excluded.mentions_json, projection_thread_messages.mentions_json), \
-          dispatch_mode=COALESCE(excluded.dispatch_mode, projection_thread_messages.dispatch_mode), \
-          dispatch_origin=COALESCE(excluded.dispatch_origin, projection_thread_messages.dispatch_origin), \
-          starts_new_turn=COALESCE(excluded.starts_new_turn, projection_thread_messages.starts_new_turn), \
-          async_user_input_json=COALESCE(excluded.async_user_input_json, projection_thread_messages.async_user_input_json)",
+          turn_id = excluded.turn_id, \
+          role = excluded.role, \
+          text = excluded.text, \
+          text_json = excluded.text_json, \
+          is_streaming = excluded.is_streaming, \
+          source = excluded.source, \
+          sequence = COALESCE(projection_thread_messages.sequence, excluded.sequence), \
+          updated_at = excluded.updated_at, \
+          attachments_json = COALESCE(excluded.attachments_json, projection_thread_messages.attachments_json), \
+          skills_json = COALESCE(excluded.skills_json, projection_thread_messages.skills_json), \
+          mentions_json = COALESCE(excluded.mentions_json, projection_thread_messages.mentions_json), \
+          dispatch_mode = COALESCE(excluded.dispatch_mode, projection_thread_messages.dispatch_mode), \
+          dispatch_origin = COALESCE(excluded.dispatch_origin, projection_thread_messages.dispatch_origin), \
+          starts_new_turn = COALESCE(excluded.starts_new_turn, projection_thread_messages.starts_new_turn), \
+          async_user_input_json = COALESCE(excluded.async_user_input_json, projection_thread_messages.async_user_input_json)",
         params![
-            json_to_sql(&message_id),
+            message_id,
             thread_id,
             json_to_sql(&turn_id),
-            json_to_sql(&role),
-            json_to_sql(&text),
+            role,
+            resolved_text,
             if streaming { 1 } else { 0 },
             json_to_sql(&g("createdAt")),
             json_to_sql(&g("updatedAt")),
-            g("attachments").to_string_opt(),
+            optional_json_text_param(p, "attachments"),
             g("source").as_str().unwrap_or("native").to_string(),
-            g("skills").to_string_opt(),
-            g("mentions").to_string_opt(),
-            g("dispatchMode").to_string_opt(),
-            g("dispatchOrigin").to_string_opt(),
-            g("startsNewTurn").to_string_opt(),
-            g("asyncUserInput").to_string_opt(),
+            optional_json_text_param(p, "skills"),
+            optional_json_text_param(p, "mentions"),
+            optional_json_text_param(p, "dispatchMode"),
+            optional_json_text_param(p, "dispatchOrigin"),
+            optional_json_text_param(p, "startsNewTurn"),
+            optional_json_text_param(p, "asyncUserInput"),
+            sequence,
+            text_json,
         ],
     )
     .map_err(|e| err(format!("message projection: {e}")))?;
-    Ok(())
-}
 
-trait ToStringOpt {
-    fn to_string_opt(&self) -> Option<String>;
-}
-impl ToStringOpt for Value {
-    fn to_string_opt(&self) -> Option<String> {
-        if self.is_null() {
-            None
-        } else if let Some(s) = self.as_str() {
-            Some(s.to_string())
-        } else {
-            Some(self.to_string())
-        }
+    if is_assistant {
+        conn.execute(
+            "DELETE FROM message_text_chunks WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+        )
+        .map_err(|e| err(format!("settle message chunks: {e}")))?;
+        conn.execute(
+            "UPDATE projection_thread_messages SET text_event_sequence = ?3 \
+             WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id, event_sequence],
+        )
+        .map_err(|e| err(format!("settle message text sequence: {e}")))?;
     }
+    Ok(())
 }
 
 fn messages_import(command: &Map<String, Value>) -> Result<Value, WsErr> {
@@ -12261,10 +12762,11 @@ fn messages_import(command: &Map<String, Value>) -> Result<Value, WsErr> {
             Value::Object(payload),
         ));
     }
-    for ev in &events {
-        project_message_sent(&conn, &thread_id, &ev.payload)?;
-    }
     let seq = commit_events(&conn, &events, command)?;
+    for ev in &events {
+        let event_sequence = persisted_event_sequence(&conn, &ev.event_id)?;
+        project_message_sent(&conn, &thread_id, &ev.payload, event_sequence)?;
+    }
     Ok(json!({ "sequence": seq }))
 }
 
@@ -12307,6 +12809,8 @@ fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<
     let turn_id = existing_turn
         .or_else(|| s(command, "turnId"))
         .map_or(Value::Null, |v| json!(v));
+    let existing_full_text = load_existing_message_text(&conn, &thread_id, &message_id);
+    let delta_text = command.get("delta").and_then(Value::as_str).unwrap_or("");
     let mut payload = Map::new();
     payload.insert("threadId".into(), json!(thread_id));
     payload.insert("messageId".into(), json!(message_id));
@@ -12317,15 +12821,7 @@ fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<
             command.get("delta").cloned().unwrap_or(json!("")),
         );
     } else {
-        let existing_text: Option<String> = conn
-            .query_row(
-                "SELECT text FROM projection_thread_messages \
-                 WHERE thread_id = ?1 AND message_id = ?2",
-                params![thread_id, message_id],
-                |r| r.get(0),
-            )
-            .ok();
-        payload.insert("text".into(), existing_text.map_or(json!(""), |t| json!(t)));
+        payload.insert("text".into(), json!(existing_full_text));
         if let Some(v) = command.get("asyncQuestions") {
             let aui = existing
                 .as_ref()
@@ -12365,12 +12861,13 @@ fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<
         let mut settle = first.clone_shallow();
         settle.event_id = uuid_v4();
         settle.payload["streaming"] = json!(false);
-        settle.payload["text"] = json!("");
+        settle.payload["text"] = json!(format!("{existing_full_text}{delta_text}"));
         events.push(settle);
     }
     let seq = commit_events(&conn, &events, command)?;
     for ev in &events {
-        project_message_sent(&conn, &thread_id, &ev.payload)?;
+        let event_sequence = persisted_event_sequence(&conn, &ev.event_id)?;
+        project_message_sent(&conn, &thread_id, &ev.payload, event_sequence)?;
     }
     Ok(json!({ "sequence": seq }))
 }
@@ -12476,10 +12973,11 @@ fn user_bind_or_boundary(command: &Map<String, Value>, bind: bool) -> Result<Val
         &created_at,
         Value::Object(payload),
     )];
-    for ev in &events {
-        project_message_sent(&conn, &thread_id, &ev.payload)?;
-    }
     let seq = commit_events(&conn, &events, command)?;
+    for ev in &events {
+        let event_sequence = persisted_event_sequence(&conn, &ev.event_id)?;
+        project_message_sent(&conn, &thread_id, &ev.payload, event_sequence)?;
+    }
     Ok(json!({ "sequence": seq }))
 }
 
@@ -12989,10 +13487,11 @@ fn lineage_create(command: &Map<String, Value>, is_handoff: bool) -> Result<Valu
 
     // Projections (upstream projector semantics).
     project_thread_created(&conn, &ep)?;
-    for ev in events.iter().skip(1) {
-        project_message_sent(&conn, &thread_id, &ev.payload)?;
-    }
     let seq = commit_events(&conn, &events, command)?;
+    for ev in events.iter().skip(1) {
+        let event_sequence = persisted_event_sequence(&conn, &ev.event_id)?;
+        project_message_sent(&conn, &thread_id, &ev.payload, event_sequence)?;
+    }
     Ok(json!({ "sequence": seq }))
 }
 
@@ -13226,10 +13725,7 @@ pub fn recover_orphaned_turns() -> Vec<String> {
             "UPDATE projection_turns SET state = 'interrupted', completed_at = ?3              WHERE thread_id = ?1 AND turn_id = ?2 AND state = 'running'",
             params![thread_id, turn_id, now],
         );
-        let _ = conn.execute(
-            "UPDATE projection_thread_messages SET is_streaming = 0, updated_at = ?3              WHERE thread_id = ?1 AND turn_id = ?2 AND is_streaming = 1",
-            params![thread_id, turn_id, now],
-        );
+        let _ = settle_orphaned_streaming_messages(&conn, thread_id, turn_id, &now);
         affected_threads.insert(thread_id.clone());
     }
 
@@ -13807,7 +14303,7 @@ fn replay_projection_event(
             replay_session_projection(conn, stream_id, &pg("session"))?;
         }
         "thread.message-sent" => {
-            project_message_sent(conn, stream_id, payload)?;
+            project_message_sent(conn, stream_id, payload, sequence)?;
         }
         "thread.activity-appended" => {
             let activity = pg("activity");
@@ -15547,5 +16043,438 @@ mod turn_interrupt_tests {
             })
         );
         assert!(event.payload.get("usageLimitRecoveryId").is_none());
+    }
+}
+
+#[cfg(test)]
+mod message_text_chunk_projection_tests {
+    use super::*;
+
+    fn chunk_fixture() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../gate/schema.sql"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, created_at, updated_at) \
+             VALUES ('t', 'p', 'Thread', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn delta_payload(
+        message_id: &str,
+        text: &str,
+        created_at: &str,
+        updated_at: &str,
+        segment: Option<(i64, &str)>,
+    ) -> Value {
+        let mut payload = json!({
+            "threadId": "t",
+            "messageId": message_id,
+            "role": "assistant",
+            "text": text,
+            "streaming": true,
+            "source": "native",
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+        });
+        if let Some((sequence, started_at)) = segment {
+            payload["segmentSequence"] = json!(sequence);
+            payload["segmentStartedAt"] = json!(started_at);
+        }
+        payload
+    }
+
+    fn complete_payload(message_id: &str, text: &str, created_at: &str, updated_at: &str) -> Value {
+        json!({
+            "threadId": "t",
+            "messageId": message_id,
+            "role": "assistant",
+            "text": text,
+            "streaming": false,
+            "source": "native",
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+        })
+    }
+
+    fn message_row(
+        conn: &Connection,
+        message_id: &str,
+    ) -> (String, i64, Option<i64>, i64, Option<String>) {
+        conn.query_row(
+            "SELECT text, is_streaming, sequence, text_event_sequence, text_json \
+             FROM projection_thread_messages WHERE thread_id = 't' AND message_id = ?1",
+            params![message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+    }
+
+    fn chunk_rows(conn: &Connection, message_id: &str) -> Vec<(i64, Option<i64>, String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_sequence, segment_sequence, text_json, updated_at \
+                 FROM message_text_chunks \
+                 WHERE thread_id = 't' AND message_id = ?1 ORDER BY event_sequence",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(params![message_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    fn segment_rows(
+        conn: &Connection,
+        message_id: &str,
+    ) -> Vec<(i64, String, String, String, Option<String>)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT sequence, started_at, ended_at, text, text_json \
+                 FROM message_text_segments \
+                 WHERE thread_id = 't' AND message_id = ?1 ORDER BY sequence",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(params![message_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn streaming_deltas_persist_chunks_and_settle_into_full_text() {
+        let conn = chunk_fixture();
+        let first = delta_payload("m", "Hel", "s1", "u1", None);
+        let second = delta_payload("m", "lo", "s2", "u2", None);
+        project_message_sent(&conn, "t", &first, 1).unwrap();
+        project_message_sent(&conn, "t", &second, 2).unwrap();
+
+        let (text, streaming, sequence, text_sequence, text_json) = message_row(&conn, "m");
+        assert_eq!(text, "");
+        assert_eq!(streaming, 1);
+        assert_eq!(sequence, Some(1));
+        assert_eq!(text_sequence, 2);
+        assert_eq!(text_json, None);
+        assert_eq!(
+            chunk_rows(&conn, "m"),
+            vec![
+                (1, Some(1), "\"Hel\"".into(), "u1".into()),
+                (2, Some(1), "\"lo\"".into(), "u2".into()),
+            ]
+        );
+        assert_eq!(
+            segment_rows(&conn, "m"),
+            vec![(1, "s1".into(), "u1".into(), String::new(), None)]
+        );
+        assert_eq!(load_message_text(&conn, "t", "m"), Some("Hello".into()));
+
+        let complete = json!({
+            "threadId": "t",
+            "messageId": "m",
+            "role": "assistant",
+            "text": "Hello",
+            "streaming": false,
+            "source": "native",
+            "createdAt": "s3",
+            "updatedAt": "u3",
+        });
+        project_message_sent(&conn, "t", &complete, 3).unwrap();
+        let (text, streaming, sequence, text_sequence, text_json) = message_row(&conn, "m");
+        assert_eq!(text, "Hello");
+        assert_eq!(streaming, 0);
+        assert_eq!(sequence, Some(1));
+        assert_eq!(text_sequence, 3);
+        assert_eq!(text_json, None);
+        assert!(chunk_rows(&conn, "m").is_empty());
+        assert!(segment_rows(&conn, "m").is_empty());
+
+        // Retained-history / duplicate replay of an older delta is rejected.
+        project_message_sent(&conn, "t", &first, 1).unwrap();
+        assert_eq!(message_row(&conn, "m").0, "Hello");
+        assert!(chunk_rows(&conn, "m").is_empty());
+    }
+
+    #[test]
+    fn multi_segment_streams_materialize_on_matching_settlement() {
+        let conn = chunk_fixture();
+        let first = delta_payload("m", "first", "s1", "u1", Some((101, "seg1")));
+        let second = delta_payload("m", " second", "s2", "u2", Some((303, "seg2")));
+        project_message_sent(&conn, "t", &first, 1).unwrap();
+        project_message_sent(&conn, "t", &second, 2).unwrap();
+        assert_eq!(
+            chunk_rows(&conn, "m")
+                .into_iter()
+                .map(|row| (row.0, row.1))
+                .collect::<Vec<_>>(),
+            vec![(1, Some(101)), (2, Some(303))]
+        );
+        assert_eq!(segment_rows(&conn, "m").len(), 2);
+
+        let complete = complete_payload("m", "first second", "s3", "u3");
+        project_message_sent(&conn, "t", &complete, 3).unwrap();
+        let (text, streaming, _, text_sequence, text_json) = message_row(&conn, "m");
+        assert_eq!(text, "first second");
+        assert_eq!(streaming, 0);
+        assert_eq!(text_sequence, 3);
+        assert_eq!(text_json, None);
+        assert!(chunk_rows(&conn, "m").is_empty());
+        assert_eq!(
+            segment_rows(&conn, "m"),
+            vec![
+                (101, "seg1".into(), "u1".into(), "first".into(), None),
+                (303, "seg2".into(), "u3".into(), " second".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_replacement_drops_segments_and_chunks_without_duplication() {
+        let conn = chunk_fixture();
+        let first = delta_payload("m", "first", "s1", "u1", Some((101, "seg1")));
+        let second = delta_payload("m", " second", "s2", "u2", Some((303, "seg2")));
+        project_message_sent(&conn, "t", &first, 1).unwrap();
+        project_message_sent(&conn, "t", &second, 2).unwrap();
+
+        let complete = complete_payload("m", "edited response", "s3", "u3");
+        project_message_sent(&conn, "t", &complete, 3).unwrap();
+        let (text, streaming, _, text_sequence, _) = message_row(&conn, "m");
+        assert_eq!(text, "edited response");
+        assert_eq!(streaming, 0);
+        assert_eq!(text_sequence, 3);
+        assert!(chunk_rows(&conn, "m").is_empty());
+        assert!(segment_rows(&conn, "m").is_empty());
+
+        // Duplicate completion and stale deltas are no-ops.
+        project_message_sent(&conn, "t", &complete, 3).unwrap();
+        project_message_sent(&conn, "t", &first, 1).unwrap();
+        project_message_sent(&conn, "t", &second, 2).unwrap();
+        assert_eq!(message_row(&conn, "m").0, "edited response");
+        assert!(chunk_rows(&conn, "m").is_empty());
+    }
+
+    #[test]
+    fn repeated_segment_boundary_detaches_old_chunks_and_encodes_nul_text() {
+        let conn = chunk_fixture();
+        let first = delta_payload("m", "old\0", "s1", "u1", Some((7, "seg1")));
+        project_message_sent(&conn, "t", &first, 4).unwrap();
+        let repeated = json!({
+            "threadId": "t",
+            "messageId": "m",
+            "role": "assistant",
+            "text": "new",
+            "streaming": true,
+            "source": "native",
+            "segmentSequence": 7,
+            "segmentStartedAt": "s5",
+            "createdAt": "s5",
+            "updatedAt": "u5",
+        });
+        project_message_sent(&conn, "t", &repeated, 5).unwrap();
+        let chunks = chunk_rows(&conn, "m");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0, 4);
+        assert_eq!(chunks[0].1, None);
+        assert_eq!(chunks[1].1, Some(7));
+        assert_eq!(chunks[0].2, serde_json::to_string("old\0").unwrap());
+        assert_eq!(
+            segment_rows(&conn, "m"),
+            vec![(7, "s5".into(), "u5".into(), String::new(), None)]
+        );
+        assert_eq!(load_message_text(&conn, "t", "m"), Some("old\0new".into()));
+
+        let complete = complete_payload("m", "old\0new", "s6", "u6");
+        project_message_sent(&conn, "t", &complete, 6).unwrap();
+        let (text, _, _, _, text_json) = message_row(&conn, "m");
+        assert_eq!(text, "old\0new");
+        assert_eq!(
+            text_json.and_then(|raw| decode_json_string(&raw)),
+            Some("old\0new".into())
+        );
+        assert!(chunk_rows(&conn, "m").is_empty());
+    }
+
+    #[test]
+    fn resumed_legacy_streaming_prefix_moves_to_first_chunk_once() {
+        let conn = chunk_fixture();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, role, text, is_streaming, created_at, updated_at, \
+              source, text_event_sequence) \
+             VALUES ('m', 't', 'assistant', 'legacy ', 1, 's0', 'u0', 'native', 0)",
+            [],
+        )
+        .unwrap();
+        project_message_sent(
+            &conn,
+            "t",
+            &delta_payload("m", "continued", "s1", "u1", None),
+            5,
+        )
+        .unwrap();
+        project_message_sent(
+            &conn,
+            "t",
+            &delta_payload("m", " more", "s2", "u2", None),
+            6,
+        )
+        .unwrap();
+
+        let (text, streaming, sequence, text_sequence, text_json) = message_row(&conn, "m");
+        assert_eq!(text, "");
+        assert_eq!(streaming, 1);
+        assert_eq!(sequence, Some(5));
+        assert_eq!(text_sequence, 6);
+        assert_eq!(text_json, None);
+        let chunks = chunk_rows(&conn, "m");
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].0, -1);
+        assert_eq!(chunks[0].1, None);
+        assert_eq!(decode_json_string(&chunks[0].2), Some("legacy ".into()));
+        assert_eq!(chunks[1].0, 5);
+        assert_eq!(chunks[2].0, 6);
+        assert_eq!(
+            load_message_text(&conn, "t", "m"),
+            Some("legacy continued more".into())
+        );
+    }
+
+    #[test]
+    fn completion_recovers_text_from_chunks_when_row_is_missing() {
+        let conn = chunk_fixture();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        project_message_sent(
+            &conn,
+            "t",
+            &delta_payload("m", "Hello world", "s1", "u1", None),
+            1,
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM projection_thread_messages WHERE thread_id = 't' AND message_id = 'm'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(chunk_rows(&conn, "m").len(), 1);
+        project_message_sent(&conn, "t", &complete_payload("m", "", "s2", "u2"), 2).unwrap();
+        let (text, streaming, _, text_sequence, _) = message_row(&conn, "m");
+        assert_eq!(text, "Hello world");
+        assert_eq!(streaming, 0);
+        assert_eq!(text_sequence, 2);
+        assert!(chunk_rows(&conn, "m").is_empty());
+    }
+
+    #[test]
+    fn orphaned_streaming_message_settlement_folds_chunks_before_clearing() {
+        let conn = chunk_fixture();
+        let mut first = delta_payload("m", "partial ", "s1", "u1", None);
+        first["turnId"] = json!("turn-1");
+        let mut second = delta_payload("m", "answer", "s2", "u2", None);
+        second["turnId"] = json!("turn-1");
+        project_message_sent(&conn, "t", &first, 1).unwrap();
+        project_message_sent(&conn, "t", &second, 2).unwrap();
+
+        settle_orphaned_streaming_messages(&conn, "t", "turn-1", "u9").unwrap();
+        let (text, streaming, _, text_sequence, text_json) = message_row(&conn, "m");
+        assert_eq!(text, "partial answer");
+        assert_eq!(streaming, 0);
+        assert_eq!(text_sequence, 2);
+        assert_eq!(text_json, None);
+        assert!(chunk_rows(&conn, "m").is_empty());
+        assert!(segment_rows(&conn, "m").is_empty());
+    }
+
+    #[test]
+    fn replay_projection_persists_chunks_segments_and_settlement() {
+        let conn = chunk_fixture();
+        let first = delta_payload("m", "first", "s1", "u1", Some((101, "seg1")));
+        let second = delta_payload("m", " second", "s2", "u2", Some((303, "seg2")));
+        replay_projection_event(&conn, "thread.message-sent", "t", &first, 1, "s1").unwrap();
+        replay_projection_event(&conn, "thread.message-sent", "t", &second, 2, "s2").unwrap();
+        assert_eq!(chunk_rows(&conn, "m").len(), 2);
+        assert_eq!(segment_rows(&conn, "m").len(), 2);
+        assert_eq!(message_row(&conn, "m").3, 2);
+
+        let complete = complete_payload("m", "first second", "s3", "u3");
+        replay_projection_event(&conn, "thread.message-sent", "t", &complete, 3, "s3").unwrap();
+        let (text, streaming, _, text_sequence, _) = message_row(&conn, "m");
+        assert_eq!(text, "first second");
+        assert_eq!(streaming, 0);
+        assert_eq!(text_sequence, 3);
+        assert!(chunk_rows(&conn, "m").is_empty());
+        assert_eq!(segment_rows(&conn, "m").len(), 2);
+
+        // Replay is idempotent for already-applied message events.
+        replay_projection_event(&conn, "thread.message-sent", "t", &first, 1, "s1").unwrap();
+        replay_projection_event(&conn, "thread.message-sent", "t", &complete, 3, "s3").unwrap();
+        assert_eq!(message_row(&conn, "m").0, "first second");
+        assert!(chunk_rows(&conn, "m").is_empty());
+    }
+
+    #[test]
+    fn rollback_removes_pruned_chunks_and_rejects_replayed_deltas() {
+        let conn = chunk_fixture();
+        let user = json!({
+            "threadId": "t",
+            "messageId": "m-user",
+            "role": "user",
+            "text": "remove this turn",
+            "streaming": false,
+            "source": "native",
+            "createdAt": "2026-01-01T00:00:10.000Z",
+            "updatedAt": "2026-01-01T00:00:10.000Z",
+        });
+        project_message_sent(&conn, "t", &user, 1).unwrap();
+        let kept = delta_payload(
+            "m-keep",
+            "keep",
+            "2026-01-01T00:00:01.000Z",
+            "2026-01-01T00:00:01.000Z",
+            None,
+        );
+        project_message_sent(&conn, "t", &kept, 2).unwrap();
+        let pruned = delta_payload(
+            "m-prune",
+            "drop",
+            "2026-01-01T00:00:20.000Z",
+            "2026-01-01T00:00:20.000Z",
+            None,
+        );
+        project_message_sent(&conn, "t", &pruned, 3).unwrap();
+
+        apply_conversation_rollback_projection(
+            &conn,
+            "t",
+            "m-user",
+            &[],
+            50,
+            "2026-02-01T00:00:00.000Z",
+            false,
+        )
+        .unwrap();
+        let pruned_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't' AND message_id = 'm-prune'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pruned_exists, 0);
+        assert!(chunk_rows(&conn, "m-prune").is_empty());
+        assert!(segment_rows(&conn, "m-prune").is_empty());
+        assert_eq!(chunk_rows(&conn, "m-keep").len(), 1);
+        assert_eq!(message_row(&conn, "m-keep").3, 50);
+
+        // Re-projecting an older delta after rollback must be ignored.
+        project_message_sent(&conn, "t", &kept, 2).unwrap();
+        assert_eq!(chunk_rows(&conn, "m-keep").len(), 1);
+        assert_eq!(load_message_text(&conn, "t", "m-keep"), Some("keep".into()));
     }
 }
