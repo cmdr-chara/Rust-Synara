@@ -1983,6 +1983,13 @@ struct GitTreeEntry {
     name: String,
 }
 
+fn is_lowercase_hex_object_id(value: &str) -> bool {
+    (40..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn parse_git_tree_entries(output: &[u8]) -> Vec<GitTreeEntry> {
     output
         .split(|byte| *byte == 0)
@@ -1996,10 +2003,9 @@ fn parse_git_tree_entries(output: &[u8]) -> Vec<GitTreeEntry> {
             let mode = parts.next()?.to_string();
             let entry_type = parts.next()?.to_string();
             let object_id = parts.next()?.to_string();
-            let oid_valid = object_id.len() >= 40
-                && object_id.len() <= 64
-                && object_id.chars().all(|c| c.is_ascii_hexdigit());
-            if !oid_valid || (entry_type != "blob" && entry_type != "tree") {
+            if !is_lowercase_hex_object_id(&object_id)
+                || (entry_type != "blob" && entry_type != "tree")
+            {
                 return None;
             }
             Some(GitTreeEntry {
@@ -2013,42 +2019,47 @@ fn parse_git_tree_entries(output: &[u8]) -> Vec<GitTreeEntry> {
 }
 
 fn resolve_pr_template_tree_id(cwd: &str, treeish: &str) -> Option<String> {
+    const RESOLVE_TREE_MAX_BYTES: usize = 256;
     let tree_object = format!("{treeish}^{{tree}}");
     let output = run(
         cwd,
         &["rev-parse", "--verify", "--end-of-options", &tree_object],
     )
     .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    if output.stdout.len() > 256 {
+    if !output.status.success()
+        || output.stdout.len() > RESOLVE_TREE_MAX_BYTES
+        || output.stderr.len() > RESOLVE_TREE_MAX_BYTES
+    {
         return None;
     }
     let object_id = String::from_utf8(output.stdout).ok()?;
     let object_id = object_id.trim();
-    let valid = (40..=64).contains(&object_id.len())
-        && object_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    valid.then(|| object_id.to_string())
+    is_lowercase_hex_object_id(object_id).then(|| object_id.to_string())
 }
 
-fn list_git_tree_entries(cwd: &str, object_id: &str) -> Vec<GitTreeEntry> {
-    run(cwd, &["ls-tree", "-z", object_id])
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| parse_git_tree_entries(&output.stdout))
-        .unwrap_or_default()
+fn list_git_tree_entries(cwd: &str, object_id: &str) -> Option<Vec<GitTreeEntry>> {
+    const TREE_LIST_MAX_BYTES: usize = 100_000;
+    let output = run(cwd, &["ls-tree", "-z", object_id]).ok()?;
+    if !output.status.success()
+        || output.stdout.len() > TREE_LIST_MAX_BYTES
+        || output.stderr.len() > TREE_LIST_MAX_BYTES
+    {
+        return None;
+    }
+    Some(parse_git_tree_entries(&output.stdout))
 }
 
-fn list_child_tree_entries(cwd: &str, entries: &[GitTreeEntry], directory: &str) -> Vec<GitTreeEntry> {
+fn list_child_tree_entries(
+    cwd: &str,
+    entries: &[GitTreeEntry],
+    directory: &str,
+) -> Option<Vec<GitTreeEntry>> {
     if let Some(tree) = entries.iter().find(|entry| {
         entry.entry_type == "tree" && entry.mode == "040000" && entry.name == directory
     }) {
         list_git_tree_entries(cwd, &tree.object_id)
     } else {
-        Vec::new()
+        Some(Vec::new())
     }
 }
 
@@ -2078,12 +2089,15 @@ fn bound_pr_template_contents(output: &[u8]) -> Option<String> {
 }
 
 fn read_pr_template_blob(cwd: &str, entry: &GitTreeEntry) -> Option<String> {
+    const BLOB_READ_MAX_BYTES: usize = 100_000;
     let output = run(cwd, &["cat-file", "blob", &entry.object_id]).ok()?;
-    output
-        .status
-        .success()
-        .then(|| bound_pr_template_contents(&output.stdout))
-        .flatten()
+    if !output.status.success()
+        || output.stdout.len() > BLOB_READ_MAX_BYTES
+        || output.stderr.len() > BLOB_READ_MAX_BYTES
+    {
+        return None;
+    }
+    bound_pr_template_contents(&output.stdout)
 }
 
 enum PrTemplateSelection {
@@ -2115,12 +2129,12 @@ fn select_pr_template(cwd: &str, candidates: Vec<&GitTreeEntry>) -> PrTemplateSe
 
 fn detect_pr_template(cwd: &str, treeish: &str) -> Option<String> {
     let root_tree_id = resolve_pr_template_tree_id(cwd, treeish)?;
-    let root_entries = list_git_tree_entries(cwd, &root_tree_id);
+    let root_entries = list_git_tree_entries(cwd, &root_tree_id)?;
     if root_entries.is_empty() {
         return None;
     }
-    let github_entries = list_child_tree_entries(cwd, &root_entries, ".github");
-    let docs_entries = list_child_tree_entries(cwd, &root_entries, "docs");
+    let github_entries = list_child_tree_entries(cwd, &root_entries, ".github")?;
+    let docs_entries = list_child_tree_entries(cwd, &root_entries, "docs")?;
     let single_template = |entry: &&GitTreeEntry| {
         let normalized = entry.name.to_lowercase();
         normalized == "pull_request_template.md" || normalized == "pull_request_template.txt"
@@ -2140,7 +2154,7 @@ fn detect_pr_template(cwd: &str, treeish: &str) -> Option<String> {
 
     let mut directory_candidates: Vec<GitTreeEntry> = Vec::new();
     for entries in [&github_entries, &root_entries, &docs_entries] {
-        let directory_entries = list_child_tree_entries(cwd, entries, "PULL_REQUEST_TEMPLATE");
+        let directory_entries = list_child_tree_entries(cwd, entries, "PULL_REQUEST_TEMPLATE")?;
         directory_candidates.extend(
             directory_entries
                 .into_iter()
@@ -5155,6 +5169,77 @@ a
             detect_pr_template(cwd, "HEAD").as_deref(),
             Some("template")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr_template_tree_entries_accept_only_lowercase_hex_object_ids() {
+        let lowercase_40 = "a".repeat(40);
+        let lowercase_64 = "0123456789abcdef".repeat(4);
+        let uppercase_40 = "A".repeat(40);
+        let uppercase_64 = format!("{}F", "b".repeat(63));
+        let mixed_case = format!("{}{}", "a".repeat(39), "B");
+        let short_oid = "a".repeat(39);
+        let long_oid = "a".repeat(65);
+        let non_hex = format!("{}g", "a".repeat(39));
+        let output = format!(
+            "100644 blob {lowercase_40}\ttemplate.md\0\
+             040000 tree {lowercase_64}\tsubdir\0\
+             100644 blob {uppercase_40}\tupper.md\0\
+             040000 tree {uppercase_64}\tupper64\0\
+             100644 blob {mixed_case}\tmixed.md\0\
+             100644 blob {short_oid}\tshort.md\0\
+             100644 blob {long_oid}\tlong.md\0\
+             100644 blob {non_hex}\tnonhex.md\0\
+             100644 commit {lowercase_40}\tcommit.md\0\
+             100644 blob {lowercase_40} no-tab\0"
+        );
+
+        let entries = parse_git_tree_entries(output.as_bytes());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].mode, "100644");
+        assert_eq!(entries[0].entry_type, "blob");
+        assert_eq!(entries[0].object_id, lowercase_40);
+        assert_eq!(entries[0].name, "template.md");
+        assert_eq!(entries[1].mode, "040000");
+        assert_eq!(entries[1].entry_type, "tree");
+        assert_eq!(entries[1].object_id, lowercase_64);
+        assert_eq!(entries[1].name, "subdir");
+    }
+
+    #[test]
+    fn pr_template_detection_skips_oversized_template_blobs() {
+        let dir = init_template_repo("oversized-blob");
+        std::fs::create_dir_all(dir.join(".github/PULL_REQUEST_TEMPLATE")).unwrap();
+        std::fs::write(
+            dir.join(".github/PULL_REQUEST_TEMPLATE/a-valid.md"),
+            "valid\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".github/PULL_REQUEST_TEMPLATE/z-too-large.md"),
+            "x".repeat(120_000),
+        )
+        .unwrap();
+        commit_all(&dir);
+        assert_eq!(
+            detect_pr_template(dir.to_str().unwrap(), "HEAD").as_deref(),
+            Some("valid")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr_template_detection_rejects_oversized_single_template() {
+        let dir = init_template_repo("oversized-single");
+        std::fs::create_dir_all(dir.join(".github")).unwrap();
+        std::fs::write(
+            dir.join(".github/pull_request_template.md"),
+            "x".repeat(120_000),
+        )
+        .unwrap();
+        commit_all(&dir);
+        assert_eq!(detect_pr_template(dir.to_str().unwrap(), "HEAD"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
