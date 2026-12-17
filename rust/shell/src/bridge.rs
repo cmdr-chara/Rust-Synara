@@ -1790,6 +1790,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     );
                                     s.terminal_running.insert(key.clone());
                                     s.terminal_activity_running.remove(&key);
+                                    s.terminal_activity_agent.remove(&key);
                                     if terminal_id == "dock-terminal" {
                                         s.terminal_active = true;
                                     } else {
@@ -1813,15 +1814,30 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     .get("hasRunningSubprocess")
                                     .and_then(serde_json::Value::as_bool)
                                     .unwrap_or(false);
+                                let agent_state = ev
+                                    .get("agentState")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_string);
                                 term_handle.update(move |s, _tx| {
                                     let key = crate::state::ShellState::terminal_storage_key(
                                         &thread_id,
                                         &terminal_id,
                                     );
                                     if running {
-                                        s.terminal_activity_running.insert(key);
+                                        s.terminal_activity_running.insert(key.clone());
                                     } else {
                                         s.terminal_activity_running.remove(&key);
+                                    }
+                                    // Upstream agent-state drives the visual
+                                    // state: attention/review/running, cleared
+                                    // when the backend reports none.
+                                    match agent_state {
+                                        Some(state) => {
+                                            s.terminal_activity_agent.insert(key, state);
+                                        }
+                                        None => {
+                                            s.terminal_activity_agent.remove(&key);
+                                        }
                                     }
                                 });
                             } else if kind == "exited" {
@@ -1832,6 +1848,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     );
                                     s.terminal_running.remove(&exited_key);
                                     s.terminal_activity_running.remove(&exited_key);
+                                    s.terminal_activity_agent.remove(&exited_key);
                                     s.remove_terminal_emulator(&thread_id, &terminal_id);
                                     if s
                                         .terminal_close_confirm

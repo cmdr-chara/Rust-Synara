@@ -1694,6 +1694,7 @@ mod state {
         pub terminal_emulators: std::collections::HashMap<String, crate::terminal_emulator::TerminalEmulator>,
         pub terminal_running: std::collections::HashSet<String>,
         pub terminal_activity_running: std::collections::HashSet<String>,
+        pub terminal_activity_agent: std::collections::HashMap<String, String>,
         pub terminal_close_confirm: Option<(String, String)>,
         pub terminal_workspaces: std::collections::HashMap<String, TerminalWorkspaceState>,
         pub terminal_active: bool,
@@ -2565,6 +2566,7 @@ mod state {
             terminal_emulators: std::collections::HashMap::new(),
             terminal_running: std::collections::HashSet::new(),
             terminal_activity_running: std::collections::HashSet::new(),
+            terminal_activity_agent: std::collections::HashMap::new(),
             terminal_close_confirm: None,
             terminal_workspaces: std::collections::HashMap::new(),
             terminal_active: false,
@@ -4347,14 +4349,44 @@ fn provider_glyph(provider: &str) -> &'static rune::Icon {
     }
 }
 
-fn thread_terminal_activity(s: &ShellState, thread_id: &str) -> bool {
+/// Upstream terminal visual state for a thread row: the most urgent agent
+/// state across the thread's terminals wins — attention (permission request)
+/// over review (agent finished) over plain running — falling back to whether
+/// any terminal has a running subprocess at all.
+fn thread_terminal_activity(s: &ShellState, thread_id: &str) -> (bool, Option<String>) {
     let prefix = format!("{thread_id}:");
-    s.terminal_activity_running
+    let running = s
+        .terminal_activity_running
         .iter()
-        .any(|key| key.starts_with(&prefix))
+        .any(|key| key.starts_with(&prefix));
+    let mut agent: Option<String> = None;
+    for (key, state) in &s.terminal_activity_agent {
+        if !key.starts_with(&prefix) {
+            continue;
+        }
+        agent = match (agent.as_deref(), state.as_str()) {
+            (_, "attention") => Some("attention".to_string()),
+            (Some("attention"), _) => Some("attention".to_string()),
+            (None, "review") => Some("review".to_string()),
+            (Some("review"), _) => Some("review".to_string()),
+            (current, "running") => current.map(str::to_string).or_else(|| Some("running".to_string())),
+            (current, _) => current.map(str::to_string),
+        };
+    }
+    (running, agent)
 }
 
-fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize, density: usize, terminal_entry: bool, terminal_activity: bool) -> El {
+/// Upstream `TerminalActivityIndicator` colors: attention is amber, review is
+/// emerald, and plain running keeps the teal activity accent.
+fn terminal_activity_color(agent_state: Option<&str>) -> Color {
+    match agent_state {
+        Some("attention") => crate::theme::c("#f59e0b"),
+        Some("review") => crate::theme::c("#10b981"),
+        _ => crate::theme::c("#14b8a6"),
+    }
+}
+
+fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize, density: usize, terminal_entry: bool, terminal_activity: (bool, Option<String>)) -> El {
     // upstream renderThreadRow: a 28px row — provider avatar (size-3) in the
     // leading glyph gutter, truncate-fade title, then the trailing cluster:
     // status slot (w-[15px]) with a 7px accent dot for a completed unread
@@ -4377,7 +4409,7 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
             .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
             .child(if terminal_entry {
                 rune::icon(&rune_theme_opencode::icons::TERMINAL, 12.0)
-                    .color(if terminal_activity { crate::theme::c("#14b8a6") } else { k.c.text_muted })
+                    .color(if terminal_activity.0 || matches!(terminal_activity.1.as_deref(), Some("attention") | Some("review")) { terminal_activity_color(terminal_activity.1.as_deref()) } else { k.c.text_muted })
                     .into()
             } else {
                 rune::icon(provider_glyph(&t.provider), 12.0)
@@ -4392,9 +4424,9 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
                         .truncate(),
                 ),
             )
-            .child(if terminal_activity && !terminal_entry {
+            .child(if (terminal_activity.0 || matches!(terminal_activity.1.as_deref(), Some("attention") | Some("review"))) && !terminal_entry {
                 rune::icon(&rune_theme_opencode::icons::TERMINAL, 10.0)
-                    .color(crate::theme::c("#14b8a6"))
+                    .color(terminal_activity_color(terminal_activity.1.as_deref()))
                     .into()
             } else {
                 el().key(format!("tta-{}", t.id)).w(0.0).into()
