@@ -21,11 +21,90 @@ fn err(msg: impl Into<String>) -> WsErr {
 /// (results carrying an `error` key) are never cached so a retry can recover.
 const DISCOVERY_CACHE_TTL_MS: i64 = 5 * 60_000;
 
+/// Upstream `OMP_DISCOVERY_CACHE_MAX_ENTRIES`: OMP keeps at most this many
+/// entries per discovery cache (models and commands have separate maps).
+const OMP_DISCOVERY_CACHE_MAX_ENTRIES: usize = 16;
+
 fn discovery_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (i64, Value)>> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, (i64, Value)>>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// OMP's discovery caches preserve insertion order so a write refreshes an
+/// existing key and overflow evicts the oldest entry, matching upstream
+/// `setOmpDiscoveryCacheEntry` (delete, set, then trim from the front).
+#[derive(Default)]
+struct OmpDiscoveryCache {
+    entries: Vec<(String, (i64, Value))>,
+}
+
+impl OmpDiscoveryCache {
+    fn delete(&mut self, key: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|(entry_key, _)| entry_key != key);
+        self.entries.len() != before
+    }
+
+    fn get(&self, key: &str, force_reload: bool, now_ms: i64) -> Option<Value> {
+        if force_reload {
+            return None;
+        }
+        let (expires_at, value) = self
+            .entries
+            .iter()
+            .find(|(entry_key, _)| entry_key == key)
+            .map(|(_, entry)| entry)?;
+        if *expires_at <= now_ms {
+            return None;
+        }
+        let mut cached = value.clone();
+        cached["cached"] = json!(true);
+        Some(cached)
+    }
+
+    fn set(&mut self, key: &str, value: Value, now_ms: i64, ttl_ms: i64) {
+        self.delete(key);
+        self.entries.push((key.to_string(), (now_ms + ttl_ms, value)));
+        while self.entries.len() > OMP_DISCOVERY_CACHE_MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+    }
+}
+
+fn omp_model_discovery_cache() -> &'static std::sync::Mutex<OmpDiscoveryCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<OmpDiscoveryCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(OmpDiscoveryCache::default()))
+}
+
+fn omp_command_discovery_cache() -> &'static std::sync::Mutex<OmpDiscoveryCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<OmpDiscoveryCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(OmpDiscoveryCache::default()))
+}
+
+fn lookup_omp_discovery_cache(
+    cache: &std::sync::Mutex<OmpDiscoveryCache>,
+    key: &str,
+    force_reload: bool,
+) -> Option<Value> {
+    let cache = cache.lock().ok()?;
+    cache.get(key, force_reload, now_ms_i64())
+}
+
+fn store_omp_discovery_cache_entry(
+    cache: &std::sync::Mutex<OmpDiscoveryCache>,
+    key: &str,
+    value: &Value,
+) {
+    if value.get("error").is_some() {
+        return;
+    }
+    if let Ok(mut cache) = cache.lock() {
+        cache.set(key, value.clone(), now_ms_i64(), DISCOVERY_CACHE_TTL_MS);
+    }
 }
 
 fn now_ms_i64() -> i64 {
@@ -2575,26 +2654,85 @@ fn omp_model_cache_key(
     format!("{binary_path}\0{agent_dir}\0{scope}")
 }
 
+/// Upstream OMP command key:
+/// `binaryPath\0agentDir\0cwd\0ompAccountCacheScope`. Commands are cwd-scoped
+/// (the ACP session starts in that directory) while the model catalog is not.
+fn omp_command_cache_key(input: &DiscoveryKeyInput, instance_id: &str) -> String {
+    let scope = omp_account_cache_scope(input, instance_id);
+    let binary_path = input
+        .binary_path
+        .clone()
+        .unwrap_or_else(|| "omp".to_string());
+    let agent_dir = input.agent_dir.clone().unwrap_or_default();
+    let cwd = input.cwd.clone().unwrap_or_default();
+    format!("{binary_path}\0{agent_dir}\0{cwd}\0{scope}")
+}
+
+fn omp_command_discovery_result_with_cache<F>(
+    cache: &std::sync::Mutex<OmpDiscoveryCache>,
+    payload: &Value,
+    instance: &crate::provider_instances::ResolvedInstance,
+    discover: F,
+) -> Result<Value, WsErr>
+where
+    F: FnOnce(&str) -> Result<Vec<Value>, WsErr>,
+{
+    let force_reload = payload
+        .get("forceReload")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let input = discovery_key_input(payload, instance);
+    let cache_key = omp_command_cache_key(&input, &instance.instance_id);
+    if let Some(cached) = lookup_omp_discovery_cache(cache, &cache_key, force_reload) {
+        return Ok(cached);
+    }
+    let cwd = input.cwd.as_deref().unwrap_or("");
+    let commands = discover(cwd)?;
+    let has_commands = !commands.is_empty();
+    let result = json!({
+        "commands": commands,
+        "source": "omp-acp",
+        "cached": false,
+    });
+    // Upstream never caches an empty OMP command list: a slow first advertise
+    // would otherwise pin "no slash commands" for the whole TTL.
+    if has_commands {
+        store_omp_discovery_cache_entry(cache, &cache_key, &result);
+    }
+    Ok(result)
+}
+
 fn dynamic_discovery_result(
     provider: &str,
     payload: &Value,
     instance: &crate::provider_instances::ResolvedInstance,
 ) -> Option<Result<Value, WsErr>> {
-    let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
     let force_reload = payload
         .get("forceReload")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let cache_key = if provider == "omp" {
-        omp_model_cache_key(payload, instance)
-    } else {
-        let instance_key = payload
-            .get("instanceId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or(provider);
-        format!("models:{provider}:{instance_key}:{cwd}")
-    };
+    // OMP owns separate bounded discovery caches upstream instead of the
+    // generic hash map used by the other providers.
+    if provider == "omp" {
+        let cache_key = omp_model_cache_key(payload, instance);
+        if let Some(cached) =
+            lookup_omp_discovery_cache(omp_model_discovery_cache(), &cache_key, force_reload)
+        {
+            return Some(Ok(cached));
+        }
+        let result = dynamic_discovery_result_uncached(provider, payload)?;
+        if let Ok(value) = &result {
+            store_omp_discovery_cache_entry(omp_model_discovery_cache(), &cache_key, value);
+        }
+        return Some(result);
+    }
+    let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
+    let instance_key = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(provider);
+    let cache_key = format!("models:{provider}:{instance_key}:{cwd}");
     if let Some(cached) = cached_discovery(&cache_key, force_reload) {
         return Some(Ok(cached));
     }
@@ -3014,7 +3152,21 @@ fn list_commands(payload: &Value) -> Result<Value, WsErr> {
         }
         return Ok(result);
     }
-    if matches!(provider, "devin" | "omp" | "droid" | "antigravity") {
+    if provider == "omp" {
+        return omp_command_discovery_result_with_cache(
+            omp_command_discovery_cache(),
+            payload,
+            &resolved_instance,
+            |cwd| {
+                crate::acp_runner::discover_acp_commands(
+                    "omp",
+                    cwd,
+                    Some(resolved_instance.instance_id.as_str()),
+                )
+            },
+        );
+    }
+    if matches!(provider, "devin" | "droid" | "antigravity") {
         let force_reload = payload
             .get("forceReload")
             .and_then(Value::as_bool)
@@ -8669,6 +8821,309 @@ mod tests {
             omp_model_cache_key(&explicit_instance_payload, &default_instance),
             "omp\0\0",
             "explicit instance selection drops the payload environment before account scoping"
+        );
+    }
+
+    #[test]
+    fn omp_discovery_cache_caps_and_refreshes_insertion_order() {
+        let mut cache = OmpDiscoveryCache::default();
+        let now = 1_000;
+        for index in 0..OMP_DISCOVERY_CACHE_MAX_ENTRIES {
+            cache.set(
+                &format!("key-{index}"),
+                json!({"index": index}),
+                now,
+                DISCOVERY_CACHE_TTL_MS,
+            );
+        }
+        assert_eq!(cache.entries.len(), OMP_DISCOVERY_CACHE_MAX_ENTRIES);
+
+        cache.set(
+            "key-0",
+            json!({"index": 100}),
+            now,
+            DISCOVERY_CACHE_TTL_MS,
+        );
+        assert_eq!(cache.entries.len(), OMP_DISCOVERY_CACHE_MAX_ENTRIES);
+        assert_eq!(
+            cache.entries.last().map(|(key, _)| key.as_str()),
+            Some("key-0"),
+            "rewriting an existing key moves it to the newest insertion position"
+        );
+
+        cache.set("key-16", json!({"index": 16}), now, DISCOVERY_CACHE_TTL_MS);
+        assert_eq!(cache.entries.len(), OMP_DISCOVERY_CACHE_MAX_ENTRIES);
+        assert_eq!(
+            cache.get("key-1", false, now),
+            None,
+            "overflow evicts the oldest insertion"
+        );
+        assert_eq!(cache.get("key-0", false, now).unwrap()["index"], json!(100));
+        assert_eq!(cache.get("key-16", false, now).unwrap()["index"], json!(16));
+        let hit = cache.get("key-0", false, now).unwrap();
+        assert_eq!(hit["cached"], json!(true));
+        assert_eq!(
+            cache
+                .entries
+                .iter()
+                .find(|(key, _)| key == "key-0")
+                .unwrap()
+                .1
+                .1
+                .get("cached"),
+            None,
+            "cache hits do not mutate the stored result"
+        );
+
+        assert!(!cache.delete("key-missing"));
+        assert!(cache.delete("key-2"));
+        assert_eq!(cache.entries.len(), OMP_DISCOVERY_CACHE_MAX_ENTRIES - 1);
+        assert!(cache.get("key-2", false, now).is_none());
+    }
+
+    #[test]
+    fn omp_discovery_cache_expires_after_five_minutes_and_honors_force_reload() {
+        let mut cache = OmpDiscoveryCache::default();
+        let now = 10_000;
+        cache.set(
+            "omp-key",
+            json!({"models": [{"slug": "m"}]}),
+            now,
+            DISCOVERY_CACHE_TTL_MS,
+        );
+        assert_eq!(DISCOVERY_CACHE_TTL_MS, 5 * 60_000);
+        assert!(cache
+            .get("omp-key", false, now + DISCOVERY_CACHE_TTL_MS - 1)
+            .is_some());
+        assert!(cache
+            .get("omp-key", false, now + DISCOVERY_CACHE_TTL_MS)
+            .is_none());
+        assert!(
+            cache.get("omp-key", true, now).is_none(),
+            "forceReload bypasses a fresh entry"
+        );
+    }
+
+    #[test]
+    fn omp_command_cache_key_matches_upstream_layout_and_isolation() {
+        let default_instance = resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({}),
+            Vec::new(),
+            false,
+        );
+        let payload = json!({"provider": "omp", "cwd": "/repo/a"});
+        let input = discovery_key_input(&payload, &default_instance);
+        assert_eq!(omp_command_cache_key(&input, "omp"), "omp\0\0/repo/a\0");
+        assert_eq!(
+            omp_model_cache_key(&payload, &default_instance),
+            "omp\0\0",
+            "model cache key has no cwd component"
+        );
+
+        let other_cwd = json!({"provider": "omp", "cwd": "/repo/b"});
+        assert_ne!(
+            omp_command_cache_key(&discovery_key_input(&other_cwd, &default_instance), "omp"),
+            omp_command_cache_key(&input, "omp"),
+            "command cache misses when cwd changes"
+        );
+        assert_eq!(
+            omp_model_cache_key(&other_cwd, &default_instance),
+            omp_model_cache_key(&payload, &default_instance),
+            "model cache ignores cwd"
+        );
+
+        let custom_binary = json!({
+            "provider": "omp",
+            "cwd": "/repo/a",
+            "binaryPath": "omp-alt",
+        });
+        assert_eq!(
+            omp_command_cache_key(
+                &discovery_key_input(&custom_binary, &default_instance),
+                "omp"
+            ),
+            "omp-alt\0\0/repo/a\0"
+        );
+        assert_eq!(
+            omp_model_cache_key(&custom_binary, &default_instance),
+            "omp-alt\0\0"
+        );
+
+        let with_agent_dir = resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({"agentDir": "/agent-work"}),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(
+            omp_command_cache_key(
+                &discovery_key_input(&payload, &with_agent_dir),
+                "omp"
+            ),
+            "omp\0/agent-work\0/repo/a\0"
+        );
+        assert_eq!(
+            omp_model_cache_key(&payload, &with_agent_dir),
+            "omp\0/agent-work\0"
+        );
+        let payload_agent_dir = json!({
+            "provider": "omp",
+            "cwd": "/repo/a",
+            "agentDir": "/payload-agent",
+        });
+        assert_eq!(
+            omp_command_cache_key(
+                &discovery_key_input(&payload_agent_dir, &default_instance),
+                "omp"
+            ),
+            "omp\0/payload-agent\0/repo/a\0"
+        );
+
+        let env_one = json!({
+            "provider": "omp",
+            "cwd": "/repo/a",
+            "environment": {"A": "one"},
+        });
+        let env_two = json!({
+            "provider": "omp",
+            "cwd": "/repo/a",
+            "environment": {"A": "two"},
+        });
+        let env_one_key = omp_command_cache_key(
+            &discovery_key_input(&env_one, &default_instance),
+            "omp",
+        );
+        assert_eq!(
+            env_one_key,
+            format!(
+                "omp\0\0/repo/a\0{}",
+                "00770768faf735dc99854e12001b52cfb8adb31607ae00a5f49af13dbf7146d3"
+            )
+        );
+        assert_ne!(
+            env_one_key,
+            omp_command_cache_key(&discovery_key_input(&env_two, &default_instance), "omp"),
+            "environment changes miss the command cache"
+        );
+
+        let nondefault_instance = resolved_instance_for_cache_test(
+            "omp_work",
+            "omp",
+            false,
+            json!({}),
+            Vec::new(),
+            false,
+        );
+        let nondefault_key = omp_command_cache_key(
+            &discovery_key_input(&payload, &nondefault_instance),
+            "omp_work",
+        );
+        assert_eq!(
+            nondefault_key,
+            format!(
+                "omp\0\0/repo/a\0{}",
+                "1dc5d33608885f3f7d7d88285db5d6ea60ab41e485f58190fce047bcbf04c0db"
+            )
+        );
+    }
+
+    #[test]
+    fn omp_command_discovery_does_not_cache_empty_and_marks_hits() {
+        let cache = std::sync::Mutex::new(OmpDiscoveryCache::default());
+        let instance = resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({}),
+            Vec::new(),
+            false,
+        );
+        let unique = crate::orchestration_engine::uuid_v4();
+        let payload = json!({
+            "provider": "omp",
+            "cwd": format!("/repo/{unique}"),
+            "binaryPath": format!("omp-{unique}"),
+        });
+
+        let empty_calls = std::sync::atomic::AtomicUsize::new(0);
+        let first = omp_command_discovery_result_with_cache(&cache, &payload, &instance, |cwd| {
+            assert_eq!(cwd, format!("/repo/{unique}"));
+            empty_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(first["commands"], json!([]));
+        assert_eq!(first["source"], json!("omp-acp"));
+        assert_eq!(first["cached"], json!(false));
+
+        let second = omp_command_discovery_result_with_cache(&cache, &payload, &instance, |_| {
+            empty_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(second["cached"], json!(false));
+        assert_eq!(
+            empty_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "empty command lists are never cached"
+        );
+
+        let nonempty_calls = std::sync::atomic::AtomicUsize::new(0);
+        let discovered = vec![json!({"name": "help", "description": "Show help"})];
+        let first = omp_command_discovery_result_with_cache(&cache, &payload, &instance, |_| {
+            nonempty_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(discovered.clone())
+        })
+        .unwrap();
+        assert_eq!(first["cached"], json!(false));
+        assert_eq!(first["commands"], json!(discovered));
+
+        let hit = omp_command_discovery_result_with_cache(&cache, &payload, &instance, |_| {
+            panic!("cache hit must not run discovery");
+        })
+        .unwrap();
+        assert_eq!(hit["cached"], json!(true));
+        assert_eq!(hit["commands"], json!(discovered));
+        assert_eq!(nonempty_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let mut forced_payload = payload.clone();
+        forced_payload["forceReload"] = json!(true);
+        let forced =
+            omp_command_discovery_result_with_cache(&cache, &forced_payload, &instance, |_| {
+                nonempty_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(discovered.clone())
+            })
+            .unwrap();
+        assert_eq!(forced["cached"], json!(false));
+        assert_eq!(nonempty_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let mut env_payload = payload.clone();
+        env_payload["environment"] = json!({"OMP_ACCOUNT": "other"});
+        let env_first = omp_command_discovery_result_with_cache(&cache, &env_payload, &instance, |_| {
+            Ok(discovered.clone())
+        })
+        .unwrap();
+        assert_eq!(
+            env_first["cached"],
+            json!(false),
+            "environment changes miss the command cache"
+        );
+
+        let mut other_cwd = payload.clone();
+        other_cwd["cwd"] = json!(format!("/repo/{unique}-other"));
+        let cwd_first = omp_command_discovery_result_with_cache(&cache, &other_cwd, &instance, |_| {
+            Ok(discovered.clone())
+        })
+        .unwrap();
+        assert_eq!(
+            cwd_first["cached"],
+            json!(false),
+            "cwd changes miss the command cache"
         );
     }
 
