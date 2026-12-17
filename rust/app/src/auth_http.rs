@@ -53,19 +53,15 @@ fn generate_pairing_token() -> String {
         .collect()
 }
 
+const DEFAULT_SERVER_HOST: &str = "127.0.0.1";
+const DEFAULT_SERVER_PORT: u16 = 8080;
+
 fn resolve_session_cookie_name(desktop_mode: bool, port: u16) -> String {
     if desktop_mode {
         format!("synara_session_{port}")
     } else {
         "synara_session".to_string()
     }
-}
-
-fn desktop_mode() -> bool {
-    std::env::var("SYNARA_MODE")
-        .ok()
-        .as_deref()
-        == Some("desktop")
 }
 
 fn is_wildcard_host(host: Option<&str>) -> bool {
@@ -111,16 +107,145 @@ fn resolve_auth_descriptor(desktop_mode: bool, host: Option<&str>, port: u16) ->
     })
 }
 
+/// Raw startup inputs, mirroring upstream `ServerConfig` host/port/mode and
+/// the remote-access variables that feed `ServerAuthPolicy` plus the auth
+/// surface (`isTrustedLocalServerToken`, secure cookies, WebSocket admission).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StartupAccessInputs {
+    mode: Option<String>,
+    host: Option<String>,
+    port: Option<String>,
+    auth_token: Option<String>,
+    public_url: Option<String>,
+    ssh_forward_port: Option<String>,
+}
+
+/// Resolved auth-facing startup access state. Rune configures its listener with
+/// `PORT`, `SYNARA_HOST` and `SYNARA_MODE`; resolving them together here keeps
+/// the descriptor and cookies tied to the actual process configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StartupAccess {
+    desktop_mode: bool,
+    host: String,
+    port: u16,
+    auth_token: Option<String>,
+    public_url: Option<String>,
+    ssh_forward_port: Option<u16>,
+}
+
+fn non_empty_input(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.trim().is_empty())
+}
+
+fn parse_port_input(value: Option<String>) -> Option<u16> {
+    value.and_then(|text| text.trim().parse::<u16>().ok())
+}
+
+/// Upstream CLI `--auth-token` / `--token` overrides `SYNARA_AUTH_TOKEN`.
+fn cli_auth_token(args: &[String]) -> Option<String> {
+    let mut found = None;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--auth-token" || arg == "--token" {
+            if let Some(value) = args.get(index + 1) {
+                found = Some(value.clone());
+                index += 1;
+            }
+        } else if let Some(value) = arg.strip_prefix("--auth-token=") {
+            found = Some(value.to_string());
+        } else if let Some(value) = arg.strip_prefix("--token=") {
+            found = Some(value.to_string());
+        }
+        index += 1;
+    }
+    non_empty_input(found)
+}
+
+impl StartupAccess {
+    fn resolve(inputs: StartupAccessInputs) -> Self {
+        let desktop_mode = inputs.mode.as_deref() == Some("desktop");
+        let host = non_empty_input(inputs.host)
+            .map(|host| host.trim().to_string())
+            .unwrap_or_else(|| DEFAULT_SERVER_HOST.to_string());
+        let port = parse_port_input(inputs.port).unwrap_or(DEFAULT_SERVER_PORT);
+        let auth_token = non_empty_input(inputs.auth_token);
+        let public_url = non_empty_input(inputs.public_url).map(|url| url.trim().to_string());
+        let ssh_forward_port = parse_port_input(inputs.ssh_forward_port);
+        Self {
+            desktop_mode,
+            host,
+            port,
+            auth_token,
+            public_url,
+            ssh_forward_port,
+        }
+    }
+
+    fn from_process() -> Self {
+        let args: Vec<String> = std::env::args().collect();
+        let auth_token = cli_auth_token(&args)
+            .or_else(|| non_empty_input(std::env::var("SYNARA_AUTH_TOKEN").ok()));
+        Self::resolve(StartupAccessInputs {
+            mode: std::env::var("SYNARA_MODE").ok(),
+            host: std::env::var("SYNARA_HOST").ok(),
+            port: std::env::var("PORT").ok(),
+            auth_token,
+            public_url: std::env::var("SYNARA_PUBLIC_URL").ok(),
+            ssh_forward_port: std::env::var("SYNARA_SSH_FORWARD_PORT").ok(),
+        })
+    }
+
+    fn auth_descriptor(&self) -> Value {
+        resolve_auth_descriptor(self.desktop_mode, Some(self.host.as_str()), self.port)
+    }
+
+    fn session_cookie_name(&self) -> String {
+        resolve_session_cookie_name(self.desktop_mode, self.port)
+    }
+
+    fn cookie_secure(&self) -> bool {
+        self.public_url.is_some()
+    }
+
+    /// Upstream `requiresWebSocketAuthentication`: any explicit remote-access
+    /// input or non-loopback host withdraws implicit local trust.
+    fn requires_websocket_authentication(&self) -> bool {
+        self.auth_token.is_some()
+            || self.public_url.is_some()
+            || !is_loopback_host(Some(self.host.as_str()))
+            || self.ssh_forward_port.is_some()
+    }
+
+    /// Upstream `isTrustedLocalServerToken`: the private server token is local
+    /// bootstrap authority only for a loopback server with no public URL.
+    /// Callers additionally require desktop mode.
+    fn is_trusted_local_server_token(&self, token: Option<&str>) -> bool {
+        let Some(expected) = self.auth_token.as_deref() else {
+            return false;
+        };
+        if expected.trim().is_empty() {
+            return false;
+        }
+        let Some(token) = token else {
+            return false;
+        };
+        crate::auth_sessions::timing_safe_equal(expected.as_bytes(), token.as_bytes())
+            && is_loopback_host(Some(self.host.as_str()))
+            && self.public_url.is_none()
+    }
+}
+
+fn startup_access() -> StartupAccess {
+    StartupAccess::from_process()
+}
+
 fn auth_descriptor() -> Value {
-    resolve_auth_descriptor(
-        desktop_mode(),
-        std::env::var("SYNARA_HOST").ok().as_deref(),
-        crate::mcp_connectors::server_port(),
-    )
+    startup_access().auth_descriptor()
 }
 
 pub fn session_cookie_name() -> String {
-    resolve_session_cookie_name(desktop_mode(), crate::mcp_connectors::server_port())
+    startup_access().session_cookie_name()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -525,6 +650,7 @@ pub async fn bootstrap(headers: HeaderMap, body: Bytes) -> Response {
         Ok(credential) => credential,
         Err(response) => return response,
     };
+    let access = startup_access();
     let Ok(conn) = open_state_rw() else {
         return json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -532,18 +658,34 @@ pub async fn bootstrap(headers: HeaderMap, body: Bytes) -> Response {
         );
     };
     let now = now_iso();
-    let link: Option<(String, String, String, String, Option<String>)> = conn
-        .query_row(
+    let trusted_local =
+        access.desktop_mode && access.is_trusted_local_server_token(Some(credential.as_str()));
+    let link: Option<(String, String, String, String, Option<String>)> = if trusted_local {
+        None
+    } else {
+        conn.query_row(
             "SELECT id, role, subject, method, access_origin FROM auth_pairing_links WHERE credential = ?1 AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?2",
             params![credential, now],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .ok();
-    let Some((link_id, role, subject, method, access_origin)) = link else {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"error": "Invalid bootstrap credential."}),
-        );
+        .ok()
+    };
+    let (link_id, role, subject, method, access_origin) = if trusted_local {
+        (
+            None,
+            "owner".to_string(),
+            "desktop-bootstrap".to_string(),
+            "browser-session-cookie".to_string(),
+            Some("local".to_string()),
+        )
+    } else {
+        let Some((link_id, role, subject, method, access_origin)) = link else {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": "Invalid bootstrap credential."}),
+            );
+        };
+        (Some(link_id), role, subject, method, access_origin)
     };
     let ua = headers
         .get(header::USER_AGENT)
@@ -563,23 +705,30 @@ pub async fn bootstrap(headers: HeaderMap, body: Bytes) -> Response {
         );
     };
     // One-time semantics: the credential is consumed exactly once.
-    let _ = conn.execute(
-        "UPDATE auth_pairing_links SET consumed_at = ?2 WHERE id = ?1",
-        params![link_id, now],
-    );
+    if let Some(link_id) = link_id.as_deref() {
+        let _ = conn.execute(
+            "UPDATE auth_pairing_links SET consumed_at = ?2 WHERE id = ?1",
+            params![link_id, now],
+        );
+    }
     // The desktop shell re-bootstraps whenever its persisted session expires
     // while a managed backend outlives it. Rotating a fresh credential into
     // the secrets file after every consume keeps that file usable for the
     // next shell launch instead of stranding it on the consumed one.
     drop(conn);
-    seed_bootstrap_credential();
+    if link_id.is_some() {
+        seed_bootstrap_credential();
+    }
     let expires_at = iso_plus_ms(auth_sessions::SESSION_TTL_MS);
-    let cookie = format!(
+    let mut cookie = format!(
         "{}={}; Path=/; HttpOnly; SameSite=Lax; Expires={}",
-        session_cookie_name(),
+        access.session_cookie_name(),
         token,
         expires_at
     );
+    if access.cookie_secure() {
+        cookie.push_str("; Secure");
+    }
     (
         [
             (header::CONTENT_TYPE, "application/json".to_string()),
@@ -800,11 +949,12 @@ pub async fn logout(headers: HeaderMap) -> Response {
         crate::auth_sessions::clear_websocket_tickets(&[session.session_id.clone()]);
         crate::auth_connections::interrupt_sessions(&[session.session_id]);
     }
+    let access = startup_access();
     let mut cookie = format!(
         "{}=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; HttpOnly; Path=/; SameSite=Lax",
-        session_cookie_name()
+        access.session_cookie_name()
     );
-    if crate::native_ws::config().public_url().is_some() {
+    if access.cookie_secure() {
         cookie.push_str("; Secure");
     }
     (
@@ -939,6 +1089,7 @@ pub async fn bootstrap_bearer(headers: HeaderMap, body: Bytes) -> Response {
         Ok(credential) => credential,
         Err(response) => return response,
     };
+    let access = startup_access();
     let Ok(conn) = open_state_rw() else {
         return json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -946,18 +1097,33 @@ pub async fn bootstrap_bearer(headers: HeaderMap, body: Bytes) -> Response {
         );
     };
     let now = now_iso();
-    let link: Option<(String, String, String, String, Option<String>)> = conn
-        .query_row(
+    let trusted_local =
+        access.desktop_mode && access.is_trusted_local_server_token(Some(credential.as_str()));
+    let link: Option<(String, String, String, String, Option<String>)> = if trusted_local {
+        None
+    } else {
+        conn.query_row(
             "SELECT id, role, subject, method, access_origin FROM auth_pairing_links WHERE credential = ?1 AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?2",
             params![credential, now],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .ok();
-    let Some((link_id, role, subject, _method, access_origin)) = link else {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"error": "Invalid bootstrap credential."}),
-        );
+        .ok()
+    };
+    let (link_id, role, subject, access_origin) = if trusted_local {
+        (
+            None,
+            "owner".to_string(),
+            "desktop-bootstrap".to_string(),
+            Some("local".to_string()),
+        )
+    } else {
+        let Some((link_id, role, subject, _method, access_origin)) = link else {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": "Invalid bootstrap credential."}),
+            );
+        };
+        (Some(link_id), role, subject, access_origin)
     };
     let ua = headers
         .get(header::USER_AGENT)
@@ -976,12 +1142,16 @@ pub async fn bootstrap_bearer(headers: HeaderMap, body: Bytes) -> Response {
             json!({"error": "failed to create session"}),
         );
     };
-    let _ = conn.execute(
-        "UPDATE auth_pairing_links SET consumed_at = ?2 WHERE id = ?1",
-        params![link_id, now],
-    );
+    if let Some(link_id) = link_id.as_deref() {
+        let _ = conn.execute(
+            "UPDATE auth_pairing_links SET consumed_at = ?2 WHERE id = ?1",
+            params![link_id, now],
+        );
+    }
     drop(conn);
-    seed_bootstrap_credential();
+    if link_id.is_some() {
+        seed_bootstrap_credential();
+    }
     json_response(
         StatusCode::OK,
         json!({
@@ -1157,6 +1327,59 @@ mod tests {
             format!("Bearer {token}").parse().unwrap(),
         );
         headers
+    }
+
+    const STARTUP_ENV_KEYS: [&str; 6] = [
+        "SYNARA_MODE",
+        "SYNARA_HOST",
+        "PORT",
+        "SYNARA_AUTH_TOKEN",
+        "SYNARA_PUBLIC_URL",
+        "SYNARA_SSH_FORWARD_PORT",
+    ];
+
+    struct StartupEnvGuard {
+        previous: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl StartupEnvGuard {
+        fn new() -> Self {
+            Self {
+                previous: STARTUP_ENV_KEYS
+                    .iter()
+                    .map(|key| (*key, std::env::var(key).ok()))
+                    .collect(),
+            }
+        }
+
+        fn set(&self, key: &'static str, value: &str) {
+            unsafe {
+                std::env::set_var(key, value);
+            }
+        }
+
+        fn remove(&self, key: &'static str) {
+            unsafe {
+                std::env::remove_var(key);
+            }
+        }
+
+        fn clear_all(&self) {
+            for key in STARTUP_ENV_KEYS {
+                self.remove(key);
+            }
+        }
+    }
+
+    impl Drop for StartupEnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.previous.drain(..) {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(key, value) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+        }
     }
 
     fn cookie_headers(token: &str) -> HeaderMap {
@@ -2511,6 +2734,295 @@ mod tests {
         );
     }
 
+    fn startup_inputs(
+        mode: Option<&str>,
+        host: Option<&str>,
+        port: Option<&str>,
+        auth_token: Option<&str>,
+        public_url: Option<&str>,
+        ssh_forward_port: Option<&str>,
+    ) -> StartupAccessInputs {
+        StartupAccessInputs {
+            mode: mode.map(str::to_string),
+            host: host.map(str::to_string),
+            port: port.map(str::to_string),
+            auth_token: auth_token.map(str::to_string),
+            public_url: public_url.map(str::to_string),
+            ssh_forward_port: ssh_forward_port.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn startup_access_defaults_match_rune_process_configuration() {
+        let access = StartupAccess::resolve(StartupAccessInputs::default());
+        assert!(!access.desktop_mode);
+        assert_eq!(access.host, DEFAULT_SERVER_HOST);
+        assert_eq!(access.port, DEFAULT_SERVER_PORT);
+        assert_eq!(access.auth_token, None);
+        assert_eq!(access.public_url, None);
+        assert_eq!(access.ssh_forward_port, None);
+        assert_eq!(access.session_cookie_name(), "synara_session");
+        assert_eq!(
+            access.auth_descriptor(),
+            json!({
+                "policy": "loopback-browser",
+                "bootstrapMethods": ["one-time-token"],
+                "sessionMethods": ["browser-session-cookie", "bearer-session-token"],
+                "sessionCookieName": "synara_session",
+            })
+        );
+        assert!(!access.requires_websocket_authentication());
+        assert!(!access.cookie_secure());
+        assert!(!access.is_trusted_local_server_token(None));
+
+        let blank = StartupAccess::resolve(startup_inputs(
+            Some("web"),
+            Some("   "),
+            Some("not-a-port"),
+            Some("  "),
+            Some("   "),
+            Some(""),
+        ));
+        assert_eq!(blank, access);
+    }
+
+    #[test]
+    fn startup_access_classifies_loopback_wildcard_and_remote_hosts() {
+        let cases = [
+            (None, "127.0.0.1", true, "loopback-browser"),
+            (Some(""), "127.0.0.1", true, "loopback-browser"),
+            (Some("localhost"), "localhost", true, "loopback-browser"),
+            (Some("127.0.0.1"), "127.0.0.1", true, "loopback-browser"),
+            (Some("[::1]"), "[::1]", true, "loopback-browser"),
+            (Some("0.0.0.0"), "0.0.0.0", false, "remote-reachable"),
+            (Some("::"), "::", false, "remote-reachable"),
+            (Some("[::]"), "[::]", false, "remote-reachable"),
+            (
+                Some("192.168.1.50"),
+                "192.168.1.50",
+                false,
+                "remote-reachable",
+            ),
+            (
+                Some("machine.tailnet.ts.net"),
+                "machine.tailnet.ts.net",
+                false,
+                "remote-reachable",
+            ),
+        ];
+        for (host, expected_host, loopback, policy) in cases {
+            let web = StartupAccess::resolve(startup_inputs(None, host, None, None, None, None));
+            assert_eq!(web.host, expected_host);
+            assert_eq!(web.auth_descriptor()["policy"], policy, "web host={host:?}");
+            assert_eq!(
+                web.requires_websocket_authentication(),
+                !loopback,
+                "web host={host:?}"
+            );
+
+            let desktop = StartupAccess::resolve(startup_inputs(
+                Some("desktop"),
+                host,
+                Some("8580"),
+                None,
+                None,
+                None,
+            ));
+            let expected_desktop_policy = if loopback {
+                "desktop-managed-local"
+            } else {
+                "remote-reachable"
+            };
+            let expected_bootstrap = if loopback {
+                json!(["desktop-bootstrap"])
+            } else {
+                json!(["desktop-bootstrap", "one-time-token"])
+            };
+            assert_eq!(
+                desktop.auth_descriptor()["policy"],
+                expected_desktop_policy,
+                "desktop host={host:?}"
+            );
+            assert_eq!(
+                desktop.auth_descriptor()["bootstrapMethods"],
+                expected_bootstrap,
+                "desktop host={host:?}"
+            );
+            assert_eq!(
+                desktop.auth_descriptor()["sessionCookieName"],
+                "synara_session_8580"
+            );
+            assert_eq!(
+                desktop.requires_websocket_authentication(),
+                !loopback,
+                "desktop host={host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_access_cookie_names_follow_mode_and_configured_port() {
+        let web = StartupAccess::resolve(startup_inputs(
+            Some("web"),
+            None,
+            Some("3773"),
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(web.session_cookie_name(), "synara_session");
+        assert_eq!(web.auth_descriptor()["sessionCookieName"], "synara_session");
+
+        let desktop = StartupAccess::resolve(startup_inputs(
+            Some("desktop"),
+            None,
+            Some("3773"),
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(desktop.session_cookie_name(), "synara_session_3773");
+        assert_eq!(
+            desktop.auth_descriptor()["sessionCookieName"],
+            "synara_session_3773"
+        );
+
+        let defaulted_desktop = StartupAccess::resolve(startup_inputs(
+            Some("desktop"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(defaulted_desktop.port, DEFAULT_SERVER_PORT);
+        assert_eq!(
+            defaulted_desktop.session_cookie_name(),
+            format!("synara_session_{DEFAULT_SERVER_PORT}")
+        );
+
+        let unknown_mode = StartupAccess::resolve(startup_inputs(
+            Some("anything-else"),
+            None,
+            Some("9000"),
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(unknown_mode.session_cookie_name(), "synara_session");
+    }
+
+    #[test]
+    fn startup_access_remote_inputs_drive_admission_secure_cookies_and_local_token() {
+        let loopback_desktop = StartupAccess::resolve(startup_inputs(
+            Some("desktop"),
+            Some("127.0.0.1"),
+            Some("8580"),
+            None,
+            None,
+            None,
+        ));
+        assert!(!loopback_desktop.requires_websocket_authentication());
+        assert!(!loopback_desktop.cookie_secure());
+        assert!(!loopback_desktop.is_trusted_local_server_token(Some("private-token")));
+
+        let token_access = StartupAccess::resolve(startup_inputs(
+            Some("desktop"),
+            Some("127.0.0.1"),
+            Some("8580"),
+            Some("private-token"),
+            None,
+            None,
+        ));
+        assert!(token_access.requires_websocket_authentication());
+        assert!(!token_access.cookie_secure());
+        assert!(token_access.is_trusted_local_server_token(Some("private-token")));
+        assert!(!token_access.is_trusted_local_server_token(Some("wrong-token")));
+        assert!(!token_access.is_trusted_local_server_token(None));
+        // The token changes remote authorization, not the auth descriptor.
+        assert_eq!(
+            token_access.auth_descriptor()["policy"],
+            "desktop-managed-local"
+        );
+
+        let public_access = StartupAccess::resolve(startup_inputs(
+            Some("desktop"),
+            Some("127.0.0.1"),
+            Some("8580"),
+            Some("private-token"),
+            Some("https://synara.example.test"),
+            None,
+        ));
+        assert!(public_access.requires_websocket_authentication());
+        assert!(public_access.cookie_secure());
+        assert!(
+            !public_access.is_trusted_local_server_token(Some("private-token")),
+            "public URL withdraws local token bootstrap authority"
+        );
+
+        let ssh_access = StartupAccess::resolve(startup_inputs(
+            Some("desktop"),
+            Some("127.0.0.1"),
+            Some("8580"),
+            None,
+            None,
+            Some("4778"),
+        ));
+        assert_eq!(ssh_access.ssh_forward_port, Some(4778));
+        assert!(ssh_access.requires_websocket_authentication());
+        assert!(!ssh_access.cookie_secure());
+
+        let wildcard_token = StartupAccess::resolve(startup_inputs(
+            Some("desktop"),
+            Some("0.0.0.0"),
+            Some("8580"),
+            Some("private-token"),
+            None,
+            None,
+        ));
+        assert!(wildcard_token.requires_websocket_authentication());
+        assert!(!wildcard_token.is_trusted_local_server_token(Some("private-token")));
+
+        let web_token = StartupAccess::resolve(startup_inputs(
+            Some("web"),
+            Some("127.0.0.1"),
+            Some("8580"),
+            Some("private-token"),
+            None,
+            None,
+        ));
+        assert!(web_token.requires_websocket_authentication());
+        assert_eq!(web_token.auth_descriptor()["policy"], "loopback-browser");
+    }
+
+    #[test]
+    fn cli_auth_token_supports_upstream_flags_and_aliases() {
+        let args = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| item.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cli_auth_token(&args(&["app"])), None);
+        assert_eq!(
+            cli_auth_token(&args(&["app", "--auth-token", "cli-token"])).as_deref(),
+            Some("cli-token")
+        );
+        assert_eq!(
+            cli_auth_token(&args(&["app", "--auth-token=cli-token"])).as_deref(),
+            Some("cli-token")
+        );
+        assert_eq!(
+            cli_auth_token(&args(&["app", "--token", "alias-token"])).as_deref(),
+            Some("alias-token")
+        );
+        assert_eq!(
+            cli_auth_token(&args(&["app", "--token=alias-token"])).as_deref(),
+            Some("alias-token")
+        );
+        assert_eq!(cli_auth_token(&args(&["app", "--auth-token", "   "])), None);
+    }
+
     #[test]
     fn session_cookie_parser_accepts_only_exact_non_empty_name() {
         let mut headers = HeaderMap::new();
@@ -2970,5 +3482,175 @@ mod tests {
                 "auth": auth_descriptor(),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_loopback_startup_token_bootstraps_local_owner_sessions() {
+        let _env_lock = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let env = StartupEnvGuard::new();
+        env.clear_all();
+        env.set("SYNARA_MODE", "desktop");
+        env.set("SYNARA_HOST", "127.0.0.1");
+        env.set("PORT", "8580");
+        env.set("SYNARA_AUTH_TOKEN", "private-desktop-startup-token");
+        let _home = HomeGuard::new("synara-auth-startup-token");
+        let baseline = auth_session_count();
+
+        let response = bootstrap(
+            HeaderMap::new(),
+            Bytes::from(json!({"credential": "  private-desktop-startup-token  "}).to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cookie.starts_with("synara_session_8580="), "{cookie}");
+        assert!(!cookie.contains("; Secure"), "{cookie}");
+        let body = response_json(response).await;
+        assert_eq!(body["authenticated"], true);
+        assert_eq!(body["role"], "owner");
+        assert_eq!(body["sessionMethod"], "browser-session-cookie");
+        let token = cookie.split(';').next().unwrap().split_once('=').unwrap().1;
+        let session = authenticate(&cookie_headers(token)).expect("trusted local cookie session");
+        assert_eq!(session.access_origin.as_deref(), Some("local"));
+        {
+            let conn = open_state_rw().unwrap();
+            let identity: (String, String, String) = conn
+                .query_row(
+                    "SELECT subject, role, method FROM auth_sessions WHERE session_id = ?1",
+                    params![session.session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                identity,
+                (
+                    "desktop-bootstrap".to_string(),
+                    "owner".to_string(),
+                    "browser-session-cookie".to_string()
+                )
+            );
+        }
+        assert_eq!(pairing_link_count(), 0);
+
+        let response = bootstrap_bearer(
+            HeaderMap::new(),
+            Bytes::from(json!({"credential": "private-desktop-startup-token"}).to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["authenticated"], true);
+        assert_eq!(body["role"], "owner");
+        assert_eq!(body["sessionMethod"], "bearer-session-token");
+        let bearer_token = body["sessionToken"].as_str().expect("session token");
+        let bearer = authenticate(&bearer_headers(bearer_token)).expect("trusted local bearer");
+        assert_eq!(bearer.access_origin.as_deref(), Some("local"));
+        assert_eq!(
+            auth_session_count(),
+            baseline + 2,
+            "both trusted startup token routes issue sessions"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_url_marks_session_cookies_secure_and_withdraws_startup_token_authority() {
+        let _env_lock = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let env = StartupEnvGuard::new();
+        env.clear_all();
+        env.set("SYNARA_MODE", "desktop");
+        env.set("SYNARA_HOST", "127.0.0.1");
+        env.set("PORT", "8580");
+        env.set("SYNARA_AUTH_TOKEN", "private-desktop-startup-token");
+        env.set("SYNARA_PUBLIC_URL", "https://synara.example.test");
+        let _home = HomeGuard::new("synara-auth-startup-public");
+
+        let response = bootstrap(
+            HeaderMap::new(),
+            Bytes::from(json!({"credential": "private-desktop-startup-token"}).to_string()),
+        )
+        .await;
+        assert_invalid_bootstrap_credential(response, "public URL startup token").await;
+        let response = bootstrap_bearer(
+            HeaderMap::new(),
+            Bytes::from(json!({"credential": "private-desktop-startup-token"}).to_string()),
+        )
+        .await;
+        assert_invalid_bootstrap_credential(response, "public URL bearer startup token").await;
+
+        let credential = "PAIRSECURETK";
+        insert_active_link(credential, "browser-session-cookie", "local");
+        let response = bootstrap(
+            HeaderMap::new(),
+            Bytes::from(json!({"credential": credential}).to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cookie.starts_with("synara_session_8580="), "{cookie}");
+        assert!(cookie.contains("; Secure"), "{cookie}");
+        let body = response_json(response).await;
+        assert_eq!(body["role"], "client");
+        let token = cookie.split(';').next().unwrap().split_once('=').unwrap().1;
+
+        let state = response_json(session_state(cookie_headers(token)).await).await;
+        assert_eq!(state["authenticated"], true);
+        assert_eq!(state["auth"]["policy"], "desktop-managed-local");
+
+        let response = logout(bearer_headers(token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let expired = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(expired.starts_with("synara_session_8580=;"), "{expired}");
+        assert!(expired.contains("; Secure"), "{expired}");
+    }
+
+    #[tokio::test]
+    async fn startup_token_bootstrap_is_rejected_outside_loopback_desktop_mode() {
+        let _env_lock = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let env = StartupEnvGuard::new();
+        env.clear_all();
+        env.set("PORT", "8580");
+        env.set("SYNARA_AUTH_TOKEN", "private-desktop-startup-token");
+        let _home = HomeGuard::new("synara-auth-startup-token-scope");
+        let baseline = auth_session_count();
+
+        for (mode, host) in [
+            ("web", "127.0.0.1"),
+            ("desktop", "0.0.0.0"),
+            ("desktop", "192.168.1.50"),
+        ] {
+            env.set("SYNARA_MODE", mode);
+            env.set("SYNARA_HOST", host);
+            let body =
+                Bytes::from(json!({"credential": "private-desktop-startup-token"}).to_string());
+            let response = bootstrap(HeaderMap::new(), body.clone()).await;
+            assert_invalid_bootstrap_credential(response, &format!("cookie {mode}/{host}")).await;
+            let response = bootstrap_bearer(HeaderMap::new(), body).await;
+            assert_invalid_bootstrap_credential(response, &format!("bearer {mode}/{host}")).await;
+        }
+        assert_eq!(auth_session_count(), baseline);
     }
 }
