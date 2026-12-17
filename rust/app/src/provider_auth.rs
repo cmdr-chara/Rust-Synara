@@ -340,8 +340,14 @@ pub(crate) fn resolve_provider_authentication_launch(
     })?;
 
     let mut args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    if instance.driver == "opencode" && opencode_supports_standalone(&target, &args, &env, &cwd) {
-        args.push("--standalone".to_string());
+    if instance.driver == "opencode" {
+        // Upstream: a probe that times out or dies on a signal rejects the
+        // sign-in attempt instead of silently downgrading the login args.
+        match opencode_probe_standalone(&target, &args, &env, &cwd) {
+            Ok(true) => args.push("--standalone".to_string()),
+            Ok(false) => {}
+            Err(message) => return Err(message),
+        }
     }
 
     Ok(ProviderAuthLaunch {
@@ -360,13 +366,17 @@ fn dirs_home() -> String {
 }
 
 /// Upstream probes `opencode auth login --help` and adds `--standalone` when
-/// supported. A timeout or failure simply keeps the default args.
-fn opencode_supports_standalone(
+/// the help output lists it (`/^\s*--standalone(?:\s|$)/m` over stdout+stderr).
+/// A timeout or signalled probe rejects the sign-in attempt upstream.
+fn opencode_probe_standalone(
     target: &str,
     args: &[String],
     env: &[(String, String)],
     cwd: &std::path::Path,
-) -> bool {
+) -> Result<bool, String> {
+    let probe_failed = || {
+        "Unable to check OpenCode's supported sign-in options. Retry signing in.".to_string()
+    };
     let mut command = std::process::Command::new(target);
     command.args(args.iter().map(String::as_str).chain(["--help"]));
     command.current_dir(cwd);
@@ -375,9 +385,7 @@ fn opencode_supports_standalone(
     }
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
-    let Ok(mut child) = command.spawn() else {
-        return false;
-    };
+    let mut child = command.spawn().map_err(|_| probe_failed())?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5_000);
     loop {
         match child.try_wait() {
@@ -387,21 +395,25 @@ fn opencode_supports_standalone(
             }
             Ok(None) => {
                 let _ = child.kill();
-                return false;
+                return Err(probe_failed());
             }
-            Err(_) => return false,
+            Err(_) => return Err(probe_failed()),
         }
     }
-    let Ok(output) = child.wait_with_output() else {
-        return false;
-    };
+    let output = child.wait_with_output().map_err(|_| probe_failed())?;
     let text = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    text.lines()
-        .any(|line| line.trim_start().starts_with("--standalone"))
+    Ok(text.lines().any(standalone_help_line_matches))
+}
+
+/// Upstream `/^\s*--standalone(?:\s|$)/m` for one line.
+fn standalone_help_line_matches(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix("--standalone")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
 #[cfg(test)]
@@ -556,5 +568,15 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn standalone_help_line_matches_upstream_regex() {
+        assert!(standalone_help_line_matches("--standalone"));
+        assert!(standalone_help_line_matches("  --standalone"));
+        assert!(standalone_help_line_matches("--standalone run without a browser"));
+        assert!(!standalone_help_line_matches("--standalone-mode"));
+        assert!(!standalone_help_line_matches("use --standalone for this"));
+        assert!(!standalone_help_line_matches(""));
     }
 }
