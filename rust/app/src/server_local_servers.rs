@@ -292,6 +292,48 @@ fn address_url(host: &str, port: u32) -> Option<String> {
     }
 }
 
+/// Approximates JavaScript's default `localeCompare` ordering (ICU root/en-US
+/// ASCII order) for lsof host strings: punctuation before digits before
+/// letters, case-insensitive first with lowercase before uppercase on ties.
+fn localeish_host_compare(left: &str, right: &str) -> std::cmp::Ordering {
+    const PRIMARY_ORDER: &str =
+        "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz";
+    fn primary_rank(ch: char) -> usize {
+        let folded = if ch.is_ascii_uppercase() {
+            ch.to_ascii_lowercase()
+        } else {
+            ch
+        };
+        PRIMARY_ORDER
+            .find(folded)
+            .unwrap_or(PRIMARY_ORDER.len() + ch as usize)
+    }
+    for (left_char, right_char) in left.chars().zip(right.chars()) {
+        let left_rank = primary_rank(left_char);
+        let right_rank = primary_rank(right_char);
+        if left_rank != right_rank {
+            return left_rank.cmp(&right_rank);
+        }
+    }
+    let left_len = left.chars().count();
+    let right_len = right.chars().count();
+    if left_len != right_len {
+        return left_len.cmp(&right_len);
+    }
+    for (left_char, right_char) in left.chars().zip(right.chars()) {
+        let left_upper = left_char.is_ascii_uppercase();
+        let right_upper = right_char.is_ascii_uppercase();
+        if left_upper != right_upper {
+            return if left_upper {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            };
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
 const PROCESS_LINEAGE_MAX_DEPTH: usize = 4;
 
 /// Chromium/Electron child processes can hold a localhost port while being app
@@ -1123,7 +1165,7 @@ fn candidate_page_title_urls(urls: impl IntoIterator<Item = Option<String>>) -> 
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     for url in urls.into_iter().flatten() {
-        if !seen.insert(url.clone()) {
+        if url.is_empty() || !seen.insert(url.clone()) {
             continue;
         }
         candidates.push(url);
@@ -1151,7 +1193,9 @@ where
 {
     for url in urls {
         if let Some(title) = fetch(url) {
-            return Some(title);
+            if !title.is_empty() {
+                return Some(title);
+            }
         }
     }
     None
@@ -1280,16 +1324,13 @@ where
         if pid == self_pid || proc_.addresses.is_empty() {
             continue;
         }
+        let mut seen = HashSet::new();
         let mut raw_addresses = proc_.addresses.clone();
+        raw_addresses.retain(|(host, port, family)| seen.insert((*family, host.clone(), *port)));
         raw_addresses.sort_by(|left, right| {
             left.1
                 .cmp(&right.1)
-                .then_with(|| left.0.cmp(&right.0))
-                .then_with(|| left.2.cmp(right.2))
-        });
-        let mut seen = std::collections::HashSet::new();
-        raw_addresses.retain(|(host, port, family)| {
-            seen.insert((*family, host.clone(), *port))
+                .then_with(|| localeish_host_compare(&left.0, &right.0))
         });
         let mut ports: Vec<u32> = raw_addresses.iter().map(|a| a.1).collect();
         ports.sort_unstable();
@@ -1486,16 +1527,16 @@ pub fn stop_local_server(payload: &Value) -> Result<Value, WsErr> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LocalServerRow, PageTitleCache, Proc, ProcTable, STOP_SIGNAL_SETTLE_MS,
-        STOP_SIGNAL_SENT_MESSAGE, STOP_STALE_MESSAGE, STOP_STOPPED_MESSAGE, address_url,
-        allows_page_title_probe, apply_stoppability_fields, build_local_server_rows_with,
-        candidate_page_title_urls, detect_dev_server_kind_from_text,
-        extract_local_server_page_title, fetch_page_title_from_url, find_local_server_row,
-        first_resolved_page_title, is_ignored_local_server_process, is_local_page_title_host,
-        is_local_page_title_probe_url, map_indices_with_concurrency, normalize_command_name,
-        normalize_page_title, parse_lsof_cwd_output, parse_process_info,
-        public_local_server_args, read_process_cwd_with_lineage_with,
-        read_process_info_with_ancestors_with,
+        LocalServerRow, PageTitleCache, PageTitleProbeTarget, Proc, ProcTable,
+        STOP_SIGNAL_SENT_MESSAGE, STOP_SIGNAL_SETTLE_MS, STOP_STALE_MESSAGE, STOP_STOPPED_MESSAGE,
+        address_url, allows_page_title_probe, apply_stoppability_fields,
+        build_local_server_rows_with, candidate_page_title_urls, detect_dev_server_kind_from_text,
+        enrich_page_titles_with, extract_local_server_page_title, fetch_page_title_from_url,
+        find_local_server_row, first_resolved_page_title, is_ignored_local_server_process,
+        is_local_page_title_host, is_local_page_title_probe_url, localeish_host_compare,
+        map_indices_with_concurrency, normalize_command_name, normalize_page_title,
+        parse_lsof_cwd_output, parse_process_info, public_local_server_args,
+        read_process_cwd_with_lineage_with, read_process_info_with_ancestors_with,
         resolve_local_page_title_redirect, resolve_page_title_from_url, settle_message,
         signal_failure_message, stop_local_server, stop_local_server_target_with,
         tokenize_command_line, unstoppable_stop_message,
@@ -2530,5 +2571,159 @@ mod tests {
         );
         assert_eq!(alive["stopped"], json!(false));
         assert_eq!(alive["message"], json!(STOP_SIGNAL_SENT_MESSAGE));
+    }
+
+    #[test]
+    fn address_host_compare_matches_upstream_locale_order() {
+        let mut hosts = vec![
+            "127.0.0.1",
+            "localhost",
+            "*",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "10.0.0.1",
+            "Ahost",
+            "ahost",
+        ];
+        hosts.sort_by(|left, right| localeish_host_compare(left, right));
+        assert_eq!(
+            hosts,
+            vec![
+                "::",
+                "::1",
+                "*",
+                "0.0.0.0",
+                "10.0.0.1",
+                "127.0.0.1",
+                "ahost",
+                "Ahost",
+                "localhost",
+            ],
+            "matches ICU root/en-US localeCompare ordering for lsof hosts"
+        );
+    }
+
+    #[test]
+    fn addresses_dedupe_then_sort_by_port_and_host_without_family_tie_break() {
+        let mut listener_map = BTreeMap::new();
+        listener_map.insert(
+            100,
+            listener_proc(
+                "node",
+                &[
+                    ("127.0.0.1", 5173, "tcp4"),
+                    ("*", 5173, "tcp4"),
+                    ("::1", 5173, "tcp6"),
+                    ("*", 5173, "tcp"),
+                    ("127.0.0.1", 5173, "tcp4"),
+                    ("*", 5173, "tcp4"),
+                    ("127.0.0.1", 3000, "tcp4"),
+                ],
+            ),
+        );
+        let info = parse_process_info("100 1 node /repo/node_modules/.bin/vite\n");
+        let table = ProcTable {
+            info,
+            cwds: HashMap::new(),
+        };
+        let rows = build_local_server_rows_with(999, listener_map, &table, |_| true);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.ports, vec![3000, 5173]);
+        let addresses: Vec<(&str, u64, &str)> = row
+            .addresses
+            .iter()
+            .map(|address| {
+                (
+                    address["host"].as_str().expect("host"),
+                    address["port"].as_u64().expect("port"),
+                    address["family"].as_str().expect("family"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            addresses,
+            vec![
+                ("127.0.0.1", 3000, "tcp4"),
+                ("::1", 5173, "tcp6"),
+                ("*", 5173, "tcp4"),
+                ("*", 5173, "tcp"),
+                ("127.0.0.1", 5173, "tcp4"),
+            ],
+            "dedupe by family:host:port, sort by port then locale host, and preserve listener order for host ties"
+        );
+        assert_eq!(
+            row.candidate_urls,
+            vec![
+                "http://127.0.0.1:3000".to_string(),
+                "http://[::1]:5173".to_string(),
+                "http://localhost:5173".to_string(),
+            ],
+            "page-title probe order follows the sorted addresses and caps at three"
+        );
+    }
+
+    #[test]
+    fn empty_page_title_candidates_and_results_are_treated_as_unresolved() {
+        let urls = candidate_page_title_urls([
+            Some(String::new()),
+            Some("http://localhost:59421/".to_string()),
+            None,
+            Some(String::new()),
+            Some("http://localhost:59422/".to_string()),
+        ]);
+        assert_eq!(
+            urls,
+            vec![
+                "http://localhost:59421/".to_string(),
+                "http://localhost:59422/".to_string(),
+            ]
+        );
+
+        let mut seen = Vec::new();
+        let title = first_resolved_page_title(&urls, |url| {
+            seen.push(url.to_string());
+            match url {
+                "http://localhost:59421/" => Some(String::new()),
+                _ => Some("Resolved".to_string()),
+            }
+        });
+        assert_eq!(title, Some("Resolved".to_string()));
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn page_title_enrichment_applies_first_resolved_title_to_its_server_index() {
+        let mut servers = vec![
+            json!({ "id": "1:3000" }),
+            json!({ "id": "2:5173" }),
+            json!({ "id": "3:8080" }),
+        ];
+        let targets = vec![
+            PageTitleProbeTarget {
+                server_index: 2,
+                urls: vec!["http://127.0.0.1:59432/".to_string()],
+            },
+            PageTitleProbeTarget {
+                server_index: 0,
+                urls: vec![
+                    "http://127.0.0.1:59431/first".to_string(),
+                    "http://127.0.0.1:59431/second".to_string(),
+                ],
+            },
+        ];
+        let fetch = |url: &str| -> Option<String> {
+            match url {
+                "http://127.0.0.1:59431/first" => None,
+                "http://127.0.0.1:59431/second" => Some("Second".to_string()),
+                "http://127.0.0.1:59432/" => Some("Third".to_string()),
+                _ => None,
+            }
+        };
+        enrich_page_titles_with(&mut servers, &targets, &fetch);
+        assert_eq!(servers[0]["pageTitle"], json!("Second"));
+        assert!(servers[1].get("pageTitle").is_none());
+        assert_eq!(servers[2]["pageTitle"], json!("Third"));
     }
 }
