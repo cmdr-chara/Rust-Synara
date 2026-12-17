@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::acp_runner::err;
@@ -286,7 +286,9 @@ fn validate_work_assets(work: &DesignWork) -> Result<(), WsErr> {
 }
 
 pub fn validate_work_storage(work: &DesignWork) -> Result<(), WsErr> {
-    let compact = serde_json::to_string(work).map_err(|e| err(e.to_string()))?;
+    let mut stored = work.clone();
+    stored.read_only = None;
+    let compact = serde_json::to_string(&stored).map_err(|e| err(e.to_string()))?;
     let asset_bytes: u64 = work
         .assets
         .iter()
@@ -356,7 +358,7 @@ pub(crate) fn canvas_now() -> String {
     iso_from_ms(next_clock_ms(None))
 }
 
-fn canvas_now_after(previous: Option<&str>) -> String {
+pub(crate) fn canvas_now_after(previous: Option<&str>) -> String {
     iso_from_ms(next_clock_ms(previous))
 }
 
@@ -486,6 +488,10 @@ pub struct DesignWork {
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    /// Load-time projection of the archive state (this work and any ancestor
+    /// folder). Upstream `CanvasWork.readOnly`; never persisted.
+    #[serde(rename = "readOnly", skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
     pub pages: Vec<DesignPage>,
     /// Asset metadata entries: `{sha256, bytes, mime}` per upstream; the
     /// bytes themselves live in the asset store.
@@ -636,6 +642,172 @@ fn work_path(id: &str) -> PathBuf {
     library_dir().join(format!("{}.json", sha256_hex(id.as_bytes())))
 }
 
+struct LibraryWriteQueue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+struct QueueState {
+    next_ticket: u64,
+    now_serving: u64,
+}
+
+struct WriteTicket<'a> {
+    queue: &'a LibraryWriteQueue,
+    ticket: u64,
+}
+
+impl<'a> WriteTicket<'a> {
+    fn acquire(queue: &'a LibraryWriteQueue) -> Self {
+        let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
+        while state.now_serving != ticket {
+            state = queue.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        Self { queue, ticket }
+    }
+}
+
+impl Drop for WriteTicket<'_> {
+    fn drop(&mut self) {
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.now_serving = self.ticket + 1;
+        self.queue.ready.notify_all();
+    }
+}
+
+fn library_write_queue() -> Arc<LibraryWriteQueue> {
+    static QUEUES: OnceLock<Mutex<HashMap<PathBuf, Arc<LibraryWriteQueue>>>> = OnceLock::new();
+    let queues = QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = library_dir();
+    let mut map = queues.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key)
+        .or_insert_with(|| {
+            Arc::new(LibraryWriteQueue {
+                state: Mutex::new(QueueState {
+                    next_ticket: 0,
+                    now_serving: 0,
+                }),
+                ready: Condvar::new(),
+            })
+        })
+        .clone()
+}
+
+/// Serialize every library write in invocation order, upstream `enqueue`:
+/// concurrent RPCs load and commit one at a time so no stale document
+/// overwrites another writer's changes and events publish in commit order.
+pub fn with_library_write<R>(run: impl FnOnce() -> Result<R, WsErr>) -> Result<R, WsErr> {
+    let queue = library_write_queue();
+    let _ticket = WriteTicket::acquire(&queue);
+    run()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceHeaderKind {
+    Work,
+    Folder,
+}
+
+struct ResourceHeader {
+    kind: ResourceHeaderKind,
+    archived: bool,
+    folder_id: Option<String>,
+}
+
+fn read_resource_header(id: &str) -> Option<ResourceHeader> {
+    let text = std::fs::read_to_string(work_path(id)).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let folder_id = value
+        .get("folderId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if value.get("kind").and_then(Value::as_str) == Some("folder") {
+        Some(ResourceHeader {
+            kind: ResourceHeaderKind::Folder,
+            archived: value.get("archivedAt").and_then(Value::as_str).is_some(),
+            folder_id,
+        })
+    } else {
+        let archived = value
+            .get("archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || value.get("archivedAt").and_then(Value::as_str).is_some();
+        Some(ResourceHeader {
+            kind: ResourceHeaderKind::Work,
+            archived,
+            folder_id,
+        })
+    }
+}
+
+/// Upstream `isArchived`: a resource is archived when it or any folder in its
+/// ancestry is archived. A missing ancestor ends the chain as available; a
+/// folder cycle refuses with upstream's error.
+pub fn is_archived(id: &str) -> Result<bool, WsErr> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut current = Some(id.to_string());
+    while let Some(resource_id) = current {
+        if !seen.insert(resource_id.clone()) {
+            return Err(err("Canvas folder cycle."));
+        }
+        let Some(header) = read_resource_header(&resource_id) else {
+            return Ok(false);
+        };
+        if header.archived {
+            return Ok(true);
+        }
+        current = header.folder_id;
+    }
+    Ok(false)
+}
+
+/// Upstream `checkFolder`: the destination and every ancestor must be an
+/// unarchived folder, and a folder cannot be moved inside itself.
+pub fn check_folder_destination(
+    folder_id: Option<&str>,
+    moving_id: Option<&str>,
+) -> Result<(), WsErr> {
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(moving) = moving_id {
+        seen.insert(moving.to_string());
+    }
+    let mut current = folder_id.map(str::to_string);
+    while let Some(resource_id) = current {
+        if !seen.insert(resource_id.clone()) {
+            return Err(err("A folder cannot be moved inside itself."));
+        }
+        let Some(header) = read_resource_header(&resource_id) else {
+            return Err(err("Destination folder is unavailable."));
+        };
+        if header.kind != ResourceHeaderKind::Folder || header.archived {
+            return Err(err("Destination folder is unavailable."));
+        }
+        current = header.folder_id;
+    }
+    Ok(())
+}
+
+pub fn load_folder(id: &str) -> Result<Option<DesignFolder>, WsErr> {
+    let path = work_path(id);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(err(format!("canvas folder {id} unreadable: {error}"))),
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return Ok(None);
+    };
+    if value.get("kind").and_then(Value::as_str) != Some("folder") {
+        return Ok(None);
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(|e| err(format!("canvas folder {id} corrupt: {e}")))
+}
+
 fn validate_loaded_work(work: &DesignWork) -> Result<(), WsErr> {
     let mut page_ids: HashSet<&str> = HashSet::new();
     for page in &work.pages {
@@ -734,7 +906,7 @@ pub fn load_work_with_assets(id: &str) -> Result<(DesignWork, HashMap<String, Ve
         return Err(err("This resource is a folder, not a canvas."));
     }
     let mut inline = HashMap::new();
-    let work = if is_legacy_work(&value) {
+    let mut work = if is_legacy_work(&value) {
         upgrade_legacy_work(&value, id, &mut inline)?
     } else {
         serde_json::from_value::<DesignWork>(value)
@@ -745,6 +917,7 @@ pub fn load_work_with_assets(id: &str) -> Result<(DesignWork, HashMap<String, Ve
     }
     validate_work_assets(&work)?;
     validate_loaded_work(&work)?;
+    work.read_only = Some(is_archived(&work.id)?);
     Ok((work, inline))
 }
 
@@ -768,6 +941,7 @@ pub fn save_work_with_detail(work: &mut DesignWork, detail: Value) -> Result<(),
 }
 
 fn commit_work(work: &mut DesignWork, detail: Option<Value>) -> Result<(), WsErr> {
+    work.read_only = None;
     for frame_page in &work.pages {
         if frame_page.frames.len() > DESIGN_CANVAS_MAX_FRAMES {
             return Err(err(format!(
@@ -1021,6 +1195,7 @@ pub fn empty_work(id: &str, title: &str) -> DesignWork {
         created_at: now.clone(),
         updated_at: now,
         archived: None,
+        read_only: None,
         pages: vec![DesignPage {
             id: "page-1".to_string(),
             title: "Page 1".to_string(),
@@ -1347,6 +1522,93 @@ mod tests {
             let error = save_work(&mut work).unwrap_err();
             assert!(error.0.contains("8 MiB"));
             assert!(!work_path("big").exists());
+        });
+    }
+
+    #[test]
+    fn read_only_projection_is_computed_on_load_and_never_persisted() {
+        with_test_home(|_home| {
+            let mut work = empty_work("ro-work", "Read only");
+            work.archived = Some(true);
+            save_work(&mut work).unwrap();
+            assert!(
+                work.read_only.is_none(),
+                "commit strips the read-only projection"
+            );
+            let on_disk: Value =
+                serde_json::from_str(&std::fs::read_to_string(work_path("ro-work")).unwrap())
+                    .unwrap();
+            assert!(on_disk.get("readOnly").is_none());
+            assert_eq!(load_work("ro-work").unwrap().read_only, Some(true));
+
+            let mut restored = load_work("ro-work").unwrap();
+            restored.archived = None;
+            save_work(&mut restored).unwrap();
+            assert_eq!(load_work("ro-work").unwrap().read_only, Some(false));
+            let on_disk: Value =
+                serde_json::from_str(&std::fs::read_to_string(work_path("ro-work")).unwrap())
+                    .unwrap();
+            assert!(on_disk.get("readOnly").is_none());
+        });
+    }
+
+    #[test]
+    fn library_write_queue_serializes_concurrent_writers() {
+        with_test_home(|_home| {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::mpsc;
+
+            let active = Arc::new(AtomicUsize::new(0));
+            let max_active = Arc::new(AtomicUsize::new(0));
+            let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (second_ready_tx, second_ready_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+
+            let active_first = active.clone();
+            let max_first = max_active.clone();
+            let order_first = order.clone();
+            let first = std::thread::spawn(move || {
+                with_library_write(|| {
+                    let current = active_first.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_first.fetch_max(current, Ordering::SeqCst);
+                    order_first.lock().unwrap().push("first-start");
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    order_first.lock().unwrap().push("first-end");
+                    active_first.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            });
+            entered_rx.recv().unwrap();
+
+            let active_second = active.clone();
+            let max_second = max_active.clone();
+            let order_second = order.clone();
+            let second = std::thread::spawn(move || {
+                second_ready_tx.send(()).unwrap();
+                with_library_write(|| {
+                    let current = active_second.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_second.fetch_max(current, Ordering::SeqCst);
+                    order_second.lock().unwrap().push("second-start");
+                    order_second.lock().unwrap().push("second-end");
+                    active_second.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            });
+            second_ready_rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(*order.lock().unwrap(), vec!["first-start"]);
+            assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
+            release_tx.send(()).unwrap();
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+            assert_eq!(max_active.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                *order.lock().unwrap(),
+                vec!["first-start", "first-end", "second-start", "second-end"]
+            );
         });
     }
 }

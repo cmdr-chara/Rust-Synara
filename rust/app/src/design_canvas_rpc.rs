@@ -305,7 +305,7 @@ where
         return Err(err("canvas.addFont family out of bounds"));
     }
     let uploads = download(family)?;
-    let mut work = load_work(work_id)?;
+    let mut work = load_editable_work(work_id)?;
     put_assets(&mut work, uploads)?;
     save_work(&mut work)?;
     Ok(json!({"work": work}))
@@ -347,6 +347,41 @@ pub fn chat_selection(thread_id: &str) -> Option<Value> {
         .cloned()
 }
 
+fn is_library_write(tag: &str) -> bool {
+    matches!(
+        tag,
+        "canvas.create"
+            | "canvas.update"
+            | "canvas.duplicate"
+            | "canvas.delete"
+            | "canvas.putFrame"
+            | "canvas.editLayers"
+            | "canvas.changePages"
+            | "canvas.layout"
+            | "canvas.changeComments"
+            | "canvas.restoreFrames"
+            | "canvas.importImage"
+            | "canvas.createFolder"
+            | "canvas.bindChat"
+            | "canvas.restoreTurn"
+            | "canvas.copyAssets"
+            | "canvas.addFont"
+            | "canvas.putAsset"
+    )
+}
+
+fn ensure_work_editable(work_id: &str) -> Result<(), WsErr> {
+    if design_canvas::is_archived(work_id)? {
+        return Err(err("Restore this canvas from Archive before editing."));
+    }
+    Ok(())
+}
+
+fn load_editable_work(work_id: &str) -> Result<design_canvas::DesignWork, WsErr> {
+    ensure_work_editable(work_id)?;
+    load_work(work_id)
+}
+
 pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
     gate()?;
     if is_deferred(tag) {
@@ -354,18 +389,33 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             "{tag} is not implemented in the native port yet"
         )));
     }
+    if is_library_write(tag) {
+        design_canvas::with_library_write(|| handle_request(tag, payload))
+    } else {
+        handle_request(tag, payload)
+    }
+}
+
+fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
     match tag {
         "canvas.create" => {
             let title = payload
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or("Untitled design");
+            let folder_id = match payload.get("folderId") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) if design_canvas::valid_id(value) => Some(value.clone()),
+                Some(_) => return Err(err("canvas folderId out of bounds")),
+            };
+            design_canvas::check_folder_destination(folder_id.as_deref(), None)?;
             let id = format!("work-{}", uuid_v4());
             let mut work = empty_work(&id, title);
             work.project_id = payload
                 .get("projectId")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            work.folder_id = folder_id;
             save_work(&mut work)?;
             crate::design_canvas::publish_library_changed();
             Ok(json!({"work": work, "summary": work_summary(&work)}))
@@ -377,13 +427,21 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .get("includeArchived")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let summaries: Vec<Value> = works
-                .iter()
-                .filter(|w| include_archived || !w.archived.unwrap_or(false))
-                .filter(|w| project_filter.is_none_or(|p| w.project_id.as_deref() == Some(p)))
-                .map(work_summary)
-                .collect();
-            let folders = crate::design_canvas::list_folders()?;
+            let mut summaries: Vec<Value> = Vec::new();
+            for work in &works {
+                if design_canvas::is_archived(&work.id)? != include_archived {
+                    continue;
+                }
+                if project_filter.is_none_or(|p| work.project_id.as_deref() == Some(p)) {
+                    summaries.push(work_summary(work));
+                }
+            }
+            let mut folders: Vec<crate::design_canvas::DesignFolder> = Vec::new();
+            for folder in crate::design_canvas::list_folders()? {
+                if design_canvas::is_archived(&folder.id)? == include_archived {
+                    folders.push(folder);
+                }
+            }
             let total = summaries.len() + folders.len();
             Ok(
                 json!({"works": summaries, "folders": folders, "unavailableIds": [], "total": total}),
@@ -402,6 +460,45 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| err("canvas.update missing id"))?;
+            if let Some(mut folder) = design_canvas::load_folder(id)? {
+                if payload
+                    .get("coverFrameId")
+                    .and_then(Value::as_str)
+                    .is_some()
+                {
+                    return Err(err("Only a canvas has a cover."));
+                }
+                if let Some(title) = payload.get("title").and_then(Value::as_str) {
+                    let title = title.trim();
+                    if title.is_empty() || title.len() > 120 {
+                        return Err(err("canvas title out of bounds"));
+                    }
+                    folder.title = title.to_string();
+                }
+                if let Some(parent) = payload.get("folderId") {
+                    let parent_id = match parent {
+                        Value::Null => None,
+                        Value::String(value) if design_canvas::valid_id(value) => {
+                            Some(value.clone())
+                        }
+                        _ => return Err(err("canvas folderId out of bounds")),
+                    };
+                    design_canvas::check_folder_destination(parent_id.as_deref(), Some(id))?;
+                    folder.folder_id = parent_id;
+                }
+                if let Some(archived) = payload.get("archived").and_then(Value::as_bool) {
+                    folder.archived_at = if archived {
+                        Some(design_canvas::canvas_now())
+                    } else {
+                        None
+                    };
+                }
+                folder.updated_at = design_canvas::canvas_now_after(Some(&folder.updated_at));
+                crate::design_canvas::save_folder(&folder)?;
+                crate::design_canvas::publish_library_changed();
+                return Ok(json!({"folder": folder}));
+            }
+            let currently_archived = design_canvas::is_archived(id)?;
             let mut work = load_work(id)?;
             if let Some(title) = payload.get("title").and_then(Value::as_str) {
                 let title = title.trim();
@@ -410,10 +507,22 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 }
                 work.title = title.to_string();
             }
+            if let Some(parent) = payload.get("folderId") {
+                let parent_id = match parent {
+                    Value::Null => None,
+                    Value::String(value) if design_canvas::valid_id(value) => Some(value.clone()),
+                    _ => return Err(err("canvas folderId out of bounds")),
+                };
+                design_canvas::check_folder_destination(parent_id.as_deref(), Some(id))?;
+                work.folder_id = parent_id;
+            }
             if let Some(archived) = payload.get("archived").and_then(Value::as_bool) {
                 work.archived = if archived { Some(true) } else { None };
             }
             if let Some(cover) = payload.get("coverFrameId").and_then(Value::as_str) {
+                if currently_archived {
+                    return Err(err("Restore this canvas from Archive before editing."));
+                }
                 work.cover_frame_id = Some(cover.to_string());
             }
             if let Some(tokens) = payload.get("tokens") {
@@ -438,6 +547,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| err("canvas.duplicate missing id"))?;
+            let source_archived = design_canvas::is_archived(id)?;
             let (source, source_inline) = design_canvas::load_work_with_assets(id)?;
             let new_id = format!("work-{}", uuid_v4());
             let mut copy: design_canvas::DesignWork = serde_json::from_value(
@@ -448,6 +558,10 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             copy.title = format!("{} copy", source.title);
             copy.created_at = design_canvas::canvas_now();
             copy.archived = None;
+            if source_archived {
+                copy.folder_id = None;
+            }
+            design_canvas::check_folder_destination(copy.folder_id.as_deref(), None)?;
             for bytes in source_inline.values() {
                 design_canvas::put_asset(bytes)?;
             }
@@ -469,7 +583,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .get("workId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| err("canvas.putFrame missing workId"))?;
-            let mut work = load_work(work_id)?;
+            let mut work = load_editable_work(work_id)?;
             let page_id = payload
                 .get("pageId")
                 .and_then(Value::as_str)
@@ -579,7 +693,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .get("frameId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| err("canvas.editLayers missing frameId"))?;
-            let mut work = load_work(work_id)?;
+            let mut work = load_editable_work(work_id)?;
             let mut result = None;
             for page in &mut work.pages {
                 if let Some(frame) = page.frames.iter_mut().find(|f| f.id == frame_id) {
@@ -596,7 +710,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .get("workId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| err("canvas.changePages missing workId"))?;
-            let mut work = load_work(work_id)?;
+            let mut work = load_editable_work(work_id)?;
             let ops = payload
                 .get("operations")
                 .and_then(Value::as_array)
@@ -653,7 +767,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .get("pageId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| err("canvas.layout missing pageId"))?;
-            let mut work = load_work(work_id)?;
+            let mut work = load_editable_work(work_id)?;
             let page = work
                 .pages
                 .iter_mut()
@@ -850,7 +964,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .get("author")
                 .cloned()
                 .unwrap_or_else(|| json!({"kind": "user"}));
-            let mut work = load_work(work_id)?;
+            let mut work = load_editable_work(work_id)?;
             let now = design_canvas::canvas_now();
             {
                 let page = work
@@ -1082,7 +1196,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                         .map_err(|e| err(format!("canvas.restoreFrames invalid comment: {e}")))?;
                 parsed_comments.push(thread);
             }
-            let mut work = load_work(work_id)?;
+            let mut work = load_editable_work(work_id)?;
             {
                 let page = work
                     .pages
@@ -1190,7 +1304,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             if (w as u64) * (h as u64) > 40_000_000 {
                 return Err(err("Canvas images must not exceed 40 megapixels."));
             }
-            let mut work = load_work(work_id)?;
+            let mut work = load_editable_work(work_id)?;
             let upload = json!({
                 "id": asset_id,
                 "name": name,
@@ -1229,11 +1343,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 }
                 return Ok(json!({"folder": existing}));
             }
-            if let Some(parent) = &folder_id {
-                if !folders.iter().any(|f| &f.id == parent) {
-                    return Err(err("canvas.createFolder unknown parent folder"));
-                }
-            }
+            design_canvas::check_folder_destination(folder_id.as_deref(), None)?;
             if load_work(id).is_ok() {
                 return Err(err("Resource ID is already used."));
             }
@@ -1345,7 +1455,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .get("pageId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| err("canvas.bindChat missing pageId"))?;
-            let mut work = load_work(work_id)?;
+            let mut work = load_editable_work(work_id)?;
             if !work.pages.iter().any(|p| p.id == page_id) {
                 return Err(err("Canvas page not found."));
             }
@@ -1408,6 +1518,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             {
                 return Err(err("This change is too old to restore."));
             }
+            ensure_work_editable(work_id)?;
             let mut work = load_work(work_id)?;
             for entry in &entries {
                 let page_id = entry.get("pageId").and_then(Value::as_str).unwrap_or("");
@@ -1668,7 +1779,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                         )
                     })
             };
-            let mut work = load_work(work_id)?;
+            let mut work = load_editable_work(work_id)?;
             let mut assets: Vec<Value> = work.assets.clone();
             // Resolve font family aliasing per upstream.
             let mut font_families: std::collections::HashMap<String, String> =
@@ -1890,7 +2001,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .and_then(Value::as_array)
                 .cloned()
                 .ok_or_else(|| err("canvas.putAsset missing assets"))?;
-            let mut work = load_work(work_id)?;
+            let mut work = load_editable_work(work_id)?;
             put_assets(&mut work, uploads)?;
             save_work(&mut work)?;
             Ok(json!({"work": work}))
@@ -2922,6 +3033,502 @@ mod tests {
                     "{method} should refuse"
                 );
             }
+        });
+    }
+
+    fn work_file_path(home: &std::path::Path, work_id: &str) -> std::path::PathBuf {
+        home.join("userdata")
+            .join("design-canvases")
+            .join("library")
+            .join(format!(
+                "{}.json",
+                crate::design_canvas::sha256_hex(work_id.as_bytes())
+            ))
+    }
+
+    #[test]
+    fn archived_work_rejects_edits_and_unarchive_restores_editing() {
+        with_home_path(|home| {
+            let created = handle("canvas.create", &json!({"title": "Archive"})).unwrap();
+            let work_id = created["work"]["id"].as_str().unwrap().to_string();
+            let page_id = created["work"]["pages"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            handle(
+                "canvas.putFrame",
+                &json!({
+                    "id": "f1",
+                    "workId": work_id,
+                    "pageId": page_id,
+                    "html": "<div>hello</div>",
+                    "title": "Frame",
+                    "width": 320,
+                    "height": 480,
+                }),
+            )
+            .unwrap();
+
+            let archived =
+                handle("canvas.update", &json!({"id": work_id, "archived": true})).unwrap();
+            assert_eq!(archived["work"]["archived"], json!(true));
+            assert!(archived["work"].get("readOnly").is_none());
+            let loaded = handle("canvas.get", &json!({"id": work_id})).unwrap();
+            assert_eq!(loaded["work"]["readOnly"], json!(true));
+            let file_before = std::fs::read(work_file_path(&home, &work_id)).unwrap();
+
+            let cases = [
+                (
+                    "canvas.putFrame",
+                    json!({
+                        "workId": work_id, "pageId": page_id,
+                        "id": "f2", "html": "<div>changed</div>",
+                        "title": "Second", "width": 320, "height": 480,
+                    }),
+                ),
+                (
+                    "canvas.layout",
+                    json!({
+                        "workId": work_id, "pageId": page_id,
+                        "frames": [{"id": "f1", "width": 400}],
+                    }),
+                ),
+                (
+                    "canvas.changePages",
+                    json!({
+                        "workId": work_id,
+                        "operations": [{"type": "rename", "pageId": page_id, "title": "Renamed"}],
+                    }),
+                ),
+                (
+                    "canvas.putAsset",
+                    json!({
+                        "workId": work_id,
+                        "assets": [asset_upload("asset-1", "a.png", "image/png", b"bytes")],
+                    }),
+                ),
+                (
+                    "canvas.changeComments",
+                    json!({
+                        "workId": work_id, "pageId": page_id,
+                        "operation": {
+                            "type": "create", "threadId": "t1", "messageId": "m1",
+                            "frameId": "f1", "layerId": null, "x": 0.0, "y": 0.0,
+                            "text": "hi",
+                        },
+                    }),
+                ),
+            ];
+            for (tag, payload) in cases {
+                let error = handle(tag, &payload).unwrap_err();
+                assert_eq!(
+                    error.0, "Restore this canvas from Archive before editing.",
+                    "{tag} must refuse archived edits"
+                );
+            }
+            let cover = handle(
+                "canvas.update",
+                &json!({"id": work_id, "coverFrameId": "f1"}),
+            )
+            .unwrap_err();
+            assert_eq!(cover.0, "Restore this canvas from Archive before editing.");
+            assert_eq!(
+                std::fs::read(work_file_path(&home, &work_id)).unwrap(),
+                file_before,
+                "refused edits leave the document unchanged"
+            );
+            let still = handle("canvas.get", &json!({"id": work_id})).unwrap();
+            assert_eq!(still["work"]["pages"][0]["frames"][0]["width"], json!(320));
+            assert_eq!(still["work"]["pages"][0]["title"], json!("Page 1"));
+
+            let restored =
+                handle("canvas.update", &json!({"id": work_id, "archived": false})).unwrap();
+            assert!(restored["work"].get("readOnly").is_none());
+            let loaded = handle("canvas.get", &json!({"id": work_id})).unwrap();
+            assert_eq!(loaded["work"]["readOnly"], json!(false));
+            let edited = handle(
+                "canvas.layout",
+                &json!({
+                    "workId": work_id, "pageId": page_id,
+                    "frames": [{"id": "f1", "width": 400}],
+                }),
+            )
+            .unwrap();
+            assert_eq!(edited["work"]["pages"][0]["frames"][0]["width"], json!(400));
+        });
+    }
+
+    #[test]
+    fn folder_ancestry_archive_guards_and_move_constraints() {
+        with_home(|| {
+            handle(
+                "canvas.createFolder",
+                &json!({"id": "outer", "title": "Outer"}),
+            )
+            .unwrap();
+            handle(
+                "canvas.createFolder",
+                &json!({"id": "inner", "title": "Inner", "folderId": "outer"}),
+            )
+            .unwrap();
+            let created = handle(
+                "canvas.create",
+                &json!({"title": "Nested", "folderId": "inner"}),
+            )
+            .unwrap();
+            let work_id = created["work"]["id"].as_str().unwrap().to_string();
+            assert_eq!(created["work"]["folderId"], json!("inner"));
+            let page_id = created["work"]["pages"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            handle(
+                "canvas.putFrame",
+                &json!({
+                    "id": "f1",
+                    "workId": work_id,
+                    "pageId": page_id,
+                    "html": "<div>nested</div>",
+                    "title": "Nested",
+                    "width": 320,
+                    "height": 480,
+                }),
+            )
+            .unwrap();
+            let loaded = handle("canvas.get", &json!({"id": work_id})).unwrap();
+            assert_eq!(loaded["work"]["readOnly"], json!(false));
+
+            for (id, folder, expected) in [
+                ("outer", "inner", "A folder cannot be moved inside itself."),
+                ("outer", "outer", "A folder cannot be moved inside itself."),
+                (
+                    work_id.as_str(),
+                    "missing",
+                    "Destination folder is unavailable.",
+                ),
+            ] {
+                let error =
+                    handle("canvas.update", &json!({"id": id, "folderId": folder})).unwrap_err();
+                assert_eq!(error.0, expected);
+            }
+
+            let archived =
+                handle("canvas.update", &json!({"id": "outer", "archived": true})).unwrap();
+            assert!(archived["folder"]["archivedAt"].is_string());
+            let loaded = handle("canvas.get", &json!({"id": work_id})).unwrap();
+            assert_eq!(loaded["work"]["readOnly"], json!(true));
+            let edit = handle(
+                "canvas.layout",
+                &json!({
+                    "workId": work_id, "pageId": page_id,
+                    "frames": [{"id": "f1", "width": 400}],
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(edit.0, "Restore this canvas from Archive before editing.");
+
+            let listed = handle("canvas.list", &json!({})).unwrap();
+            assert!(listed["works"].as_array().unwrap().is_empty());
+            assert!(listed["folders"].as_array().unwrap().is_empty());
+            let archived_list = handle("canvas.list", &json!({"includeArchived": true})).unwrap();
+            assert_eq!(archived_list["works"].as_array().unwrap().len(), 1);
+            let mut folder_ids: Vec<String> = archived_list["folders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|folder| folder["id"].as_str().unwrap().to_string())
+                .collect();
+            folder_ids.sort();
+            assert_eq!(folder_ids, vec!["inner", "outer"]);
+
+            let late = handle(
+                "canvas.create",
+                &json!({"title": "Late", "folderId": "inner"}),
+            )
+            .unwrap_err();
+            assert_eq!(late.0, "Destination folder is unavailable.");
+            let move_into = handle(
+                "canvas.update",
+                &json!({"id": work_id, "folderId": "inner"}),
+            )
+            .unwrap_err();
+            assert_eq!(move_into.0, "Destination folder is unavailable.");
+
+            let copy = handle("canvas.duplicate", &json!({"id": work_id})).unwrap();
+            assert!(copy["work"].get("folderId").is_none());
+            assert!(copy["work"].get("readOnly").is_none());
+            assert!(copy["work"].get("archived").is_none());
+            assert_eq!(copy["summary"]["archived"], json!(false));
+
+            let restored =
+                handle("canvas.update", &json!({"id": "outer", "archived": false})).unwrap();
+            assert!(restored["folder"].get("archivedAt").is_none());
+            let loaded = handle("canvas.get", &json!({"id": work_id})).unwrap();
+            assert_eq!(loaded["work"]["readOnly"], json!(false));
+            handle(
+                "canvas.layout",
+                &json!({
+                    "workId": work_id, "pageId": page_id,
+                    "frames": [{"id": "f1", "width": 400}],
+                }),
+            )
+            .unwrap();
+            let listed = handle("canvas.list", &json!({})).unwrap();
+            assert_eq!(
+                listed["works"].as_array().unwrap().len(),
+                2,
+                "the restored work and its detached duplicate list at the root"
+            );
+            assert_eq!(listed["folders"].as_array().unwrap().len(), 2);
+        });
+    }
+
+    #[test]
+    fn concurrent_mutations_serialize_and_publish_in_order() {
+        with_home(|| {
+            let created = handle("canvas.create", &json!({"title": "Concurrent"})).unwrap();
+            let work_id = created["work"]["id"].as_str().unwrap().to_string();
+            let page_id = created["work"]["pages"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            for index in 0..8 {
+                handle(
+                    "canvas.putFrame",
+                    &json!({
+                        "id": format!("f{index}"),
+                        "workId": work_id,
+                        "pageId": page_id,
+                        "html": "<div>hi</div>",
+                        "title": format!("Frame {index}"),
+                        "width": 320,
+                        "height": 480,
+                    }),
+                )
+                .unwrap();
+            }
+            let before = handle("canvas.get", &json!({"id": work_id})).unwrap();
+            let before_updated = before["work"]["updatedAt"].as_str().unwrap().to_string();
+            let mut rx = design_canvas::canvas_events().subscribe();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let mut threads = Vec::new();
+            for index in 0..8 {
+                let work_id = work_id.clone();
+                let page_id = page_id.clone();
+                let barrier = barrier.clone();
+                threads.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    handle(
+                        "canvas.layout",
+                        &json!({
+                            "workId": work_id,
+                            "pageId": page_id,
+                            "frames": [{
+                                "id": format!("f{index}"),
+                                "width": 400 + index as i64,
+                            }],
+                        }),
+                    )
+                }));
+            }
+            for thread in threads {
+                thread.join().unwrap().unwrap();
+            }
+            let after = handle("canvas.get", &json!({"id": work_id})).unwrap();
+            let frames = after["work"]["pages"][0]["frames"].as_array().unwrap();
+            for index in 0..8 {
+                let frame = frames
+                    .iter()
+                    .find(|frame| frame["id"] == json!(format!("f{index}")))
+                    .unwrap();
+                assert_eq!(
+                    frame["width"],
+                    json!(400 + index as i64),
+                    "each queued mutation survives"
+                );
+                assert_eq!(frame["revision"], json!(2));
+            }
+            let mut previous = before_updated;
+            let mut last_updated = None;
+            for _ in 0..8 {
+                let event = work_event_for(&mut rx, &work_id);
+                assert_eq!(event["previousUpdatedAt"], json!(previous));
+                let updated = event["updatedAt"].as_str().unwrap().to_string();
+                assert!(updated > previous, "events publish in commit order");
+                previous = updated.clone();
+                last_updated = Some(updated);
+            }
+            assert_eq!(after["work"]["updatedAt"].as_str(), last_updated.as_deref());
+        });
+    }
+
+    #[test]
+    fn archive_and_edit_serialize_without_losing_archive_state() {
+        with_home(|| {
+            for attempt in 0..4 {
+                let created = handle(
+                    "canvas.create",
+                    &json!({"title": format!("Race {attempt}")}),
+                )
+                .unwrap();
+                let work_id = created["work"]["id"].as_str().unwrap().to_string();
+                let page_id = created["work"]["pages"][0]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                handle(
+                    "canvas.putFrame",
+                    &json!({
+                        "id": "f1",
+                        "workId": work_id,
+                        "pageId": page_id,
+                        "html": "<div>race</div>",
+                        "title": "Race",
+                        "width": 320,
+                        "height": 480,
+                    }),
+                )
+                .unwrap();
+                let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+                let archive = {
+                    let work_id = work_id.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        handle("canvas.update", &json!({"id": work_id, "archived": true}))
+                    })
+                };
+                let edit = {
+                    let work_id = work_id.clone();
+                    let page_id = page_id.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        handle(
+                            "canvas.layout",
+                            &json!({
+                                "workId": work_id,
+                                "pageId": page_id,
+                                "frames": [{"id": "f1", "width": 400}],
+                            }),
+                        )
+                    })
+                };
+                archive.join().unwrap().unwrap();
+                let edit_result = edit.join().unwrap();
+                let after = handle("canvas.get", &json!({"id": work_id})).unwrap();
+                assert_eq!(after["work"]["archived"], json!(true));
+                assert_eq!(after["work"]["readOnly"], json!(true));
+                let frame = &after["work"]["pages"][0]["frames"][0];
+                match edit_result {
+                    Ok(_) => {
+                        assert_eq!(frame["width"], json!(400));
+                        assert_eq!(frame["revision"], json!(2));
+                    }
+                    Err(error) => {
+                        assert_eq!(error.0, "Restore this canvas from Archive before editing.");
+                        assert_eq!(frame["width"], json!(320));
+                        assert_eq!(frame["revision"], json!(1));
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn failed_validation_leaves_document_and_events_untouched() {
+        with_home_path(|home| {
+            let created = handle("canvas.create", &json!({"title": "Atomic"})).unwrap();
+            let work_id = created["work"]["id"].as_str().unwrap().to_string();
+            let page_id = created["work"]["pages"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            handle(
+                "canvas.putFrame",
+                &json!({
+                    "id": "f1",
+                    "workId": work_id,
+                    "pageId": page_id,
+                    "html": "<div>atomic</div>",
+                    "title": "Frame",
+                    "width": 320,
+                    "height": 480,
+                }),
+            )
+            .unwrap();
+            let path = work_file_path(&home, &work_id);
+            let bytes_before = std::fs::read(&path).unwrap();
+            let before = handle("canvas.get", &json!({"id": work_id})).unwrap();
+            let before_updated = before["work"]["updatedAt"].clone();
+            let mut rx = design_canvas::canvas_events().subscribe();
+
+            let error = handle(
+                "canvas.layout",
+                &json!({
+                    "workId": work_id,
+                    "pageId": page_id,
+                    "viewport": {"x": 9.0, "y": 9.0, "zoom": 2.0},
+                    "order": ["f1", "f1"],
+                }),
+            )
+            .unwrap_err();
+            assert!(error.0.contains("Duplicate frame ID"));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+            assert_eq!(
+                handle("canvas.get", &json!({"id": work_id})).unwrap()["work"]["updatedAt"],
+                before_updated
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+
+            let error = handle(
+                "canvas.update",
+                &json!({
+                    "id": work_id,
+                    "title": "Should not persist",
+                    "folderId": "missing",
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(error.0, "Destination folder is unavailable.");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+            let still = handle("canvas.get", &json!({"id": work_id})).unwrap();
+            assert_eq!(still["work"]["title"], json!("Atomic"));
+            assert_eq!(still["work"]["updatedAt"], before_updated);
+
+            handle(
+                "canvas.putAsset",
+                &json!({
+                    "workId": work_id,
+                    "assets": [asset_upload("a1", "a.png", "image/png", b"bytes")],
+                }),
+            )
+            .unwrap();
+            let _ = work_event_for(&mut rx, &work_id);
+            let bytes_after_asset = std::fs::read(&path).unwrap();
+            let new_hash = crate::design_canvas::sha256_hex(b"new bytes");
+            let asset_dir = home.join("userdata").join("design-canvases").join("assets");
+            let error = handle(
+                "canvas.putAsset",
+                &json!({
+                    "workId": work_id,
+                    "assets": [
+                        asset_upload("new-asset", "new.png", "image/png", b"new bytes"),
+                        asset_upload("a1", "a.png", "image/png", b"conflicting bytes"),
+                    ],
+                }),
+            )
+            .unwrap_err();
+            assert!(error.0.contains("Asset ID already exists"));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes_after_asset);
+            assert!(!asset_dir.join(&new_hash).exists());
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
         });
     }
 }
