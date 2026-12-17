@@ -71,24 +71,183 @@ fn listeners() -> BTreeMap<u32, Proc> {
     map
 }
 
-fn ps_field(pid: u32, field: &str) -> Option<String> {
-    let out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", &format!("{field}=")])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
+static PS_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[ \t]*([0-9]+)[ \t]+([0-9]+)[ \t]+(.+?)[ \t]*$").expect("ps row pattern")
+});
+
+/// Parses `ps -ww -o pid= -o ppid= -o command=` rows into pid -> (ppid, raw
+/// command line). Mirrors upstream `parseProcessInfo`, keeping the raw text for
+/// internal lineage classification.
+fn parse_process_info(output: &str) -> HashMap<u32, (Option<u32>, String)> {
+    let mut rows = HashMap::new();
+    for line in output.lines() {
+        let Some(captures) = PS_ROW_RE.captures(line) else {
+            continue;
+        };
+        let Some(pid) = captures
+            .get(1)
+            .and_then(|matched| matched.as_str().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(ppid) = captures
+            .get(2)
+            .and_then(|matched| matched.as_str().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let command_line = captures.get(3).map(|matched| matched.as_str()).unwrap_or("");
+        rows.insert(pid, (Some(ppid), command_line.to_string()));
+    }
+    rows
 }
 
-fn proc_cwd(pid: u32) -> Option<String> {
-    let out = Command::new("lsof")
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+/// Parses `lsof -d cwd -Fn` records into pid -> working directory. Keeps the
+/// first non-empty cwd line per pid and ignores malformed records.
+fn parse_lsof_cwd_output(output: &str) -> HashMap<u32, String> {
+    let mut cwd_by_pid = HashMap::new();
+    let mut current_pid: Option<u32> = None;
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.len() < 2 {
+            continue;
+        }
+        let Some(field) = line.chars().next() else {
+            continue;
+        };
+        let value = &line[field.len_utf8()..];
+        match field {
+            'p' => {
+                current_pid = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|pid| *pid > 0);
+            }
+            'n' => {
+                if let Some(pid) = current_pid {
+                    let cwd = value.trim();
+                    if !cwd.is_empty() && !cwd_by_pid.contains_key(&pid) {
+                        cwd_by_pid.insert(pid, cwd.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    cwd_by_pid
+}
+
+fn read_process_info_batch(pids: &[u32]) -> HashMap<u32, (Option<u32>, String)> {
+    if pids.is_empty() || cfg!(windows) {
+        return HashMap::new();
+    }
+    let pid_list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(out) = Command::new("ps")
+        .args([
+            "-ww",
+            "-o",
+            "pid=",
+            "-o",
+            "ppid=",
+            "-o",
+            "command=",
+            "-p",
+            pid_list.as_str(),
+        ])
         .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find(|l| l.starts_with('n'))
-        .map(|l| l[1..].to_string())
+    else {
+        return HashMap::new();
+    };
+    parse_process_info(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn read_process_cwd_batch(pids: &[u32]) -> HashMap<u32, String> {
+    if pids.is_empty() || cfg!(windows) {
+        return HashMap::new();
+    }
+    let pid_list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(out) = Command::new("lsof")
+        .args(["-a", "-d", "cwd", "-Fn", "-p", pid_list.as_str()])
+        .output()
+    else {
+        return HashMap::new();
+    };
+    parse_lsof_cwd_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Walks up to `PROCESS_LINEAGE_MAX_DEPTH` batched `ps` probes, one batch per
+/// ancestry level, so listener pids plus ancestors are read together.
+fn read_process_info_with_ancestors_with<F>(
+    pids: &[u32],
+    mut read_batch: F,
+) -> HashMap<u32, (Option<u32>, String)>
+where
+    F: FnMut(&[u32]) -> HashMap<u32, (Option<u32>, String)>,
+{
+    let mut all_process_info: HashMap<u32, (Option<u32>, String)> = HashMap::new();
+    let mut pending_pids: Vec<u32> = pids
+        .iter()
+        .copied()
+        .filter(|pid| *pid > 1)
+        .collect();
+    pending_pids.sort_unstable();
+    pending_pids.dedup();
+
+    for _ in 0..PROCESS_LINEAGE_MAX_DEPTH {
+        if pending_pids.is_empty() {
+            break;
+        }
+        let batch = read_batch(&pending_pids);
+        let mut parent_pids = Vec::new();
+        for (pid, (ppid, command_line)) in batch {
+            all_process_info.insert(pid, (ppid, command_line));
+            if let Some(ppid) = ppid {
+                parent_pids.push(ppid);
+            }
+        }
+        let mut next_pids: Vec<u32> = parent_pids
+            .into_iter()
+            .filter(|ppid| *ppid > 1 && !all_process_info.contains_key(ppid))
+            .collect();
+        next_pids.sort_unstable();
+        next_pids.dedup();
+        pending_pids = next_pids;
+    }
+    all_process_info
+}
+
+fn read_process_info_with_ancestors(pids: &[u32]) -> HashMap<u32, (Option<u32>, String)> {
+    read_process_info_with_ancestors_with(pids, read_process_info_batch)
+}
+
+/// `kill(pid, 0)`: whether the process exists and this user may signal it.
+fn kill_zero(pid: u32) -> bool {
+    Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn is_process_signalable(pid: u32) -> bool {
+    if pid == std::process::id() || cfg!(windows) {
+        return false;
+    }
+    kill_zero(pid)
+}
+
+fn is_process_alive(pid: u32) -> bool {
+    kill_zero(pid)
 }
 
 pub(crate) fn iso_now() -> String {
@@ -192,37 +351,38 @@ const EXCLUDED_PROCESS_PATTERNS: &[&str] = &[
     "spotify",
 ];
 
-/// Process-lineage-aware lookups for `ps`/`lsof` results. Cache per poll so a
-/// deep chain is not re-queried once per listener row.
+/// Process-lineage-aware lookups for `ps`/`lsof` results. Loaded in batches per
+/// poll: listener pids plus ancestors for `ps`, and those pids for `lsof -d cwd`.
 #[derive(Default)]
 struct ProcTable {
     info: HashMap<u32, (Option<u32>, String)>,
-    cwds: HashMap<u32, Option<String>>,
+    cwds: HashMap<u32, String>,
 }
 
 impl ProcTable {
-    fn info(&mut self, pid: u32) -> (Option<u32>, String) {
-        if let Some((ppid, args)) = self.info.get(&pid) {
-            return (*ppid, args.clone());
-        }
-        let ppid = ps_field(pid, "ppid").and_then(|s| s.parse::<u32>().ok());
-        let args = ps_field(pid, "args").unwrap_or_default();
-        self.info.insert(pid, (ppid, args.clone()));
-        (ppid, args)
+    fn load(pids: &[u32]) -> Self {
+        let info = read_process_info_with_ancestors(pids);
+        let mut cwd_pids: Vec<u32> = pids.iter().copied().chain(info.keys().copied()).collect();
+        cwd_pids.sort_unstable();
+        cwd_pids.dedup();
+        let cwds = read_process_cwd_batch(&cwd_pids);
+        Self { info, cwds }
     }
 
-    fn cwd(&mut self, pid: u32) -> Option<String> {
-        if let Some(cwd) = self.cwds.get(&pid) {
-            return cwd.clone();
-        }
-        let cwd = proc_cwd(pid).filter(|cwd| !cwd.trim().is_empty());
-        self.cwds.insert(pid, cwd.clone());
-        cwd
+    fn info(&self, pid: u32) -> (Option<u32>, String) {
+        self.info
+            .get(&pid)
+            .cloned()
+            .unwrap_or((None, String::new()))
+    }
+
+    fn cwd(&self, pid: u32) -> Option<String> {
+        self.cwds.get(&pid).cloned()
     }
 
     /// Command lines from the listener up its ancestry, so a generic port-holder
     /// can still be classified by the dev tool that spawned it.
-    fn lineage_command_lines(&mut self, pid: u32) -> Option<String> {
+    fn lineage_command_lines(&self, pid: u32) -> Option<String> {
         let mut lines = Vec::new();
         let mut seen = HashSet::new();
         let mut current = pid;
@@ -244,7 +404,7 @@ impl ProcTable {
 
     /// Working directory resolved from the listener or its nearest ancestor, so a
     /// generic child inherits the dev tool's directory for attribution.
-    fn cwd_with_lineage(&mut self, pid: u32) -> Option<String> {
+    fn cwd_with_lineage(&self, pid: u32) -> Option<String> {
         let mut seen = HashSet::new();
         let mut current = pid;
         for _ in 0..PROCESS_LINEAGE_MAX_DEPTH {
@@ -463,6 +623,63 @@ const PAGE_TITLE_FETCH_CONCURRENCY: usize = 4;
 const PAGE_TITLE_MAX_URLS_PER_SERVER: usize = 3;
 const PAGE_TITLE_REDIRECT_LIMIT: usize = 3;
 const PAGE_TITLE_CACHE_MAX: usize = 250;
+
+const STOP_SIGNAL_SETTLE_MS: u64 = 450;
+const STOP_STALE_MESSAGE: &str = "That local server is no longer running.";
+const STOP_UNSTOPPABLE_MESSAGE: &str = "Synara cannot stop this process.";
+const STOP_DISABLED_SIGNAL_MESSAGE: &str = "Synara cannot signal this process.";
+const STOP_SIGNAL_SENT_MESSAGE: &str = "Stop signal sent; the process is still shutting down.";
+const STOP_STOPPED_MESSAGE: &str = "Stopped.";
+const STOP_SIGNAL_FAILURE_FALLBACK: &str = "Failed to stop the local server.";
+
+fn apply_stoppability_fields(entry: &mut Value, is_stoppable: bool) {
+    entry["isStoppable"] = json!(is_stoppable);
+    if !is_stoppable {
+        entry["stopDisabledReason"] = json!(STOP_DISABLED_SIGNAL_MESSAGE);
+    }
+}
+
+fn unstoppable_stop_message(reason: Option<&str>) -> String {
+    reason
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(STOP_UNSTOPPABLE_MESSAGE)
+        .to_string()
+}
+
+fn settle_message(still_alive: bool) -> &'static str {
+    if still_alive {
+        STOP_SIGNAL_SENT_MESSAGE
+    } else {
+        STOP_STOPPED_MESSAGE
+    }
+}
+
+fn signal_failure_message(detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        STOP_SIGNAL_FAILURE_FALLBACK.to_string()
+    } else {
+        detail.to_string()
+    }
+}
+
+fn stop_result(pid: u32, stopped: bool, message: impl Into<String>) -> Value {
+    json!({
+        "pid": pid,
+        "stopped": stopped,
+        "message": message.into(),
+    })
+}
+
+fn send_sigterm(pid: u32) -> Result<(), String> {
+    match Command::new("/bin/kill").arg(pid.to_string()).output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(signal_failure_message(&String::from_utf8_lossy(
+            &output.stderr,
+        ))),
+        Err(error) => Err(signal_failure_message(&error.to_string())),
+    }
+}
 
 static META_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)<meta\b[^>]*>").expect("meta tag pattern"));
@@ -996,10 +1213,12 @@ pub fn list_local_servers() -> Result<Value, WsErr> {
         return Ok(json!({ "generatedAt": iso_now(), "servers": [] }));
     }
     let self_pid = std::process::id();
-    let mut table = ProcTable::default();
+    let listener_map = listeners();
+    let listener_pids: Vec<u32> = listener_map.keys().copied().collect();
+    let table = ProcTable::load(&listener_pids);
     let mut servers = Vec::new();
     let mut probe_targets: Vec<PageTitleProbeTarget> = Vec::new();
-    for (pid, proc_) in listeners() {
+    for (pid, proc_) in listener_map {
         if pid == self_pid || proc_.addresses.is_empty() {
             continue;
         }
@@ -1061,6 +1280,7 @@ pub fn list_local_servers() -> Result<Value, WsErr> {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        let is_stoppable = is_process_signalable(pid);
         let mut entry = json!({
             "id": id,
             "pid": pid,
@@ -1069,9 +1289,9 @@ pub fn list_local_servers() -> Result<Value, WsErr> {
             "args": public_args,
             "ports": ports,
             "addresses": addresses,
-            "isStoppable": true,
         });
-        if let Some(ppid) = ppid {
+        apply_stoppability_fields(&mut entry, is_stoppable);
+        if let Some(ppid) = ppid.filter(|ppid| *ppid > 0) {
             entry["ppid"] = json!(ppid);
         }
         if let Some(cwd) = cwd {
@@ -1105,36 +1325,27 @@ pub fn stop_local_server(payload: &Value) -> Result<Value, WsErr> {
         .filter(|n| *n > 0)
         .ok_or_else(|| err("port is required"))? as u32;
     if pid == std::process::id() {
-        return Ok(json!({
-            "pid": pid,
-            "stopped": false,
-            "message": "cannot stop the serving process",
-        }));
+        return Ok(stop_result(pid, false, STOP_STALE_MESSAGE));
     }
     // No listener can be attributed on Windows because the monitor is inert
     // there; refuse without probing for a Unix-only `lsof`.
     if cfg!(windows) {
-        return Ok(json!({
-            "pid": pid,
-            "stopped": false,
-            "message": "process is not listening on that port",
-        }));
+        return Ok(stop_result(pid, false, STOP_STALE_MESSAGE));
     }
     // Only kill when the pid actually owns the advertised port.
     let listeners_map = listeners();
     let Some(target) = listeners_map.get(&pid) else {
-        return Ok(json!({
-            "pid": pid,
-            "stopped": false,
-            "message": "process is not listening on that port",
-        }));
+        return Ok(stop_result(pid, false, STOP_STALE_MESSAGE));
     };
     if !target.addresses.iter().any(|a| a.1 == port) {
-        return Ok(json!({
-            "pid": pid,
-            "stopped": false,
-            "message": "process is not listening on that port",
-        }));
+        return Ok(stop_result(pid, false, STOP_STALE_MESSAGE));
+    }
+    if !is_process_signalable(pid) {
+        return Ok(stop_result(
+            pid,
+            false,
+            unstoppable_stop_message(Some(STOP_DISABLED_SIGNAL_MESSAGE)),
+        ));
     }
     // Capture the listener identity before signaling. Upstream
     // `stopLocalServerAndTrackedProjectRun` reconciles a tracked project dev
@@ -1143,29 +1354,39 @@ pub fn stop_local_server(payload: &Value) -> Result<Value, WsErr> {
     // generic port-holding child still matches its dev-tool parent's directory.
     // On Windows no listener is detected here, so this path never signals
     // arbitrary processes.
-    let mut table = ProcTable::default();
+    let table = ProcTable::load(&[pid]);
     let ppid = table.info(pid).0;
     let cwd = table.cwd_with_lineage(pid);
-    let status = Command::new("/bin/kill")
-        .arg(pid.to_string())
-        .status()
-        .map_err(|e| err(format!("kill failed: {e}")))?;
-    let stopped = status.success();
+    let signal_result = send_sigterm(pid);
     crate::projects_devserver::stop_tracked_dev_server_for_local_server(pid, ppid, cwd.as_deref());
-    Ok(json!({ "pid": pid, "stopped": stopped }))
+    if let Err(message) = signal_result {
+        return Ok(stop_result(pid, false, message));
+    }
+    std::thread::sleep(Duration::from_millis(STOP_SIGNAL_SETTLE_MS));
+    let still_alive = is_process_alive(pid);
+    Ok(stop_result(
+        pid,
+        !still_alive,
+        settle_message(still_alive),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        PageTitleCache, address_url, allows_page_title_probe, candidate_page_title_urls,
-        detect_dev_server_kind_from_text, extract_local_server_page_title,
-        fetch_page_title_from_url, first_resolved_page_title, is_ignored_local_server_process,
-        is_local_page_title_host, is_local_page_title_probe_url,
+        PageTitleCache, ProcTable, address_url, allows_page_title_probe, apply_stoppability_fields,
+        candidate_page_title_urls, detect_dev_server_kind_from_text,
+        extract_local_server_page_title, fetch_page_title_from_url, first_resolved_page_title,
+        is_ignored_local_server_process, is_local_page_title_host, is_local_page_title_probe_url,
         map_indices_with_concurrency, normalize_command_name, normalize_page_title,
-        public_local_server_args, resolve_local_page_title_redirect, resolve_page_title_from_url,
-        tokenize_command_line,
+        parse_lsof_cwd_output, parse_process_info, public_local_server_args,
+        read_process_info_with_ancestors_with, resolve_local_page_title_redirect,
+        resolve_page_title_from_url, settle_message, signal_failure_message, stop_local_server,
+        tokenize_command_line, unstoppable_stop_message, STOP_SIGNAL_SETTLE_MS,
+        STOP_SIGNAL_SENT_MESSAGE, STOP_STALE_MESSAGE, STOP_STOPPED_MESSAGE,
     };
+    use serde_json::json;
+    use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1794,5 +2015,141 @@ mod tests {
             1,
             "concurrent probes of one URL must share a single in-flight fetch"
         );
+    }
+
+    #[test]
+    fn process_info_batch_parses_rows_and_keeps_command_spaces() {
+        let rows = parse_process_info(
+            "  12095  12094 next-server (v16.2.3)\n\
+             12094  12064 node /repo/node_modules/.bin/next dev\n\
+             malformed line\n\
+             123 0\n",
+        );
+        assert_eq!(
+            rows.get(&12095),
+            Some(&(Some(12094), "next-server (v16.2.3)".to_string()))
+        );
+        assert_eq!(
+            rows.get(&12094),
+            Some(&(
+                Some(12064),
+                "node /repo/node_modules/.bin/next dev".to_string()
+            ))
+        );
+        assert_eq!(rows.len(), 2, "malformed and command-less rows are ignored");
+    }
+
+    #[test]
+    fn cwd_batch_keeps_first_non_empty_path_and_ignores_malformed_pids() {
+        let cwds = parse_lsof_cwd_output(
+            ["px", "n/ignored", "p789", "n/Users/dev/web", "n/Users/dev/other", "p0", "n/nope"]
+                .join("\n")
+                .as_str(),
+        );
+        assert_eq!(cwds.get(&789), Some(&"/Users/dev/web".to_string()));
+        assert_eq!(cwds.len(), 1);
+    }
+
+    #[test]
+    fn process_info_batches_by_ancestry_level_and_stops_at_max_depth() {
+        let mut batches: Vec<Vec<u32>> = Vec::new();
+        let info = read_process_info_with_ancestors_with(&[100], |pending| {
+            batches.push(pending.to_vec());
+            let mut batch = HashMap::new();
+            for pid in pending {
+                let (ppid, command) = match *pid {
+                    100 => (200, "node server.js"),
+                    200 => (300, "node vite"),
+                    300 => (400, "sh -c npm run dev"),
+                    400 => (500, "npm run dev"),
+                    _ => (1, "root"),
+                };
+                batch.insert(*pid, (Some(ppid), command.to_string()));
+            }
+            batch
+        });
+        assert_eq!(
+            batches,
+            vec![vec![100], vec![200], vec![300], vec![400]],
+            "one batch per lineage level, bounded by PROCESS_LINEAGE_MAX_DEPTH"
+        );
+        assert!(info.contains_key(&100));
+        assert!(info.contains_key(&400));
+        assert!(
+            !info.contains_key(&500),
+            "the ancestor beyond max depth is never probed"
+        );
+    }
+
+    #[test]
+    fn lineage_and_cwd_resolution_use_batched_tables() {
+        let info = parse_process_info(
+            "123 456 node generic-listener.js\n456 789 node /repo/node_modules/.bin/vite\n789 1 sh -c fallback\n",
+        );
+        let cwds = parse_lsof_cwd_output("p123\nn\np789\nn/repo/app\n");
+        let table = ProcTable { info, cwds };
+        assert_eq!(
+            table.lineage_command_lines(123).as_deref(),
+            Some("node generic-listener.js node /repo/node_modules/.bin/vite sh -c fallback")
+        );
+        assert_eq!(table.info(123).0, Some(456));
+        assert_eq!(table.cwd_with_lineage(123).as_deref(), Some("/repo/app"));
+        assert_eq!(table.cwd_with_lineage(999), None);
+        assert_eq!(table.lineage_command_lines(999), None);
+    }
+
+    #[test]
+    fn unstoppable_server_entry_has_false_flag_and_exact_reason() {
+        let mut entry = json!({ "pid": 321 });
+        apply_stoppability_fields(&mut entry, false);
+        assert_eq!(entry["isStoppable"], json!(false));
+        assert_eq!(
+            entry["stopDisabledReason"],
+            json!("Synara cannot signal this process.")
+        );
+
+        let mut stoppable = json!({ "pid": 321 });
+        apply_stoppability_fields(&mut stoppable, true);
+        assert_eq!(stoppable["isStoppable"], json!(true));
+        assert!(
+            stoppable.get("stopDisabledReason").is_none(),
+            "stoppable rows must not include stopDisabledReason"
+        );
+    }
+
+    #[test]
+    fn stop_messages_match_upstream_exact_strings() {
+        assert_eq!(STOP_STALE_MESSAGE, "That local server is no longer running.");
+        assert_eq!(
+            unstoppable_stop_message(Some("Synara cannot signal this process.")),
+            "Synara cannot signal this process."
+        );
+        assert_eq!(
+            unstoppable_stop_message(None),
+            "Synara cannot stop this process."
+        );
+        assert_eq!(unstoppable_stop_message(Some("   ")), "Synara cannot stop this process.");
+        assert_eq!(STOP_SIGNAL_SETTLE_MS, 450);
+        assert_eq!(settle_message(true), "Stop signal sent; the process is still shutting down.");
+        assert_eq!(settle_message(false), "Stopped.");
+        assert_eq!(STOP_SIGNAL_SENT_MESSAGE, settle_message(true));
+        assert_eq!(STOP_STOPPED_MESSAGE, settle_message(false));
+        assert_eq!(
+            signal_failure_message("kill: (123) - No such process"),
+            "kill: (123) - No such process"
+        );
+        assert_eq!(
+            signal_failure_message("  "),
+            "Failed to stop the local server."
+        );
+    }
+
+    #[test]
+    fn stale_stop_target_reports_exact_message_without_signaling() {
+        let result = stop_local_server(&json!({ "pid": u32::MAX, "port": 1 }))
+            .expect("stale stop result");
+        assert_eq!(result["pid"], json!(u32::MAX));
+        assert_eq!(result["stopped"], json!(false));
+        assert_eq!(result["message"], json!("That local server is no longer running."));
     }
 }
