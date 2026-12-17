@@ -878,6 +878,13 @@ fn pi_trust_key(path: &Path) -> String {
     }
 }
 
+// Pi's trust store keys are the exact canonical path strings used by
+// `canonicalizePath(resolvePath(cwd))`; unlike resource de-duplication they
+// are not case-folded or rewritten to POSIX separators.
+fn pi_trust_store_key(path: &Path) -> String {
+    pi_canonical_path(path).to_string_lossy().into_owned()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PiPathError {
     InvalidUrl,
@@ -1448,30 +1455,57 @@ fn pi_settings_resource_entries(
         .unwrap_or_default()
 }
 
-fn pi_trust_store_decision(agent_dir: &Path, cwd: &str) -> Option<bool> {
+fn pi_trust_store_decision(agent_dir: &Path, cwd: &str) -> Result<Option<bool>, String> {
     let trust_path = pi_lexical_normalize(&absolute_skill_path(agent_dir)).join("trust.json");
-    let raw = fs::read_to_string(&trust_path).ok()?;
+    let raw = match fs::read_to_string(&trust_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "Failed to read trust store {}: {}",
+                trust_path.display(),
+                error
+            ));
+        }
+    };
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let value: Value = serde_json::from_str(raw).ok()?;
-    let record = value.as_object()?;
+    let value: Value = serde_json::from_str(raw).map_err(|error| {
+        format!(
+            "Failed to read trust store {}: {}",
+            trust_path.display(),
+            error
+        )
+    })?;
+    let record = value.as_object().ok_or_else(|| {
+        format!(
+            "Invalid trust store {}: expected an object",
+            trust_path.display()
+        )
+    })?;
     let mut decisions: HashMap<String, bool> = HashMap::new();
     for (key, decision) in record {
         match decision {
             Value::Bool(flag) => {
-                decisions.insert(pi_trust_key(Path::new(key)), *flag);
+                decisions.insert(pi_trust_store_key(Path::new(key)), *flag);
             }
             Value::Null => {}
-            _ => return None,
+            _ => {
+                return Err(format!(
+                    "Invalid trust store {}: value for {} must be true, false, or null",
+                    trust_path.display(),
+                    serde_json::to_string(key).unwrap_or_else(|_| format!("{key:?}"))
+                ));
+            }
         }
     }
     let mut current = pi_canonical_path(Path::new(cwd));
     loop {
-        if let Some(decision) = decisions.get(&pi_trust_key(&current)) {
-            return Some(*decision);
+        if let Some(decision) = decisions.get(&pi_trust_store_key(&current)) {
+            return Ok(Some(*decision));
         }
         let parent = match current.parent() {
             Some(parent) if parent != current => parent.to_path_buf(),
-            _ => return None,
+            _ => return Ok(None),
         };
         current = parent;
     }
@@ -1510,12 +1544,16 @@ fn pi_has_trust_requiring_project_resources(cwd: &str, home_dir: &Path) -> bool 
     }
 }
 
-fn resolve_pi_project_trusted(cwd: &str, home_dir: &Path, agent_dir: &Path) -> bool {
+fn resolve_pi_project_trusted(
+    cwd: &str,
+    home_dir: &Path,
+    agent_dir: &Path,
+) -> Result<bool, String> {
     if !pi_has_trust_requiring_project_resources(cwd, home_dir) {
-        return true;
+        return Ok(true);
     }
-    if let Some(decision) = pi_trust_store_decision(agent_dir, cwd) {
-        return decision;
+    if let Some(decision) = pi_trust_store_decision(agent_dir, cwd)? {
+        return Ok(decision);
     }
     let settings = pi_settings_record(
         &pi_lexical_normalize(&absolute_skill_path(agent_dir)).join("settings.json"),
@@ -1525,8 +1563,8 @@ fn resolve_pi_project_trusted(cwd: &str, home_dir: &Path, agent_dir: &Path) -> b
         .and_then(|record| record.get("defaultProjectTrust"))
         .and_then(Value::as_str)
     {
-        Some("always") => true,
-        _ => false,
+        Some("always") => Ok(true),
+        _ => Ok(false),
     }
 }
 
@@ -2164,7 +2202,7 @@ fn native_pi_skills_with_environment(
     agent_dir: &Path,
     environment: &[(String, String)],
 ) -> Result<Vec<Value>, String> {
-    let project_trusted = resolve_pi_project_trusted(cwd, home_dir, agent_dir);
+    let project_trusted = resolve_pi_project_trusted(cwd, home_dir, agent_dir)?;
     let resources = pi_skill_resources(cwd, home_dir, agent_dir, project_trusted, environment)?;
     let mut out = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
@@ -5823,7 +5861,7 @@ mod tests {
     fn write_pi_trust(agent_dir: &Path, decisions: &[(&Path, bool)]) {
         let mut record = serde_json::Map::new();
         for (path, trusted) in decisions {
-            record.insert(pi_trust_key(path), Value::Bool(*trusted));
+            record.insert(pi_trust_store_key(path), Value::Bool(*trusted));
         }
         fs::create_dir_all(agent_dir).expect("create agent dir");
         fs::write(
@@ -5831,6 +5869,10 @@ mod tests {
             Value::Object(record).to_string(),
         )
         .expect("write pi trust store");
+    }
+
+    fn pi_project_trusted(cwd: &str, home_dir: &Path, agent_dir: &Path) -> bool {
+        resolve_pi_project_trusted(cwd, home_dir, agent_dir).expect("resolve project trust")
     }
 
     #[test]
@@ -6070,7 +6112,7 @@ mod tests {
             "name: home-agents\ndescription: Home agents",
         );
 
-        assert!(!resolve_pi_project_trusted(
+        assert!(!pi_project_trusted(
             &cwd.to_string_lossy(),
             &home,
             &agent_dir
@@ -6082,7 +6124,7 @@ mod tests {
         );
 
         write_pi_trust(&agent_dir, &[(&cwd, true)]);
-        assert!(resolve_pi_project_trusted(
+        assert!(pi_project_trusted(
             &cwd.to_string_lossy(),
             &home,
             &agent_dir
@@ -6110,13 +6152,13 @@ mod tests {
         );
 
         write_pi_trust(&agent_dir, &[(&root, true)]);
-        assert!(resolve_pi_project_trusted(
+        assert!(pi_project_trusted(
             &cwd.to_string_lossy(),
             &home,
             &agent_dir
         ));
         write_pi_trust(&agent_dir, &[(&root, true), (&cwd, false)]);
-        assert!(!resolve_pi_project_trusted(
+        assert!(!pi_project_trusted(
             &cwd.to_string_lossy(),
             &home,
             &agent_dir
@@ -6128,7 +6170,7 @@ mod tests {
             json!({"defaultProjectTrust": "always", "skills": ["user-extra"]}).to_string(),
         )
         .expect("write always trust settings");
-        assert!(resolve_pi_project_trusted(
+        assert!(pi_project_trusted(
             &cwd.to_string_lossy(),
             &home,
             &agent_dir
@@ -6138,7 +6180,7 @@ mod tests {
             json!({"defaultProjectTrust": "never", "skills": ["user-extra"]}).to_string(),
         )
         .expect("write never trust settings");
-        assert!(!resolve_pi_project_trusted(
+        assert!(!pi_project_trusted(
             &cwd.to_string_lossy(),
             &home,
             &agent_dir
@@ -6148,7 +6190,7 @@ mod tests {
             json!({"defaultProjectTrust": "ask", "skills": ["user-extra"]}).to_string(),
         )
         .expect("write ask trust settings");
-        assert!(!resolve_pi_project_trusted(
+        assert!(!pi_project_trusted(
             &cwd.to_string_lossy(),
             &home,
             &agent_dir
@@ -6160,11 +6202,133 @@ mod tests {
             &bare.to_string_lossy(),
             &home
         ));
-        assert!(resolve_pi_project_trusted(
+        assert!(pi_project_trusted(
             &bare.to_string_lossy(),
             &home,
             &agent_dir
         ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_project_trust_store_rejects_malformed_or_unreadable_state() {
+        let root = test_root("pi-trust-invalid");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&agent_dir).expect("create agent dir");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(cwd.join(".pi")).expect("create project config dir");
+        fs::write(cwd.join(".pi").join("settings.json"), "{}").expect("write project settings");
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({"defaultProjectTrust": "always"}).to_string(),
+        )
+        .expect("write always trust setting");
+        let trust_path = agent_dir.join("trust.json");
+
+        let missing = resolve_pi_project_trusted(&cwd.to_string_lossy(), &home, &agent_dir)
+            .expect("missing trust store falls back to defaultProjectTrust");
+        assert!(missing);
+
+        fs::write(&trust_path, "{not json").expect("write malformed trust store");
+        let error = resolve_pi_project_trusted(&cwd.to_string_lossy(), &home, &agent_dir)
+            .expect_err("malformed trust JSON must fail trust resolution");
+        assert!(
+            error.starts_with(&format!("Failed to read trust store {}", trust_path.display())),
+            "{error}"
+        );
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &[],
+        )
+        .expect_err("malformed trust JSON must fail skill discovery");
+        assert!(
+            error.starts_with(&format!("Failed to read trust store {}", trust_path.display())),
+            "{error}"
+        );
+
+        for invalid in ["null", "[]", "\"trusted\"", "true", "42"] {
+            fs::write(&trust_path, invalid).expect("write non-object trust store");
+            let error = resolve_pi_project_trusted(&cwd.to_string_lossy(), &home, &agent_dir)
+                .expect_err("non-object trust store must fail trust resolution");
+            assert_eq!(
+                error,
+                format!(
+                    "Invalid trust store {}: expected an object",
+                    trust_path.display()
+                )
+            );
+        }
+
+        let key = pi_trust_store_key(&cwd);
+        let unrelated = pi_trust_store_key(&root.join("elsewhere"));
+        let mut invalid_record = serde_json::Map::new();
+        invalid_record.insert(key.clone(), Value::Bool(true));
+        invalid_record.insert(unrelated.clone(), Value::String("yes".to_string()));
+        fs::write(&trust_path, Value::Object(invalid_record).to_string())
+            .expect("write trust store with invalid value");
+        let error = resolve_pi_project_trusted(&cwd.to_string_lossy(), &home, &agent_dir)
+            .expect_err("invalid trust value must fail trust resolution");
+        assert_eq!(
+            error,
+            format!(
+                "Invalid trust store {}: value for {} must be true, false, or null",
+                trust_path.display(),
+                serde_json::to_string(&unrelated).expect("serialize trust key")
+            )
+        );
+
+        let mut null_record = serde_json::Map::new();
+        null_record.insert(key.clone(), Value::Null);
+        fs::write(&trust_path, Value::Object(null_record).to_string())
+            .expect("write null trust entry");
+        assert!(
+            resolve_pi_project_trusted(&cwd.to_string_lossy(), &home, &agent_dir)
+                .expect("null trust entry falls back to defaultProjectTrust")
+        );
+
+        let parent_key = pi_trust_store_key(&root);
+        let mut parent_record = serde_json::Map::new();
+        parent_record.insert(parent_key, Value::Bool(true));
+        parent_record.insert(key.clone(), Value::Null);
+        fs::write(&trust_path, Value::Object(parent_record).to_string())
+            .expect("write null trust entry with trusted parent");
+        assert!(
+            resolve_pi_project_trusted(&cwd.to_string_lossy(), &home, &agent_dir)
+                .expect("null trust entry does not override trusted ancestor")
+        );
+
+        let mut bom_record = serde_json::Map::new();
+        bom_record.insert(key.clone(), Value::Bool(true));
+        fs::write(
+            &trust_path,
+            format!("\u{feff}{}", Value::Object(bom_record)),
+        )
+        .expect("write BOM-prefixed trust store");
+        assert!(
+            resolve_pi_project_trusted(&cwd.to_string_lossy(), &home, &agent_dir)
+                .expect("BOM-prefixed trust store resolves")
+        );
+
+        fs::remove_file(&trust_path).expect("remove trust file");
+        fs::create_dir(&trust_path).expect("replace trust store with directory");
+        let error = resolve_pi_project_trusted(&cwd.to_string_lossy(), &home, &agent_dir)
+            .expect_err("unreadable trust store must fail trust resolution");
+        assert!(
+            error.starts_with(&format!("Failed to read trust store {}", trust_path.display())),
+            "{error}"
+        );
+
+        let bare = root.join("bare");
+        fs::create_dir_all(bare.join(".pi")).expect("create bare pi dir");
+        assert!(
+            resolve_pi_project_trusted(&bare.to_string_lossy(), &home, &agent_dir)
+                .expect("project without trust-requiring resources skips trust store")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
