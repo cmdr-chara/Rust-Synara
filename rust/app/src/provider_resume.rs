@@ -34,16 +34,17 @@ pub(crate) fn imported_session_id(
     thread_id: &str,
     provider: &str,
 ) -> Option<String> {
-    let (cursor_json, runtime_payload, provider_instance_id): (
+    let (cursor_json, runtime_payload, provider_instance_id, provider_name): (
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
     ) = conn
         .query_row(
-            "SELECT resume_cursor_json, runtime_payload_json, provider_instance_id \
+            "SELECT resume_cursor_json, runtime_payload_json, provider_instance_id, provider_name \
              FROM provider_session_runtime WHERE thread_id = ?1",
             rusqlite::params![thread_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .ok()?;
     let cursor_json = cursor_json?;
@@ -64,8 +65,166 @@ pub(crate) fn imported_session_id(
         if !codex_cursor_compatible(persisted_identity, current_identity.as_deref()) {
             return None;
         }
+    } else if provider == "claudeAgent" {
+        let payload = runtime_payload
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        let launch = current_claude_launch(
+            conn,
+            thread_id,
+            runtime_payload.as_deref(),
+            provider_instance_id.as_deref(),
+        );
+        if !claude_cursor_compatible(payload.as_ref(), provider_name.as_deref(), launch.as_ref()) {
+            return None;
+        }
     }
     session_id_from_cursor(provider, &cursor_json)
+}
+
+struct CurrentClaudeLaunch {
+    binding_instance_id: String,
+    instance_id: String,
+    identity: Option<String>,
+    options: Option<Value>,
+}
+
+fn current_claude_launch(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    runtime_payload: Option<&str>,
+    provider_instance_id: Option<&str>,
+) -> Option<CurrentClaudeLaunch> {
+    let settings = crate::server_settings::current();
+    let model_selection_raw: Option<String> = conn
+        .query_row(
+            "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
+            rusqlite::params![thread_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    let model_selection = model_selection_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let payload = runtime_payload.and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let non_empty = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let stored_instance_id = non_empty(provider_instance_id)
+        .or_else(|| {
+            payload
+                .as_ref()
+                .and_then(|value| value.get("providerInstanceId"))
+                .and_then(Value::as_str)
+                .and_then(|value| non_empty(Some(value)))
+        })
+        .or_else(|| {
+            payload
+                .as_ref()
+                .and_then(|value| value.pointer("/modelSelection/instanceId"))
+                .and_then(Value::as_str)
+                .and_then(|value| non_empty(Some(value)))
+        })
+        .or_else(|| {
+            model_selection
+                .as_ref()
+                .and_then(|value| value.get("instanceId"))
+                .and_then(Value::as_str)
+                .and_then(|value| non_empty(Some(value)))
+        });
+    let binding_instance_id =
+        stored_instance_id.unwrap_or_else(|| "claudeAgent".to_string());
+    let instance = crate::provider_instances::resolve_instance(
+        &settings,
+        Some(&binding_instance_id),
+        Some("claudeAgent"),
+    )?;
+    if instance.driver != "claudeAgent" {
+        return None;
+    }
+    let base_env: Vec<(String, String)> = std::env::vars().collect();
+    let home_dir = crate::server_lifecycle::canonical_workspace_roots()
+        .0
+        .to_string_lossy()
+        .into_owned();
+    let identity = crate::usage_limit_binding::claude_continuation_identity_for_instance(
+        crate::usage_limit_binding::current_platform(),
+        &base_env,
+        &home_dir,
+        &instance,
+    );
+    let options = crate::usage_limit_binding::claude_provider_start_options(&instance);
+    Some(CurrentClaudeLaunch {
+        binding_instance_id,
+        instance_id: instance.instance_id,
+        identity,
+        options,
+    })
+}
+
+fn persisted_claude_launch_matches(
+    payload: Option<&Value>,
+    runtime_provider_name: Option<&str>,
+    launch: &CurrentClaudeLaunch,
+) -> bool {
+    if runtime_provider_name != Some("claudeAgent")
+        || launch.binding_instance_id != launch.instance_id
+    {
+        return false;
+    }
+    let persisted_options = payload
+        .and_then(|value| value.get("providerOptions"))
+        .filter(|value| value.is_object());
+    let persisted_redacted =
+        persisted_options.map(crate::orchestration_engine::sanitize_provider_options);
+    let current_redacted = launch
+        .options
+        .as_ref()
+        .map(crate::orchestration_engine::sanitize_provider_options);
+    if crate::usage_limit_binding::claude_continuation_owning_options(persisted_redacted.as_ref())
+        != crate::usage_limit_binding::claude_continuation_owning_options(current_redacted.as_ref())
+    {
+        return false;
+    }
+    let persisted_fingerprint = payload
+        .and_then(|value| value.get("providerOptionsCredentialsFingerprint"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let current_fingerprint = crate::usage_limit_binding::credentials_fingerprint_for_provider(
+        "claudeAgent",
+        launch.options.as_ref(),
+    );
+    persisted_fingerprint == current_fingerprint.as_deref()
+}
+
+fn claude_cursor_compatible(
+    payload: Option<&Value>,
+    runtime_provider_name: Option<&str>,
+    launch: Option<&CurrentClaudeLaunch>,
+) -> bool {
+    if runtime_provider_name != Some("claudeAgent") {
+        return false;
+    }
+    let persisted_identity = payload
+        .and_then(|value| value.get("continuationIdentity"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let launch_matches = launch
+        .map(|launch| persisted_claude_launch_matches(payload, runtime_provider_name, launch))
+        .unwrap_or(false);
+    match persisted_identity {
+        Some(persisted) => {
+            launch
+                .and_then(|launch| launch.identity.as_deref())
+                .is_some_and(|current| current == persisted)
+                && launch_matches
+        }
+        None => launch_matches,
+    }
 }
 
 fn current_codex_continuation_identity(
@@ -179,6 +338,119 @@ mod tests {
         assert!(codex_cursor_compatible(None, Some(&overlay)));
         assert!(codex_cursor_compatible(None, None));
         assert!(!codex_cursor_compatible(Some(&overlay), Some(&shared)));
+    }
+
+    #[test]
+    fn claude_cursor_compatibility_matches_upstream_identity_and_launch_rules() {
+        let identity = "claudeAgent:/home/user/.claude";
+        let launch = CurrentClaudeLaunch {
+            binding_instance_id: "claudeAgent".to_string(),
+            instance_id: "claudeAgent".to_string(),
+            identity: Some(identity.to_string()),
+            options: None,
+        };
+        let matching = serde_json::json!({"continuationIdentity": identity});
+        assert!(claude_cursor_compatible(
+            Some(&matching),
+            Some("claudeAgent"),
+            Some(&launch)
+        ));
+        assert!(claude_cursor_compatible(
+            Some(&serde_json::json!({})),
+            Some("claudeAgent"),
+            Some(&launch)
+        ));
+        assert!(!claude_cursor_compatible(
+            Some(&matching),
+            Some("codex"),
+            Some(&launch)
+        ));
+
+        let mismatched = CurrentClaudeLaunch {
+            binding_instance_id: "claudeAgent".to_string(),
+            instance_id: "claudeAgent".to_string(),
+            identity: Some("claudeAgent:/other/.claude".to_string()),
+            options: None,
+        };
+        assert!(!claude_cursor_compatible(
+            Some(&matching),
+            Some("claudeAgent"),
+            Some(&mismatched)
+        ));
+
+        let wrong_instance = CurrentClaudeLaunch {
+            binding_instance_id: "claude_work".to_string(),
+            instance_id: "claudeAgent".to_string(),
+            identity: Some(identity.to_string()),
+            options: None,
+        };
+        assert!(!claude_cursor_compatible(
+            Some(&matching),
+            Some("claudeAgent"),
+            Some(&wrong_instance)
+        ));
+
+        let home_options = Some(serde_json::json!({
+            "claudeAgent": {"homePath": "/a", "environment": {}}
+        }));
+        let launch_with_home = CurrentClaudeLaunch {
+            binding_instance_id: "claudeAgent".to_string(),
+            instance_id: "claudeAgent".to_string(),
+            identity: Some(identity.to_string()),
+            options: home_options.clone(),
+        };
+        let same_launch = serde_json::json!({
+            "continuationIdentity": identity,
+            "providerOptions": {
+                "claudeAgent": {
+                    "homePath": "/a",
+                    "environment": {},
+                    "enableArtifacts": true,
+                    "binaryPath": "claude"
+                }
+            }
+        });
+        assert!(claude_cursor_compatible(
+            Some(&same_launch),
+            Some("claudeAgent"),
+            Some(&launch_with_home)
+        ));
+        let changed_home = serde_json::json!({
+            "continuationIdentity": identity,
+            "providerOptions": {"claudeAgent": {"homePath": "/b"}}
+        });
+        assert!(!claude_cursor_compatible(
+            Some(&changed_home),
+            Some("claudeAgent"),
+            Some(&launch_with_home)
+        ));
+        assert!(!claude_cursor_compatible(
+            Some(&serde_json::json!({"providerOptions": {"claudeAgent": {"homePath": "/a"}}})),
+            Some("claudeAgent"),
+            Some(&launch_with_home)
+        ));
+        let wrong_fingerprint = serde_json::json!({
+            "continuationIdentity": identity,
+            "providerOptions": {"claudeAgent": {"homePath": "/a", "environment": {}}},
+            "providerOptionsCredentialsFingerprint": "different"
+        });
+        assert!(!claude_cursor_compatible(
+            Some(&wrong_fingerprint),
+            Some("claudeAgent"),
+            Some(&launch_with_home)
+        ));
+
+        let custom_binary = serde_json::json!({
+            "continuationIdentity": identity,
+            "providerOptions": {
+                "claudeAgent": {"homePath": "/a", "environment": {}, "binaryPath": "/custom/claude"}
+            }
+        });
+        assert!(!claude_cursor_compatible(
+            Some(&custom_binary),
+            Some("claudeAgent"),
+            Some(&launch_with_home)
+        ));
     }
 
     #[test]

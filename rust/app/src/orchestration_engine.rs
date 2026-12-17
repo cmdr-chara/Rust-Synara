@@ -2663,6 +2663,33 @@ fn import_thread(payload: &Value) -> Result<Value, WsErr> {
         runtime_payload["continuationIdentity"] =
             identity.map(Value::String).unwrap_or(Value::Null);
     }
+    if provider_key == "claudeAgent" {
+        let base_env: Vec<(String, String)> = std::env::vars().collect();
+        let home_dir = crate::server_lifecycle::canonical_workspace_roots()
+            .0
+            .to_string_lossy()
+            .into_owned();
+        let identity = crate::usage_limit_binding::claude_continuation_identity_for_instance(
+            crate::usage_limit_binding::current_platform(),
+            &base_env,
+            &home_dir,
+            &selected_instance,
+        );
+        runtime_payload["continuationIdentity"] =
+            identity.map(Value::String).unwrap_or(Value::Null);
+        let options =
+            crate::usage_limit_binding::claude_provider_start_options(&selected_instance);
+        let fingerprint = crate::usage_limit_binding::credentials_fingerprint_for_provider(
+            "claudeAgent",
+            options.as_ref(),
+        );
+        runtime_payload["providerOptions"] = options
+            .as_ref()
+            .map(sanitize_provider_options)
+            .unwrap_or(Value::Null);
+        runtime_payload["providerOptionsCredentialsFingerprint"] =
+            fingerprint.map(Value::String).unwrap_or(Value::Null);
+    }
     conn.execute(
         "INSERT INTO provider_session_runtime (thread_id, provider_name, adapter_key, status, last_seen_at, resume_cursor_json, provider_instance_id, runtime_payload_json) VALUES (?1, ?2, ?2, 'stopped', ?3, ?4, ?5, ?6) ON CONFLICT(thread_id) DO UPDATE SET provider_name = excluded.provider_name, adapter_key = excluded.adapter_key, resume_cursor_json = excluded.resume_cursor_json, last_seen_at = excluded.last_seen_at, provider_instance_id = excluded.provider_instance_id, runtime_payload_json = excluded.runtime_payload_json",
         params![

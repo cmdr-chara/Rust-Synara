@@ -1486,6 +1486,246 @@ pub(crate) fn codex_continuation_identity_for_instance(
     codex_continuation_identity(&input)
 }
 
+/// Upstream `providerStartOptionsFromInstance` for `claudeAgent`, limited to
+/// the start options that define a native Claude storage boundary. The result
+/// is the wrapped `{ "claudeAgent": { ... } }` start-options document used for
+/// persistence and launch-equality checks, or `None` when the instance
+/// exposes no start options at all.
+pub(crate) fn claude_provider_start_options(
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<Value> {
+    if instance.driver != "claudeAgent" {
+        return None;
+    }
+    let config = &instance.config;
+    let binary_path = trim_config_string(config, "binaryPath").filter(|value| value != "claude");
+    let home_path = trim_config_string(config, "homePath");
+    let config_dir = trim_config_string(config, "configDir")
+        .or_else(|| trim_config_string(config, "profileDir"));
+    let secure_storage_dir = trim_config_string(config, "secureStorageDir");
+    let environment_present = instance.has_environment
+        || !instance.environment.is_empty()
+        || config_dir.is_some()
+        || secure_storage_dir.is_some();
+    let mut claude = Map::new();
+    if environment_present {
+        let mut environment = Map::new();
+        for (key, value) in &instance.environment {
+            environment.insert(key.clone(), Value::String(value.clone()));
+        }
+        if let Some(config_dir) = config_dir.as_deref() {
+            environment.insert(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                Value::String(config_dir.to_string()),
+            );
+        }
+        if let Some(dir) = secure_storage_dir.as_deref() {
+            environment.insert(
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR".to_string(),
+                Value::String(dir.to_string()),
+            );
+        }
+        claude.insert("environment".to_string(), Value::Object(environment));
+    }
+    if let Some(binary_path) = binary_path {
+        claude.insert("binaryPath".to_string(), Value::String(binary_path));
+    }
+    if let Some(home_path) = home_path {
+        claude.insert("homePath".to_string(), Value::String(home_path));
+    }
+    if claude.is_empty() {
+        None
+    } else {
+        Some(json!({ "claudeAgent": Value::Object(claude) }))
+    }
+}
+
+/// Upstream `providerContinuationIdentity` for `claudeAgent`. An explicit
+/// `homePath` deliberately drops an inherited `CLAUDE_CONFIG_DIR`; without
+/// one the final merged environment remains authoritative. Both the home and
+/// a configured Claude root expand account-home shorthand relative to their
+/// effective base home, then resolve through the shared canonical path
+/// identity.
+pub(crate) fn claude_continuation_identity(
+    platform: &str,
+    base_env: &[(String, String)],
+    home_dir: &str,
+    options: Option<&Value>,
+) -> String {
+    format!(
+        "claudeAgent:{}",
+        resolve_codex_path_identity(
+            platform,
+            &claude_storage_root_path(platform, base_env, home_dir, options)
+        )
+    )
+}
+
+/// The Claude storage root before canonical path identity: an explicit
+/// `homePath` deliberately drops an inherited `CLAUDE_CONFIG_DIR`; without
+/// one the final merged environment remains authoritative. Both the home and
+/// a configured Claude root expand account-home shorthand relative to their
+/// effective base home.
+pub(crate) fn claude_storage_root_path(
+    platform: &str,
+    base_env: &[(String, String)],
+    home_dir: &str,
+    options: Option<&Value>,
+) -> String {
+    let claude = options.and_then(|value| value.get("claudeAgent"));
+    let home_path = claude
+        .and_then(|value| value.get("homePath"))
+        .and_then(Value::as_str);
+    let start_environment: Vec<(String, String)> = claude
+        .and_then(|value| value.get("environment"))
+        .and_then(Value::as_object)
+        .map(|environment| {
+            environment
+                .iter()
+                .filter_map(|(key, value)| {
+                    value
+                        .as_str()
+                        .map(|value| (key.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut env = base_env.to_vec();
+    for (key, value) in &start_environment {
+        env_set(platform, &mut env, key, value.clone());
+    }
+    let explicit_home = home_path.map(str::trim).filter(|value| !value.is_empty());
+    let configured_root = if explicit_home.is_some() {
+        env_get(platform, &start_environment, "CLAUDE_CONFIG_DIR")
+    } else {
+        env_get(platform, &env, "CLAUDE_CONFIG_DIR")
+    }
+    .map(str::trim)
+    .filter(|value| !value.is_empty())
+    .map(str::to_string);
+    let effective_home = match explicit_home {
+        Some(home) => expand_account_home(home, home_dir),
+        None => env_get(platform, &env, "HOME")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| home_dir.to_string()),
+    };
+    match configured_root {
+        Some(root) => expand_account_home(&root, &effective_home),
+        None => Path::new(&effective_home)
+            .join(".claude")
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+/// Resolve a Claude continuation identity from the current provider instance
+/// and process environment, mirroring upstream `providerStartOptionsFromInstance`
+/// followed by `providerContinuationIdentity`.
+pub(crate) fn claude_continuation_identity_for_instance(
+    platform: &str,
+    base_env: &[(String, String)],
+    home_dir: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<String> {
+    if instance.driver != "claudeAgent" {
+        return None;
+    }
+    let options = claude_provider_start_options(instance);
+    Some(claude_continuation_identity(
+        platform,
+        base_env,
+        home_dir,
+        options.as_ref(),
+    ))
+}
+
+/// Continuation-owning Claude launch options: behavior-only settings and the
+/// default `claude` executable name do not distinguish a native session store.
+pub(crate) fn claude_continuation_owning_options(options: Option<&Value>) -> Option<Value> {
+    let claude = options?.get("claudeAgent")?.as_object()?;
+    let mut owning = Map::new();
+    for (key, value) in claude {
+        match key.as_str() {
+            "enableArtifacts" | "maxThinkingTokens" | "permissionMode" => continue,
+            "binaryPath" => {
+                let default_executable = value
+                    .as_str()
+                    .map(str::trim)
+                    .is_none_or(|path| path.is_empty() || path == "claude");
+                if default_executable {
+                    continue;
+                }
+                owning.insert(key.clone(), value.clone());
+            }
+            _ => {
+                owning.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if owning.is_empty() {
+        None
+    } else {
+        Some(Value::Object(owning))
+    }
+}
+
+const PROVIDER_OPTIONS_FINGERPRINT_HMAC_SECRET: &str = "provider-options-fingerprint-hmac-key";
+
+/// Upstream `credentialsFingerprintForProvider`: the fingerprint protects
+/// resume decisions from credential-only environment changes without ever
+/// persisting the secret values themselves.
+pub(crate) fn credentials_fingerprint_for_provider(
+    provider: &str,
+    options: Option<&Value>,
+) -> Option<String> {
+    let provider_options = options?.get(provider)?.as_object()?;
+    let mut environment_entries: Vec<(String, String)> = provider_options
+        .get("environment")
+        .and_then(Value::as_object)
+        .map(|environment| {
+            environment
+                .iter()
+                .filter_map(|(key, value)| {
+                    value
+                        .as_str()
+                        .map(|value| (key.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    environment_entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let server_password = provider_options
+        .get("serverPassword")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if environment_entries.is_empty() && server_password.is_none() {
+        return None;
+    }
+    let payload = json!({
+        "environment": environment_entries
+            .iter()
+            .map(|(key, value)| json!([key, value]))
+            .collect::<Vec<_>>(),
+        "serverPassword": server_password,
+    });
+    let message = serde_json::to_string(&payload).ok()?;
+    let key = provider_fingerprint_hmac_key()?;
+    let digest = crate::auth_sessions::hmac_sha256(&key, message.as_bytes());
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn provider_fingerprint_hmac_key() -> Option<Vec<u8>> {
+    static KEY_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = KEY_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .ok()?;
+    crate::server_secrets::get_or_create_secret(PROVIDER_OPTIONS_FINGERPRINT_HMAC_SECRET).ok()
+}
+
 pub(crate) fn current_platform() -> &'static str {
     if cfg!(target_os = "macos") {
         "darwin"
@@ -4871,5 +5111,263 @@ mod tests {
         fs::remove_file(overlay.join("auth.json")).unwrap();
         fs::write(overlay.join("auth.json"), codex_auth_json("acct-overlay")).unwrap();
         assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_some());
+    }
+
+    #[test]
+    fn claude_continuation_identity_matches_upstream_home_spellings() {
+        let fixture = Fixture::new("claude-identity-spellings");
+        let home = fixture.home.to_string_lossy().into_owned();
+        let env = fixture.env();
+        let expected_home = fixture.home.join(".claude-work");
+        let expected_root = expected_home.join(".claude");
+        let expected = format!(
+            "claudeAgent:{}",
+            resolve_codex_path_identity(host_platform(), expected_root.to_string_lossy().as_ref())
+        );
+        let windows_spelling = json!({"claudeAgent": {"homePath": "~\\.claude-work"}});
+        let unix_spelling = json!({"claudeAgent": {"homePath": "~/.claude-work"}});
+        let absolute_spelling = json!({
+            "claudeAgent": {"homePath": expected_home.to_string_lossy()}
+        });
+        assert_eq!(
+            claude_continuation_identity(host_platform(), &env, &home, Some(&windows_spelling)),
+            expected
+        );
+        assert_eq!(
+            claude_continuation_identity(host_platform(), &env, &home, Some(&unix_spelling)),
+            expected
+        );
+        assert_eq!(
+            claude_continuation_identity(host_platform(), &env, &home, Some(&absolute_spelling)),
+            expected
+        );
+
+        let default_root = fixture.home.join(".claude");
+        let default_expected = format!(
+            "claudeAgent:{}",
+            resolve_codex_path_identity(host_platform(), default_root.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            claude_continuation_identity(host_platform(), &env, &home, None),
+            default_expected
+        );
+        assert_eq!(
+            claude_continuation_identity(host_platform(), &[], &home, None),
+            default_expected
+        );
+
+        let other_home = fixture.root.join("other-home");
+        fs::create_dir_all(&other_home).unwrap();
+        let mut other_env = env.clone();
+        other_env.push((
+            "HOME".to_string(),
+            other_home.to_string_lossy().into_owned(),
+        ));
+        let other_expected = format!(
+            "claudeAgent:{}",
+            resolve_codex_path_identity(
+                host_platform(),
+                other_home.join(".claude").to_string_lossy().as_ref()
+            )
+        );
+        assert_eq!(
+            claude_continuation_identity(host_platform(), &other_env, &home, None),
+            other_expected
+        );
+    }
+
+    #[test]
+    fn claude_continuation_identity_matches_claude_config_dir_precedence() {
+        let fixture = Fixture::new("claude-identity-precedence");
+        let home = fixture.home.to_string_lossy().into_owned();
+        let inherited = fixture.root.join("inherited");
+        let base_env = vec![
+            ("HOME".to_string(), home.clone()),
+            (
+                "CLAUDE_CONFIG_DIR".to_string(),
+                inherited.to_string_lossy().into_owned(),
+            ),
+        ];
+        let explicit_home = json!({"claudeAgent": {"homePath": "~/work-home"}});
+        let explicit_root = fixture.home.join("work-home").join(".claude");
+        assert_eq!(
+            claude_continuation_identity(
+                host_platform(),
+                &base_env,
+                &home,
+                Some(&explicit_home)
+            ),
+            format!(
+                "claudeAgent:{}",
+                resolve_codex_path_identity(
+                    host_platform(),
+                    explicit_root.to_string_lossy().as_ref()
+                )
+            )
+        );
+
+        let explicit_home_env = json!({
+            "claudeAgent": {
+                "homePath": "~/work-home",
+                "environment": {"CLAUDE_CONFIG_DIR": "~/custom-cfg"}
+            }
+        });
+        let explicit_config_root = fixture.home.join("work-home").join("custom-cfg");
+        assert_eq!(
+            claude_continuation_identity(
+                host_platform(),
+                &base_env,
+                &home,
+                Some(&explicit_home_env)
+            ),
+            format!(
+                "claudeAgent:{}",
+                resolve_codex_path_identity(
+                    host_platform(),
+                    explicit_config_root.to_string_lossy().as_ref()
+                )
+            )
+        );
+
+        let inherited_options = json!({"claudeAgent": {}});
+        assert_eq!(
+            claude_continuation_identity(
+                host_platform(),
+                &base_env,
+                &home,
+                Some(&inherited_options)
+            ),
+            format!(
+                "claudeAgent:{}",
+                resolve_codex_path_identity(host_platform(), inherited.to_string_lossy().as_ref())
+            )
+        );
+
+        let selected_env = json!({
+            "claudeAgent": {
+                "environment": {"CLAUDE_CONFIG_DIR": "~/selected-cfg"}
+            }
+        });
+        let selected_root = fixture.home.join("selected-cfg");
+        assert_eq!(
+            claude_continuation_identity(
+                host_platform(),
+                &base_env,
+                &home,
+                Some(&selected_env)
+            ),
+            format!(
+                "claudeAgent:{}",
+                resolve_codex_path_identity(
+                    host_platform(),
+                    selected_root.to_string_lossy().as_ref()
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn claude_continuation_identity_for_instance_maps_claude_start_options() {
+        let fixture = Fixture::new("claude-identity-instance");
+        let home = fixture.home.to_string_lossy().into_owned();
+        let env = fixture.env();
+        let settings = json!({
+            "providers": {
+                "claudeAgent": {"enabled": true, "homePath": "~/claude-home"}
+            },
+            "providerInstances": {}
+        });
+        let instance = crate::provider_instances::derive_instances(&settings)
+            .into_iter()
+            .find(|candidate| candidate.driver == "claudeAgent" && candidate.is_default)
+            .unwrap();
+        assert_eq!(
+            claude_provider_start_options(&instance),
+            Some(json!({"claudeAgent": {"homePath": "~/claude-home"}}))
+        );
+        let expected_root = fixture.home.join("claude-home").join(".claude");
+        assert_eq!(
+            claude_continuation_identity_for_instance(host_platform(), &env, &home, &instance),
+            Some(format!(
+                "claudeAgent:{}",
+                resolve_codex_path_identity(
+                    host_platform(),
+                    expected_root.to_string_lossy().as_ref()
+                )
+            ))
+        );
+
+        let instance_settings = json!({
+            "providers": {"claudeAgent": {"enabled": true}},
+            "providerInstances": {
+                "claude_work": {
+                    "driver": "claudeAgent",
+                    "enabled": true,
+                    "config": {
+                        "binaryPath": "claude",
+                        "profileDir": "~/profile",
+                        "configDir": "~/cfg",
+                        "secureStorageDir": "~/secure",
+                        "homePath": "~/acct"
+                    },
+                    "environment": [{"name": "FOO", "value": "bar"}]
+                }
+            }
+        });
+        let work = crate::provider_instances::derive_instances(&instance_settings)
+            .into_iter()
+            .find(|candidate| candidate.instance_id == "claude_work")
+            .unwrap();
+        assert_eq!(
+            claude_provider_start_options(&work),
+            Some(json!({
+                "claudeAgent": {
+                    "environment": {
+                        "CLAUDE_CONFIG_DIR": "~/cfg",
+                        "CLAUDE_SECURESTORAGE_CONFIG_DIR": "~/secure",
+                        "FOO": "bar"
+                    },
+                    "homePath": "~/acct"
+                }
+            }))
+        );
+        let work_root = fixture.home.join("acct").join("cfg");
+        assert_eq!(
+            claude_continuation_identity_for_instance(host_platform(), &env, &home, &work),
+            Some(format!(
+                "claudeAgent:{}",
+                resolve_codex_path_identity(host_platform(), work_root.to_string_lossy().as_ref())
+            ))
+        );
+    }
+
+    #[test]
+    fn claude_continuation_owning_options_ignores_behavior_and_default_binary() {
+        let redacted = json!({
+            "claudeAgent": {
+                "homePath": "/a",
+                "environment": {},
+                "enableArtifacts": true,
+                "maxThinkingTokens": 4096,
+                "permissionMode": "acceptEdits",
+                "binaryPath": "claude"
+            }
+        });
+        assert_eq!(
+            claude_continuation_owning_options(Some(&redacted)),
+            Some(json!({"homePath": "/a", "environment": {}}))
+        );
+        let custom = json!({
+            "claudeAgent": {"homePath": "/a", "binaryPath": "/custom/claude"}
+        });
+        assert_eq!(
+            claude_continuation_owning_options(Some(&custom)),
+            Some(json!({"homePath": "/a", "binaryPath": "/custom/claude"}))
+        );
+        let behavior_only = json!({"claudeAgent": {"enableArtifacts": true}});
+        assert_eq!(
+            claude_continuation_owning_options(Some(&behavior_only)),
+            None
+        );
     }
 }

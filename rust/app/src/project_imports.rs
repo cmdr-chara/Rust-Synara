@@ -522,6 +522,34 @@ pub(crate) fn claude_config_dirs_for_import(instance_id: Option<&str>) -> Vec<St
             dirs.push(dir);
         }
     }
+    // Include the exact canonical storage root each matching Claude instance
+    // resolves for continuation identity, including provider-instance
+    // environment entries and explicit home precedence.
+    let settings = crate::server_settings::current();
+    let platform = crate::usage_limit_binding::current_platform();
+    let base_env: Vec<(String, String)> = std::env::vars().collect();
+    let home = crate::server_lifecycle::canonical_workspace_roots()
+        .0
+        .to_string_lossy()
+        .into_owned();
+    for instance in crate::provider_instances::derive_instances(&settings) {
+        if instance.driver != "claudeAgent" {
+            continue;
+        }
+        if instance_id.is_some_and(|id| id != instance.instance_id) {
+            continue;
+        }
+        if !instance.enabled && !instance.is_default {
+            continue;
+        }
+        let options = crate::usage_limit_binding::claude_provider_start_options(&instance);
+        dirs.push(crate::usage_limit_binding::claude_storage_root_path(
+            platform,
+            &base_env,
+            &home,
+            options.as_ref(),
+        ));
+    }
     dirs.sort();
     dirs.dedup();
     dirs
