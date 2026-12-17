@@ -204,20 +204,111 @@ fn hour_bucket(ms: f64) -> String {
     format!("{day}T{:02}:{:02}", mins / 60, mins % 60)
 }
 
-/// ISO-8601 `YYYY-MM-DDTHH:MM:SS.sssZ` for an epoch-ms instant.
-fn iso_of(ms: f64) -> String {
-    let (day, _) = local_day(ms, 0.0);
-    let sod = (ms as i64).rem_euclid(86_400_000);
-    format!(
-        "{day}T{:02}:{:02}:{:02}.{:03}Z",
-        sod / 3_600_000,
-        (sod / 60_000) % 60,
-        (sod / 1000) % 60,
-        sod % 1000
-    )
+const HEATMAP_WINDOW_DAYS: i64 = 274;
+const SKILL_RESULT_LIMIT: usize = 12;
+
+fn non_empty_string(value: &Value) -> Option<String> {
+    let text = value.as_str()?;
+    let trimmed = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-const HEATMAP_WINDOW_DAYS: i64 = 274;
+fn num_or_zero(value: &Value) -> f64 {
+    match value {
+        Value::Number(number) => number.as_f64().filter(|v| v.is_finite()).unwrap_or(0.0),
+        Value::String(text) => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0),
+        Value::Bool(flag) => {
+            if *flag {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Value::Null => 0.0,
+        _ => 0.0,
+    }
+}
+
+fn normalized_provider_kind(provider: Option<&str>, model: Option<&str>) -> String {
+    let provider_value = provider
+        .map(|value| Value::String(value.to_string()))
+        .unwrap_or(Value::Null);
+    let model_value = model.map(|value| Value::String(value.to_string()));
+    profilestats_rs::port::normalize_provider_kind(provider_value, model_value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn format_hour(hour: i64) -> String {
+    let normalized = ((hour % 24) + 24) % 24;
+    if normalized == 0 {
+        "12 AM".to_string()
+    } else if normalized == 12 {
+        "12 PM".to_string()
+    } else if normalized < 12 {
+        format!("{normalized} AM")
+    } else {
+        format!("{} PM", normalized - 12)
+    }
+}
+
+fn arc_name(start_hour: i64) -> &'static str {
+    if start_hour < 5 {
+        "Late-Night Dev Arc"
+    } else if start_hour < 9 {
+        "Early Bird Arc"
+    } else if start_hour < 12 {
+        "Morning Arc"
+    } else if start_hour < 17 {
+        "Afternoon Arc"
+    } else if start_hour < 21 {
+        "Evening Arc"
+    } else {
+        "Night Owl Arc"
+    }
+}
+
+fn compute_streaks(active_days_asc: &[String], today_key: &str) -> (i64, i64) {
+    if active_days_asc.is_empty() {
+        return (0, 0);
+    }
+    let set: HashSet<&str> = active_days_asc.iter().map(String::as_str).collect();
+    let mut longest = 0i64;
+    let mut run = 0i64;
+    let mut previous: Option<&str> = None;
+    for day in active_days_asc {
+        run = if previous.is_some_and(|prev| add_days_iso(prev, 1) == day.as_str()) {
+            run + 1
+        } else {
+            1
+        };
+        longest = longest.max(run);
+        previous = Some(day.as_str());
+    }
+    let yesterday = add_days_iso(today_key, -1);
+    let mut anchor = if set.contains(today_key) {
+        Some(today_key.to_string())
+    } else if set.contains(yesterday.as_str()) {
+        Some(yesterday)
+    } else {
+        None
+    };
+    let mut current = 0i64;
+    while let Some(day) = anchor {
+        if !set.contains(day.as_str()) {
+            break;
+        }
+        current += 1;
+        anchor = Some(add_days_iso(&day, -1));
+    }
+    (current, longest)
+}
 
 fn add_days_iso(day: &str, delta: i64) -> String {
     let ms = date_parse_ms(&Value::String(format!("{day}T00:00:00Z"))) + delta as f64 * 86_400_000.0;
@@ -1448,6 +1539,7 @@ fn get_profile_stats(payload: &Value) -> Result<Value, WsErr> {
         return Err(err("state.sqlite is unavailable"));
     };
     let conn = &state.conn;
+    let (today, _) = local_day(now_ms(), offset);
 
     // Activity: prompts per local day (live + deleted).
     let prompts = prompt_rows(conn, None, None);
@@ -1456,71 +1548,29 @@ fn get_profile_stats(payload: &Value) -> Result<Value, WsErr> {
     for row in &prompts {
         let ms = date_parse_ms(member(row, "createdAt"));
         if !ms.is_finite() {
+            // SQLite yields a NULL day and a NULL hour for unparsable timestamps;
+            // num(NULL) attributes them to hour 0 while the prompt still counts.
+            *hour_counts.entry(0).or_default() += 1.0;
             continue;
         }
         let (day, weekday) = local_day(ms, offset);
         day_counts.entry(day).or_insert((0.0, weekday)).0 += 1.0;
         let local_ms = ms + offset * 60_000.0;
-        let hour = ((local_ms / 3_600_000.0) as i64).rem_euclid(24);
+        let hour = ((local_ms / 3_600_000.0).floor() as i64).rem_euclid(24);
         *hour_counts.entry(hour).or_default() += 1.0;
     }
     let total_prompts = prompts.len() as f64;
     let total_threads = query_count(conn, "SELECT COUNT(*) FROM projection_threads")
         + query_count(conn, "SELECT COUNT(*) FROM profile_stats_deleted_threads");
 
-    let mut days: Vec<(String, i64, f64)> = day_counts
+    let heatmap = build_heatmap(&day_counts, &today);
+    let mut active_days: Vec<String> = day_counts
         .iter()
-        .map(|(d, (c, w))| (d.clone(), *w, *c))
+        .filter(|(_, (count, _))| *count > 0.0)
+        .map(|(day, _)| day.clone())
         .collect();
-    days.sort_by(|a, b| a.0.cmp(&b.0));
-    let sorted_active: Vec<f64> = {
-        let mut v: Vec<f64> = days.iter().map(|d| d.2).collect();
-        v.sort_by(|a, b| a.total_cmp(b));
-        v
-    };
-    let heatmap: Vec<Value> = days
-        .iter()
-        .map(|(d, w, c)| {
-            let intensity =
-                profilestats_rs::port::heatmap_intensity(*c, sorted_active.clone()).unwrap_or(0.0);
-            json!({"day": d, "count": c, "weekday": w, "intensity": intensity.max(0.0)})
-        })
-        .collect();
-
-    // Streaks over consecutive local days.
-    let day_set: HashSet<&String> = days.iter().map(|d| &d.0).collect();
-    let day_ms = |ymd: &str| -> f64 { date_parse_ms(&json!(format!("{ymd}T00:00:00Z"))) };
-    let mut longest = 0i64;
-    {
-        let mut run = 0i64;
-        let mut prev: Option<String> = None;
-        for (d, _, _) in &days {
-            let consecutive = prev
-                .as_deref()
-                .is_some_and(|p| (day_ms(d) - day_ms(p)).abs() < 86_400_000.0 * 1.5);
-            run = if consecutive { run + 1 } else { 1 };
-            longest = longest.max(run);
-            prev = Some(d.clone());
-        }
-    }
-    let (today, _) = local_day(now_ms(), offset);
-    let mut current = 0i64;
-    {
-        let mut cursor = today.clone();
-        // A streak still counts when today has no prompts yet but yesterday does.
-        if !day_set.contains(&cursor)
-            && let Some((d, _, _)) = days.last()
-            && (day_ms(&cursor) - day_ms(d)).abs() < 86_400_000.0 * 1.5
-        {
-            cursor = d.clone();
-        }
-        while day_set.contains(&cursor) {
-            current += 1;
-            cursor = match local_day(day_ms(&cursor) - 86_400_000.0, 0.0) {
-                (d, _) => d,
-            };
-        }
-    }
+    active_days.sort();
+    let (current, longest) = compute_streaks(&active_days, &today);
 
     // Provider/model usage from turn-start snapshots + deleted aggregates.
     let events = turn_start_events(conn);
@@ -1541,68 +1591,151 @@ fn get_profile_stats(payload: &Value) -> Result<Value, WsErr> {
     }
     for row in query_rows(
         conn,
-        "SELECT provider, NULL AS instanceId, model, reasoning, turn_count AS turnCount \
-         FROM profile_stats_deleted_turns",
+        "SELECT provider, COALESCE(provider_instance_id, provider) AS instanceId, model, reasoning, \
+         turn_count AS turnCount FROM profile_stats_deleted_turns",
     ) {
         turn_rows.push(row);
     }
-    // Merge identical (provider, instanceId, model) rows.
-    let mut merged: Vec<(String, String, String, String, f64)> = Vec::new();
+    struct ProviderModelCount {
+        provider: Option<String>,
+        instance_id: Option<String>,
+        model: Option<String>,
+        count: f64,
+    }
+    let mut provider_model_rows: Vec<ProviderModelCount> = Vec::new();
+    let mut provider_model_index: HashMap<(Option<String>, Option<String>, Option<String>), usize> =
+        HashMap::new();
+    let mut reasoning_rows: Vec<(String, f64)> = Vec::new();
+    let mut reasoning_index: HashMap<String, usize> = HashMap::new();
     for row in &turn_rows {
-        let provider = profilestats_rs::port::normalize_provider_kind(
-            member(row, "provider").clone(),
-            Some(member(row, "model").clone()),
-        )
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| "unknown".into());
-        let instance = str_field(row, "instanceId").unwrap_or_else(|| "unknown".into());
-        let model = str_field(row, "model").unwrap_or_else(|| "unknown".into());
-        let reasoning = str_field(row, "reasoning").unwrap_or_default();
-        let count = n(member(row, "turnCount")).max(0.0);
-        if count <= 0.0 {
-            continue;
-        }
-        match merged
-            .iter_mut()
-            .find(|r| r.0 == provider && r.1 == instance && r.2 == model && r.3 == reasoning)
-        {
-            Some(r) => r.4 += count,
-            None => merged.push((provider, instance, model, reasoning, count)),
-        }
-    }
-    let total_turns: f64 = merged.iter().map(|r| r.4).sum();
-    let mut provider_totals: Vec<(String, f64)> = Vec::new();
-    let mut reasoning_totals: Vec<(String, f64)> = Vec::new();
-    for (provider, _, _, reasoning, count) in &merged {
-        if provider != "unknown" {
-            match provider_totals.iter_mut().find(|p| &p.0 == provider) {
-                Some(p) => p.1 += count,
-                None => provider_totals.push((provider.clone(), *count)),
+        let count = num_or_zero(member(row, "turnCount"));
+        let raw_provider = non_empty_string(member(row, "provider"));
+        let model = non_empty_string(member(row, "model"));
+        let provider_kind = normalized_provider_kind(raw_provider.as_deref(), model.as_deref());
+        let provider = if provider_kind == "unknown" {
+            raw_provider.clone()
+        } else {
+            Some(provider_kind.clone())
+        };
+        let instance_id = non_empty_string(member(row, "instanceId"))
+            .or_else(|| raw_provider.clone())
+            .or_else(|| {
+                (provider_kind != "unknown").then(|| provider_kind.clone())
+            });
+        let key = (provider.clone(), instance_id.clone(), model.clone());
+        match provider_model_index.get(&key) {
+            Some(&index) => provider_model_rows[index].count += count,
+            None => {
+                provider_model_index.insert(key, provider_model_rows.len());
+                provider_model_rows.push(ProviderModelCount {
+                    provider,
+                    instance_id,
+                    model,
+                    count,
+                });
             }
         }
-        if !reasoning.is_empty() {
-            match reasoning_totals.iter_mut().find(|r| &r.0 == reasoning) {
-                Some(r) => r.1 += count,
-                None => reasoning_totals.push((reasoning.clone(), *count)),
+        if let Some(reasoning) = non_empty_string(member(row, "reasoning")) {
+            match reasoning_index.get(&reasoning) {
+                Some(&index) => reasoning_rows[index].1 += count,
+                None => {
+                    reasoning_index.insert(reasoning.clone(), reasoning_rows.len());
+                    reasoning_rows.push((reasoning, count));
+                }
             }
         }
     }
-    provider_totals.sort_by(|a, b| b.1.total_cmp(&a.1));
-    reasoning_totals.sort_by(|a, b| b.1.total_cmp(&a.1));
-    merged.sort_by(|a, b| b.4.total_cmp(&a.4));
-    let provider_models: Vec<Value> = merged
+    provider_model_rows.sort_by(|a, b| {
+        b.count
+            .total_cmp(&a.count)
+            .then_with(|| {
+                compare_text(
+                    a.provider.as_deref().unwrap_or(""),
+                    b.provider.as_deref().unwrap_or(""),
+                )
+            })
+            .then_with(|| {
+                compare_text(
+                    a.instance_id.as_deref().unwrap_or(""),
+                    b.instance_id.as_deref().unwrap_or(""),
+                )
+            })
+            .then_with(|| {
+                compare_text(
+                    a.model.as_deref().unwrap_or(""),
+                    b.model.as_deref().unwrap_or(""),
+                )
+            })
+    });
+    reasoning_rows.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| compare_text(&a.0, &b.0))
+    });
+    let total_model_turns: f64 = provider_model_rows
         .iter()
-        .map(|(p, i, m, _, c)| {
+        .fold(0.0, |sum, row| sum + row.count);
+    let provider_models: Vec<Value> = provider_model_rows
+        .iter()
+        .take(8)
+        .map(|row| {
+            let provider =
+                normalized_provider_kind(row.provider.as_deref(), row.model.as_deref());
+            let instance_id = normalize_provider_instance_id(row.instance_id.as_deref());
+            let model = row.model.clone().unwrap_or_else(|| "unknown".into());
             json!({
-                "provider": p,
-                "instanceId": i,
-                "model": m,
-                "turnCount": c,
-                "percent": if total_turns > 0.0 { c / total_turns * 100.0 } else { 0.0 },
+                "provider": provider,
+                "instanceId": instance_id,
+                "model": model,
+                "turnCount": row.count,
+                "percent": percent1(row.count, total_model_turns),
             })
         })
         .collect();
+
+    let mut provider_turn_counts: Vec<(String, f64)> = Vec::new();
+    let mut provider_turn_index: HashMap<String, usize> = HashMap::new();
+    for row in &provider_model_rows {
+        let provider = normalized_provider_kind(row.provider.as_deref(), row.model.as_deref());
+        if provider == "unknown" {
+            continue;
+        }
+        match provider_turn_index.get(&provider) {
+            Some(&index) => provider_turn_counts[index].1 += row.count,
+            None => {
+                provider_turn_index.insert(provider.clone(), provider_turn_counts.len());
+                provider_turn_counts.push((provider, row.count));
+            }
+        }
+    }
+    let total_known_provider_turns: f64 = provider_turn_counts
+        .iter()
+        .fold(0.0, |sum, p| sum + p.1);
+    let mut top_provider: Option<String> = None;
+    let mut top_provider_turns = 0.0;
+    for (provider, count) in &provider_turn_counts {
+        if *count > top_provider_turns {
+            top_provider = Some(provider.clone());
+            top_provider_turns = *count;
+        }
+    }
+    let top_provider_percent = match &top_provider {
+        Some(_) if total_known_provider_turns > 0.0 => {
+            Some(percent1(top_provider_turns, total_known_provider_turns))
+        }
+        _ => None,
+    };
+
+    let total_reasoned_selections: f64 = reasoning_rows
+        .iter()
+        .fold(0.0, |sum, row| sum + row.1);
+    let top_reasoning_row = reasoning_rows.first();
+    let top_reasoning = top_reasoning_row.map(|row| row.0.clone());
+    let top_reasoning_percent = match top_reasoning_row {
+        Some(row) if total_reasoned_selections > 0.0 => {
+            Some(percent1(row.1, total_reasoned_selections))
+        }
+        _ => None,
+    };
 
     // Skills: message skill/mention references + deleted aggregates.
     let skill_rows = query_rows(
@@ -1614,69 +1747,126 @@ fn get_profile_stats(payload: &Value) -> Result<Value, WsErr> {
         conn,
         "SELECT name, kind, run_count AS runCount FROM profile_stats_deleted_skills",
     );
-    let skills = profilestats_rs::port::aggregate_profile_skill_usage_rows(
+    let all_skills = profilestats_rs::port::aggregate_profile_skill_usage_rows(
         Value::Array(skill_rows),
         Value::Array(archived_skills),
     )
     .unwrap_or_default();
+    let skills_explored = all_skills.len();
+    let total_skills_used: f64 = all_skills
+        .iter()
+        .fold(0.0, |sum, skill| sum + n(member(skill, "runCount")));
+    let skills: Vec<Value> = all_skills
+        .iter()
+        .take(SKILL_RESULT_LIMIT)
+        .cloned()
+        .collect();
+    let most_used_skill = skills.first().cloned().unwrap_or(Value::Null);
 
     // Most worked real project.
     let (thread_project, projects) = thread_projects(conn);
-    let mut per_project: HashMap<String, (f64, HashSet<String>, HashSet<String>, f64)> =
-        HashMap::new();
+    struct ProjectTally {
+        prompt_count: f64,
+        threads: HashSet<String>,
+        active_days: HashSet<String>,
+        last_worked_at: Option<String>,
+    }
+    let mut per_project: HashMap<String, ProjectTally> = HashMap::new();
     for row in &prompts {
         let pid = s(member(row, "projectId"))
             .map(str::to_string)
             .or_else(|| s(member(row, "threadId")).and_then(|t| thread_project.get(t).cloned()));
-        let Some(pid) = pid else { continue };
+        let Some(pid) = pid else {
+            continue;
+        };
         let Some(project) = projects.get(&pid) else {
             continue;
         };
         if s(member(project, "kind")) != Some("project") {
             continue;
         }
-        let entry = per_project.entry(pid).or_default();
-        entry.0 += 1.0;
-        if let Some(t) = s(member(row, "threadId")) {
-            entry.1.insert(t.to_string());
+        let tally = per_project.entry(pid).or_insert_with(|| ProjectTally {
+            prompt_count: 0.0,
+            threads: HashSet::new(),
+            active_days: HashSet::new(),
+            last_worked_at: None,
+        });
+        tally.prompt_count += 1.0;
+        if let Some(thread) = s(member(row, "threadId")) {
+            tally.threads.insert(thread.to_string());
         }
         let ms = date_parse_ms(member(row, "createdAt"));
         if ms.is_finite() {
-            entry.2.insert(local_day(ms, offset).0);
-            entry.3 = entry.3.max(ms);
+            tally.active_days.insert(local_day(ms, offset).0);
+        }
+        if let Some(created_at) = s(member(row, "createdAt"))
+            && tally
+                .last_worked_at
+                .as_deref()
+                .is_none_or(|current| created_at > current)
+        {
+            tally.last_worked_at = Some(created_at.to_string());
         }
     }
-    let mut best_project: Option<Value> = None;
-    for (pid, (prompt_count, _threads, day_set_p, last_ms)) in &per_project {
-        let Some(project) = projects.get(pid) else {
+    let mut best_project_key: Option<String> = None;
+    for pid in per_project.keys() {
+        let Some(candidate) = per_project.get(pid) else {
             continue;
         };
-        let thread_count = conn
-            .prepare(
-                "SELECT (SELECT COUNT(*) FROM projection_threads WHERE project_id = ?1) \
-                 + (SELECT COUNT(*) FROM profile_stats_deleted_threads WHERE project_id = ?1)",
-            )
-            .and_then(|mut st| st.query_row([pid], |r| r.get::<_, f64>(0)))
-            .unwrap_or(0.0);
-        let row = json!({
-            "projectId": pid,
-            "title": member(project, "title"),
-            "workspaceRoot": member(project, "workspaceRoot"),
-            "promptCount": prompt_count,
-            "threadCount": thread_count,
-            "activeDays": day_set_p.len(),
-            "lastWorkedAt": iso_of(*last_ms),
-        });
-        let beat = best_project.as_ref().is_none_or(|b| {
-            n(member(&row, "promptCount")) > n(member(b, "promptCount"))
-                || (n(member(&row, "promptCount")) == n(member(b, "promptCount"))
-                    && date_parse_ms(member(&row, "lastWorkedAt"))
-                        > date_parse_ms(member(b, "lastWorkedAt")))
-        });
-        if beat {
-            best_project = Some(row);
+        let candidate_title = projects
+            .get(pid)
+            .and_then(|project| s(member(project, "title")));
+        let better = match &best_project_key {
+            None => true,
+            Some(best_pid) => {
+                let Some(best) = per_project.get(best_pid) else {
+                    continue;
+                };
+                let best_title = projects
+                    .get(best_pid)
+                    .and_then(|project| s(member(project, "title")));
+                let order = best
+                    .prompt_count
+                    .total_cmp(&candidate.prompt_count)
+                    .then_with(|| {
+                        (best.active_days.len() as f64)
+                            .total_cmp(&(candidate.active_days.len() as f64))
+                    })
+                    .then_with(|| {
+                        best.last_worked_at
+                            .as_deref()
+                            .cmp(&candidate.last_worked_at.as_deref())
+                    })
+                    .then_with(|| candidate_title.cmp(&best_title))
+                    .then_with(|| pid.as_str().cmp(best_pid.as_str()));
+                order == Ordering::Less
+            }
+        };
+        if better {
+            best_project_key = Some(pid.clone());
         }
     }
+    let best_project = best_project_key
+        .and_then(|pid| {
+            let project = projects.get(&pid)?;
+            let tally = per_project.get(&pid)?;
+            let project_id = non_empty_string(&Value::String(pid.clone()))?;
+            let title = non_empty_string(member(project, "title"))?;
+            let workspace_root = non_empty_string(member(project, "workspaceRoot"))?;
+            let last_worked_at = non_empty_string(&Value::String(
+                tally.last_worked_at.clone().unwrap_or_default(),
+            ))?;
+            Some(json!({
+                "projectId": project_id,
+                "title": title,
+                "workspaceRoot": workspace_root,
+                "promptCount": tally.prompt_count,
+                "threadCount": tally.threads.len() as f64,
+                "activeDays": tally.active_days.len() as f64,
+                "lastWorkedAt": last_worked_at,
+            }))
+        })
+        .unwrap_or(Value::Null);
 
     // Identity from $HOME.
     let home = std::env::var("HOME").unwrap_or_default();
@@ -1693,24 +1883,33 @@ fn get_profile_stats(payload: &Value) -> Result<Value, WsErr> {
     };
     let initials = derive_initials(&base);
 
-    // Active hours: peak prompt local hour.
-    let active_hours = hour_counts
-        .iter()
-        .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0)))
-        .map(|(h, c)| {
-            json!({
-                "startHour": h,
-                "endHour": (h + 1) % 24,
-                "turnCount": c,
-                "label": Value::Null,
-            })
-        })
-        .unwrap_or(json!({
+    // Active hours: single highest local-hour bucket (lowest hour wins ties).
+    let total_hour_turns: f64 = hour_counts.values().fold(0.0, |sum, count| sum + count);
+    let mut best_hour: Option<i64> = None;
+    let mut best_hour_count = 0.0;
+    if total_hour_turns > 0.0 {
+        for hour in 0..24i64 {
+            let count = hour_counts.get(&hour).copied().unwrap_or(0.0);
+            if count > best_hour_count {
+                best_hour = Some(hour);
+                best_hour_count = count;
+            }
+        }
+    }
+    let active_hours = match best_hour {
+        Some(hour) => json!({
+            "startHour": hour,
+            "endHour": Value::Null,
+            "turnCount": best_hour_count,
+            "label": format!("{} · {}", format_hour(hour), arc_name(hour)),
+        }),
+        None => json!({
             "startHour": Value::Null,
             "endHour": Value::Null,
             "turnCount": 0,
             "label": Value::Null,
-        }));
+        }),
+    };
 
     let prompts_today = day_counts.get(&today).map(|d| d.0).unwrap_or(0.0);
     Ok(json!({
@@ -1732,17 +1931,17 @@ fn get_profile_stats(payload: &Value) -> Result<Value, WsErr> {
         },
         "activeHours": active_hours,
         "insights": {
-            "topProvider": provider_totals.first().map(|p| json!(p.0)).unwrap_or(Value::Null),
-            "topProviderPercent": provider_totals.first().map(|p| json!(if total_turns > 0.0 { p.1 / total_turns * 100.0 } else { 0.0 })).unwrap_or(Value::Null),
-            "topReasoning": reasoning_totals.first().map(|r| json!(r.0)).unwrap_or(Value::Null),
-            "topReasoningPercent": reasoning_totals.first().map(|r| json!(if total_turns > 0.0 { r.1 / total_turns * 100.0 } else { 0.0 })).unwrap_or(Value::Null),
-            "skillsExplored": skills.len(),
-            "totalSkillsUsed": skills.iter().map(|k| n(member(k, "runCount"))).sum::<f64>(),
+            "topProvider": top_provider.map_or(Value::Null, Value::String),
+            "topProviderPercent": top_provider_percent.map_or(Value::Null, |value| json!(value)),
+            "topReasoning": top_reasoning.map_or(Value::Null, Value::String),
+            "topReasoningPercent": top_reasoning_percent.map_or(Value::Null, |value| json!(value)),
+            "skillsExplored": skills_explored,
+            "totalSkillsUsed": total_skills_used,
         },
         "providerModels": provider_models,
         "skills": skills,
-        "mostUsedSkill": skills.first().cloned().unwrap_or(Value::Null),
-        "mostWorkedProject": best_project.unwrap_or(Value::Null),
+        "mostUsedSkill": most_used_skill,
+        "mostWorkedProject": best_project,
         "quota": {
             "status": "unavailable",
             "provider": Value::Null,
@@ -2724,8 +2923,8 @@ fn sanitize_handle(basename: &str) -> String {
 #[cfg(test)]
 mod usage_analytics_tests {
     use super::{
-        HEATMAP_WINDOW_DAYS, add_days_iso, build_heatmap, get_profile_token_stats,
-        get_usage_analytics,
+        HEATMAP_WINDOW_DAYS, add_days_iso, build_heatmap, get_profile_stats,
+        get_profile_token_stats, get_usage_analytics, local_day, now_ms, weekday_of,
     };
     use rusqlite::params;
     use serde_json::{Value, json};
@@ -2920,6 +3119,79 @@ mod usage_analytics_tests {
             ],
         )
         .unwrap();
+    }
+
+    fn insert_project_row(
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        kind: &str,
+        title: &str,
+        workspace_root: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO projection_projects \
+             (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            params![project_id, kind, title, workspace_root],
+        )
+        .unwrap();
+    }
+
+    fn insert_thread_in_project(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        project_id: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, created_at, updated_at, model_selection_json) \
+             VALUES (?1, ?2, 'Thread', '2026-01-01T00:00:00.000Z', \
+                     '2026-01-01T00:00:00.000Z', ?3)",
+            params![
+                thread_id,
+                project_id,
+                json!({"provider": "codex", "model": "gpt-5"}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_user_message(
+        conn: &rusqlite::Connection,
+        message_id: &str,
+        thread_id: &str,
+        created_at: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, source, created_at, updated_at) \
+             VALUES (?1, ?2, NULL, 'user', 'hello', 0, 'native', ?3, ?3)",
+            params![message_id, thread_id, created_at],
+        )
+        .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_deleted_turn(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        provider: Option<&str>,
+        instance_id: Option<&str>,
+        model: Option<&str>,
+        reasoning: Option<&str>,
+        turn_count: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO profile_stats_deleted_turns \
+             (thread_id, provider, model, reasoning, turn_count, provider_instance_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![thread_id, provider, model, reasoning, turn_count, instance_id],
+        )
+        .unwrap();
+    }
+
+    fn profile_stats() -> Value {
+        get_profile_stats(&json!({"utcOffsetMinutes": 0})).expect("profile stats")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5818,6 +6090,343 @@ mod usage_analytics_tests {
                 "percent": 100.0,
             }]),
             "{stats}"
+        );
+    }
+
+    #[test]
+    fn profile_stats_rolls_heatmap_and_shapes_activity_hours_and_nulls() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-profile-activity");
+        let today = local_day(now_ms(), 0.0).0;
+        let yesterday = add_days_iso(&today, -1);
+        let window_start = add_days_iso(&today, -(HEATMAP_WINDOW_DAYS - 1));
+        let outside = add_days_iso(&today, -HEATMAP_WINDOW_DAYS);
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_project_and_thread(&conn, "thread-1", "codex", "gpt-5");
+            conn.execute(
+                "UPDATE projection_projects SET kind = 'chat' WHERE project_id = 'project-1'",
+                [],
+            )
+            .unwrap();
+            let entries = [
+                ("m-today-1", format!("{today}T10:05:00.000Z")),
+                ("m-today-2", format!("{today}T10:35:00.000Z")),
+                ("m-yesterday", format!("{yesterday}T10:05:00.000Z")),
+                ("m-window-start", format!("{window_start}T11:05:00.000Z")),
+                ("m-outside", format!("{outside}T12:05:00.000Z")),
+                ("m-invalid", "not-a-date".to_string()),
+            ];
+            for (message_id, created_at) in entries {
+                insert_user_message(&conn, message_id, "thread-1", &created_at);
+            }
+        }
+
+        let stats = profile_stats();
+        assert_eq!(stats["activity"]["totalPromptsSent"], json!(6.0), "{stats}");
+        assert_eq!(stats["activity"]["totalThreads"], json!(1.0), "{stats}");
+        assert_eq!(stats["activity"]["promptsToday"], json!(2.0), "{stats}");
+        assert_eq!(stats["activity"]["currentStreakDays"], json!(2), "{stats}");
+        assert_eq!(stats["activity"]["longestStreakDays"], json!(2), "{stats}");
+        assert_eq!(stats["timezone"]["today"], json!(today), "{stats}");
+        let heatmap = stats["activity"]["heatmap"].as_array().expect("heatmap");
+        assert_eq!(heatmap.len(), HEATMAP_WINDOW_DAYS as usize);
+        let last = heatmap.len() - 1;
+        assert_eq!(heatmap[0]["day"], json!(window_start), "{stats}");
+        assert_eq!(heatmap[0]["count"], json!(1.0), "{stats}");
+        assert_eq!(heatmap[0]["weekday"], json!(weekday_of(&window_start)), "{stats}");
+        assert_eq!(heatmap[0]["intensity"], json!(3.0), "{stats}");
+        assert_eq!(heatmap[last]["day"], json!(today), "{stats}");
+        assert_eq!(heatmap[last]["count"], json!(2.0), "{stats}");
+        assert_eq!(heatmap[last]["intensity"], json!(4.0), "{stats}");
+        let yesterday_cell = heatmap
+            .iter()
+            .find(|cell| cell["day"] == json!(yesterday))
+            .expect("yesterday cell");
+        assert_eq!(yesterday_cell["count"], json!(1.0));
+        assert_eq!(yesterday_cell["intensity"], json!(3.0));
+        assert!(
+            heatmap
+                .iter()
+                .all(|cell| cell["day"] != json!(outside)),
+            "days before the window are not cells: {stats}"
+        );
+        assert!(
+            heatmap
+                .iter()
+                .any(|cell| cell["count"] == json!(0.0) && cell["intensity"] == json!(0.0)),
+            "the rolling window includes zero cells: {stats}"
+        );
+        assert_eq!(
+            stats["activeHours"],
+            json!({
+                "startHour": 10,
+                "endHour": Value::Null,
+                "turnCount": 3.0,
+                "label": "10 AM · Morning Arc",
+            }),
+            "{stats}"
+        );
+        assert_eq!(stats["insights"]["topProvider"], Value::Null, "{stats}");
+        assert_eq!(stats["insights"]["topProviderPercent"], Value::Null, "{stats}");
+        assert_eq!(stats["insights"]["topReasoning"], Value::Null, "{stats}");
+        assert_eq!(stats["insights"]["topReasoningPercent"], Value::Null, "{stats}");
+        assert_eq!(stats["insights"]["skillsExplored"], json!(0), "{stats}");
+        assert_eq!(stats["insights"]["totalSkillsUsed"], json!(0.0), "{stats}");
+        assert_eq!(stats["providerModels"], json!([]), "{stats}");
+        assert_eq!(stats["skills"], json!([]), "{stats}");
+        assert_eq!(stats["mostUsedSkill"], Value::Null, "{stats}");
+        assert_eq!(stats["mostWorkedProject"], Value::Null, "{stats}");
+        assert_eq!(stats["quota"]["status"], json!("unavailable"), "{stats}");
+    }
+
+    #[test]
+    fn profile_stats_empty_database_returns_null_available_shapes() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-profile-empty");
+
+        let stats = profile_stats();
+        assert_eq!(stats["activity"]["totalPromptsSent"], json!(0.0), "{stats}");
+        assert_eq!(stats["activity"]["totalThreads"], json!(0.0), "{stats}");
+        assert_eq!(stats["activity"]["promptsToday"], json!(0.0), "{stats}");
+        assert_eq!(stats["activity"]["currentStreakDays"], json!(0), "{stats}");
+        assert_eq!(stats["activity"]["longestStreakDays"], json!(0), "{stats}");
+        let heatmap = stats["activity"]["heatmap"].as_array().expect("heatmap");
+        assert_eq!(heatmap.len(), HEATMAP_WINDOW_DAYS as usize);
+        assert!(
+            heatmap
+                .iter()
+                .all(|cell| cell["count"] == json!(0.0) && cell["intensity"] == json!(0.0)),
+            "{stats}"
+        );
+        assert_eq!(
+            stats["activeHours"],
+            json!({
+                "startHour": Value::Null,
+                "endHour": Value::Null,
+                "turnCount": 0,
+                "label": Value::Null,
+            }),
+            "{stats}"
+        );
+        assert_eq!(stats["insights"]["topProvider"], Value::Null, "{stats}");
+        assert_eq!(stats["insights"]["topProviderPercent"], Value::Null, "{stats}");
+        assert_eq!(stats["insights"]["topReasoning"], Value::Null, "{stats}");
+        assert_eq!(stats["insights"]["topReasoningPercent"], Value::Null, "{stats}");
+        assert_eq!(stats["insights"]["skillsExplored"], json!(0), "{stats}");
+        assert_eq!(stats["insights"]["totalSkillsUsed"], json!(0.0), "{stats}");
+        assert_eq!(stats["providerModels"], json!([]), "{stats}");
+        assert_eq!(stats["skills"], json!([]), "{stats}");
+        assert_eq!(stats["mostUsedSkill"], Value::Null, "{stats}");
+        assert_eq!(stats["mostWorkedProject"], Value::Null, "{stats}");
+        assert_eq!(
+            stats["quota"],
+            json!({
+                "status": "unavailable",
+                "provider": Value::Null,
+                "window": Value::Null,
+                "usedPercent": Value::Null,
+                "resetsAt": Value::Null,
+                "planName": Value::Null,
+            }),
+            "{stats}"
+        );
+    }
+
+    #[test]
+    fn profile_stats_orders_caps_and_rounds_provider_models_and_insights() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-profile-turn-shaping");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_deleted_turn(&conn, "t1", Some("codex"), None, Some("  z  "), Some("high"), 4);
+            insert_deleted_turn(&conn, "t1b", Some("codex"), None, Some("z"), Some("low"), 1);
+            insert_deleted_turn(
+                &conn,
+                "t2",
+                Some("antigravity"),
+                Some("antigravity"),
+                Some("y"),
+                Some("high"),
+                4,
+            );
+            insert_deleted_turn(&conn, "t3", Some("codex"), Some("codex"), Some("a"), None, 3);
+            insert_deleted_turn(&conn, "t4", Some("codex"), Some("codex"), Some("A"), None, 3);
+            insert_deleted_turn(&conn, "t5", Some("codex"), Some("codex"), Some("B"), None, 3);
+            insert_deleted_turn(
+                &conn,
+                "t6",
+                Some("claudeAgent"),
+                Some("claudeAgent"),
+                Some("m1"),
+                Some("high"),
+                2,
+            );
+            insert_deleted_turn(&conn, "t7", Some("cursor"), Some("cursor"), Some("m2"), None, 2);
+            insert_deleted_turn(&conn, "t8", Some("antigravity"), Some("antigravity"), Some("m3"), None, 1);
+            insert_deleted_turn(&conn, "t9", Some("codex"), Some("codex_work"), Some("m4"), None, 1);
+            insert_deleted_turn(&conn, "t10", Some("codex"), Some("codex"), Some("m5"), None, 1);
+            insert_deleted_turn(&conn, "t11", Some("weird"), None, None, None, 5);
+        }
+
+        let stats = profile_stats();
+        let models = stats["providerModels"].as_array().expect("provider models");
+        assert_eq!(models.len(), 8, "providerModels is capped at 8: {stats}");
+        let order: Vec<(&str, &str, &str)> = models
+            .iter()
+            .map(|row| {
+                (
+                    row["provider"].as_str().unwrap_or(""),
+                    row["instanceId"].as_str().unwrap_or(""),
+                    row["model"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("codex", "codex", "z"),
+                ("unknown", "weird", "unknown"),
+                ("antigravity", "antigravity", "y"),
+                ("codex", "codex", "a"),
+                ("codex", "codex", "A"),
+                ("codex", "codex", "B"),
+                ("claudeAgent", "claudeAgent", "m1"),
+                ("cursor", "cursor", "m2"),
+            ],
+            "{stats}"
+        );
+        let percents: Vec<f64> = models
+            .iter()
+            .map(|row| row["percent"].as_f64().unwrap_or(-1.0))
+            .collect();
+        assert_eq!(
+            percents,
+            vec![16.7, 16.7, 13.3, 10.0, 10.0, 10.0, 6.7, 6.7],
+            "percents round to tenths over all merged rows: {stats}"
+        );
+        let unknown_row = models
+            .iter()
+            .find(|row| row["provider"] == "unknown")
+            .expect("unrecognized provider row");
+        assert_eq!(unknown_row["turnCount"], json!(5.0), "{stats}");
+        assert_eq!(unknown_row["instanceId"], json!("weird"), "{stats}");
+        assert_eq!(unknown_row["model"], json!("unknown"), "{stats}");
+        assert!(
+            models
+                .iter()
+                .all(|row| row["model"] != json!("m4") && row["model"] != json!("m5")),
+            "ties beyond the cap are dropped: {stats}"
+        );
+        assert_eq!(stats["insights"]["topProvider"], json!("codex"), "{stats}");
+        assert_eq!(
+            stats["insights"]["topProviderPercent"],
+            json!(64.0),
+            "known-provider denominator excludes the unknown row: {stats}"
+        );
+        assert_eq!(stats["insights"]["topReasoning"], json!("high"), "{stats}");
+        assert_eq!(
+            stats["insights"]["topReasoningPercent"],
+            json!(90.9),
+            "reasoning denominator excludes unreasoned turns: {stats}"
+        );
+    }
+
+    #[test]
+    fn profile_stats_caps_skills_and_shapes_most_worked_project() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-profile-skills-project");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            for index in 1..=14 {
+                conn.execute(
+                    "INSERT INTO profile_stats_deleted_skills \
+                     (thread_id, name, kind, run_count) VALUES (?1, ?2, 'skill', ?3)",
+                    params![
+                        format!("skill-thread-{index:02}"),
+                        format!("skill-{index:02}"),
+                        index
+                    ],
+                )
+                .unwrap();
+            }
+            insert_project_row(&conn, "project-gamma", "project", "  Gamma  ", "  /work/gamma  ");
+            insert_project_row(&conn, "project-delta", "project", "Delta", "/work/delta");
+            insert_project_row(&conn, "project-chat", "chat", "Chat", "/work/chat");
+            insert_thread_in_project(&conn, "thread-gamma", "project-gamma");
+            insert_thread_in_project(&conn, "thread-gamma-empty", "project-gamma");
+            insert_thread_in_project(&conn, "thread-delta", "project-delta");
+            insert_thread_in_project(&conn, "thread-chat", "project-chat");
+            insert_user_message(&conn, "g1", "thread-gamma", "2026-06-01T09:00:00.000Z");
+            insert_user_message(&conn, "g2", "thread-gamma", "2026-06-02T08:00:00.000Z");
+            insert_user_message(&conn, "d1", "thread-delta", "2026-06-02T20:00:00.000Z");
+            insert_user_message(&conn, "d2", "thread-delta", "2026-06-02T23:00:00.000Z");
+            for index in 0..5 {
+                insert_user_message(
+                    &conn,
+                    &format!("c{index}"),
+                    "thread-chat",
+                    "2026-06-02T12:00:00.000Z",
+                );
+            }
+        }
+
+        let stats = profile_stats();
+        let skills = stats["skills"].as_array().expect("skills");
+        assert_eq!(skills.len(), 12, "{stats}");
+        assert_eq!(stats["insights"]["skillsExplored"], json!(14), "{stats}");
+        assert_eq!(stats["insights"]["totalSkillsUsed"], json!(105.0), "{stats}");
+        assert_eq!(
+            skills[0],
+            json!({
+                "name": "skill-14",
+                "displayName": "$skill-14",
+                "kind": "skill",
+                "runCount": 14,
+            }),
+            "{stats}"
+        );
+        assert_eq!(stats["mostUsedSkill"], skills[0], "{stats}");
+        assert_eq!(
+            stats["mostWorkedProject"],
+            json!({
+                "projectId": "project-gamma",
+                "title": "Gamma",
+                "workspaceRoot": "/work/gamma",
+                "promptCount": 2.0,
+                "threadCount": 1.0,
+                "activeDays": 2.0,
+                "lastWorkedAt": "2026-06-02T08:00:00.000Z",
+            }),
+            "active days outrank a later single-day project and chat projects never rank: {stats}"
+        );
+
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_project_row(&conn, "project-broken", "project", "", "/work/broken");
+            insert_thread_in_project(&conn, "thread-broken", "project-broken");
+            for index in 0..3 {
+                insert_user_message(
+                    &conn,
+                    &format!("b{index}"),
+                    "thread-broken",
+                    "2026-06-02T10:00:00.000Z",
+                );
+            }
+        }
+        let stats = profile_stats();
+        assert_eq!(
+            stats["mostWorkedProject"],
+            Value::Null,
+            "an incomplete top project shapes to null instead of falling back: {stats}"
         );
     }
 }
