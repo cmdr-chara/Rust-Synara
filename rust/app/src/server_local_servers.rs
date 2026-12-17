@@ -10,7 +10,7 @@ use std::io::Read;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::process_argument_redaction::redact_process_table_args;
 use crate::todo::WsErr;
@@ -1038,10 +1038,12 @@ fn fetch_local_page_title_response(
     client: &reqwest::blocking::Client,
     url: &str,
     redirects_remaining: usize,
-) -> Option<reqwest::blocking::Response> {
+    timeout: Duration,
+) -> Option<(reqwest::blocking::Response, Instant)> {
     if !is_local_page_title_probe_url(url) {
         return None;
     }
+    let request_started = Instant::now();
     let response = client
         .get(url)
         .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1")
@@ -1058,19 +1060,47 @@ fn fetch_local_page_title_response(
             .get(reqwest::header::LOCATION)
             .and_then(|value| value.to_str().ok());
         let redirect_url = resolve_local_page_title_redirect(location, url)?;
-        return fetch_local_page_title_response(client, &redirect_url, redirects_remaining - 1);
+        return fetch_local_page_title_response(
+            client,
+            &redirect_url,
+            redirects_remaining - 1,
+            timeout,
+        );
     }
-    Some(response)
+    Some((response, request_started + timeout))
 }
 
-fn fetch_page_title_from_url_inner(url: &str) -> Option<String> {
-    let client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(PAGE_TITLE_FETCH_TIMEOUT_MS))
-        .no_proxy()
-        .build()
-        .ok()?;
-    let response = fetch_local_page_title_response(&client, url, PAGE_TITLE_REDIRECT_LIMIT)?;
+fn read_page_title_body(response: reqwest::blocking::Response, deadline: Instant) -> Option<String> {
+    let mut body = Vec::new();
+    let mut limited = Read::take(response, PAGE_TITLE_MAX_BYTES as u64);
+    let mut chunk = [0u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match limited.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                body.extend_from_slice(&chunk[..count]);
+                if Instant::now() >= deadline {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let html = String::from_utf8_lossy(&body);
+    let html = html.strip_prefix('\u{feff}').unwrap_or(&html);
+    extract_local_server_page_title(html)
+}
+
+fn fetch_page_title_with_client(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let (response, deadline) =
+        fetch_local_page_title_response(client, url, PAGE_TITLE_REDIRECT_LIMIT, timeout)?;
     if !response.status().is_success() {
         return None;
     }
@@ -1086,14 +1116,35 @@ fn fetch_page_title_from_url_inner(url: &str) -> Option<String> {
     {
         return None;
     }
-    let mut body = Vec::new();
-    let mut limited = Read::take(response, PAGE_TITLE_MAX_BYTES as u64);
-    if limited.read_to_end(&mut body).is_err() {
-        return None;
-    }
-    let html = String::from_utf8_lossy(&body);
-    let html = html.strip_prefix('\u{feff}').unwrap_or(&html);
-    extract_local_server_page_title(html)
+    read_page_title_body(response, deadline)
+}
+
+static PAGE_TITLE_HTTP_CLIENT: LazyLock<Option<reqwest::blocking::Client>> = LazyLock::new(|| {
+    reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(PAGE_TITLE_FETCH_TIMEOUT_MS))
+        .no_proxy()
+        .build()
+        .ok()
+});
+
+fn fetch_page_title_from_url_inner_with_timeout(url: &str, timeout: Duration) -> Option<String> {
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .no_proxy()
+        .build()
+        .ok()?;
+    fetch_page_title_with_client(&client, url, timeout)
+}
+
+fn fetch_page_title_from_url_inner(url: &str) -> Option<String> {
+    let client = PAGE_TITLE_HTTP_CLIENT.as_ref()?;
+    fetch_page_title_with_client(
+        client,
+        url,
+        Duration::from_millis(PAGE_TITLE_FETCH_TIMEOUT_MS),
+    )
 }
 
 /// `reqwest::blocking` panics when dropped inside a tokio runtime context, so a
@@ -1136,7 +1187,7 @@ impl PageTitleCache {
     }
 
     fn store(&mut self, url: &str, title: Option<String>, now_ms: u64) {
-        let ttl = if title.is_some() {
+        let ttl = if title.as_deref().is_some_and(|title| !title.is_empty()) {
             PAGE_TITLE_SUCCESS_TTL_MS
         } else {
             PAGE_TITLE_FAILURE_TTL_MS
@@ -1504,6 +1555,21 @@ fn find_local_server_row<'a>(
         .find(|row| row.pid == pid && row.ports.contains(&port))
 }
 
+fn page_title_probe_targets(rows: &[LocalServerRow]) -> Vec<PageTitleProbeTarget> {
+    let mut targets = Vec::new();
+    for (server_index, row) in rows.iter().enumerate() {
+        if !row.candidate_urls.is_empty()
+            && allows_page_title_probe(&row.command, row.display_name, &row.detection_args)
+        {
+            targets.push(PageTitleProbeTarget {
+                server_index,
+                urls: row.candidate_urls.clone(),
+            });
+        }
+    }
+    targets
+}
+
 pub fn list_local_servers() -> Result<Value, WsErr> {
     // Upstream reads listeners only through `lsof`/`ps`, which do not exist on
     // Windows; the monitor is inert there rather than guessing from netstat.
@@ -1511,19 +1577,8 @@ pub fn list_local_servers() -> Result<Value, WsErr> {
         return Ok(json!({ "generatedAt": iso_now(), "servers": [] }));
     }
     let rows = build_local_server_rows();
-    let mut servers = Vec::with_capacity(rows.len());
-    let mut probe_targets: Vec<PageTitleProbeTarget> = Vec::new();
-    for (server_index, row) in rows.iter().enumerate() {
-        if !row.candidate_urls.is_empty()
-            && allows_page_title_probe(&row.command, row.display_name, &row.detection_args)
-        {
-            probe_targets.push(PageTitleProbeTarget {
-                server_index,
-                urls: row.candidate_urls.clone(),
-            });
-        }
-        servers.push(row.to_json());
-    }
+    let probe_targets = page_title_probe_targets(&rows);
+    let mut servers: Vec<Value> = rows.iter().map(LocalServerRow::to_json).collect();
     let fetch: &(dyn Fn(&str) -> Option<String> + Sync) = &fetch_page_title_from_url;
     enrich_page_titles_with(&mut servers, &probe_targets, fetch);
     Ok(json!({ "generatedAt": iso_now(), "servers": servers }))
@@ -1608,20 +1663,20 @@ pub fn stop_local_server(payload: &Value) -> Result<Value, WsErr> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LocalServerRow, PageTitleCache, PageTitleProbeTarget, Proc, ProcTable,
-        STOP_SIGNAL_SENT_MESSAGE, STOP_SIGNAL_SETTLE_MS, STOP_STALE_MESSAGE, STOP_STOPPED_MESSAGE,
-        address_url, allows_page_title_probe, apply_stoppability_fields,
+        LocalServerRow, PAGE_TITLE_FETCH_TIMEOUT_MS, PageTitleCache, PageTitleProbeTarget, Proc,
+        ProcTable, STOP_SIGNAL_SENT_MESSAGE, STOP_SIGNAL_SETTLE_MS, STOP_STALE_MESSAGE,
+        STOP_STOPPED_MESSAGE, address_url, allows_page_title_probe, apply_stoppability_fields,
         build_local_server_rows_with, candidate_page_title_urls, detect_dev_server_kind_from_text,
         enrich_page_titles_with, extract_local_server_page_title, fetch_page_title_from_url,
-        find_local_server_row, first_resolved_page_title, is_ignored_local_server_process,
-        is_local_page_title_host, is_local_page_title_probe_url, localeish_host_compare,
-        map_indices_with_concurrency, normalize_command_name, normalize_page_title,
+        fetch_page_title_from_url_inner_with_timeout, find_local_server_row,
+        first_resolved_page_title, is_ignored_local_server_process, is_local_page_title_host,
+        is_local_page_title_probe_url, localeish_host_compare, map_indices_with_concurrency,
+        normalize_command_name, normalize_page_title, page_title_probe_targets,
         parse_lsof_cwd_output, parse_lsof_tcp_listen_output, parse_process_info,
-        public_local_server_args,
-        read_process_cwd_with_lineage_with, read_process_info_with_ancestors_with,
-        resolve_local_page_title_redirect, resolve_page_title_from_url, settle_message,
-        signal_failure_message, stop_local_server, stop_local_server_target_with,
-        tokenize_command_line, unstoppable_stop_message,
+        public_local_server_args, read_process_cwd_with_lineage_with,
+        read_process_info_with_ancestors_with, resolve_local_page_title_redirect,
+        resolve_page_title_from_url, settle_message, signal_failure_message, stop_local_server,
+        stop_local_server_target_with, tokenize_command_line, unstoppable_stop_message,
     };
     use serde_json::json;
     use std::cell::Cell;
@@ -2930,5 +2985,248 @@ mod tests {
         assert_eq!(servers[0]["pageTitle"], json!("Second"));
         assert!(servers[1].get("pageTitle").is_none());
         assert_eq!(servers[2]["pageTitle"], json!("Third"));
+    }
+
+    #[test]
+    fn page_title_cache_uses_failure_ttl_for_empty_titles() {
+        let mut cache = PageTitleCache::new();
+        cache.store("http://localhost:1/empty", Some(String::new()), 1_000);
+        assert_eq!(
+            cache.get("http://localhost:1/empty", 1_000 + 9_999),
+            Some(Some(String::new()))
+        );
+        assert_eq!(cache.get("http://localhost:1/empty", 1_000 + 10_000), None);
+    }
+
+    #[test]
+    fn page_title_candidates_skip_empty_entries_before_capping() {
+        let urls = candidate_page_title_urls([
+            None,
+            Some(String::new()),
+            Some("http://localhost:1/".to_string()),
+            Some("http://localhost:1/".to_string()),
+            Some("http://localhost:2/".to_string()),
+            Some("http://localhost:3/".to_string()),
+            Some("http://localhost:4/".to_string()),
+        ]);
+        assert_eq!(
+            urls,
+            vec![
+                "http://localhost:1/".to_string(),
+                "http://localhost:2/".to_string(),
+                "http://localhost:3/".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn page_title_probe_targets_skip_non_probeable_and_url_less_rows() {
+        let mut metro = row_factory(200, 8081);
+        metro.display_name = "Metro";
+        metro.detection_args = "node ./node_modules/metro/src/index.js".to_string();
+        let mut expo_plain = row_factory(300, 8082);
+        expo_plain.display_name = "Expo";
+        expo_plain.detection_args =
+            "node ./node_modules/@expo/cli/build/bin/cli start".to_string();
+        let mut expo_web = row_factory(400, 8083);
+        expo_web.display_name = "Expo";
+        expo_web.detection_args =
+            "node ./node_modules/@expo/cli/build/bin/cli start --web".to_string();
+        let mut no_urls = row_factory(500, 5174);
+        no_urls.candidate_urls.clear();
+
+        let rows = vec![
+            row_factory(100, 5173),
+            metro,
+            expo_plain,
+            expo_web,
+            no_urls,
+        ];
+        let targets = page_title_probe_targets(&rows);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].server_index, 0);
+        assert_eq!(targets[0].urls, rows[0].candidate_urls);
+        assert_eq!(targets[1].server_index, 3);
+        assert_eq!(targets[1].urls, rows[3].candidate_urls);
+    }
+
+    #[test]
+    fn page_title_enrichment_preserves_server_indices_when_results_finish_out_of_order() {
+        let mut servers = vec![
+            json!({ "id": "0:3000" }),
+            json!({ "id": "1:3001" }),
+            json!({ "id": "2:3002" }),
+        ];
+        let targets = vec![
+            PageTitleProbeTarget {
+                server_index: 2,
+                urls: vec!["http://127.0.0.1:59701/slow".to_string()],
+            },
+            PageTitleProbeTarget {
+                server_index: 0,
+                urls: vec!["http://127.0.0.1:59701/fast".to_string()],
+            },
+        ];
+        let fetch = |url: &str| -> Option<String> {
+            match url {
+                "http://127.0.0.1:59701/slow" => {
+                    thread::sleep(Duration::from_millis(80));
+                    Some("Slow Result".to_string())
+                }
+                "http://127.0.0.1:59701/fast" => Some("Fast Result".to_string()),
+                _ => None,
+            }
+        };
+        enrich_page_titles_with(&mut servers, &targets, &fetch);
+        assert_eq!(servers[2]["pageTitle"], json!("Slow Result"));
+        assert_eq!(servers[0]["pageTitle"], json!("Fast Result"));
+        assert!(servers[1].get("pageTitle").is_none());
+    }
+
+    #[test]
+    fn page_title_enrichment_isolates_failed_urls_and_falls_back_to_next_candidate() {
+        let mut servers = vec![
+            json!({ "id": "0:3000" }),
+            json!({ "id": "1:3001" }),
+        ];
+        let targets = vec![
+            PageTitleProbeTarget {
+                server_index: 0,
+                urls: vec![
+                    "http://127.0.0.1:59702/fail".to_string(),
+                    "http://127.0.0.1:59702/recover".to_string(),
+                ],
+            },
+            PageTitleProbeTarget {
+                server_index: 1,
+                urls: vec!["http://127.0.0.1:59702/other".to_string()],
+            },
+        ];
+        let fetch = |url: &str| -> Option<String> {
+            match url {
+                "http://127.0.0.1:59702/fail" => None,
+                "http://127.0.0.1:59702/recover" => Some("Recovered".to_string()),
+                "http://127.0.0.1:59702/other" => Some("Other".to_string()),
+                _ => None,
+            }
+        };
+        enrich_page_titles_with(&mut servers, &targets, &fetch);
+        assert_eq!(servers[0]["pageTitle"], json!("Recovered"));
+        assert_eq!(servers[1]["pageTitle"], json!("Other"));
+    }
+
+    #[test]
+    fn page_title_enrichment_ignores_empty_titles() {
+        let mut servers = vec![
+            json!({ "id": "0:3000" }),
+            json!({ "id": "1:3001" }),
+            json!({ "id": "2:3002" }),
+        ];
+        let targets = vec![
+            PageTitleProbeTarget {
+                server_index: 0,
+                urls: vec!["http://127.0.0.1:59703/empty".to_string()],
+            },
+            PageTitleProbeTarget {
+                server_index: 1,
+                urls: vec![
+                    "http://127.0.0.1:59703/first-empty".to_string(),
+                    "http://127.0.0.1:59703/second".to_string(),
+                ],
+            },
+            PageTitleProbeTarget {
+                server_index: 2,
+                urls: vec!["http://127.0.0.1:59703/title".to_string()],
+            },
+        ];
+        let fetch = |url: &str| -> Option<String> {
+            match url {
+                "http://127.0.0.1:59703/empty" => Some(String::new()),
+                "http://127.0.0.1:59703/first-empty" => Some(String::new()),
+                "http://127.0.0.1:59703/second" => Some("Second".to_string()),
+                "http://127.0.0.1:59703/title" => Some("Title".to_string()),
+                _ => None,
+            }
+        };
+        enrich_page_titles_with(&mut servers, &targets, &fetch);
+        assert!(servers[0].get("pageTitle").is_none());
+        assert_eq!(servers[1]["pageTitle"], json!("Second"));
+        assert_eq!(servers[2]["pageTitle"], json!("Title"));
+    }
+
+    #[test]
+    fn page_title_enrichment_follows_local_redirect_and_rejects_external_redirect() {
+        let server = TestServer::start(|path| match path {
+            "/" => TestResponse::new(302, "").header("Location", "/app"),
+            "/app" => TestResponse::new(200, "<title>Local Redirect</title>")
+                .header("Content-Type", "text/html"),
+            "/external" => TestResponse::new(302, "").header("Location", "https://example.com/"),
+            _ => TestResponse::new(404, ""),
+        });
+        let mut servers = vec![json!({ "id": "0:3000" }), json!({ "id": "1:3001" })];
+        let targets = vec![
+            PageTitleProbeTarget {
+                server_index: 1,
+                urls: vec![server.url().to_string()],
+            },
+            PageTitleProbeTarget {
+                server_index: 0,
+                urls: vec![format!("{}/external", server.url())],
+            },
+        ];
+        let fetch: &(dyn Fn(&str) -> Option<String> + Sync) = &fetch_page_title_from_url;
+        enrich_page_titles_with(&mut servers, &targets, fetch);
+        assert_eq!(servers[1]["pageTitle"], json!("Local Redirect"));
+        assert!(servers[0].get("pageTitle").is_none());
+        assert_eq!(server.hits(), 3);
+    }
+
+    #[test]
+    fn page_title_fetch_times_out_slow_probe_without_blocking_other_probes() {
+        assert_eq!(PAGE_TITLE_FETCH_TIMEOUT_MS, 650);
+        let slow = TestServer::start(|_| {
+            TestResponse::new(200, "<title>Too Slow</title>")
+                .header("Content-Type", "text/html")
+                .delay(1_500)
+        });
+        let fast = TestServer::start(|_| {
+            TestResponse::new(200, "<title>Fast</title>").header("Content-Type", "text/html")
+        });
+        assert_eq!(
+            fetch_page_title_from_url_inner_with_timeout(slow.url(), Duration::from_millis(150)),
+            None
+        );
+        assert_eq!(
+            fetch_page_title_from_url_inner_with_timeout(
+                fast.url(),
+                Duration::from_secs(5)
+            ),
+            Some("Fast".to_string())
+        );
+    }
+
+    #[test]
+    fn page_title_redirect_hops_get_a_fresh_timeout_budget() {
+        let server = TestServer::start(|path| match path {
+            "/a" => TestResponse::new(302, "")
+                .header("Location", "/b")
+                .delay(800),
+            "/b" => TestResponse::new(302, "")
+                .header("Location", "/c")
+                .delay(800),
+            "/c" => TestResponse::new(200, "<title>Hop</title>")
+                .header("Content-Type", "text/html")
+                .delay(800),
+            _ => TestResponse::new(404, ""),
+        });
+        assert_eq!(
+            fetch_page_title_from_url_inner_with_timeout(
+                &format!("{}/a", server.url()),
+                Duration::from_millis(2_000)
+            ),
+            Some("Hop".to_string()),
+            "each redirect hop resets the per-fetch timeout like upstream AbortSignal.timeout"
+        );
+        assert_eq!(server.hits(), 3);
     }
 }
