@@ -18,6 +18,8 @@ use tokio::sync::broadcast;
 use crate::todo::WsErr;
 
 const DEFAULT_TERMINAL_ID: &str = "default";
+const DEFAULT_OPEN_COLS: u16 = 120;
+const DEFAULT_OPEN_ROWS: u16 = 30;
 const MIN_COLS: u16 = 20;
 const MAX_COLS: u16 = 2000;
 const MIN_ROWS: u16 = 5;
@@ -84,7 +86,9 @@ fn retire_session(session: &Session, delete_history: bool) {
         gate.awaiting_cursor_handshake = false;
         gate.pending.clear();
     }
-    terminate_process_tree(session);
+    if *session.status.lock().unwrap_or_else(|e| e.into_inner()) == "running" {
+        terminate_process_tree(session);
+    }
     if delete_history {
         session
             .history
@@ -102,6 +106,21 @@ fn store_session(session: Arc<Session>) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(session.key(), Arc::clone(&session));
+    if let Some(old) = old {
+        retire_session(&old, false);
+    }
+}
+
+/// Stop and remove the previous occupant before starting its replacement.
+/// Upstream `startSession` calls `stopProcess` before it attempts the new PTY;
+/// replacing only after a successful spawn would leave the two shells live at
+/// the same time and, on spawn failure, would wrongly preserve the old one.
+fn retire_stored_session(key: &str) {
+    let old = STORE
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
     if let Some(old) = old {
         retire_session(&old, false);
     }
@@ -494,6 +513,31 @@ fn dim(payload: &Value, key: &str, min: u16, max: u16, default: u16) -> Result<u
             }),
         Some(_) => Err(WsErr(
             format!("{key} must be an integer"),
+            Some("VALIDATION"),
+        )),
+    }
+}
+
+fn required_dim(payload: &Value, key: &str, min: u16, max: u16) -> Result<u16, WsErr> {
+    if matches!(payload.get(key), None | Some(Value::Null)) {
+        return Err(WsErr(format!("{key} is required"), Some("VALIDATION")));
+    }
+    dim(payload, key, min, max, min)
+}
+
+fn validate_cwd(cwd: &str) -> Result<(), WsErr> {
+    match std::fs::metadata(cwd) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(WsErr(
+            format!("Terminal cwd is not a directory: {cwd}"),
+            Some("VALIDATION"),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(WsErr(
+            format!("Terminal cwd does not exist: {cwd}"),
+            Some("VALIDATION"),
+        )),
+        Err(error) => Err(WsErr(
+            format!("Terminal cwd cannot be accessed: {cwd}: {error}"),
             Some("VALIDATION"),
         )),
     }
@@ -1515,6 +1559,12 @@ fn spawn(
         }
         *watch.exit.lock().unwrap_or_else(|e| e.into_inner()) = (code, None);
         *watch.status.lock().unwrap_or_else(|e| e.into_inner()) = "exited";
+        // Upstream drops the process handle when the PTY exits. Keeping a dead
+        // writer/master alive made later writes and resizes look acceptable and
+        // could make a close target a recycled pid.
+        *watch.child.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *watch.writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *watch.master.lock().unwrap_or_else(|e| e.into_inner()) = None;
         watch.emit(json!({"type": "exited", "exitCode": code.map(Value::from).unwrap_or(Value::Null), "exitSignal": Value::Null}));
     });
     // Retire any session already occupying this key before replacing it.
@@ -1544,8 +1594,9 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
         "terminal.open" => {
             let (thread_id, terminal_id) = session_key(payload)?;
             let cwd = string_field(payload, "cwd")?.to_string();
-            let cols = dim(payload, "cols", MIN_COLS, MAX_COLS, 80)?;
-            let rows = dim(payload, "rows", MIN_ROWS, MAX_ROWS, 24)?;
+            validate_cwd(&cwd)?;
+            let cols = dim(payload, "cols", MIN_COLS, MAX_COLS, DEFAULT_OPEN_COLS)?;
+            let rows = dim(payload, "rows", MIN_ROWS, MAX_ROWS, DEFAULT_OPEN_ROWS)?;
             let env = terminal_runtime_env(payload);
             let key = format!("{thread_id}:{terminal_id}");
             let existing = STORE
@@ -1623,6 +1674,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                     return Ok(Some(existing.snapshot()));
                 }
             }
+            retire_stored_session(&key);
             match spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream) {
                 Ok(session) => {
                     session.emit(json!({"type": "started", "snapshot": session.snapshot()}));
@@ -1649,8 +1701,9 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
         "terminal.restart" => {
             let (thread_id, terminal_id) = session_key(payload)?;
             let cwd = string_field(payload, "cwd")?.to_string();
-            let cols = dim(payload, "cols", MIN_COLS, MAX_COLS, 80)?;
-            let rows = dim(payload, "rows", MIN_ROWS, MAX_ROWS, 24)?;
+            validate_cwd(&cwd)?;
+            let cols = required_dim(payload, "cols", MIN_COLS, MAX_COLS)?;
+            let rows = required_dim(payload, "rows", MIN_ROWS, MAX_ROWS)?;
             let env = terminal_runtime_env(payload);
             let key = format!("{thread_id}:{terminal_id}");
             // Upstream `restart` creates and starts a missing session instead of
@@ -1663,6 +1716,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .get(&key)
                 .map(|session| session.stream_output.load(Ordering::Relaxed))
                 .unwrap_or(true);
+            retire_stored_session(&key);
             match spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream) {
                 Ok(fresh) => {
                     fresh.emit(json!({"type": "restarted", "snapshot": fresh.snapshot()}));
@@ -1705,6 +1759,14 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 && session_activity_busy(&session, now_ms())
             {
                 return Err(WsErr("terminal is busy".to_string(), Some("TERMINAL_BUSY")));
+            }
+            let status = *session.status.lock().unwrap_or_else(|e| e.into_inner());
+            if status == "exited" {
+                // Upstream treats input for an exited terminal as a silent no-op.
+                return Ok(None);
+            }
+            if status != "running" {
+                return Err(terminal_not_running(&session));
             }
             let mut w = session.writer.lock().unwrap_or_else(|e| e.into_inner());
             let Some(w) = w.as_mut() else {
@@ -1751,8 +1813,11 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
         }
         "terminal.resize" => {
             let session = find_session(payload)?;
-            let cols = dim(payload, "cols", MIN_COLS, MAX_COLS, 80)?;
-            let rows = dim(payload, "rows", MIN_ROWS, MAX_ROWS, 24)?;
+            let cols = required_dim(payload, "cols", MIN_COLS, MAX_COLS)?;
+            let rows = required_dim(payload, "rows", MIN_ROWS, MAX_ROWS)?;
+            if *session.status.lock().unwrap_or_else(|e| e.into_inner()) != "running" {
+                return Err(terminal_not_running(&session));
+            }
             {
                 let mut master = session.master.lock().unwrap_or_else(|e| e.into_inner());
                 master
@@ -2069,6 +2134,125 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn open_and_restart_validate_cwd_before_registering_a_session() {
+        let thread_id = unique_thread_id("terminal-cwd-validation");
+        let missing = std::env::temp_dir().join(format!("missing-{thread_id}"));
+        let missing_text = missing.to_string_lossy().to_string();
+        let err = handle(
+            "terminal.open",
+            &json!({"threadId": thread_id, "terminalId": "default", "cwd": missing_text}),
+        )
+        .expect_err("missing cwd must reject terminal.open");
+        assert_eq!(err.0, format!("Terminal cwd does not exist: {missing_text}"));
+        assert!(test_session_probe(&thread_id, "default").is_none());
+
+        let file_path = std::env::temp_dir().join(format!("file-{thread_id}"));
+        std::fs::write(&file_path, b"not a directory").expect("create cwd file fixture");
+        let file_text = file_path.to_string_lossy().to_string();
+        let err = handle(
+            "terminal.restart",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": file_text,
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .expect_err("a file cwd must reject terminal.restart");
+        assert_eq!(err.0, format!("Terminal cwd is not a directory: {file_text}"));
+        assert!(test_session_probe(&thread_id, "default").is_none());
+        let _ = std::fs::remove_file(file_path);
+    }
+
+    #[test]
+    fn restart_and_resize_require_dimensions_before_session_state() {
+        let thread_id = unique_thread_id("terminal-required-dimensions");
+        let err = handle(
+            "terminal.restart",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cols": 80,
+            }),
+        )
+        .expect_err("restart without rows must fail schema validation");
+        assert_eq!(err.0, "rows is required");
+        assert!(test_session_probe(&thread_id, "default").is_none());
+
+        open_error_snapshot(&thread_id);
+        let err = handle(
+            "terminal.resize",
+            &json!({"threadId": thread_id, "terminalId": "default", "rows": 30}),
+        )
+        .expect_err("resize without cols must fail schema validation");
+        assert_eq!(err.0, "cols is required");
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "terminalId": "default"}),
+        )
+        .expect("close errored fixture");
+    }
+
+    #[test]
+    fn defaulted_open_dimensions_and_exited_write_resize_match_upstream() {
+        let thread_id = unique_thread_id("terminal-defaults-exited");
+        let snapshot = handle(
+            "terminal.open",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "streamOutput": false,
+            }),
+        )
+        .expect("open with default dimensions")
+        .expect("snapshot");
+        assert_eq!(snapshot["status"], "running");
+        let probe = test_session_probe(&thread_id, "default").expect("running probe");
+        assert_eq!(probe["cols"], DEFAULT_OPEN_COLS);
+        assert_eq!(probe["rows"], DEFAULT_OPEN_ROWS);
+
+        let exit_input = if cfg!(target_os = "windows") { "exit\r" } else { "exit\n" };
+        handle(
+            "terminal.write",
+            &json!({"threadId": thread_id, "terminalId": "default", "data": exit_input}),
+        )
+        .expect("write shell exit");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if test_session_probe(&thread_id, "default")
+                .and_then(|probe| probe["status"].as_str().map(str::to_string))
+                .as_deref()
+                == Some("exited")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shell did not exit in time");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        handle(
+            "terminal.write",
+            &json!({"threadId": thread_id, "terminalId": "default", "data": "echo ignored\r"}),
+        )
+        .expect("writes to an exited terminal are silent no-ops upstream");
+        let err = handle(
+            "terminal.resize",
+            &json!({"threadId": thread_id, "terminalId": "default", "cols": 100, "rows": 30}),
+        )
+        .expect_err("resize rejects an exited terminal upstream");
+        assert_eq!(err.1, Some("TERMINAL_NOT_RUNNING"));
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "terminalId": "default"}),
+        )
+        .expect("close exited terminal");
+        assert!(test_session_probe(&thread_id, "default").is_none());
     }
 
     #[test]
