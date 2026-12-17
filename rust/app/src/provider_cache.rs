@@ -2204,6 +2204,20 @@ fn metadata_time_ms(result: std::io::Result<std::time::SystemTime>) -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
+fn metadata_change_time_ms(metadata: &std::fs::Metadata) -> i64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata
+        .ctime()
+        .saturating_mul(1_000)
+        .saturating_add(metadata.ctime_nsec() / 1_000_000)
+}
+
+#[cfg(not(unix))]
+fn metadata_change_time_ms(metadata: &std::fs::Metadata) -> i64 {
+    metadata_time_ms(metadata.created())
+}
+
 fn opencode_config_fingerprint(payload: &Value, instance: &crate::provider_instances::ResolvedInstance) -> Value {
     use sha2::Digest as _;
 
@@ -2223,7 +2237,8 @@ fn opencode_config_fingerprint(payload: &Value, instance: &crate::provider_insta
             .filter(|value| !value.trim().is_empty())
     };
     let home = env_value("HOME")
-        .or_else(|| env_value("USERPROFILE"))
+        .map(|value| value.trim().to_string())
+        .or_else(|| env_value("USERPROFILE").map(|value| value.trim().to_string()))
         .unwrap_or_else(crate::server_lifecycle::user_home_dir);
     let mut paths = Vec::new();
     let push_config_files = |paths: &mut Vec<String>, directory: String| {
@@ -2271,7 +2286,7 @@ fn opencode_config_fingerprint(payload: &Value, instance: &crate::provider_insta
             path,
             metadata.len(),
             metadata_time_ms(metadata.modified()),
-            metadata_time_ms(metadata.created()),
+            metadata_change_time_ms(&metadata),
         ]));
     }
     if stamps.is_empty() {
@@ -2294,6 +2309,7 @@ struct DiscoveryKeyInput {
     server_password: Option<String>,
     experimental_web_sockets: bool,
     environment: Vec<(String, String)>,
+    environment_defined: bool,
     cwd: Option<String>,
 }
 
@@ -2312,7 +2328,10 @@ fn clear_discovery_key_option(input: &mut DiscoveryKeyInput, key: &str) {
         "serverUrl" => input.server_url = None,
         "serverPassword" => input.server_password = None,
         "experimentalWebSockets" => input.experimental_web_sockets = false,
-        "environment" => input.environment.clear(),
+        "environment" => {
+            input.environment.clear();
+            input.environment_defined = false;
+        }
         _ => {}
     }
 }
@@ -2388,6 +2407,9 @@ fn discovery_key_input(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         environment: payload_environment(payload),
+        environment_defined: payload
+            .get("environment")
+            .is_some_and(Value::is_object),
         cwd: payload_option(payload, "cwd"),
     };
     if replace_payload_options {
@@ -2469,10 +2491,17 @@ fn discovery_key_input(
         }
         _ => {}
     }
-    if instance.has_environment || !instance.environment.is_empty() {
+    let claude_directory_environment = provider == "claudeAgent"
+        && (config_trim(config, "configDir").is_some()
+            || config_trim(config, "secureStorageDir").is_some());
+    if instance.has_environment
+        || !instance.environment.is_empty()
+        || claude_directory_environment
+    {
         input.environment = dedupe_environment_pairs(
             crate::provider_instances::instance_start_environment(instance),
         );
+        input.environment_defined = true;
     }
 
     if provider == "antigravity" {
@@ -2514,18 +2543,58 @@ fn provider_model_cache_key(payload: &Value, instance: &crate::provider_instance
     serde_json::to_string(&Value::Array(fields)).unwrap_or_else(|_| "[]".to_string())
 }
 
-fn dynamic_discovery_result(provider: &str, payload: &Value) -> Option<Result<Value, WsErr>> {
+fn omp_account_cache_scope(input: &DiscoveryKeyInput, instance_id: &str) -> String {
+    use sha2::Digest as _;
+
+    let instance_id = instance_id.trim();
+    if !input.environment_defined && instance_id == "omp" {
+        return String::new();
+    }
+    let mut entries = input.environment.clone();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let payload = json!([
+        instance_id,
+        entries
+            .iter()
+            .map(|(name, value)| json!([name, value]))
+            .collect::<Vec<_>>()
+    ]);
+    let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "[]".to_string());
+    let digest = sha2::Sha256::digest(serialized.as_bytes());
+    format!("{digest:x}")
+}
+
+fn omp_model_cache_key(
+    payload: &Value,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> String {
+    let input = discovery_key_input(payload, instance);
+    let scope = omp_account_cache_scope(&input, &instance.instance_id);
+    let binary_path = input.binary_path.unwrap_or_else(|| "omp".to_string());
+    let agent_dir = input.agent_dir.unwrap_or_default();
+    format!("{binary_path}\0{agent_dir}\0{scope}")
+}
+
+fn dynamic_discovery_result(
+    provider: &str,
+    payload: &Value,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<Result<Value, WsErr>> {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
     let force_reload = payload
         .get("forceReload")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let instance_key = payload
-        .get("instanceId")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(provider);
-    let cache_key = format!("models:{provider}:{instance_key}:{cwd}");
+    let cache_key = if provider == "omp" {
+        omp_model_cache_key(payload, instance)
+    } else {
+        let instance_key = payload
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(provider);
+        format!("models:{provider}:{instance_key}:{cwd}")
+    };
     if let Some(cached) = cached_discovery(&cache_key, force_reload) {
         return Some(Ok(cached));
     }
@@ -2665,7 +2734,7 @@ fn list_models(payload: &Value) -> Result<Value, WsErr> {
     // OMP owns its five-minute adapter cache upstream and deliberately bypasses
     // the shared thirty-minute/persisted catalog cache.
     if provider == "omp" {
-        if let Some(result) = dynamic_discovery_result(&provider, payload) {
+        if let Some(result) = dynamic_discovery_result(&provider, payload, &resolved_instance) {
             return result;
         }
         return Err(err("OMP model discovery is unsupported"));
@@ -8369,6 +8438,277 @@ mod tests {
         assert_eq!(fields[9], json!(hash_cache_component("secret")));
         assert_eq!(fields[10], json!(true));
         assert!(fields[13].is_string() || fields[13].is_null());
+    }
+
+    fn resolved_instance_for_cache_test(
+        instance_id: &str,
+        driver: &str,
+        is_default: bool,
+        config: Value,
+        environment: Vec<(String, String)>,
+        has_environment: bool,
+    ) -> crate::provider_instances::ResolvedInstance {
+        crate::provider_instances::ResolvedInstance {
+            instance_id: instance_id.to_string(),
+            driver: driver.to_string(),
+            display_name: instance_id.to_string(),
+            enabled: true,
+            is_default,
+            config,
+            environment,
+            has_environment,
+        }
+    }
+
+    #[test]
+    fn claude_model_cache_key_tracks_config_directory_environment() {
+        let payload = json!({
+            "provider": "claudeAgent",
+            "instanceId": "claude-work",
+            "cwd": "D:/repo",
+        });
+        let instance_a = resolved_instance_for_cache_test(
+            "claude-work",
+            "claudeAgent",
+            false,
+            json!({"configDir": "D:/claude-a"}),
+            Vec::new(),
+            false,
+        );
+        let key_a = provider_model_cache_key(&payload, &instance_a);
+        let fields_a: Vec<Value> = serde_json::from_str(&key_a).unwrap();
+        let environment_a: Vec<Vec<Value>> =
+            serde_json::from_str(fields_a[11].as_str().expect("config dir environment is keyed"))
+                .unwrap();
+        assert_eq!(
+            environment_a,
+            vec![vec![
+                json!("CLAUDE_CONFIG_DIR"),
+                json!(hash_cache_component("D:/claude-a"))
+            ]]
+        );
+
+        let instance_b = resolved_instance_for_cache_test(
+            "claude-work",
+            "claudeAgent",
+            false,
+            json!({"configDir": "D:/claude-b"}),
+            Vec::new(),
+            false,
+        );
+        assert_ne!(key_a, provider_model_cache_key(&payload, &instance_b));
+
+        let instance_secure = resolved_instance_for_cache_test(
+            "claude-work",
+            "claudeAgent",
+            false,
+            json!({"secureStorageDir": "D:/claude-secure"}),
+            Vec::new(),
+            false,
+        );
+        let key_secure = provider_model_cache_key(&payload, &instance_secure);
+        let fields_secure: Vec<Value> = serde_json::from_str(&key_secure).unwrap();
+        let environment_secure: Vec<Vec<Value>> = serde_json::from_str(
+            fields_secure[11]
+                .as_str()
+                .expect("secure storage environment is keyed"),
+        )
+        .unwrap();
+        assert_eq!(
+            environment_secure,
+            vec![vec![
+                json!("CLAUDE_SECURESTORAGE_CONFIG_DIR"),
+                json!(hash_cache_component("D:/claude-secure"))
+            ]]
+        );
+
+        let payload_with_environment = json!({
+            "provider": "claudeAgent",
+            "instanceId": "claude-work",
+            "cwd": "D:/repo",
+            "environment": {"IGNORED": "payload"},
+        });
+        assert_eq!(
+            key_a,
+            provider_model_cache_key(&payload_with_environment, &instance_a),
+            "instance config environment replaces the payload environment"
+        );
+    }
+
+    #[test]
+    fn omp_model_cache_key_matches_upstream_account_scope() {
+        let default_instance = resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({}),
+            Vec::new(),
+            false,
+        );
+        let key = omp_model_cache_key(
+            &json!({"provider": "omp", "cwd": "/repo/a"}),
+            &default_instance,
+        );
+        assert_eq!(key, "omp\0\0");
+        assert_eq!(
+            key,
+            omp_model_cache_key(
+                &json!({"provider": "omp", "cwd": "/repo/b"}),
+                &default_instance
+            ),
+            "OMP catalog reuse ignores cwd like upstream"
+        );
+        assert_eq!(
+            omp_model_cache_key(
+                &json!({"provider": "omp", "cwd": "/repo/a", "binaryPath": "omp-alt"}),
+                &default_instance
+            ),
+            "omp-alt\0\0"
+        );
+
+        let with_agent_dir = resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({"agentDir": "/agent-work"}),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(
+            omp_model_cache_key(
+                &json!({"provider": "omp", "cwd": "/repo/a"}),
+                &with_agent_dir
+            ),
+            "omp\0/agent-work\0"
+        );
+
+        let with_environment = resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({}),
+            vec![
+                ("B".to_string(), "two".to_string()),
+                ("A".to_string(), "one".to_string()),
+                ("CLAUDE_CONFIG_DIR".to_string(), "x".to_string()),
+            ],
+            true,
+        );
+        assert_eq!(
+            omp_model_cache_key(
+                &json!({"provider": "omp", "cwd": "/repo/a"}),
+                &with_environment
+            ),
+            format!(
+                "omp\0\0{}",
+                "a38a40b7578d4b47e05cca7808d73d83fd428d431374ac794566c0d5df7e337e"
+            )
+        );
+
+        let changed_value = resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({}),
+            vec![
+                ("B".to_string(), "changed".to_string()),
+                ("A".to_string(), "one".to_string()),
+                ("CLAUDE_CONFIG_DIR".to_string(), "x".to_string()),
+            ],
+            true,
+        );
+        assert_ne!(
+            omp_model_cache_key(
+                &json!({"provider": "omp", "cwd": "/repo/a"}),
+                &with_environment
+            ),
+            omp_model_cache_key(
+                &json!({"provider": "omp", "cwd": "/repo/a"}),
+                &changed_value
+            )
+        );
+
+        let nondefault_instance = resolved_instance_for_cache_test(
+            "omp_work",
+            "omp",
+            false,
+            json!({}),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(
+            omp_model_cache_key(
+                &json!({"provider": "omp", "cwd": "/repo/a"}),
+                &nondefault_instance
+            ),
+            format!(
+                "omp\0\0{}",
+                "1dc5d33608885f3f7d7d88285db5d6ea60ab41e485f58190fce047bcbf04c0db"
+            )
+        );
+
+        let payload_environment = json!({
+            "provider": "omp",
+            "cwd": "/repo/a",
+            "environment": {"A": "one"},
+        });
+        assert_eq!(
+            omp_model_cache_key(&payload_environment, &default_instance),
+            format!(
+                "omp\0\0{}",
+                "00770768faf735dc99854e12001b52cfb8adb31607ae00a5f49af13dbf7146d3"
+            )
+        );
+        let explicit_instance_payload = json!({
+            "provider": "omp",
+            "instanceId": "omp",
+            "cwd": "/repo/a",
+            "environment": {"A": "one"},
+        });
+        assert_eq!(
+            omp_model_cache_key(&explicit_instance_payload, &default_instance),
+            "omp\0\0",
+            "explicit instance selection drops the payload environment before account scoping"
+        );
+    }
+
+    #[test]
+    fn opencode_model_cache_key_follows_config_file_fingerprint() {
+        let directory = std::env::temp_dir().join(format!(
+            "rune-opencode-config-fingerprint-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let config_path = directory.join("opencode.json");
+        std::fs::write(&config_path, r#"{"provider":{}}"#).unwrap();
+        let instance = resolved_instance_for_cache_test(
+            "opencode-work",
+            "opencode",
+            false,
+            json!({}),
+            vec![
+                (
+                    "OPENCODE_CONFIG".to_string(),
+                    config_path.to_string_lossy().to_string(),
+                ),
+                ("OPENCODE_DISABLE_PROJECT_CONFIG".to_string(), "true".to_string()),
+            ],
+            true,
+        );
+        let payload = json!({
+            "provider": "opencode",
+            "instanceId": "opencode-work",
+            "cwd": directory.to_string_lossy(),
+        });
+        let key_before = provider_model_cache_key(&payload, &instance);
+        assert_eq!(key_before, provider_model_cache_key(&payload, &instance));
+        let fields: Vec<Value> = serde_json::from_str(&key_before).unwrap();
+        assert!(fields[13].is_string());
+
+        std::fs::write(&config_path, r#"{"provider":{"renamed-model":{}}}"#).unwrap();
+        let key_after = provider_model_cache_key(&payload, &instance);
+        assert_ne!(key_before, key_after);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
