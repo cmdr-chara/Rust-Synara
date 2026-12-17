@@ -3691,6 +3691,77 @@ mod admission_tests {
     }
 
     #[test]
+    fn automation_snapshot_diff_suppresses_forwarded_read_and_archive_events() {
+        let previous = automation_snapshot(
+            vec![test_definition("a", "t1")],
+            vec![
+                serde_json::json!({
+                    "id": "run-read",
+                    "result": {"unread": true, "archivedAt": null},
+                }),
+                serde_json::json!({
+                    "id": "run-archived",
+                    "result": {"unread": false, "archivedAt": null},
+                }),
+            ],
+        );
+        let read = automation_snapshot(
+            vec![test_definition("a", "t1")],
+            vec![
+                serde_json::json!({
+                    "id": "run-read",
+                    "result": {"unread": false, "archivedAt": null},
+                }),
+                serde_json::json!({
+                    "id": "run-archived",
+                    "result": {"unread": false, "archivedAt": null},
+                }),
+            ],
+        );
+        let pending_read: std::collections::HashSet<String> =
+            ["run-read".to_string()].into_iter().collect();
+        let no_pending_definitions: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        assert!(super::automation_snapshot_diff_is_pending_updates(
+            Some(&previous),
+            &read,
+            &no_pending_definitions,
+            &pending_read,
+        ));
+
+        let archived = automation_snapshot(
+            vec![test_definition("a", "t1")],
+            vec![
+                serde_json::json!({
+                    "id": "run-read",
+                    "result": {"unread": false, "archivedAt": null},
+                }),
+                serde_json::json!({
+                    "id": "run-archived",
+                    "result": {"unread": false, "archivedAt": "t2"},
+                }),
+            ],
+        );
+        let pending_archive: std::collections::HashSet<String> =
+            ["run-archived".to_string()].into_iter().collect();
+        assert!(super::automation_snapshot_diff_is_pending_updates(
+            Some(&read),
+            &archived,
+            &no_pending_definitions,
+            &pending_archive,
+        ));
+
+        let mut with_memory_change = archived.clone();
+        with_memory_change["memories"] = serde_json::json!([{"automationId": "a", "content": "m"}]);
+        assert!(!super::automation_snapshot_diff_is_pending_updates(
+            Some(&read),
+            &with_memory_change,
+            &no_pending_definitions,
+            &pending_archive,
+        ));
+    }
+
+    #[test]
     fn automation_snapshot_diff_recognizes_forwarded_run_events() {
         let previous = automation_snapshot(
             vec![test_definition("a", "t1")],

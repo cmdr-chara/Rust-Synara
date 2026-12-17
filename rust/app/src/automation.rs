@@ -454,7 +454,9 @@ fn result_defaults(run: &Value) -> Map<String, Value> {
     }
 }
 
-fn list_result(payload: &Value) -> Result<Value, WsErr> {
+/// Upstream `AutomationService.list` sanitizes both collections before
+/// returning them, so a non-stream caller never sees provider launch options.
+fn list_result_on(conn: &Connection, payload: &Value) -> Result<Value, WsErr> {
     let project_id = payload
         .get("projectId")
         .and_then(|v| v.as_str())
@@ -463,12 +465,24 @@ fn list_result(payload: &Value) -> Result<Value, WsErr> {
         .get("includeArchived")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let definitions = list_definitions(conn, project_id.as_deref(), include_archived)?
+        .iter()
+        .map(sanitize_definition_for_stream)
+        .collect::<Vec<_>>();
+    let runs = list_runs(conn, project_id.as_deref(), include_archived)?
+        .iter()
+        .map(sanitize_run_for_stream)
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "definitions": definitions,
+        "runs": runs,
+        "memories": list_memories(conn),
+    }))
+}
+
+fn list_result(payload: &Value) -> Result<Value, WsErr> {
     with_state_copy("Failed to list automations.", |conn| {
-        Ok(json!({
-            "definitions": list_definitions(conn, project_id.as_deref(), include_archived)?,
-            "runs": list_runs(conn, project_id.as_deref(), include_archived)?,
-            "memories": list_memories(conn),
-        }))
+        list_result_on(conn, payload)
     })
 }
 
@@ -1426,6 +1440,47 @@ fn cancel_run_on(conn: &Connection, run_id: &str, now: &str) -> Result<Value, Ws
     Ok(run)
 }
 
+/// Upstream `AutomationService.markRunRead`: persist the unread flag and
+/// publish the sanitized run only after the row update commits.
+fn mark_run_read_on(
+    conn: &Connection,
+    run_id: &str,
+    unread: bool,
+    now: &str,
+) -> Result<Value, WsErr> {
+    let run = load_run(conn, run_id)?;
+    let mut result = result_defaults(&run);
+    result.insert("unread".into(), json!(unread));
+    write_run_result(conn, run_id, Value::Object(result), now)?;
+    let updated = load_run(conn, run_id)?;
+    publish_run_upserted(&updated);
+    Ok(updated)
+}
+
+/// Upstream `AutomationService.archiveRun`: archiving clears unread and stamps
+/// `archivedAt`; unarchiving keeps the current unread flag and clears the
+/// stamp. Publish only after the row update commits.
+fn archive_run_on(
+    conn: &Connection,
+    run_id: &str,
+    archived: bool,
+    now: &str,
+) -> Result<Value, WsErr> {
+    let run = load_run(conn, run_id)?;
+    let mut result = result_defaults(&run);
+    if archived {
+        result.insert("unread".into(), json!(false));
+    }
+    result.insert(
+        "archivedAt".into(),
+        if archived { json!(now) } else { Value::Null },
+    );
+    write_run_result(conn, run_id, Value::Object(result), now)?;
+    let updated = load_run(conn, run_id)?;
+    publish_run_upserted(&updated);
+    Ok(updated)
+}
+
 fn delete_on(conn: &Connection, id: &str, now: &str) -> Result<Value, WsErr> {
     // Cancel any active runs first (best effort).
     let mut stmt = conn
@@ -2209,30 +2264,21 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .get("runId")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| err("Failed to update automation run."))?;
-            let run = load_run(&conn, run_id)?;
             let now = iso_now();
-            let mut result = result_defaults(&run);
-            if tag == "automation.markRunRead" {
+            let run = if tag == "automation.markRunRead" {
                 let unread = payload
                     .get("unread")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                result.insert("unread".into(), json!(unread));
+                mark_run_read_on(&conn, run_id, unread, &now)?
             } else {
                 let archived = payload
                     .get("archived")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                if archived {
-                    result.insert("unread".into(), json!(false));
-                }
-                result.insert(
-                    "archivedAt".into(),
-                    if archived { json!(now) } else { Value::Null },
-                );
-            }
-            write_run_result(&conn, run_id, Value::Object(result), &now)?;
-            Ok(json!({ "run": load_run(&conn, run_id)? }))
+                archive_run_on(&conn, run_id, archived, &now)?
+            };
+            Ok(json!({ "run": run }))
         }
         "automation.cancelRun" => {
             if !no_upstream() {
@@ -3254,6 +3300,190 @@ mod tests {
                 && event["run"]["id"] == json!("run-cancel-readonly")
         });
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn mark_run_read_publishes_sanitized_run_upserted_after_write() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_active_run(
+            &conn,
+            "run-mark-read",
+            "auto-mark-read",
+            None,
+            "succeeded",
+            "manual",
+            now,
+        );
+        set_run_permission_snapshot_provider_options(&conn, "run-mark-read", now);
+        let mut receiver = subscribe_events();
+
+        let run = mark_run_read_on(&conn, "run-mark-read", false, now).unwrap();
+        assert_eq!(run["result"]["unread"], json!(false));
+        assert_eq!(run["result"]["archivedAt"], Value::Null);
+        assert_eq!(
+            run["permissionSnapshot"]["providerOptions"]["codex"]["apiKey"],
+            json!("do-not-stream")
+        );
+        assert_eq!(load_run(&conn, "run-mark-read").unwrap(), run);
+
+        let event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("run-upserted") && event["run"]["id"] == json!("run-mark-read")
+        });
+        assert_eq!(
+            event,
+            json!({"type": "run-upserted", "run": sanitize_run_for_stream(&run)})
+        );
+        assert!(
+            event["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+        let duplicate = drain_matching_events(&mut receiver, |event| {
+            event["type"] == json!("run-upserted") && event["run"]["id"] == json!("run-mark-read")
+        });
+        assert!(duplicate.is_empty());
+    }
+
+    #[test]
+    fn archive_run_publishes_sanitized_run_upserted_for_archive_and_restore() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_active_run(
+            &conn,
+            "run-archive",
+            "auto-archive",
+            None,
+            "succeeded",
+            "manual",
+            now,
+        );
+        set_run_permission_snapshot_provider_options(&conn, "run-archive", now);
+        let mut receiver = subscribe_events();
+
+        let archived = archive_run_on(&conn, "run-archive", true, now).unwrap();
+        assert_eq!(archived["result"]["unread"], json!(false));
+        assert_eq!(archived["result"]["archivedAt"], json!(now));
+        assert_eq!(
+            archived["permissionSnapshot"]["providerOptions"]["codex"]["apiKey"],
+            json!("do-not-stream")
+        );
+        assert_eq!(load_run(&conn, "run-archive").unwrap(), archived);
+
+        let restored = archive_run_on(&conn, "run-archive", false, now).unwrap();
+        assert_eq!(restored["result"]["unread"], json!(false));
+        assert_eq!(restored["result"]["archivedAt"], Value::Null);
+        assert_eq!(load_run(&conn, "run-archive").unwrap(), restored);
+
+        let events = drain_matching_events(&mut receiver, |event| {
+            event["type"] == json!("run-upserted") && event["run"]["id"] == json!("run-archive")
+        });
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            json!({"type": "run-upserted", "run": sanitize_run_for_stream(&archived)})
+        );
+        assert_eq!(
+            events[1],
+            json!({"type": "run-upserted", "run": sanitize_run_for_stream(&restored)})
+        );
+        for event in &events {
+            assert!(
+                event["run"]["permissionSnapshot"]
+                    .get("providerOptions")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn run_actions_on_missing_rows_publish_no_event() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        let mut receiver = subscribe_events();
+
+        let read_error = mark_run_read_on(&conn, "run-missing", false, now).unwrap_err();
+        assert_eq!(read_error.0, "Failed to update automation run.");
+        let archive_error = archive_run_on(&conn, "run-missing", true, now).unwrap_err();
+        assert_eq!(archive_error.0, "Failed to update automation run.");
+
+        let events = drain_matching_events(&mut receiver, |event| {
+            event["type"] == json!("run-upserted") && event["run"]["id"] == json!("run-missing")
+        });
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn run_actions_with_failed_write_publish_no_event() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_active_run(
+            &conn,
+            "run-action-readonly",
+            "auto-action-readonly",
+            None,
+            "succeeded",
+            "manual",
+            now,
+        );
+        let mut receiver = subscribe_events();
+        conn.execute_batch("PRAGMA query_only = ON").unwrap();
+
+        assert!(mark_run_read_on(&conn, "run-action-readonly", false, now).is_err());
+        assert!(archive_run_on(&conn, "run-action-readonly", true, now).is_err());
+        let events = drain_matching_events(&mut receiver, |event| {
+            event["type"] == json!("run-upserted")
+                && event["run"]["id"] == json!("run-action-readonly")
+        });
+        assert!(events.is_empty());
+        assert_eq!(
+            load_run(&conn, "run-action-readonly").unwrap()["result"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn list_result_sanitizes_provider_options_for_definitions_and_runs() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-list", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET provider_options_json = '{\"codex\":{\"apiKey\":\"definition-secret\"}}' \
+             WHERE automation_id = 'auto-list'",
+            [],
+        )
+        .unwrap();
+        insert_active_run(
+            &conn,
+            "run-list",
+            "auto-list",
+            None,
+            "succeeded",
+            "manual",
+            now,
+        );
+        set_run_permission_snapshot_provider_options(&conn, "run-list", now);
+
+        let listed = list_result_on(&conn, &json!({})).unwrap();
+        assert_eq!(listed["definitions"][0]["id"], json!("auto-list"));
+        assert!(listed["definitions"][0].get("providerOptions").is_none());
+        assert_eq!(listed["runs"][0]["id"], json!("run-list"));
+        assert_eq!(
+            listed["runs"][0]["permissionSnapshot"]["provider"],
+            json!("codex")
+        );
+        assert!(
+            listed["runs"][0]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+
+        let stored = load_run(&conn, "run-list").unwrap();
+        assert_eq!(
+            stored["permissionSnapshot"]["providerOptions"]["codex"]["apiKey"],
+            json!("do-not-stream")
+        );
     }
 
     #[test]
