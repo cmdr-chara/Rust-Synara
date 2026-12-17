@@ -62,6 +62,7 @@ mod favicons;
 mod frame_transport;
 mod fs_browse;
 mod git_action_registry;
+mod git_command_admission;
 mod git_domain;
 mod git_handoff;
 mod git_pr;

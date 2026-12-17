@@ -75,6 +75,7 @@ fn rev_ok(rev: &str) -> bool {
 }
 
 pub(crate) fn run(cwd: &str, args: &[&str]) -> Result<std::process::Output, WsErr> {
+    let _admission = crate::git_command_admission::acquire("git", cwd, args, false)?;
     Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -553,6 +554,14 @@ fn fetch_upstream_ref_for_status(key: &StatusUpstreamRefreshKey) -> bool {
         key.remote_name.clone(),
         refspec,
     ];
+    let Ok(Some(_admission)) = crate::git_command_admission::try_acquire(
+        "GitCore.fetchUpstreamRefForStatus",
+        &key.cwd,
+        &args,
+        false,
+    ) else {
+        return false;
+    };
     run_git_with_timeout(
         &key.cwd,
         &args,
@@ -1069,6 +1078,7 @@ fn run_with_env(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> Result<std::process::Output, WsErr> {
+    let _admission = crate::git_command_admission::acquire("git", cwd, args, false)?;
     let mut command = Command::new("git");
     command.arg("-C").arg(cwd).args(args);
     for (key, value) in env {

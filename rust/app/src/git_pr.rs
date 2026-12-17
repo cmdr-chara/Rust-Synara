@@ -2032,6 +2032,7 @@ fn git_bounded_output_with_optional_timeout_and_mode(
     timeout: Option<std::time::Duration>,
     output_mode: crate::process_command::CliOutputMode,
 ) -> Result<BoundedGitOutput, WsErr> {
+    let _admission = crate::git_command_admission::acquire("git", cwd, args, timeout.is_none())?;
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -3382,6 +3383,12 @@ fn run_git_commit_with_progress(
     args: &[String],
     emit: &mut dyn FnMut(&str, serde_json::Map<String, Value>),
 ) -> Result<(), WsErr> {
+    let _admission = crate::git_command_admission::acquire(
+        "GitCore.runCommitWithProgress",
+        cwd,
+        args,
+        true,
+    )?;
     use std::io::BufRead;
     use std::process::Stdio;
     use std::sync::mpsc;
