@@ -10,7 +10,7 @@
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{Message as ClientMessage, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::routing::get;
@@ -191,6 +191,20 @@ fn websocket_auth_not_required_response(status: axum::http::StatusCode) -> Respo
         .into_response()
 }
 
+fn websocket_upgrade_refusal_response(status: StatusCode) -> Response {
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return (
+            status,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::Json(serde_json::json!({
+                "error": crate::remote_sessions::REMOTE_AUTHORIZATION_UNAVAILABLE_MESSAGE,
+            })),
+        )
+            .into_response();
+    }
+    websocket_auth_not_required_response(status)
+}
+
 fn authenticate_rpc_websocket_upgrade(
     headers: &HeaderMap,
     uri: &Uri,
@@ -215,10 +229,62 @@ fn authenticate_rpc_websocket_upgrade(
     let session = ws_ticket
         .as_deref()
         .and_then(crate::auth_http::authenticate_websocket_ticket)
-        .or_else(|| crate::auth_http::authenticate(headers));
-    session
-        .map(Some)
-        .ok_or(axum::http::StatusCode::UNAUTHORIZED)
+        .or_else(|| crate::auth_http::authenticate(headers))
+        .ok_or(axum::http::StatusCode::UNAUTHORIZED)?;
+    if crate::remote_sessions::require_remote_session_admission(session.access_origin.as_deref())
+        .is_err()
+    {
+        return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(Some(session))
+}
+
+#[derive(Default)]
+struct SocketRemoteAdmission {
+    registration: Option<crate::remote_sessions::LegacyConnectionRegistration>,
+    close_rx: Option<tokio::sync::watch::Receiver<()>>,
+}
+
+/// Mirrors upstream `runWithRemoteAdmission` for an authenticated socket: local
+/// issuance and a bound remote-device principal keep their ordinary connection,
+/// while every other non-local session registers a legacy connection whose
+/// close callback ends the socket on admission loss.
+fn admit_authenticated_socket(
+    session: Option<&crate::auth_http::AuthenticatedSession>,
+    exempt_remote_device: bool,
+) -> Result<SocketRemoteAdmission, Response> {
+    let Some(session) = session else {
+        return Ok(SocketRemoteAdmission::default());
+    };
+    if session.access_origin.as_deref() == Some("local") {
+        return Ok(SocketRemoteAdmission::default());
+    }
+    if exempt_remote_device {
+        let principal = crate::remote_attachment_session::attachment_principal_for_session(
+            &session.session_id,
+        );
+        if principal.owner_id().starts_with("remote-device:") {
+            if !crate::remote_sessions::can_admit_remote_session() {
+                return Err(websocket_upgrade_refusal_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ));
+            }
+            return Ok(SocketRemoteAdmission::default());
+        }
+    }
+    let (close_tx, close_rx) = tokio::sync::watch::channel(());
+    let registration = crate::remote_sessions::admit_legacy_connection(move || {
+        let _ = close_tx.send(());
+    });
+    match registration {
+        Some(registration) => Ok(SocketRemoteAdmission {
+            registration: Some(registration),
+            close_rx: Some(close_rx),
+        }),
+        None => Err(websocket_upgrade_refusal_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+        )),
+    }
 }
 
 fn authenticated_websocket_path(path: &str) -> bool {
@@ -392,9 +458,14 @@ async fn device_frames_upgrade(
     if false {
         return upgrade(State(original), ws, uri, headers, false).await;
     }
-    if let Err(status) = authenticate_rpc_websocket_upgrade(&headers, &uri) {
-        return websocket_auth_not_required_response(status);
-    }
+    let authenticated_session = match authenticate_rpc_websocket_upgrade(&headers, &uri) {
+        Ok(session) => session,
+        Err(status) => return websocket_upgrade_refusal_response(status),
+    };
+    let admission = match admit_authenticated_socket(authenticated_session.as_ref(), false) {
+        Ok(admission) => admission,
+        Err(response) => return response,
+    };
     let params: std::collections::HashMap<String, String> = uri
         .query()
         .map(|q| {
@@ -409,7 +480,11 @@ async fn device_frames_upgrade(
                 .collect()
         })
         .unwrap_or_default();
-    crate::device_stream::upgrade(ws, axum::extract::Query(params)).await
+    let SocketRemoteAdmission {
+        registration,
+        close_rx,
+    } = admission;
+    crate::device_stream::upgrade(ws, axum::extract::Query(params), close_rx, registration).await
 }
 
 async fn computer_frames_upgrade(
@@ -424,9 +499,14 @@ async fn computer_frames_upgrade(
     if false {
         return upgrade(State(original), ws, uri, headers, false).await;
     }
-    if let Err(status) = authenticate_rpc_websocket_upgrade(&headers, &uri) {
-        return websocket_auth_not_required_response(status);
-    }
+    let authenticated_session = match authenticate_rpc_websocket_upgrade(&headers, &uri) {
+        Ok(session) => session,
+        Err(status) => return websocket_upgrade_refusal_response(status),
+    };
+    let admission = match admit_authenticated_socket(authenticated_session.as_ref(), false) {
+        Ok(admission) => admission,
+        Err(response) => return response,
+    };
     let params: std::collections::HashMap<String, String> = uri
         .query()
         .map(|q| {
@@ -441,7 +521,11 @@ async fn computer_frames_upgrade(
                 .collect()
         })
         .unwrap_or_default();
-    crate::computer_frames::upgrade(ws, axum::extract::Query(params)).await
+    let SocketRemoteAdmission {
+        registration,
+        close_rx,
+    } = admission;
+    crate::computer_frames::upgrade(ws, axum::extract::Query(params), close_rx, registration).await
 }
 
 fn compatibility_error_body(action: &str, message: &str, code: &str) -> serde_json::Value {
@@ -572,6 +656,13 @@ async fn wait_for_close_signal(mut signal: tokio::sync::watch::Receiver<()>) {
     let _ = signal.changed().await;
 }
 
+async fn wait_for_close_signals(signals: Vec<tokio::sync::watch::Receiver<()>>) {
+    let futures = signals
+        .into_iter()
+        .map(|signal| Box::pin(wait_for_close_signal(signal)));
+    let _ = futures_util::future::select_all(futures).await;
+}
+
 async fn upgrade(
     State(original): State<AppState>,
     ws: WebSocketUpgrade,
@@ -593,10 +684,18 @@ async fn upgrade(
     let authenticated_session = if authenticated_websocket_path(uri.path()) {
         match authenticate_rpc_websocket_upgrade(&headers, &uri) {
             Ok(session) => session,
-            Err(status) => return websocket_auth_not_required_response(status),
+            Err(status) => return websocket_upgrade_refusal_response(status),
         }
     } else {
         None
+    };
+    let admission = if uri.path() == "/ws" {
+        match admit_authenticated_socket(authenticated_session.as_ref(), true) {
+            Ok(admission) => admission,
+            Err(response) => return response,
+        }
+    } else {
+        SocketRemoteAdmission::default()
     };
     let connection_lease = authenticated_session.as_ref().map(|session| {
         crate::auth_connections::register_authenticated_connection(&session.session_id)
@@ -621,18 +720,27 @@ async fn upgrade(
     };
     ws.on_upgrade(move |socket| {
         let connection_lease = connection_lease;
+        let SocketRemoteAdmission {
+            registration,
+            close_rx,
+        } = admission;
         async move {
-            let close_signal = connection_lease
-                .as_ref()
-                .map(crate::auth_connections::ActiveConnectionLease::close_signal);
+            let mut close_signals = Vec::new();
+            if let Some(lease) = connection_lease.as_ref() {
+                close_signals.push(lease.close_signal());
+            }
+            if let Some(close_rx) = close_rx {
+                close_signals.push(close_rx);
+            }
             let _connection_lease = connection_lease;
-            if let Some(close_signal) = close_signal {
+            let _registration = registration;
+            if close_signals.is_empty() {
+                relay(socket, original, uri, headers, intercept, authenticated_session).await;
+            } else {
                 tokio::select! {
                     _ = relay(socket, original, uri, headers, intercept, authenticated_session) => {}
-                    _ = wait_for_close_signal(close_signal) => {}
+                    _ = wait_for_close_signals(close_signals) => {}
                 }
-            } else {
-                relay(socket, original, uri, headers, intercept, authenticated_session).await;
             }
         }
     })
@@ -2906,5 +3014,222 @@ mod admission_tests {
         assert!(!super::has_session_cookie("x-synara_session=abc"));
         assert!(!super::has_session_cookie("synara_session_x=abc"));
         assert!(!super::has_session_cookie("synara_session="));
+    }
+
+    fn auth_session(
+        session_id: &str,
+        access_origin: Option<&str>,
+    ) -> crate::auth_http::AuthenticatedSession {
+        crate::auth_http::AuthenticatedSession {
+            session_id: session_id.to_string(),
+            role: "owner".to_string(),
+            method: "browser-session-cookie".to_string(),
+            subject: "user-1".to_string(),
+            access_origin: access_origin.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn local_socket_session_skips_remote_admission_and_registration() {
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        crate::remote_sessions::set_remote_billing_enforced(true);
+        let session = auth_session("local-session", Some("local"));
+        let admission = super::admit_authenticated_socket(Some(&session), true)
+            .expect("local session is admitted without a paid guard");
+        assert!(admission.registration.is_none());
+        assert!(admission.close_rx.is_none());
+        assert!(!crate::remote_sessions::remote_connections_open());
+    }
+
+    #[tokio::test]
+    async fn remote_socket_admission_refuses_without_guard_and_registers_when_admitted() {
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        crate::remote_sessions::set_remote_billing_enforced(true);
+        for origin in [Some("remote"), None] {
+            let session = auth_session("remote-session", origin);
+            let Err(response) = super::admit_authenticated_socket(Some(&session), true) else {
+                panic!("remote session without an admission guard must be refused");
+            };
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                parsed["error"],
+                crate::remote_sessions::REMOTE_AUTHORIZATION_UNAVAILABLE_MESSAGE
+            );
+        }
+        assert!(!crate::remote_sessions::remote_connections_open());
+
+        let release_guard = crate::remote_sessions::register_admission_guard(
+            crate::remote_sessions::AdmissionGuard::new("https://account.example", || true),
+        );
+        let session = auth_session("remote-session", Some("remote"));
+        let admission = super::admit_authenticated_socket(Some(&session), true)
+            .expect("admitted remote session");
+        let super::SocketRemoteAdmission {
+            registration,
+            close_rx,
+        } = admission;
+        let registration = registration.expect("legacy registration");
+        let close_rx = close_rx.expect("close signal");
+        assert!(crate::remote_sessions::remote_connections_open());
+        crate::remote_sessions::close_all_with(
+            "Remote authorization unavailable",
+            crate::remote_sessions::REMOTE_SESSION_RESTART_CLOSE_CODE,
+        );
+        assert!(!matches!(close_rx.has_changed(), Ok(false)));
+        assert!(!crate::remote_sessions::remote_connections_open());
+        drop(registration);
+        crate::remote_sessions::close_all_with(
+            "Remote authorization unavailable",
+            crate::remote_sessions::REMOTE_SESSION_RESTART_CLOSE_CODE,
+        );
+        assert!(!crate::remote_sessions::remote_connections_open());
+        drop(release_guard);
+    }
+
+    #[test]
+    fn dropping_legacy_socket_registration_releases_without_signaling_close() {
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        let session = auth_session("remote-session", Some("remote"));
+        let admission = super::admit_authenticated_socket(Some(&session), true)
+            .expect("unenforced remote session admitted");
+        let registration = admission.registration.expect("legacy registration");
+        let close_rx = admission.close_rx.expect("close signal");
+        assert!(crate::remote_sessions::remote_connections_open());
+        drop(registration);
+        assert!(!crate::remote_sessions::remote_connections_open());
+        assert!(!close_rx.has_changed().unwrap_or(false));
+    }
+
+    #[test]
+    fn remote_device_principal_skips_feature_registration_but_frame_sockets_still_register() {
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        crate::remote_sessions::set_remote_billing_enforced(true);
+        let session = auth_session("device-bound-session", Some("remote"));
+        let binding = crate::remote_attachment_session::bind_remote_attachment_session(
+            &session.session_id,
+            crate::remote_attachment_session::RemoteAttachmentScope {
+                environment_id: "env-1".to_string(),
+                root_fingerprint: "root-fp".to_string(),
+                user_id: "user-1".to_string(),
+                device_jkt: "device-jkt".to_string(),
+                trust_generation: 1,
+            },
+        );
+        assert!(super::admit_authenticated_socket(Some(&session), true).is_err());
+        let release_guard = crate::remote_sessions::register_admission_guard(
+            crate::remote_sessions::AdmissionGuard::new("https://account.example", || true),
+        );
+        let feature = super::admit_authenticated_socket(Some(&session), true)
+            .expect("bound remote device admitted");
+        assert!(feature.registration.is_none());
+        assert!(!crate::remote_sessions::remote_connections_open());
+
+        let frame = super::admit_authenticated_socket(Some(&session), false)
+            .expect("authenticated frame admitted");
+        assert!(frame.registration.is_some());
+        assert!(crate::remote_sessions::remote_connections_open());
+        drop(frame);
+        drop(release_guard);
+        drop(binding);
+        assert!(!crate::remote_sessions::remote_connections_open());
+    }
+
+    #[tokio::test]
+    async fn upgrade_authentication_enforces_remote_admission_for_bearer_and_ticket_sessions() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "synara-ws-admission-test-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(dir.join("userdata")).unwrap();
+        let previous = std::env::var("SYNARA_HOME").ok();
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &dir);
+        }
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        let local_id = "local-ws-session";
+        conn.execute(
+            "INSERT INTO auth_sessions (session_id, subject, role, method, client_user_agent, issued_at, expires_at, access_origin) VALUES (?1,'local-user','owner','browser-session-cookie',NULL,'2026-01-01T00:00:00.000Z','2099-01-01T00:00:00.000Z','local')",
+            rusqlite::params![local_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        crate::remote_sessions::set_remote_billing_enforced(true);
+
+        let lease =
+            crate::auth_http::issue_remote_lease("remote-user", 60_000, "Remote test lease")
+                .expect("remote lease");
+        let remote_uri: Uri = "/ws".parse().unwrap();
+        let remote_headers = headers(&[("authorization", &format!("Bearer {}", lease.token))]);
+        assert!(matches!(
+            super::authenticate_rpc_websocket_upgrade(&remote_headers, &remote_uri),
+            Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        ));
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let (ticket, _) =
+            crate::auth_sessions::issue_websocket_ticket(&lease.session_id, now_ms + 60_000)
+                .unwrap();
+        let ticket_uri: Uri = format!("/ws?wsToken={ticket}").parse().unwrap();
+        assert!(matches!(
+            super::authenticate_rpc_websocket_upgrade(&headers(&[]), &ticket_uri),
+            Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        ));
+
+        let local_token = crate::auth_sessions::issue_session_token(
+            local_id,
+            "local-user",
+            "owner",
+            "browser-session-cookie",
+        )
+        .unwrap();
+        let local_headers = headers(&[("authorization", &format!("Bearer {local_token}"))]);
+        let local = super::authenticate_rpc_websocket_upgrade(&local_headers, &remote_uri)
+            .expect("local session authenticated")
+            .expect("local session present");
+        assert_eq!(local.access_origin.as_deref(), Some("local"));
+
+        let release_guard = crate::remote_sessions::register_admission_guard(
+            crate::remote_sessions::AdmissionGuard::new("https://account.example", || true),
+        );
+        let remote = super::authenticate_rpc_websocket_upgrade(&remote_headers, &remote_uri)
+            .expect("remote session admitted")
+            .expect("remote session present");
+        assert_eq!(remote.access_origin.as_deref(), Some("remote"));
+        let (ticket, _) =
+            crate::auth_sessions::issue_websocket_ticket(&lease.session_id, now_ms + 60_000)
+                .unwrap();
+        let ticket_uri: Uri = format!("/ws?wsToken={ticket}").parse().unwrap();
+        let ticketed = super::authenticate_rpc_websocket_upgrade(&headers(&[]), &ticket_uri)
+            .expect("ticket admitted")
+            .expect("ticketed session present");
+        assert_eq!(ticketed.access_origin.as_deref(), Some("remote"));
+        drop(release_guard);
+        drop(_state);
+        drop(_guard);
+        match previous {
+            Some(value) => unsafe { std::env::set_var("SYNARA_HOME", value) },
+            None => unsafe { std::env::remove_var("SYNARA_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

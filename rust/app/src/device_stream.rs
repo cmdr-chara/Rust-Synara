@@ -114,12 +114,15 @@ impl crate::frame_transport::FrameSink for WsSink {
 pub async fn upgrade(
     ws: WebSocketUpgrade,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    close_signal: Option<tokio::sync::watch::Receiver<()>>,
+    registration: Option<crate::remote_sessions::LegacyConnectionRegistration>,
 ) -> Response {
     let udid = query.get("udid").cloned().unwrap_or_default();
     if udid.is_empty() {
         return (axum::http::StatusCode::BAD_REQUEST, "Missing udid").into_response();
     }
     ws.on_upgrade(move |socket| async move {
+        let _registration = registration;
         // Stream lifecycle follows the subscriber: connecting a frame socket
         // starts the helper's capture for that device when it is not running,
         // echoing the upstream DeviceManager's first-subscriber starts.
@@ -128,11 +131,15 @@ pub async fn upgrade(
         if let Some(e) = started.ok().and_then(|r| r.err()) {
             eprintln!("device_stream: start_stream failed: {e}");
         }
-        drive_ws(socket, udid).await
+        drive_ws(socket, udid, close_signal).await
     })
 }
 
-async fn drive_ws(socket: WebSocket, udid: String) {
+async fn drive_ws(
+    socket: WebSocket,
+    udid: String,
+    mut close_signal: Option<tokio::sync::watch::Receiver<()>>,
+) {
     use futures_util::{SinkExt, StreamExt};
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
@@ -162,14 +169,23 @@ async fn drive_ws(socket: WebSocket, udid: String) {
     // forcing fresh codec state to the subscriber.
     let reader_open = open.clone();
     let reader = tokio::spawn(async move {
-        while let Some(Ok(message)) = ws_rx.next().await {
-            if matches!(message, Message::Close(_)) {
-                break;
+        loop {
+            let next = match close_signal.as_mut() {
+                Some(signal) => tokio::select! {
+                    message = ws_rx.next() => message,
+                    _ = signal.changed() => break,
+                },
+                None => ws_rx.next().await,
+            };
+            match next {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => {}
             }
         }
         reader_open.store(false, std::sync::atomic::Ordering::SeqCst);
     });
 
-    let _ = writer.await;
     let _ = reader.await;
+    open.store(false, std::sync::atomic::Ordering::SeqCst);
+    writer.abort();
 }

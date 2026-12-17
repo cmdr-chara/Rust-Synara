@@ -52,6 +52,8 @@ impl FrameSink for WsSink {
 pub async fn upgrade(
     ws: WebSocketUpgrade,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    close_signal: Option<tokio::sync::watch::Receiver<()>>,
+    registration: Option<crate::remote_sessions::LegacyConnectionRegistration>,
 ) -> Response {
     let requested = query.get("computerId").cloned().unwrap_or_default();
     if requested.is_empty() {
@@ -60,7 +62,10 @@ pub async fn upgrade(
     if requested != crate::computer_native::COMPUTER_ID {
         return (axum::http::StatusCode::NOT_FOUND, "Unknown computer").into_response();
     }
-    ws.on_upgrade(move |socket| drive(socket, requested))
+    ws.on_upgrade(move |socket| async move {
+        let _registration = registration;
+        drive(socket, requested, close_signal).await
+    })
 }
 
 fn sha1_hex(bytes: &[u8]) -> String {
@@ -108,7 +113,11 @@ fn capture_still() -> Option<Vec<u8>> {
     }
 }
 
-async fn drive(socket: WebSocket, computer_id: String) {
+async fn drive(
+    socket: WebSocket,
+    computer_id: String,
+    mut close_signal: Option<tokio::sync::watch::Receiver<()>>,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     use futures_util::{SinkExt, StreamExt};
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
@@ -139,16 +148,22 @@ async fn drive(socket: WebSocket, computer_id: String) {
     let force_reader = force.clone();
     let reader_open = open.clone();
     let reader = tokio::spawn(async move {
-        while let Some(Ok(message)) = ws_rx.next().await {
-            match message {
-                Message::Text(text) if text.as_str() == COMPUTER_FRAME_RESYNC_MESSAGE => {
+        loop {
+            let next = match close_signal.as_mut() {
+                Some(signal) => tokio::select! {
+                    message = ws_rx.next() => message,
+                    _ = signal.changed() => break,
+                },
+                None => ws_rx.next().await,
+            };
+            match next {
+                Some(Ok(Message::Text(text)))
+                    if text.as_str() == COMPUTER_FRAME_RESYNC_MESSAGE =>
+                {
                     force_reader.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
-                Message::Close(_) => {
-                    reader_open.store(false, std::sync::atomic::Ordering::SeqCst);
-                    break;
-                }
-                _ => {}
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => {}
             }
         }
         reader_open.store(false, std::sync::atomic::Ordering::SeqCst);

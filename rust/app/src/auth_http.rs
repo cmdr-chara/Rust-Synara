@@ -81,6 +81,7 @@ pub(crate) struct AuthenticatedSession {
     pub(crate) role: String,
     pub(crate) method: String,
     pub(crate) subject: String,
+    pub(crate) access_origin: Option<String>,
 }
 
 /// Validates the request session: token cryptographic validity plus the
@@ -95,14 +96,17 @@ pub(crate) fn authenticate(headers: &HeaderMap) -> Option<AuthenticatedSession> 
     let conn = open_state_rw().ok()?;
     let now = now_iso();
     conn.query_row(
-        "SELECT session_id, role, method, subject FROM auth_sessions WHERE session_id = ?1 AND revoked_at IS NULL AND expires_at > ?2",
+        "SELECT session_id, role, method, subject, access_origin FROM auth_sessions WHERE session_id = ?1 AND revoked_at IS NULL AND expires_at > ?2",
         params![claims.session_id, now],
-        |r| Ok(AuthenticatedSession {
-            session_id: r.get(0)?,
-            role: r.get(1)?,
-            method: r.get(2)?,
-            subject: r.get(3)?,
-        }),
+        |r| {
+            Ok(AuthenticatedSession {
+                session_id: r.get(0)?,
+                role: r.get(1)?,
+                method: r.get(2)?,
+                subject: r.get(3)?,
+                access_origin: r.get(4)?,
+            })
+        },
     )
     .ok()
 }
@@ -118,14 +122,17 @@ pub(crate) fn authenticate_websocket_ticket(token: &str) -> Option<Authenticated
     let conn = open_state_rw().ok()?;
     let now = now_iso();
     conn.query_row(
-        "SELECT session_id, role, method, subject FROM auth_sessions WHERE session_id = ?1 AND revoked_at IS NULL AND expires_at > ?2",
+        "SELECT session_id, role, method, subject, access_origin FROM auth_sessions WHERE session_id = ?1 AND revoked_at IS NULL AND expires_at > ?2",
         params![claims.session_id, now],
-        |r| Ok(AuthenticatedSession {
-            session_id: r.get(0)?,
-            role: r.get(1)?,
-            method: r.get(2)?,
-            subject: r.get(3)?,
-        }),
+        |r| {
+            Ok(AuthenticatedSession {
+                session_id: r.get(0)?,
+                role: r.get(1)?,
+                method: r.get(2)?,
+                subject: r.get(3)?,
+                access_origin: r.get(4)?,
+            })
+        },
     )
     .ok()
 }
@@ -140,14 +147,15 @@ fn create_session_row(
     method: &str,
     label: Option<&str>,
     user_agent: Option<&str>,
+    access_origin: Option<&str>,
 ) -> Option<(String, String)> {
     let conn = open_state_rw().ok()?;
     let session_id = uuid_v4();
     let now = now_iso();
     let expires = iso_plus_ms(auth_sessions::SESSION_TTL_MS);
     conn.execute(
-        "INSERT INTO auth_sessions (session_id, subject, role, method, client_label, client_user_agent, issued_at, expires_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![session_id, subject, role, method, label, user_agent, now, expires],
+        "INSERT INTO auth_sessions (session_id, subject, role, method, client_label, client_user_agent, issued_at, expires_at, access_origin) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![session_id, subject, role, method, label, user_agent, now, expires, access_origin],
     )
     .ok()?;
     let token = auth_sessions::issue_session_token(&session_id, subject, role, method)?;
@@ -183,7 +191,7 @@ pub(crate) fn issue_remote_lease(
     let now = now_iso();
     let expires = iso_plus_ms(ttl_ms);
     conn.execute(
-        "INSERT INTO auth_sessions (session_id, subject, role, method, client_label, issued_at, expires_at) VALUES (?1,?2,'client','bearer-session-token',?3,?4,?5)",
+        "INSERT INTO auth_sessions (session_id, subject, role, method, client_label, issued_at, expires_at, access_origin) VALUES (?1,?2,'client','bearer-session-token',?3,?4,?5,'remote')",
         params![session_id, subject, label, now, expires],
     )
     .ok()?;
@@ -222,7 +230,7 @@ pub fn seed_bootstrap_credential() {
     let credential = generate_pairing_token();
     let expires = iso_plus_ms(24 * 60 * 60 * 1000);
     let _ = conn.execute(
-        "INSERT INTO auth_pairing_links (id, credential, method, role, subject, label, created_at, expires_at) VALUES (?1,?2,'browser-session-cookie','owner','bootstrap','Bootstrap',?3,?4)",
+        "INSERT INTO auth_pairing_links (id, credential, method, role, subject, label, created_at, expires_at, access_origin) VALUES (?1,?2,'browser-session-cookie','owner','bootstrap','Bootstrap',?3,?4,'local')",
         params![uuid_v4(), credential, now, expires],
     );
     let _ = crate::server_secrets::put_secret("bootstrap-credential", credential.as_bytes());
@@ -249,14 +257,14 @@ pub async fn bootstrap(headers: HeaderMap, body: Bytes) -> Response {
         );
     };
     let now = now_iso();
-    let link: Option<(String, String, String, String)> = conn
+    let link: Option<(String, String, String, String, Option<String>)> = conn
         .query_row(
-            "SELECT id, role, subject, method FROM auth_pairing_links WHERE credential = ?1 AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?2",
+            "SELECT id, role, subject, method, access_origin FROM auth_pairing_links WHERE credential = ?1 AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?2",
             params![credential, now],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .ok();
-    let Some((link_id, role, subject, method)) = link else {
+    let Some((link_id, role, subject, method, access_origin)) = link else {
         return json_response(
             StatusCode::UNAUTHORIZED,
             json!({"error": "Invalid bootstrap credential."}),
@@ -266,9 +274,14 @@ pub async fn bootstrap(headers: HeaderMap, body: Bytes) -> Response {
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let Some((_session_id, token)) =
-        create_session_row(&subject, &role, &method, None, ua.as_deref())
-    else {
+    let Some((_session_id, token)) = create_session_row(
+        &subject,
+        &role,
+        &method,
+        None,
+        ua.as_deref(),
+        access_origin.as_deref(),
+    ) else {
         return json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({"error": "failed to create session"}),
@@ -421,7 +434,7 @@ pub async fn pairing_token(headers: HeaderMap, body: Bytes) -> Response {
         );
     };
     let inserted = conn.execute(
-        "INSERT INTO auth_pairing_links (id, credential, method, role, subject, label, created_at, expires_at) VALUES (?1,?2,'browser-session-cookie',?3,?4,?5,?6,?7)",
+        "INSERT INTO auth_pairing_links (id, credential, method, role, subject, label, created_at, expires_at, access_origin) VALUES (?1,?2,'browser-session-cookie',?3,?4,?5,?6,?7,'remote')",
         params![id, credential, role, session.subject, label, now, expires],
     );
     if inserted.is_err() {
@@ -568,14 +581,14 @@ pub async fn bootstrap_bearer(headers: HeaderMap, body: Bytes) -> Response {
         );
     };
     let now = now_iso();
-    let link: Option<(String, String, String, String)> = conn
+    let link: Option<(String, String, String, String, Option<String>)> = conn
         .query_row(
-            "SELECT id, role, subject, method FROM auth_pairing_links WHERE credential = ?1 AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?2",
+            "SELECT id, role, subject, method, access_origin FROM auth_pairing_links WHERE credential = ?1 AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?2",
             params![credential, now],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .ok();
-    let Some((link_id, role, subject, _method)) = link else {
+    let Some((link_id, role, subject, _method, access_origin)) = link else {
         return json_response(
             StatusCode::UNAUTHORIZED,
             json!({"error": "Invalid bootstrap credential."}),
@@ -585,9 +598,14 @@ pub async fn bootstrap_bearer(headers: HeaderMap, body: Bytes) -> Response {
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let Some((_session_id, token)) =
-        create_session_row(&subject, &role, "bearer-session-token", None, ua.as_deref())
-    else {
+    let Some((_session_id, token)) = create_session_row(
+        &subject,
+        &role,
+        "bearer-session-token",
+        None,
+        ua.as_deref(),
+        access_origin.as_deref(),
+    ) else {
         return json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({"error": "failed to create session"}),
@@ -707,4 +725,166 @@ pub async fn clients_revoke_others(headers: HeaderMap) -> Response {
         crate::auth_connections::interrupt_sessions(&revoked_ids);
     }
     json_response(StatusCode::OK, json!({ "revoked": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, header};
+
+    struct HomeGuard {
+        previous: Option<String>,
+        dir: std::path::PathBuf,
+    }
+
+    impl HomeGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}-{}",
+                crate::orchestration_engine::uuid_v4()
+            ));
+            std::fs::create_dir_all(dir.join("userdata")).unwrap();
+            let previous = std::env::var("SYNARA_HOME").ok();
+            unsafe {
+                std::env::set_var("SYNARA_HOME", &dir);
+            }
+            let conn = open_state_rw().unwrap();
+            crate::migrations::run_pending(&conn).unwrap();
+            Self { previous, dir }
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => unsafe { std::env::set_var("SYNARA_HOME", value) },
+                None => unsafe { std::env::remove_var("SYNARA_HOME") },
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn remote_leases_and_pairing_keep_remote_access_origin_while_bootstrap_is_local() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-origin");
+
+        let lease = issue_remote_lease("remote-user", 60_000, "Remote lease").expect("lease");
+        let conn = open_state_rw().unwrap();
+        let origin: Option<String> = conn
+            .query_row(
+                "SELECT access_origin FROM auth_sessions WHERE session_id = ?1",
+                params![lease.session_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(origin.as_deref(), Some("remote"));
+        let bearer = authenticate(&bearer_headers(&lease.token)).expect("bearer auth");
+        assert_eq!(bearer.session_id, lease.session_id);
+        assert_eq!(bearer.access_origin.as_deref(), Some("remote"));
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let (ticket, _) =
+            auth_sessions::issue_websocket_ticket(&lease.session_id, now_ms + 60_000).unwrap();
+        let ticketed = authenticate_websocket_ticket(&ticket).expect("ticket auth");
+        assert_eq!(ticketed.access_origin.as_deref(), Some("remote"));
+        drop(conn);
+
+        seed_bootstrap_credential();
+        let credential = String::from_utf8(
+            crate::server_secrets::get_secret("bootstrap-credential").unwrap(),
+        )
+        .unwrap();
+        let conn = open_state_rw().unwrap();
+        let origin: Option<String> = conn
+            .query_row(
+                "SELECT access_origin FROM auth_pairing_links WHERE credential = ?1",
+                params![credential],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(origin.as_deref(), Some("local"));
+        drop(conn);
+        let response = bootstrap(
+            HeaderMap::new(),
+            Bytes::from(json!({ "credential": credential }).to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let set_cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let token = set_cookie
+            .split(';')
+            .next()
+            .unwrap()
+            .split_once('=')
+            .unwrap()
+            .1
+            .to_string();
+        let mut cookie_headers = HeaderMap::new();
+        cookie_headers.insert(
+            header::COOKIE,
+            format!("{}={token}", session_cookie_name()).parse().unwrap(),
+        );
+        let local_session = authenticate(&cookie_headers).expect("local auth");
+        assert_eq!(local_session.access_origin.as_deref(), Some("local"));
+
+        let response = pairing_token(
+            cookie_headers,
+            Bytes::from(json!({ "role": "client" }).to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let pairing_credential = serde_json::from_slice::<Value>(&body).unwrap()["credential"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let conn = open_state_rw().unwrap();
+        let origin: Option<String> = conn
+            .query_row(
+                "SELECT access_origin FROM auth_pairing_links WHERE credential = ?1",
+                params![pairing_credential],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(origin.as_deref(), Some("remote"));
+        drop(conn);
+        let response = bootstrap_bearer(
+            HeaderMap::new(),
+            Bytes::from(json!({ "credential": pairing_credential }).to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let session_token = serde_json::from_slice::<Value>(&body).unwrap()["sessionToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let paired = authenticate(&bearer_headers(&session_token)).expect("paired auth");
+        assert_eq!(paired.access_origin.as_deref(), Some("remote"));
+    }
 }
