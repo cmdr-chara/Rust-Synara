@@ -543,6 +543,11 @@ mod tests {
     #[cfg(not(windows))]
     const ECHO_MARKER: &str = "echo devserver-$((40 + 2))";
     const MARKER_OUTPUT: &str = "devserver-42";
+    #[cfg(windows)]
+    const ENV_MARKER_COMMAND: &str = "Write-Output ('devserver-env-' + $env:SYNARA_DEV_ENV_MARKER)";
+    #[cfg(not(windows))]
+    const ENV_MARKER_COMMAND: &str = "echo devserver-env-$SYNARA_DEV_ENV_MARKER";
+    const ENV_MARKER_OUTPUT: &str = "devserver-env-marker-42";
 
     /// `YYYY-MM-DDTHH:MM:SS.mmmZ` — upstream `Date#toISOString` shape.
     fn is_millisecond_iso(value: &str) -> bool {
@@ -740,6 +745,89 @@ mod tests {
         assert!(
             crate::terminal::test_session_probe(&thread_id, "default").is_none(),
             "stop must close the synthetic terminal"
+        );
+    }
+
+    #[test]
+    fn run_forwards_env_unchanged_to_the_managed_terminal() {
+        let project_id = unique_project_id("devserver-env");
+        let thread_id = dev_server_thread_id(&project_id);
+        let payload = json!({
+            "projectId": project_id,
+            "command": ENV_MARKER_COMMAND,
+            "cwd": std::env::temp_dir().to_string_lossy(),
+            "env": {
+                "SYNARA_DEV_ENV_MARKER": "marker-42",
+            },
+        });
+
+        let started = run_dev_server(&payload).expect("run");
+        assert_eq!(started["server"]["projectId"], project_id.as_str());
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                crate::terminal::test_session_probe(&thread_id, DEV_SERVER_TERMINAL_ID)
+                    .as_ref()
+                    .and_then(|value| value["history"].as_str())
+                    .is_some_and(|history| history.contains(ENV_MARKER_OUTPUT))
+            }),
+            "project.runDevServer must forward env through terminal.open to the PTY"
+        );
+
+        let stopped = stop_dev_server(&json!({"projectId": project_id})).expect("stop");
+        assert_eq!(stopped["stopped"], true);
+        assert!(
+            crate::terminal::test_session_probe(&thread_id, DEV_SERVER_TERMINAL_ID).is_none()
+        );
+    }
+
+    #[test]
+    fn terminal_spawn_error_event_reaps_a_tracked_dev_server_entry() {
+        let project_id = unique_project_id("devserver-reap-spawn-error");
+        let thread_id = dev_server_thread_id(&project_id);
+        ensure_terminal_reaper();
+        {
+            let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+            servers.insert(
+                project_id.clone(),
+                DevServer {
+                    command: "stale replacement".into(),
+                    cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                    pid: Some(12345),
+                    started_at: iso_now(),
+                },
+            );
+        }
+        let mut dev_events = subscribe();
+
+        let error = crate::terminal::with_forced_spawn_failure(|| {
+            crate::terminal::handle(
+                "terminal.open",
+                &json!({
+                    "threadId": thread_id,
+                    "terminalId": DEV_SERVER_TERMINAL_ID,
+                    "cwd": std::env::temp_dir().to_string_lossy(),
+                    "streamOutput": false,
+                }),
+            )
+        })
+        .expect_err("spawn failure must fail the replacement terminal open");
+        assert_eq!(error.1.as_deref(), Some("TERMINAL_OPEN_FAILED"));
+
+        let mut events = Vec::new();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                events.extend(drain_events(&mut dev_events, &project_id));
+                events.iter().any(|event| {
+                    event["type"].as_str() == Some("removed")
+                        && event["reason"].as_str() == Some("exited")
+                })
+            }),
+            "the terminal error event must reap the registered dev server"
+        );
+        assert!(!project_listed(&project_id));
+        assert_eq!(
+            stop_dev_server(&json!({"projectId": project_id})).expect("stop after reap")["stopped"],
+            false
         );
     }
 

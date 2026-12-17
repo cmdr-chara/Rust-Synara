@@ -31,6 +31,36 @@ const OUTPUT_ACK_LOW_WATERMARK: u64 = 5_000;
 const OUTPUT_ACK_RESUME_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTPUT_BATCH_MAX_BYTES: usize = 262_144;
 const OUTPUT_BATCH_MAX_LATENCY: Duration = Duration::from_millis(50);
+const TERMINAL_ENV_BLOCKLIST: &[&str] = &[
+    "PORT",
+    "ELECTRON_RENDERER_PORT",
+    "ELECTRON_RUN_AS_NODE",
+    "TERM",
+    "TERMINFO",
+    "TERMINFO_DIRS",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "TERM_SESSION_ID",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "COLORFGBG",
+    "COLORTERM",
+    "GHOSTTY_RESOURCES_DIR",
+    "GHOSTTY_BIN_DIR",
+    "ITERM_PROFILE",
+    "ITERM_SESSION_ID",
+    "KITTY_WINDOW_ID",
+    "KITTY_PID",
+    "KITTY_INSTALLATION_DIR",
+    "WEZTERM_EXECUTABLE",
+    "WEZTERM_CONFIG_FILE",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "ALACRITTY_SOCKET",
+    "ALACRITTY_WINDOW_ID",
+];
 
 /// Lifecycle cleanup: close every terminal session a thread owns. Deletion
 /// never leaves the shell processes behind; history cleanup follows the same
@@ -46,6 +76,14 @@ fn retire_session(session: &Session, delete_history: bool) {
     session.output_ack_paused.store(false, Ordering::Relaxed);
     session.output_ack_sync.1.notify_all();
     session.output_batch.1.notify_all();
+    {
+        let mut gate = session
+            .startup_input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        gate.awaiting_cursor_handshake = false;
+        gate.pending.clear();
+    }
     terminate_process_tree(session);
     if delete_history {
         session
@@ -162,6 +200,7 @@ pub struct Session {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn portable_pty::Child + Send>>,
+    startup_input: Mutex<StartupInputGate>,
     pid: u32,
     history: Mutex<String>,
     status: Mutex<&'static str>,
@@ -199,7 +238,7 @@ impl Session {
             "terminalId": self.terminal_id,
             "cwd": self.cwd.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             "status": status,
-            "pid": if status == "exited" { Value::Null } else { json!(self.pid) },
+            "pid": if matches!(status, "exited" | "error") { Value::Null } else { json!(self.pid) },
             "history": self.history.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             "outputSeq": self.output_seq.load(Ordering::Relaxed),
             "exitCode": code.map(Value::from).unwrap_or(Value::Null),
@@ -208,16 +247,12 @@ impl Session {
         })
     }
 
-    fn emit(&self, mut event: Value) {
+    fn emit(&self, event: Value) {
         if self.retired.load(Ordering::Relaxed) {
             return;
         }
         *self.updated_at.lock().unwrap_or_else(|e| e.into_inner()) = now_iso();
-        let obj = event.as_object_mut().unwrap();
-        obj.insert("threadId".into(), json!(self.thread_id));
-        obj.insert("terminalId".into(), json!(self.terminal_id));
-        obj.insert("createdAt".into(), json!(now_iso()));
-        emit(event);
+        emit_session_event(&self.thread_id, &self.terminal_id, event);
     }
 }
 
@@ -236,6 +271,29 @@ static STORE: LazyLock<Store> = LazyLock::new(|| {
 
 fn emit(event: Value) {
     let _ = STORE.events.send(event);
+}
+
+fn emit_session_event(thread_id: &str, terminal_id: &str, mut event: Value) {
+    let Some(obj) = event.as_object_mut() else {
+        return;
+    };
+    obj.insert("threadId".into(), json!(thread_id));
+    obj.insert("terminalId".into(), json!(terminal_id));
+    obj.insert("createdAt".into(), json!(now_iso()));
+    emit(event);
+}
+
+fn emit_start_error(thread_id: &str, terminal_id: &str, error: &WsErr) {
+    let message = if error.0.trim().is_empty() {
+        "terminal start failed".to_string()
+    } else {
+        error.0.clone()
+    };
+    emit_session_event(
+        thread_id,
+        terminal_id,
+        json!({"type": "error", "message": message}),
+    );
 }
 
 pub fn subscribe() -> broadcast::Receiver<Value> {
@@ -267,6 +325,27 @@ pub(crate) fn test_session_probe(thread_id: &str, terminal_id: &str) -> Option<V
         );
     }
     Some(snapshot)
+}
+
+#[cfg(test)]
+pub(crate) fn test_session_env_probe(
+    thread_id: &str,
+    terminal_id: &str,
+) -> Option<Vec<(String, String)>> {
+    let key = format!("{thread_id}:{terminal_id}");
+    let session = STORE
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()?;
+    Some(
+        session
+            .env
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    )
 }
 
 fn string_field<'a>(payload: &'a Value, key: &str) -> Result<&'a str, WsErr> {
@@ -341,6 +420,133 @@ fn env_pairs(payload: &Value) -> Vec<(String, String)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn normalized_runtime_env(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+    env.sort_by(|(left, _), (right, _)| left.cmp(right));
+    env
+}
+
+fn terminal_runtime_env(payload: &Value) -> Vec<(String, String)> {
+    normalized_runtime_env(env_pairs(payload))
+}
+
+fn should_exclude_terminal_env_key(key: &str) -> bool {
+    let normalized = key.to_uppercase();
+    if normalized.starts_with("SYNARA_") || normalized.starts_with("VITE_") {
+        return true;
+    }
+    TERMINAL_ENV_BLOCKLIST.contains(&normalized.as_str())
+}
+
+fn terminal_spawn_term(windows: bool) -> &'static str {
+    if windows { "xterm-color" } else { "xterm-256color" }
+}
+
+fn set_spawn_env_value(
+    entries: &mut Vec<(String, String)>,
+    key: &str,
+    value: &str,
+    windows: bool,
+) {
+    let existing = entries.iter_mut().find(|(candidate, _)| {
+        if windows {
+            candidate.eq_ignore_ascii_case(key)
+        } else {
+            candidate == key
+        }
+    });
+    if let Some((_, existing_value)) = existing {
+        *existing_value = value.to_string();
+        return;
+    }
+    entries.push((key.to_string(), value.to_string()));
+}
+
+fn terminal_spawn_env(
+    base_env: &[(String, String)],
+    runtime_env: &[(String, String)],
+    terminal_id: &str,
+    windows: bool,
+) -> Vec<(String, String)> {
+    let mut spawn_env = Vec::new();
+    for (key, value) in base_env {
+        if should_exclude_terminal_env_key(key) {
+            continue;
+        }
+        set_spawn_env_value(&mut spawn_env, key, value, windows);
+    }
+    set_spawn_env_value(
+        &mut spawn_env,
+        "TERM",
+        terminal_spawn_term(windows),
+        windows,
+    );
+    set_spawn_env_value(&mut spawn_env, "COLORTERM", "truecolor", windows);
+    set_spawn_env_value(
+        &mut spawn_env,
+        "SYNARA_TERMINAL_ID",
+        terminal_id,
+        windows,
+    );
+    for (key, value) in runtime_env {
+        set_spawn_env_value(&mut spawn_env, key, value, windows);
+    }
+    spawn_env
+}
+
+fn shell_requires_cursor_handshake(shell: &str, windows: bool) -> bool {
+    if !windows {
+        return false;
+    }
+    let trimmed = shell.trim().trim_matches('"');
+    let name = trimmed
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(trimmed);
+    name.eq_ignore_ascii_case("powershell.exe")
+        || name.eq_ignore_ascii_case("powershell")
+        || name.eq_ignore_ascii_case("pwsh.exe")
+        || name.eq_ignore_ascii_case("pwsh")
+}
+
+#[derive(Default)]
+struct StartupInputGate {
+    awaiting_cursor_handshake: bool,
+    pending: Vec<u8>,
+}
+
+fn gated_input_write(
+    writer: &mut dyn Write,
+    gate: &Mutex<StartupInputGate>,
+    data: &[u8],
+) -> std::io::Result<()> {
+    {
+        let mut gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.awaiting_cursor_handshake {
+            gate.pending.extend_from_slice(data);
+            return Ok(());
+        }
+    }
+    writer.write_all(data)?;
+    writer.flush()
+}
+
+fn complete_cursor_handshake_write(
+    writer: &mut dyn Write,
+    gate: &Mutex<StartupInputGate>,
+    response: &[u8],
+) -> std::io::Result<()> {
+    let pending = {
+        let mut gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.awaiting_cursor_handshake = false;
+        std::mem::take(&mut gate.pending)
+    };
+    writer.write_all(response)?;
+    if !pending.is_empty() {
+        writer.write_all(&pending)?;
+    }
+    writer.flush()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -994,6 +1200,28 @@ fn note_streamed_output(session: &Session, bytes: usize) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_SPAWN_FAILURE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+#[cfg(test)]
+struct SpawnFailureGuard;
+
+#[cfg(test)]
+impl Drop for SpawnFailureGuard {
+    fn drop(&mut self) {
+        FORCE_SPAWN_FAILURE.with(|flag| flag.set(false));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_forced_spawn_failure<R>(f: impl FnOnce() -> R) -> R {
+    FORCE_SPAWN_FAILURE.with(|flag| flag.set(true));
+    let _guard = SpawnFailureGuard;
+    f()
+}
+
 fn spawn(
     thread_id: &str,
     terminal_id: &str,
@@ -1003,6 +1231,13 @@ fn spawn(
     env: &[(String, String)],
     stream_output: bool,
 ) -> Result<Arc<Session>, WsErr> {
+    #[cfg(test)]
+    if FORCE_SPAWN_FAILURE.with(std::cell::Cell::get) {
+        return Err(WsErr(
+            "spawn failed: forced test failure".to_string(),
+            Some("TERMINAL_OPEN_FAILED"),
+        ));
+    }
     let pair = native_pty_system()
         .openpty(PtySize {
             rows,
@@ -1011,22 +1246,28 @@ fn spawn(
             pixel_height: 0,
         })
         .map_err(|e| WsErr(format!("openpty failed: {e}"), Some("TERMINAL_OPEN_FAILED")))?;
+    let windows = cfg!(target_os = "windows");
     let mut errors = Vec::new();
     let mut child = None;
+    let mut startup_gate_required = false;
     for candidate in shell_candidates() {
         let mut cmd = CommandBuilder::new(&candidate.shell);
         for arg in &candidate.args {
             cmd.arg(arg);
         }
         cmd.cwd(cwd);
-        for (k, v) in env {
-            cmd.env(k, v);
+        let base_env: Vec<(String, String)> = cmd
+            .iter_full_env_as_str()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        cmd.env_clear();
+        for (key, value) in terminal_spawn_env(&base_env, env, terminal_id, windows) {
+            cmd.env(key, value);
         }
-        cmd.env("TERM", if cfg!(target_os = "windows") { "xterm-color" } else { "xterm-256color" });
-        cmd.env("SYNARA_TERMINAL_ID", terminal_id);
         match pair.slave.spawn_command(cmd) {
             Ok(spawned) => {
                 child = Some(spawned);
+                startup_gate_required = shell_requires_cursor_handshake(&candidate.shell, windows);
                 break;
             }
             Err(error) => errors.push(format!("{}: {error}", candidate.shell)),
@@ -1038,19 +1279,28 @@ fn spawn(
             Some("TERMINAL_OPEN_FAILED"),
         )
     })?;
+    let mut child = child;
     let pid = child.process_id().unwrap_or(0);
-    let mut reader = pair.master.try_clone_reader().map_err(|e| {
-        WsErr(
-            format!("pty reader failed: {e}"),
-            Some("TERMINAL_OPEN_FAILED"),
-        )
-    })?;
-    let writer = pair.master.take_writer().map_err(|e| {
-        WsErr(
-            format!("pty writer failed: {e}"),
-            Some("TERMINAL_OPEN_FAILED"),
-        )
-    })?;
+    let mut reader = match pair.master.try_clone_reader() {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = child.kill();
+            return Err(WsErr(
+                format!("pty reader failed: {error}"),
+                Some("TERMINAL_OPEN_FAILED"),
+            ));
+        }
+    };
+    let writer = match pair.master.take_writer() {
+        Ok(writer) => writer,
+        Err(error) => {
+            let _ = child.kill();
+            return Err(WsErr(
+                format!("pty writer failed: {error}"),
+                Some("TERMINAL_OPEN_FAILED"),
+            ));
+        }
+    };
     let session = Arc::new(Session {
         thread_id: thread_id.to_string(),
         terminal_id: terminal_id.to_string(),
@@ -1061,6 +1311,10 @@ fn spawn(
         master: Mutex::new(pair.master),
         writer: Mutex::new(writer),
         child: Mutex::new(child),
+        startup_input: Mutex::new(StartupInputGate {
+            awaiting_cursor_handshake: startup_gate_required,
+            pending: Vec::new(),
+        }),
         pid,
         history: Mutex::new(String::new()),
         status: Mutex::new("running"),
@@ -1115,8 +1369,11 @@ fn spawn(
                             .unwrap_or((0, 0));
                         if let Ok(mut writer) = drain.writer.lock() {
                             let response = format!("\x1b[{};{}R", row + 1, col + 1);
-                            let _ = writer.write_all(response.as_bytes());
-                            let _ = writer.flush();
+                            let _ = complete_cursor_handshake_write(
+                                &mut **writer,
+                                &drain.startup_input,
+                                response.as_bytes(),
+                            );
                         }
                     }
                     cpr_tail = query_tail(&cpr_tail, bytes);
@@ -1157,6 +1414,9 @@ fn spawn(
             watch.output_batch.1.notify_all();
             std::thread::sleep(Duration::from_millis(10));
         }
+        if watch.retired.load(Ordering::Relaxed) {
+            return;
+        }
         *watch.exit.lock().unwrap_or_else(|e| e.into_inner()) = (code, None);
         *watch.status.lock().unwrap_or_else(|e| e.into_inner()) = "exited";
         watch.emit(json!({"type": "exited", "exitCode": code.map(Value::from).unwrap_or(Value::Null), "exitSignal": Value::Null}));
@@ -1171,8 +1431,7 @@ fn spawn(
             .insert(session.key(), Arc::clone(&session))
     };
     if let Some(old) = old {
-        old.retired.store(true, Ordering::Relaxed);
-        terminate_process_tree(&old);
+        retire_session(&old, false);
     }
     ensure_activity_polling();
     Ok(session)
@@ -1192,7 +1451,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             let cwd = string_field(payload, "cwd")?.to_string();
             let cols = dim(payload, "cols", MIN_COLS, MAX_COLS, 80)?;
             let rows = dim(payload, "rows", MIN_ROWS, MAX_ROWS, 24)?;
-            let env = env_pairs(payload);
+            let env = terminal_runtime_env(payload);
             let stream = payload
                 .get("streamOutput")
                 .and_then(|v| v.as_bool())
@@ -1259,7 +1518,13 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                     return Ok(Some(existing.snapshot()));
                 }
             }
-            let session = spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream)?;
+            let session = match spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream) {
+                Ok(session) => session,
+                Err(error) => {
+                    emit_start_error(&thread_id, &terminal_id, &error);
+                    return Err(error);
+                }
+            };
             session.emit(json!({"type": "started", "snapshot": session.snapshot()}));
             Ok(Some(session.snapshot()))
         }
@@ -1268,22 +1533,10 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             let cwd = string_field(payload, "cwd")?.to_string();
             let cols = dim(payload, "cols", MIN_COLS, MAX_COLS, 80)?;
             let rows = dim(payload, "rows", MIN_ROWS, MAX_ROWS, 24)?;
-            let env = {
-                let merged = env_pairs(payload);
-                if merged.is_empty() {
-                    session
-                        .env
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone()
-                } else {
-                    merged
-                }
-            };
-            session.retired.store(true, Ordering::Relaxed);
-            session.output_batch.1.notify_all();
-            terminate_process_tree(&session);
-            let fresh = spawn(
+            let env = terminal_runtime_env(payload);
+            *session.env.lock().unwrap_or_else(|e| e.into_inner()) = env.clone();
+            retire_session(&session, false);
+            let fresh = match spawn(
                 &session.thread_id,
                 &session.terminal_id,
                 &cwd,
@@ -1291,7 +1544,16 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 rows,
                 &env,
                 session.stream_output.load(Ordering::Relaxed),
-            )?;
+            ) {
+                Ok(fresh) => fresh,
+                Err(error) => {
+                    *session.status.lock().unwrap_or_else(|e| e.into_inner()) = "error";
+                    *session.exit.lock().unwrap_or_else(|e| e.into_inner()) = (None, None);
+                    *session.updated_at.lock().unwrap_or_else(|e| e.into_inner()) = now_iso();
+                    emit_start_error(&session.thread_id, &session.terminal_id, &error);
+                    return Err(error);
+                }
+            };
             // Replace the stored session wholesale; the key is identical.
             STORE
                 .sessions
@@ -1325,8 +1587,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 return Err(WsErr("terminal is busy".to_string(), Some("TERMINAL_BUSY")));
             }
             let mut w = session.writer.lock().unwrap_or_else(|e| e.into_inner());
-            w.write_all(data.as_bytes())
-                .and_then(|_| w.flush())
+            gated_input_write(&mut **w, &session.startup_input, data.as_bytes())
                 .map_err(|_| terminal_error())?;
             session.last_input_ms.store(now_ms(), Ordering::Relaxed);
             wake_activity_polling();
@@ -1431,8 +1692,9 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
+            // Upstream `closeSession` treats a missing session as a silent no-op.
             let Some(session) = session else {
-                return Err(WsErr(format!("Unknown terminal: {key}"), Some("NOT_FOUND")));
+                return Ok(None);
             };
             let running = *session.status.lock().unwrap_or_else(|e| e.into_inner()) == "running";
             let busy = only_if_idle
@@ -1665,6 +1927,140 @@ mod tests {
         assert_eq!(err.1, Some("VALIDATION"));
     }
 
+    fn wait_for_terminal_event(
+        rx: &mut broadcast::Receiver<Value>,
+        timeout: Duration,
+        mut matches: impl FnMut(&Value) -> bool,
+    ) -> Option<Value> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            while let Ok(event) = rx.try_recv() {
+                if matches(&event) {
+                    return Some(event);
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn close_with_unknown_terminal_id_is_a_silent_noop() {
+        let thread_id = unique_thread_id("terminal-close-unknown");
+        open_test_session(&thread_id, "kept");
+
+        let result = handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "terminalId": "missing", "deleteHistory": true}),
+        )
+        .expect("closing an unknown terminal id is a no-op");
+        assert!(result.is_none());
+        assert!(
+            test_session_probe(&thread_id, "kept").is_some(),
+            "an explicit unknown terminalId must not fall back to a thread-wide close"
+        );
+
+        // Upstream `assertSessionIdle` returns early when the session does not
+        // exist, so an idle-only close of an unknown id is also a no-op.
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "terminalId": "missing", "onlyIfIdle": true}),
+        )
+        .expect("idle-only close of an unknown terminal id is a no-op");
+        assert!(test_session_probe(&thread_id, "kept").is_some());
+
+        // A schema-overlong id stays an explicit per-session lookup rather than
+        // widening to the thread's other sessions.
+        let long_id = "x".repeat(129);
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "terminalId": long_id}),
+        )
+        .expect("malformed explicit terminal id is a no-op");
+        assert!(test_session_probe(&thread_id, "kept").is_some());
+
+        handle("terminal.close", &json!({"threadId": thread_id})).expect("close leftover");
+        assert!(test_session_probe(&thread_id, "kept").is_none());
+    }
+
+    #[test]
+    fn spawn_failure_emits_error_event_without_registering_a_session() {
+        let thread_id = unique_thread_id("terminal-open-error");
+        let mut rx = subscribe();
+
+        let error = with_forced_spawn_failure(|| {
+            handle(
+                "terminal.open",
+                &json!({
+                    "threadId": thread_id,
+                    "terminalId": "default",
+                    "cwd": std::env::temp_dir().to_string_lossy(),
+                    "streamOutput": false,
+                }),
+            )
+        })
+        .expect_err("spawn failure must fail terminal.open");
+        assert_eq!(error.1.as_deref(), Some("TERMINAL_OPEN_FAILED"));
+        assert!(test_session_probe(&thread_id, "default").is_none());
+
+        let event = wait_for_terminal_event(&mut rx, Duration::from_secs(2), |event| {
+            event["type"].as_str() == Some("error")
+                && event["threadId"].as_str() == Some(thread_id.as_str())
+        })
+        .expect("spawn failure must publish the error event the dev-server reaper observes");
+        assert_eq!(event["terminalId"], "default");
+        assert!(!event["message"].as_str().unwrap_or("").trim().is_empty());
+        assert!(
+            event["createdAt"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+    }
+
+    #[test]
+    fn restart_spawn_failure_emits_error_and_marks_session_error() {
+        let thread_id = unique_thread_id("terminal-restart-error");
+        open_test_session(&thread_id, "default");
+        let mut rx = subscribe();
+
+        let error = with_forced_spawn_failure(|| {
+            handle(
+                "terminal.restart",
+                &json!({
+                    "threadId": thread_id,
+                    "terminalId": "default",
+                    "cwd": std::env::temp_dir().to_string_lossy(),
+                    "cols": 80,
+                    "rows": 24,
+                }),
+            )
+        })
+        .expect_err("spawn failure must fail terminal.restart");
+        assert_eq!(error.1.as_deref(), Some("TERMINAL_OPEN_FAILED"));
+
+        let probe =
+            test_session_probe(&thread_id, "default").expect("failed restart keeps session state");
+        assert_eq!(probe["status"], "error");
+        assert!(probe["pid"].is_null());
+
+        let event = wait_for_terminal_event(&mut rx, Duration::from_secs(2), |event| {
+            event["type"].as_str() == Some("error")
+                && event["threadId"].as_str() == Some(thread_id.as_str())
+                && event["terminalId"].as_str() == Some("default")
+        })
+        .expect("restart spawn failure must publish an error event");
+        assert!(!event["message"].as_str().unwrap_or("").trim().is_empty());
+
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "deleteHistory": true}),
+        )
+        .expect("close failed restart session");
+        assert!(test_session_probe(&thread_id, "default").is_none());
+    }
+
     #[test]
     fn archive_fence_closes_only_sessions_opened_at_or_before_the_cutoff() {
         let cutoff = crate::orchestration_engine::iso_ms("2026-01-01T00:00:00.000Z").unwrap();
@@ -1676,6 +2072,316 @@ mod tests {
         assert_eq!(
             invalid.0,
             "Invalid terminal archive fence timestamp: not-a-timestamp"
+        );
+    }
+
+    #[test]
+    fn startup_input_waits_for_cursor_handshake_and_flushes_after_response() {
+        let gate = Mutex::new(StartupInputGate {
+            awaiting_cursor_handshake: true,
+            pending: Vec::new(),
+        });
+        let mut writer = Vec::new();
+
+        gated_input_write(&mut writer, &gate, b"Write-Output hi\r").expect("queue early input");
+        assert!(
+            writer.is_empty(),
+            "early input must wait for the PowerShell cursor-position handshake"
+        );
+        assert_eq!(
+            gate.lock().unwrap().pending,
+            b"Write-Output hi\r".to_vec()
+        );
+
+        complete_cursor_handshake_write(&mut writer, &gate, b"\x1b[1;1R")
+            .expect("flush handshake response");
+        assert_eq!(writer, b"\x1b[1;1RWrite-Output hi\r");
+
+        gated_input_write(&mut writer, &gate, b"later").expect("write later input");
+        assert_eq!(writer, b"\x1b[1;1RWrite-Output hi\rlater");
+    }
+
+    #[test]
+    fn cursor_handshake_gate_is_windows_powershell_only() {
+        assert!(shell_requires_cursor_handshake("powershell.exe", true));
+        assert!(shell_requires_cursor_handshake(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            true
+        ));
+        assert!(shell_requires_cursor_handshake("PWSH.EXE", true));
+        assert!(shell_requires_cursor_handshake("\"powershell.exe\"", true));
+        assert!(!shell_requires_cursor_handshake("cmd.exe", true));
+        assert!(!shell_requires_cursor_handshake("bash", true));
+        assert!(!shell_requires_cursor_handshake("powershell.exe", false));
+    }
+
+    fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn terminal_spawn_env_filters_reserved_base_keys_and_pins_identity() {
+        let mut base_env: Vec<(String, String)> = TERMINAL_ENV_BLOCKLIST
+            .iter()
+            .map(|key| (key.to_string(), "host-value".to_string()))
+            .collect();
+        base_env.push(("port".to_string(), "5173".to_string()));
+        base_env.push(("synara_auth_token".to_string(), "secret-token".to_string()));
+        base_env.push(("vite_dev_server_url".to_string(), "http://localhost".to_string()));
+        base_env.push(("KEEP_ME".to_string(), "keep-me".to_string()));
+
+        let env = terminal_spawn_env(&base_env, &[], "terminal-7", true);
+        for key in TERMINAL_ENV_BLOCKLIST {
+            if *key == "TERM" || *key == "COLORTERM" {
+                continue;
+            }
+            assert!(
+                !env.iter()
+                    .any(|(candidate, _)| candidate.eq_ignore_ascii_case(key)),
+                "{key} must not leak from the base environment"
+            );
+        }
+        assert!(env.iter().all(|(_, value)| value != "host-value"));
+        assert_eq!(env_value(&env, "KEEP_ME"), Some("keep-me"));
+        assert_eq!(env_value(&env, "TERM"), Some("xterm-color"));
+        assert_eq!(env_value(&env, "COLORTERM"), Some("truecolor"));
+        assert_eq!(env_value(&env, "SYNARA_TERMINAL_ID"), Some("terminal-7"));
+        assert!(env.iter().all(|(_, value)| value != "secret-token"));
+
+        let unix_env = terminal_spawn_env(&base_env, &[], "terminal-7", false);
+        assert_eq!(env_value(&unix_env, "TERM"), Some("xterm-256color"));
+        assert_eq!(env_value(&unix_env, "COLORTERM"), Some("truecolor"));
+        assert_eq!(env_value(&unix_env, "SYNARA_TERMINAL_ID"), Some("terminal-7"));
+    }
+
+    #[test]
+    fn terminal_spawn_env_applies_runtime_overlay_last_with_windows_case_folding() {
+        let base_env = vec![
+            ("Path".to_string(), "base-path".to_string()),
+            ("TERM".to_string(), "xterm-ghostty".to_string()),
+            ("SYNARA_AUTH_TOKEN".to_string(), "secret".to_string()),
+            ("KEEP".to_string(), "base".to_string()),
+        ];
+        let runtime_env = vec![
+            ("PATH".to_string(), "runtime-path".to_string()),
+            ("term".to_string(), "dumb".to_string()),
+            ("COLORTERM".to_string(), "24bit".to_string()),
+            ("SYNARA_TERMINAL_ID".to_string(), "custom".to_string()),
+            ("SYNARA_PROJECT_ROOT".to_string(), "/repo".to_string()),
+            ("VITE_MODE".to_string(), "dev".to_string()),
+        ];
+
+        let env = terminal_spawn_env(&base_env, &runtime_env, "terminal-1", true);
+        let case_matches = |key: &str| {
+            env.iter()
+                .filter(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+                .count()
+        };
+        assert_eq!(case_matches("PATH"), 1);
+        assert_eq!(case_matches("TERM"), 1);
+        assert_eq!(case_matches("COLORTERM"), 1);
+        assert_eq!(case_matches("SYNARA_TERMINAL_ID"), 1);
+        let case_value = |key: &str| {
+            env.iter()
+                .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(case_value("PATH"), Some("runtime-path"));
+        assert_eq!(case_value("TERM"), Some("dumb"));
+        assert_eq!(case_value("COLORTERM"), Some("24bit"));
+        assert_eq!(case_value("SYNARA_TERMINAL_ID"), Some("custom"));
+        assert_eq!(case_value("SYNARA_PROJECT_ROOT"), Some("/repo"));
+        assert_eq!(case_value("VITE_MODE"), Some("dev"));
+        assert_eq!(case_value("KEEP"), Some("base"));
+        assert!(env.iter().all(|(_, value)| value != "secret"));
+
+        let unix_env = terminal_spawn_env(
+            &[("TERM".to_string(), "xterm-ghostty".to_string())],
+            &[("term".to_string(), "dumb".to_string())],
+            "terminal-1",
+            false,
+        );
+        assert_eq!(env_value(&unix_env, "TERM"), Some("xterm-256color"));
+        assert_eq!(env_value(&unix_env, "term"), Some("dumb"));
+    }
+
+    #[test]
+    fn restart_replaces_and_clears_runtime_env_and_snapshots_never_leak_it() {
+        let thread_id = unique_thread_id("terminal-env-restart");
+        let mut rx = subscribe();
+        let snapshot = handle(
+            "terminal.open",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cols": 80,
+                "rows": 24,
+                "streamOutput": false,
+                "env": {
+                    "B": "two",
+                    "A": "one",
+                    "SYNARA_DEV_SECRET": "super-secret-env-value",
+                },
+            }),
+        )
+        .expect("open with runtime env")
+        .expect("snapshot");
+        assert_eq!(
+            test_session_env_probe(&thread_id, "default"),
+            Some(vec![
+                ("A".to_string(), "one".to_string()),
+                ("B".to_string(), "two".to_string()),
+                ("SYNARA_DEV_SECRET".to_string(), "super-secret-env-value".to_string()),
+            ])
+        );
+        assert!(snapshot.get("env").is_none());
+        assert!(!snapshot.to_string().contains("super-secret-env-value"));
+        let started = wait_for_terminal_event(&mut rx, Duration::from_secs(2), |event| {
+            event["type"].as_str() == Some("started")
+                && event["threadId"].as_str() == Some(thread_id.as_str())
+        })
+        .expect("started event");
+        assert!(started["snapshot"].get("env").is_none());
+        assert!(!started.to_string().contains("super-secret-env-value"));
+
+        handle(
+            "terminal.open",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cols": 80,
+                "rows": 24,
+                "streamOutput": false,
+                "env": {"A": "changed"},
+            }),
+        )
+        .expect("re-open running session");
+        assert!(
+            test_session_env_probe(&thread_id, "default")
+                .expect("runtime env probe")
+                .iter()
+                .any(|(key, value)| key == "A" && value == "one"),
+            "reattaching a running terminal must preserve its original runtime env"
+        );
+
+        let error = with_forced_spawn_failure(|| {
+            handle(
+                "terminal.restart",
+                &json!({
+                    "threadId": thread_id,
+                    "terminalId": "default",
+                    "cwd": std::env::temp_dir().to_string_lossy(),
+                    "cols": 80,
+                    "rows": 24,
+                    "env": {"MARKER": "restart-value"},
+                }),
+            )
+        })
+        .expect_err("forced restart failure");
+        assert_eq!(error.1.as_deref(), Some("TERMINAL_OPEN_FAILED"));
+        assert_eq!(
+            test_session_env_probe(&thread_id, "default"),
+            Some(vec![("MARKER".to_string(), "restart-value".to_string())]),
+            "restart replaces the stored runtime env instead of merging or preserving"
+        );
+
+        let error = with_forced_spawn_failure(|| {
+            handle(
+                "terminal.restart",
+                &json!({
+                    "threadId": thread_id,
+                    "terminalId": "default",
+                    "cwd": std::env::temp_dir().to_string_lossy(),
+                    "cols": 80,
+                    "rows": 24,
+                }),
+            )
+        })
+        .expect_err("forced restart failure without env");
+        assert_eq!(error.1.as_deref(), Some("TERMINAL_OPEN_FAILED"));
+        assert_eq!(
+            test_session_env_probe(&thread_id, "default"),
+            Some(Vec::new()),
+            "restart without env clears the previous runtime env"
+        );
+
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "deleteHistory": true}),
+        )
+        .expect("close env session");
+        assert!(test_session_probe(&thread_id, "default").is_none());
+    }
+
+    #[test]
+    fn terminal_runtime_env_normalizes_and_treats_empty_as_absent() {
+        assert_eq!(
+            terminal_runtime_env(&json!({"env": {"B": "2", "A": "1"}})),
+            vec![("A".to_string(), "1".to_string()), ("B".to_string(), "2".to_string())]
+        );
+        assert!(terminal_runtime_env(&json!({})).is_empty());
+        assert!(terminal_runtime_env(&json!({"env": {}})).is_empty());
+        assert!(
+            terminal_spawn_env(
+                &[("KEEP".to_string(), "base".to_string())],
+                &terminal_runtime_env(&json!({"env": {}})),
+                "t",
+                true
+            )
+            .iter()
+            .all(|(key, _)| key != "MARKER")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn immediate_write_after_open_executes_in_windows_powershell() {
+        let thread_id = unique_thread_id("terminal-startup-write");
+        handle(
+            "terminal.open",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cols": 80,
+                "rows": 24,
+                "streamOutput": false,
+            }),
+        )
+        .expect("open terminal");
+        handle(
+            "terminal.write",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "data": "Write-Output ('terminal-startup-' + (40 + 2))\r",
+            }),
+        )
+        .expect("write immediately after open");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut history = String::new();
+        while Instant::now() < deadline {
+            if let Some(probe) = test_session_probe(&thread_id, "default") {
+                history = probe["history"].as_str().unwrap_or("").to_string();
+                if history.contains("terminal-startup-42") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "deleteHistory": true}),
+        )
+        .expect("close startup session");
+        assert!(
+            history.contains("terminal-startup-42"),
+            "immediate input was lost during PowerShell startup: {history:?}"
         );
     }
 }
