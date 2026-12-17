@@ -1603,11 +1603,60 @@ pub fn start(handle: AppHandle<ShellState>) {
                     .and_then(|t| t.get("id"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string);
+                let domain_after_sequence = snap
+                    .get("snapshotSequence")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
                 handle.update(move |s, _tx| {
                     state::apply_snapshot(s, &snap);
                 });
                 // upstream boots to the empty-thread home; no thread is auto-selected.
                 let _ = first_thread;
+                {
+                    let stream_client = client.clone();
+                    let fetch_client = client.clone();
+                    let stream_handle = handle.clone();
+                    std::thread::spawn(move || {
+                        stream_client.call_stream(
+                            "orchestration.subscribeDomainEvents",
+                            json!({ "afterSequence": domain_after_sequence }),
+                            move |values| {
+                                let mut thread_ids = std::collections::BTreeSet::new();
+                                for event in &values {
+                                    if event.get("type").and_then(serde_json::Value::as_str)
+                                        != Some("thread.turn-diff-completed")
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(thread_id) = event
+                                        .get("payload")
+                                        .and_then(|payload| payload.get("threadId"))
+                                        .and_then(serde_json::Value::as_str)
+                                    {
+                                        thread_ids.insert(thread_id.to_string());
+                                    }
+                                }
+                                if thread_ids.is_empty() {
+                                    return;
+                                }
+                                let thread_ids: Vec<String> = thread_ids.into_iter().collect();
+                                let snapshot =
+                                    fetch_client.call("orchestration.getShellSnapshot", json!({}));
+                                stream_handle.update(move |s, tx| {
+                                    if let Some(snapshot) = snapshot.as_ref() {
+                                        state::apply_snapshot(s, snapshot);
+                                    }
+                                    let changed = state::invalidate_settled_turn_project_discovery_for_threads(
+                                        s, &thread_ids,
+                                    );
+                                    if changed {
+                                        tx.wake_after(Duration::ZERO);
+                                    }
+                                });
+                            },
+                        );
+                    });
+                }
             }
             {
                 std::thread::spawn(|| {

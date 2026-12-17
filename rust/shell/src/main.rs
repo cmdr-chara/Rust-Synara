@@ -3587,9 +3587,9 @@ mod state {
         let entry = s.project_discovery_cache.entry(cwd.to_string()).or_default();
         entry.in_flight = true;
         entry.next_retry_at = None;
+        entry.refetch_pending = false;
         if reset_retries {
             entry.failures = 0;
-            entry.refetch_pending = false;
         }
     }
 
@@ -3605,7 +3605,6 @@ mod state {
         entry.failures = 0;
         entry.next_retry_at = None;
         entry.in_flight = false;
-        entry.refetch_pending = false;
         let home_dir = s.home_dir.clone();
         let chat_workspace_root = s.chat_workspace_root.clone();
         let project_ids: Vec<String> = s
@@ -3656,6 +3655,53 @@ mod state {
             }
         }
         changed
+    }
+
+    pub fn invalidate_settled_turn_project_discovery_for_cwds(
+        s: &mut ShellState,
+        cwds: &[String],
+    ) -> bool {
+        let unique: std::collections::HashSet<&str> = cwds
+            .iter()
+            .map(|cwd| cwd.trim())
+            .filter(|cwd| !cwd.is_empty())
+            .collect();
+        let mut changed = false;
+        for cwd in unique {
+            let Some(entry) = s.project_discovery_cache.get_mut(cwd) else {
+                continue;
+            };
+            if !entry.refetch_pending {
+                entry.refetch_pending = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn invalidate_settled_turn_project_discovery_for_threads(
+        s: &mut ShellState,
+        thread_ids: &[String],
+    ) -> bool {
+        let mut cwds: Vec<String> = Vec::new();
+        let mut resolved_every_thread = true;
+        for thread_id in thread_ids {
+            match crate::commands::thread_workspace_cwd(s, thread_id) {
+                Some(cwd) if !cwd.trim().is_empty() => cwds.push(cwd.trim().to_string()),
+                _ => resolved_every_thread = false,
+            }
+        }
+        if !resolved_every_thread {
+            let mut changed = false;
+            for entry in s.project_discovery_cache.values_mut() {
+                if !entry.refetch_pending {
+                    entry.refetch_pending = true;
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        invalidate_settled_turn_project_discovery_for_cwds(s, &cwds)
     }
 
     pub fn parse_dev_server_row(row: &Value) -> Option<DevServerRow> {
@@ -25232,6 +25278,229 @@ mod project_bulk_archive_entry_tests {
             project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(9));
         assert_eq!(requests, vec!["/repo/app".to_string()]);
         assert_eq!(s.project_discovery_cache["/repo/app"].failures, 0);
+    }
+
+    fn discovery_project(id: &str, root: &str) -> state::ProjectRow {
+        state::ProjectRow {
+            id: id.into(),
+            name: id.into(),
+            root: root.into(),
+            kind: "project".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn settled_turn_invalidation_refreshes_only_implicated_and_shared_cwds() {
+        let mut s = state::ShellState::default();
+        s.project_run_discovery_enabled = true;
+        s.projects = vec![
+            discovery_project("app", "/repo/app"),
+            discovery_project("twin", "/repo/app"),
+            discovery_project("web", "/repo/web"),
+            discovery_project("site", "/repo/web/apps/site"),
+            discovery_project("other", "/repo/other"),
+        ];
+        let mut nested = thread("t-nested", "web");
+        nested.working_directory = "/repo/web/apps/site".into();
+        s.threads = vec![
+            thread("t-app", "app"),
+            thread("t-twin", "twin"),
+            nested,
+            thread("t-other", "other"),
+        ];
+        let t0 = std::time::Instant::now();
+        for cwd in ["/repo/app", "/repo/web", "/repo/web/apps/site", "/repo/other"] {
+            state::record_project_discovery_success(&mut s, cwd, Vec::new(), t0);
+        }
+
+        assert!(state::invalidate_settled_turn_project_discovery_for_threads(
+            &mut s,
+            &["t-app".to_string(), "t-twin".to_string()],
+        ));
+        assert!(s.project_discovery_cache["/repo/app"].refetch_pending);
+        assert!(!s.project_discovery_cache["/repo/web"].refetch_pending);
+        assert!(!s.project_discovery_cache["/repo/web/apps/site"].refetch_pending);
+        assert!(!s.project_discovery_cache["/repo/other"].refetch_pending);
+        let (requests, _) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(1));
+        assert_eq!(requests, vec!["/repo/app".to_string()]);
+        assert!(s.project_discovery_cache["/repo/app"].in_flight);
+        assert!(!s.project_discovery_cache["/repo/web"].in_flight);
+        assert!(!s.project_discovery_cache["/repo/web/apps/site"].in_flight);
+        assert!(!s.project_discovery_cache["/repo/other"].in_flight);
+        state::record_project_discovery_success(
+            &mut s,
+            "/repo/app",
+            Vec::new(),
+            t0 + std::time::Duration::from_secs(1),
+        );
+
+        assert!(state::invalidate_settled_turn_project_discovery_for_threads(
+            &mut s,
+            &["t-app".to_string(), "t-nested".to_string()],
+        ));
+        assert!(s.project_discovery_cache["/repo/app"].refetch_pending);
+        assert!(s.project_discovery_cache["/repo/web/apps/site"].refetch_pending);
+        assert!(!s.project_discovery_cache["/repo/web"].refetch_pending);
+        assert!(!s.project_discovery_cache["/repo/other"].refetch_pending);
+        let (requests, _) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(2));
+        assert_eq!(
+            requests,
+            vec![
+                "/repo/app".to_string(),
+                "/repo/web/apps/site".to_string(),
+            ]
+        );
+        assert!(!s.project_discovery_cache["/repo/web"].in_flight);
+        assert!(!s.project_discovery_cache["/repo/other"].in_flight);
+    }
+
+    #[test]
+    fn settled_turn_invalidation_does_not_duplicate_in_flight_request() {
+        let mut s = state::ShellState::default();
+        s.project_run_discovery_enabled = true;
+        s.projects = vec![discovery_project("app", "/repo/app")];
+        s.threads = vec![thread("t-app", "app")];
+        let t0 = std::time::Instant::now();
+        let (requests, _) = project_run_discovery_poll_at(&mut s, t0);
+        assert_eq!(requests, vec!["/repo/app".to_string()]);
+        assert!(s.project_discovery_cache["/repo/app"].in_flight);
+
+        assert!(state::invalidate_settled_turn_project_discovery_for_threads(
+            &mut s,
+            &["t-app".to_string()],
+        ));
+        assert!(s.project_discovery_cache["/repo/app"].in_flight);
+        assert!(s.project_discovery_cache["/repo/app"].refetch_pending);
+        let (requests, _) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_millis(500));
+        assert!(requests.is_empty());
+
+        state::record_project_discovery_success(
+            &mut s,
+            "/repo/app",
+            Vec::new(),
+            t0 + std::time::Duration::from_millis(500),
+        );
+        assert!(!s.project_discovery_cache["/repo/app"].in_flight);
+        assert!(s.project_discovery_cache["/repo/app"].refetch_pending);
+        let (requests, _) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(1));
+        assert_eq!(requests, vec!["/repo/app".to_string()]);
+        assert!(s.project_discovery_cache["/repo/app"].in_flight);
+        assert!(!s.project_discovery_cache["/repo/app"].refetch_pending);
+
+        state::record_project_discovery_success(
+            &mut s,
+            "/repo/app",
+            Vec::new(),
+            t0 + std::time::Duration::from_secs(1),
+        );
+        let (requests, _) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(2));
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn settled_turn_invalidation_defers_until_discovery_activation() {
+        let mut s = state::ShellState::default();
+        s.projects = vec![discovery_project("app", "/repo/app")];
+        s.threads = vec![thread("t-app", "app")];
+        let t0 = std::time::Instant::now();
+        state::record_project_discovery_success(&mut s, "/repo/app", Vec::new(), t0);
+
+        assert!(state::invalidate_settled_turn_project_discovery_for_threads(
+            &mut s,
+            &["t-app".to_string()],
+        ));
+        assert!(s.project_discovery_cache["/repo/app"].refetch_pending);
+        assert!(
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(1))
+                .0
+                .is_empty()
+        );
+        assert!(s.project_discovery_cache["/repo/app"].refetch_pending);
+        assert!(!s.project_discovery_cache["/repo/app"].in_flight);
+
+        s.threads_hydrated = true;
+        assert_eq!(
+            project_run_discovery_activation_step(&mut s, 5.0),
+            (false, Some(std::time::Duration::from_millis(500)))
+        );
+        assert!(
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(2))
+                .0
+                .is_empty()
+        );
+        assert_eq!(project_run_discovery_activation_step(&mut s, 5.5), (true, None));
+        let (requests, _) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(3));
+        assert_eq!(requests, vec!["/repo/app".to_string()]);
+        assert!(!s.project_discovery_cache["/repo/app"].refetch_pending);
+    }
+
+    #[test]
+    fn settled_turn_invalidation_unresolved_thread_invalidates_all_entries() {
+        let mut s = state::ShellState::default();
+        s.project_run_discovery_enabled = true;
+        s.projects = vec![
+            discovery_project("app", "/repo/app"),
+            discovery_project("other", "/repo/other"),
+        ];
+        let t0 = std::time::Instant::now();
+        state::record_project_discovery_success(&mut s, "/repo/app", Vec::new(), t0);
+        state::record_project_discovery_success(&mut s, "/repo/other", Vec::new(), t0);
+
+        assert!(state::invalidate_settled_turn_project_discovery_for_threads(
+            &mut s,
+            &["missing-thread".to_string()],
+        ));
+        assert!(s.project_discovery_cache["/repo/app"].refetch_pending);
+        assert!(s.project_discovery_cache["/repo/other"].refetch_pending);
+        let (requests, _) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(1));
+        assert_eq!(
+            requests,
+            vec!["/repo/app".to_string(), "/repo/other".to_string()]
+        );
+    }
+
+    #[test]
+    fn settled_turn_invalidation_uses_worktree_workspace_cwd() {
+        let mut s = state::ShellState::default();
+        s.project_run_discovery_enabled = true;
+        s.projects = vec![
+            discovery_project("app", "/repo/app"),
+            discovery_project("site", "/repo/worktrees/feat/apps/site"),
+        ];
+        let mut worktree_thread = thread("t-worktree", "app");
+        worktree_thread.env_mode = "worktree".into();
+        worktree_thread.worktree_path = "/repo/worktrees/feat".into();
+        worktree_thread.working_directory = "/repo/worktrees/feat/apps/site".into();
+        s.threads = vec![worktree_thread];
+        let t0 = std::time::Instant::now();
+        state::record_project_discovery_success(&mut s, "/repo/app", Vec::new(), t0);
+        state::record_project_discovery_success(
+            &mut s,
+            "/repo/worktrees/feat/apps/site",
+            Vec::new(),
+            t0,
+        );
+
+        assert!(state::invalidate_settled_turn_project_discovery_for_threads(
+            &mut s,
+            &["t-worktree".to_string()],
+        ));
+        assert!(!s.project_discovery_cache["/repo/app"].refetch_pending);
+        assert!(s.project_discovery_cache["/repo/worktrees/feat/apps/site"].refetch_pending);
+        let (requests, _) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(1));
+        assert_eq!(
+            requests,
+            vec!["/repo/worktrees/feat/apps/site".to_string()]
+        );
     }
 
     #[test]

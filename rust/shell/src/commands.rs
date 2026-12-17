@@ -641,9 +641,15 @@ fn discover_project_scripts(
         .ok()
         .flatten()
         .map(|value| crate::state::parse_project_discovered_targets(&value));
-    handle.update(move |s, _tx| match targets {
+    handle.update(move |s, tx| match targets {
         Some(targets) => {
             crate::state::record_project_discovery_success(s, &cwd, targets, now);
+            if s.project_discovery_cache
+                .get(&cwd)
+                .is_some_and(|entry| entry.refetch_pending)
+            {
+                tx.wake_after(std::time::Duration::ZERO);
+            }
         }
         None => {
             crate::state::record_project_discovery_failure(s, &cwd, now);
@@ -5511,7 +5517,7 @@ fn resolve_thread_workspace_cwd(
     working_directory.or(project_cwd)
 }
 
-fn thread_workspace_cwd(s: &ShellState, thread_id: &str) -> Option<String> {
+pub(crate) fn thread_workspace_cwd(s: &ShellState, thread_id: &str) -> Option<String> {
     let thread = s.threads.iter().find(|thread| thread.id == thread_id)?;
     let project_cwd = s
         .projects
