@@ -229,6 +229,27 @@ fn read_process_info_with_ancestors(pids: &[u32]) -> HashMap<u32, (Option<u32>, 
     read_process_info_with_ancestors_with(pids, read_process_info_batch)
 }
 
+/// Batches one `lsof -d cwd` probe for listener pids plus every ancestor pid
+/// discovered by the lineage walk, matching upstream
+/// `readProcessCwdBatch([...pids, ...processInfoByPid.keys()])`.
+fn read_process_cwd_with_lineage_with<F>(
+    pids: &[u32],
+    process_info: &HashMap<u32, (Option<u32>, String)>,
+    mut read_batch: F,
+) -> HashMap<u32, String>
+where
+    F: FnMut(&[u32]) -> HashMap<u32, String>,
+{
+    let mut cwd_pids: Vec<u32> = pids
+        .iter()
+        .copied()
+        .chain(process_info.keys().copied())
+        .collect();
+    cwd_pids.sort_unstable();
+    cwd_pids.dedup();
+    read_batch(&cwd_pids)
+}
+
 /// `kill(pid, 0)`: whether the process exists and this user may signal it.
 fn kill_zero(pid: u32) -> bool {
     Command::new("/bin/kill")
@@ -363,10 +384,7 @@ struct ProcTable {
 impl ProcTable {
     fn load(pids: &[u32]) -> Self {
         let info = read_process_info_with_ancestors(pids);
-        let mut cwd_pids: Vec<u32> = pids.iter().copied().chain(info.keys().copied()).collect();
-        cwd_pids.sort_unstable();
-        cwd_pids.dedup();
-        let cwds = read_process_cwd_batch(&cwd_pids);
+        let cwds = read_process_cwd_with_lineage_with(pids, &info, read_process_cwd_batch);
         Self { info, cwds }
     }
 
@@ -1336,6 +1354,11 @@ where
             is_stoppable,
         });
     }
+    rows.sort_by(|left, right| {
+        let left_port = left.ports.first().copied().unwrap_or(0);
+        let right_port = right.ports.first().copied().unwrap_or(0);
+        left_port.cmp(&right_port).then_with(|| left.pid.cmp(&right.pid))
+    });
     rows
 }
 
@@ -1471,7 +1494,8 @@ mod tests {
         first_resolved_page_title, is_ignored_local_server_process, is_local_page_title_host,
         is_local_page_title_probe_url, map_indices_with_concurrency, normalize_command_name,
         normalize_page_title, parse_lsof_cwd_output, parse_process_info,
-        public_local_server_args, read_process_info_with_ancestors_with,
+        public_local_server_args, read_process_cwd_with_lineage_with,
+        read_process_info_with_ancestors_with,
         resolve_local_page_title_redirect, resolve_page_title_from_url, settle_message,
         signal_failure_message, stop_local_server, stop_local_server_target_with,
         tokenize_command_line, unstoppable_stop_message,
@@ -2171,6 +2195,61 @@ mod tests {
             !info.contains_key(&500),
             "the ancestor beyond max depth is never probed"
         );
+    }
+
+    #[test]
+    fn cwd_batch_covers_listener_pids_and_all_ancestor_pids() {
+        let mut info = HashMap::new();
+        info.insert(456u32, (Some(789), "node vite".to_string()));
+        info.insert(789u32, (Some(1), "sh -c vite".to_string()));
+
+        let mut batches: Vec<Vec<u32>> = Vec::new();
+        let cwds = read_process_cwd_with_lineage_with(&[123, 456], &info, |pids| {
+            batches.push(pids.to_vec());
+            let mut result = HashMap::new();
+            result.insert(789u32, "/repo/app".to_string());
+            result
+        });
+
+        assert_eq!(
+            batches,
+            vec![vec![123, 456, 789]],
+            "one cwd batch covers listener pids plus every lineage ancestor, deduped and sorted"
+        );
+        assert_eq!(cwds.get(&789), Some(&"/repo/app".to_string()));
+    }
+
+    #[test]
+    fn classified_rows_sort_by_first_port_then_pid() {
+        let mut listener_map = BTreeMap::new();
+        listener_map.insert(
+            300,
+            listener_proc("node", &[("127.0.0.1", 5173, "tcp4")]),
+        );
+        listener_map.insert(
+            100,
+            listener_proc("node", &[("127.0.0.1", 5173, "tcp4")]),
+        );
+        listener_map.insert(
+            200,
+            listener_proc("node", &[("127.0.0.1", 3000, "tcp4")]),
+        );
+        let info = parse_process_info(
+            "300 1 node /repo/node_modules/.bin/vite\n\
+             100 1 node /repo/node_modules/.bin/vite\n\
+             200 1 node /repo/node_modules/.bin/vite\n",
+        );
+        let table = ProcTable {
+            info,
+            cwds: HashMap::new(),
+        };
+
+        let rows = build_local_server_rows_with(999, listener_map, &table, |_| true);
+        let order: Vec<(u32, u32)> = rows
+            .iter()
+            .map(|row| (row.ports[0], row.pid))
+            .collect();
+        assert_eq!(order, vec![(3000, 200), (5173, 100), (5173, 300)]);
     }
 
     #[test]
