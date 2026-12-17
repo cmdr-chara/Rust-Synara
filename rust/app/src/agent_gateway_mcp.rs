@@ -3015,6 +3015,134 @@ fn verification_satisfied(value: &Value) -> bool {
         && value.get("stable").and_then(Value::as_bool) == Some(true)
 }
 
+/// One `if_element`/`unless_element` guard as upstream parses it: the same
+/// label/role/window identity an action names. The Rust port has no stable
+/// element-ref table on this path yet, so a ref must arrive with its label
+/// rather than resolving the identity a prior listing minted.
+struct StepCondition {
+    label: String,
+    role: Option<String>,
+    window_id: Option<String>,
+}
+
+/// Upstream `normalizeLabelSpaces`: non-breaking and narrow spaces look like
+/// ordinary spaces on screen, so they compare as one.
+fn normalize_label_spaces(label: &str) -> String {
+    label.replace(['\u{00a0}', '\u{2007}', '\u{202f}'], " ")
+}
+
+fn condition_node_label(node: &Value) -> &str {
+    node.get("label")
+        .and_then(Value::as_str)
+        .or_else(|| node.get("description").and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+/// Upstream `readStepElementCondition`: only a label-carrying target is a
+/// usable condition; a bare window or role matches everything.
+fn step_condition(
+    step: &Value,
+    name: &str,
+    index: usize,
+) -> Result<Option<StepCondition>, String> {
+    let Some(value) = step.get(name).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some(object) = value.as_object() else {
+        return Err(format!("Step {index}: \"{name}\" must be an object."));
+    };
+    let Some(label) = object.get("label").and_then(Value::as_str) else {
+        return Err(format!(
+            "Step {index}: \"{name}\" needs a label, or a ref whose element has one."
+        ));
+    };
+    Ok(Some(StepCondition {
+        label: label.to_string(),
+        role: object
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        window_id: object
+            .get("window_id")
+            .or_else(|| object.get("windowId"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }))
+}
+
+/// Upstream `elementConditionPresent`: one fresh tree read, then the same
+/// semantic match an action would use. Ambiguous matches still prove presence;
+/// a single off-screen match, a missing tree or an unreadable window is absent.
+fn condition_element_present_in(state: &Value, condition: &StepCondition) -> bool {
+    if state
+        .pointer("/accessibility/status")
+        .and_then(Value::as_str)
+        == Some("unavailable")
+    {
+        return false;
+    }
+    if let Some(window_id) = condition.window_id.as_deref() {
+        let unreadable = state
+            .pointer("/accessibility/unavailableWindowIds")
+            .and_then(Value::as_array)
+            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(window_id)));
+        if unreadable {
+            return false;
+        }
+    }
+    let Some(root) = state.get("root").filter(|root| !root.is_null()) else {
+        return false;
+    };
+    let mut nodes = Vec::new();
+    collect_elements(root, &mut nodes);
+    let scoped: Vec<&Value> = nodes
+        .into_iter()
+        .filter(|node| {
+            condition.window_id.as_deref().is_none_or(|window_id| {
+                node.get("windowId").and_then(Value::as_str) == Some(window_id)
+            })
+        })
+        .filter(|node| {
+            condition
+                .role
+                .as_deref()
+                .is_none_or(|role| node.get("role").and_then(Value::as_str) == Some(role))
+        })
+        .collect();
+    let exact = normalize_label_spaces(&condition.label);
+    let mut matches: Vec<&Value> = scoped
+        .iter()
+        .copied()
+        .filter(|node| normalize_label_spaces(condition_node_label(node)) == exact)
+        .collect();
+    if matches.is_empty() {
+        let wanted = exact.to_lowercase();
+        matches = scoped
+            .into_iter()
+            .filter(|node| {
+                normalize_label_spaces(condition_node_label(node))
+                    .to_lowercase()
+                    .contains(&wanted)
+            })
+            .collect();
+    }
+    if matches.is_empty() {
+        return false;
+    }
+    if matches.len() > 1 {
+        return true;
+    }
+    matches[0].get("onScreen").and_then(Value::as_bool) != Some(false)
+}
+
+async fn condition_element_present(
+    condition: &StepCondition,
+    thread: Option<&str>,
+) -> Result<bool, String> {
+    let state = read_state(condition.window_id.as_deref(), thread).await?;
+    Ok(condition_element_present_in(&state, condition))
+}
+
 async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, String> {
     let steps = args
         .get("steps")
@@ -3065,11 +3193,51 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
             }
         }
     }
+    // Guards parse before anything dispatches, so a malformed condition is
+    // refused whole rather than after earlier steps already ran.
+    let conditions: Vec<(Option<StepCondition>, Option<StepCondition>)> = steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            Ok((
+                step_condition(step, "if_element", index)?,
+                step_condition(step, "unless_element", index)?,
+            ))
+        })
+        .collect::<Result<_, String>>()?;
     let mut results = Vec::new();
     let mut stopped = false;
     let mut stopped_reason: Option<&str> = None;
     for (index, step) in steps.iter().enumerate() {
         let step_type = step.get("type").and_then(Value::as_str).unwrap_or("");
+        // Element conditions evaluate against live state at the moment the
+        // step would run. A skipped step satisfied its condition check, not
+        // its action, so it reports ok without dispatching anything.
+        let (if_element, unless_element) = &conditions[index];
+        if let Some(condition) = if_element {
+            if !condition_element_present(condition, thread).await? {
+                results.push(json!({
+                    "step": index,
+                    "type": step_type,
+                    "ok": true,
+                    "skipped": true,
+                    "skippedReason": "if_element_absent",
+                }));
+                continue;
+            }
+        }
+        if let Some(condition) = unless_element {
+            if condition_element_present(condition, thread).await? {
+                results.push(json!({
+                    "step": index,
+                    "type": step_type,
+                    "ok": true,
+                    "skipped": true,
+                    "skippedReason": "unless_element_present",
+                }));
+                continue;
+            }
+        }
         let tool_name = match step_type {
             "set_app_visibility" => "computer_set_app_visibility",
             "write_clipboard" => "computer_write_clipboard",
@@ -3093,11 +3261,10 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
             "wait" => "computer_wait",
             _ => {
                 if continue_on_error {
-                    results.push(json!({"index":index,"type":step_type,"ok":false,"error":"unknown step type"}));
+                    results.push(json!({"step":index,"type":step_type,"ok":false,"error":"unknown step type"}));
                     continue;
                 }
                 stopped = true;
-                stopped_reason = Some("unknown_step_type");
                 break;
             }
         };
@@ -3117,7 +3284,7 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
                     && value.get("windowStatus").and_then(Value::as_str)
                         == Some("no_usable_window");
                 let mut result = json!({
-                    "index": index,
+                    "step": index,
                     "type": step_type,
                     "ok": barrier.is_none() && !verification_failed,
                     "result": value,
@@ -3132,9 +3299,8 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
                     stopped = true;
                     break;
                 }
-                if let Some(reason) = barrier {
+                if barrier.is_some() {
                     stopped = true;
-                    stopped_reason = Some(reason);
                     break;
                 }
                 if launch_without_window {
@@ -3148,29 +3314,41 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
             }
             Err(error) => {
                 results.push(json!({
-                    "index": index,
+                    "step": index,
                     "type": step_type,
                     "ok": false,
                     "error": error,
                 }));
                 if step_type == "wait" || !continue_on_error {
                     stopped = true;
-                    stopped_reason = Some(if step_type == "wait" {
-                        "control_not_ready"
-                    } else {
-                        "action_failed"
-                    });
                     break;
                 }
             }
         }
     }
-    Ok(json!({
+    let completed = results
+        .iter()
+        .filter(|entry| {
+            entry.get("ok").and_then(Value::as_bool) == Some(true)
+                && entry.get("skipped").and_then(Value::as_bool) != Some(true)
+        })
+        .count();
+    let skipped = results
+        .iter()
+        .filter(|entry| entry.get("skipped").and_then(Value::as_bool) == Some(true))
+        .count();
+    let mut payload = json!({
         "steps": results,
-        "completed": !stopped,
+        "completed": completed,
         "stopped": stopped,
-        "stoppedReason": stopped_reason,
-    }))
+    });
+    if skipped > 0 {
+        payload["skipped"] = json!(skipped);
+    }
+    if let Some(reason) = stopped_reason {
+        payload["stoppedReason"] = json!(reason);
+    }
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -5117,10 +5295,12 @@ mod computer_tool_guidance_tests {
         // not run, so it is absent from steps rather than reported as failed.
         assert_eq!(batch["stopped"], json!(true));
         assert_eq!(batch["stoppedReason"], json!("no_usable_window"));
-        assert_eq!(batch["completed"], json!(false));
+        assert_eq!(batch["completed"], json!(1));
+        assert!(batch.get("skipped").is_none());
         let steps = batch["steps"].as_array().unwrap();
         assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0]["index"], json!(0));
+        assert_eq!(steps[0]["step"], json!(0));
+        assert!(steps[0].get("index").is_none());
         assert_eq!(steps[0]["type"], json!("launch_app"));
         assert_eq!(steps[0]["ok"], json!(true));
         assert_eq!(steps[0]["result"]["windowStatus"], json!("no_usable_window"));
@@ -5158,13 +5338,15 @@ mod computer_tool_guidance_tests {
         .unwrap();
 
         assert_eq!(batch["stopped"], json!(false));
-        assert_eq!(batch["completed"], json!(true));
-        assert!(batch["stoppedReason"].is_null());
+        assert_eq!(batch["completed"], json!(1));
+        assert!(batch.get("stoppedReason").is_none());
+        assert!(batch.get("skipped").is_none());
         let steps = batch["steps"].as_array().unwrap();
         assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["step"], json!(0));
         assert_eq!(steps[0]["ok"], json!(false));
         assert_eq!(steps[0]["error"], json!("key delivery failed"));
-        assert_eq!(steps[1]["index"], json!(1));
+        assert_eq!(steps[1]["step"], json!(1));
         assert_eq!(steps[1]["ok"], json!(true));
     }
 
@@ -5201,10 +5383,11 @@ mod computer_tool_guidance_tests {
         // Verification failure is its own stop: the step ran and is reported
         // with an error code, but it is not a no-window launch reason.
         assert_eq!(failed["stopped"], json!(true));
-        assert!(failed["stoppedReason"].is_null());
+        assert!(failed.get("stoppedReason").is_none());
+        assert_eq!(failed["completed"], json!(0));
         let steps = failed["steps"].as_array().unwrap();
         assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0]["index"], json!(0));
+        assert_eq!(steps[0]["step"], json!(0));
         assert_eq!(steps[0]["type"], json!("verify_state"));
         assert_eq!(steps[0]["ok"], json!(false));
         assert_eq!(
@@ -5246,12 +5429,156 @@ mod computer_tool_guidance_tests {
         .unwrap();
 
         assert_eq!(satisfied["stopped"], json!(false));
-        assert_eq!(satisfied["completed"], json!(true));
+        assert_eq!(satisfied["completed"], json!(2));
+        assert!(satisfied.get("stoppedReason").is_none());
         let steps = satisfied["steps"].as_array().unwrap();
         assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["step"], json!(0));
         assert_eq!(steps[0]["ok"], json!(true));
         assert_eq!(steps[0]["result"]["status"], json!("satisfied"));
         assert!(steps[0].get("error").is_none());
-        assert_eq!(steps[1]["index"], json!(1));
+        assert_eq!(steps[1]["step"], json!(1));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_completion_reports_numeric_completed_and_step_entries() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response(
+            "computer.pressKey",
+            Ok(json!({"computerId": "desktop", "ok": true})),
+        );
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {"type": "press_key", "key": "enter"},
+                    {"type": "press_key", "key": "tab"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(batch["completed"], json!(2));
+        assert_eq!(batch["stopped"], json!(false));
+        assert!(batch.get("stoppedReason").is_none());
+        assert!(batch.get("skipped").is_none());
+        let steps = batch["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        for (index, step) in steps.iter().enumerate() {
+            assert_eq!(step["step"], json!(index));
+            assert!(step.get("index").is_none());
+            assert_eq!(step["type"], json!("press_key"));
+            assert_eq!(step["ok"], json!(true));
+            assert!(step.get("skipped").is_none());
+            assert!(step.get("skippedReason").is_none());
+            assert!(step.get("error").is_none());
+            assert_eq!(step["result"]["ok"], json!(true));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_element_conditions_skip_only_matching_steps() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response(
+            "computer.getState",
+            Ok(json!({
+                "windows": [{"id": "w1"}],
+                "root": {
+                    "role": "AXWindow",
+                    "windowId": "w1",
+                    "onScreen": true,
+                    "children": [{
+                        "role": "AXButton",
+                        "label": "Calculate",
+                        "windowId": "w1",
+                        "onScreen": true
+                    }]
+                }
+            })),
+        );
+        set_native_test_response(
+            "computer.pressKey",
+            Ok(json!({"computerId": "desktop", "ok": true})),
+        );
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {
+                        "type": "press_key",
+                        "key": "enter",
+                        "if_element": {"label": "Does not exist", "window_id": "w1"}
+                    },
+                    {
+                        "type": "press_key",
+                        "key": "tab",
+                        "if_element": {"label": "Calculate", "window_id": "w1"}
+                    },
+                    {
+                        "type": "press_key",
+                        "key": "space",
+                        "unless_element": {"label": "Calculate", "window_id": "w1"}
+                    },
+                    {
+                        "type": "press_key",
+                        "key": "escape",
+                        "unless_element": {"label": "Not there", "window_id": "w1"}
+                    }
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(batch["stopped"], json!(false));
+        assert!(batch.get("stoppedReason").is_none());
+        // A skipped step satisfied its condition check, not its action.
+        assert_eq!(batch["completed"], json!(2));
+        assert_eq!(batch["skipped"], json!(2));
+        let steps = batch["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 4);
+
+        assert_eq!(steps[0]["step"], json!(0));
+        assert_eq!(steps[0]["ok"], json!(true));
+        assert_eq!(steps[0]["skipped"], json!(true));
+        assert_eq!(steps[0]["skippedReason"], json!("if_element_absent"));
+        assert!(steps[0].get("result").is_none());
+
+        assert_eq!(steps[1]["step"], json!(1));
+        assert_eq!(steps[1]["ok"], json!(true));
+        assert!(steps[1].get("skipped").is_none());
+        assert_eq!(steps[1]["result"]["ok"], json!(true));
+
+        assert_eq!(steps[2]["step"], json!(2));
+        assert_eq!(steps[2]["ok"], json!(true));
+        assert_eq!(steps[2]["skipped"], json!(true));
+        assert_eq!(steps[2]["skippedReason"], json!("unless_element_present"));
+        assert!(steps[2].get("result").is_none());
+
+        assert_eq!(steps[3]["step"], json!(3));
+        assert_eq!(steps[3]["ok"], json!(true));
+        assert!(steps[3].get("skipped").is_none());
+        assert_eq!(steps[3]["result"]["ok"], json!(true));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_condition_requires_a_label() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response("computer.getState", Ok(json!({"root": {}})));
+        let error = computer_batch(
+            &json!({
+                "steps": [{
+                    "type": "press_key",
+                    "key": "enter",
+                    "if_element": {"window_id": "w1"}
+                }]
+            }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("if_element"), "unexpected error: {error}");
+        assert!(error.contains("label"), "unexpected error: {error}");
     }
 }
