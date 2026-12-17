@@ -1268,29 +1268,28 @@ fn mark_run_started(
     turn_start_command_id: &str,
     now: &str,
 ) -> Result<(), WsErr> {
-    let changed = conn
-        .execute(
-            "UPDATE automation_runs \
-             SET status = 'running', \
-                 thread_id = ?2, \
-                 message_id = ?3, \
-                 thread_create_command_id = ?4, \
-                 turn_start_command_id = ?5, \
-                 deferred_until = NULL, \
-                 started_at = ?6, \
-                 updated_at = ?6 \
-             WHERE run_id = ?1 \
-               AND status IN ('pending', 'claimed', 'waiting-for-approval')",
-            params![
-                run_id,
-                thread_id,
-                message_id,
-                thread_create_command_id,
-                turn_start_command_id,
-                now
-            ],
-        )
-        .map_err(|e| err(format!("Failed to update automation run. {e}")))?;
+    conn.execute(
+        "UPDATE automation_runs \
+         SET status = 'running', \
+             thread_id = ?2, \
+             message_id = ?3, \
+             thread_create_command_id = ?4, \
+             turn_start_command_id = ?5, \
+             deferred_until = NULL, \
+             started_at = ?6, \
+             updated_at = ?6 \
+         WHERE run_id = ?1 \
+           AND status IN ('pending', 'claimed', 'waiting-for-approval')",
+        params![
+            run_id,
+            thread_id,
+            message_id,
+            thread_create_command_id,
+            turn_start_command_id,
+            now
+        ],
+    )
+    .map_err(|e| err(format!("Failed to update automation run. {e}")))?;
     let status: Option<String> = conn
         .query_row(
             "SELECT status FROM automation_runs WHERE run_id = ?1",
@@ -1299,13 +1298,12 @@ fn mark_run_started(
         )
         .optional()
         .map_err(|e| err(format!("Failed to load automation run. {e}")))?;
+    if status.is_none() {
+        return Err(err("Automation run no longer exists."));
+    }
+    crate::automation::publish_run_upserted_for_id(conn, run_id);
     match status.as_deref() {
-        Some("running") => {
-            if changed > 0 {
-                crate::automation::publish_run_upserted_for_id(conn, run_id);
-            }
-            Ok(())
-        }
+        Some("running") => Ok(()),
         Some(_) => Err(err("Automation run was cancelled before dispatch started.")),
         None => Err(err("Automation run no longer exists.")),
     }
@@ -1326,7 +1324,10 @@ fn require_run_still_dispatching(
         .map_err(|e| err(format!("Failed to load automation run. {e}")))?;
     match status.as_deref() {
         Some("running") => Ok(()),
-        Some(_) => Err(err(detail)),
+        Some(_) => {
+            crate::automation::publish_run_upserted_for_id(conn, run_id);
+            Err(err(detail))
+        }
         None => Err(err("Automation run no longer exists.")),
     }
 }
@@ -1361,6 +1362,9 @@ fn mark_run_dispatch_failed(
         .map_err(|e| err(format!("Failed to update automation run. {e}")))?;
     if changed == 0 {
         tx.rollback().ok();
+        // Upstream markRunFailed still returns the current row without a
+        // transition; the dispatch catch publishes it before re-raising.
+        crate::automation::publish_run_upserted_for_id(conn, run_id);
         return Ok(());
     }
     let automation_id: Option<String> = tx
@@ -1398,22 +1402,21 @@ fn mark_run_dispatch_failed(
     tx.commit()
         .map_err(|e| err(format!("Failed to update automation run. {e}")))?;
 
-    if accounting.is_some_and(|(_, auto_disabled)| auto_disabled)
-        && let Some(automation_id) = automation_id.as_deref()
-    {
-        crate::automation::publish_definition_upserted_for_id(conn, automation_id);
-    }
-
     let failed_result = dispatch_failed_result(&summary);
     conn.execute(
         "UPDATE automation_runs SET result_json = ?2, updated_at = ?3 WHERE run_id = ?1",
         params![run_id, failed_result.to_string(), now],
     )
     .map_err(|e| err(format!("Failed to update automation run result. {e}")))?;
+    // Upstream publishRunResult updates the result before publishing the
+    // failed run, so subscribers never observe a failed row without a result.
+    crate::automation::publish_run_upserted_for_id(conn, run_id);
 
-    let mut max_iterations_disabled: Option<String> = None;
     if let Some((consecutive_failure_count, auto_disabled)) = accounting {
         if auto_disabled {
+            if let Some(automation_id) = automation_id.as_deref() {
+                crate::automation::publish_definition_upserted_for_id(conn, automation_id);
+            }
             let notice = format!(
                 "Automation was stopped after {consecutive_failure_count} consecutive failed runs."
             );
@@ -1456,6 +1459,7 @@ fn mark_run_dispatch_failed(
                 params![run_id, Value::Object(result).to_string(), now],
             )
             .map_err(|e| err(format!("Failed to update automation run result. {e}")))?;
+            crate::automation::publish_run_upserted_for_id(conn, run_id);
         } else if let Some(automation_id) = automation_id.as_deref() {
             let definition: Option<(i64, Option<String>, Option<i64>, i64)> = conn
                 .query_row(
@@ -1483,14 +1487,10 @@ fn mark_run_dispatch_failed(
                         err(format!("Failed to update automation failure accounting. {e}"))
                     })?;
                 if changed > 0 {
-                    max_iterations_disabled = Some(automation_id.to_string());
+                    crate::automation::publish_definition_upserted_for_id(conn, automation_id);
                 }
             }
         }
-    }
-    crate::automation::publish_run_upserted_for_id(conn, run_id);
-    if let Some(automation_id) = max_iterations_disabled.as_deref() {
-        crate::automation::publish_definition_upserted_for_id(conn, automation_id);
     }
     Ok(())
 }
@@ -1516,37 +1516,474 @@ fn attach_dedicated_thread_on(
     Ok(changed > 0)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct ThreadEnvironment {
+    env_mode: String,
+    branch: Option<String>,
+    worktree_path: Option<String>,
+    associated_worktree_path: Option<String>,
+    associated_worktree_branch: Option<String>,
+    associated_worktree_ref: Option<String>,
+}
+
+impl ThreadEnvironment {
+    fn local() -> Self {
+        Self {
+            env_mode: "local".to_string(),
+            branch: None,
+            worktree_path: None,
+            associated_worktree_path: None,
+            associated_worktree_branch: None,
+            associated_worktree_ref: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DispatchProject {
+    workspace_root: String,
+    scripts: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct GitStatusDetails {
+    is_repo: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DetachedWorktree {
+    path: String,
+    ref_name: String,
+    branch: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CreateWorktreeRequest {
+    cwd: String,
+    ref_name: String,
+    copy_changes_from: String,
+    new_branch: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RemoveWorktreeRequest {
+    cwd: String,
+    path: String,
+    force: bool,
+    reclaim_temporary_branch: bool,
+}
+
+trait DispatchRuntime {
+    fn dispatch_command(&mut self, command: &Value) -> Result<(), WsErr>;
+    fn git_status_details(&mut self, cwd: &str) -> Result<GitStatusDetails, WsErr>;
+    fn create_detached_worktree(
+        &mut self,
+        request: &CreateWorktreeRequest,
+    ) -> Result<DetachedWorktree, WsErr>;
+    fn remove_worktree(&mut self, request: &RemoveWorktreeRequest) -> Result<(), WsErr>;
+    fn run_worktree_setup_script(
+        &mut self,
+        command: &str,
+        worktree_path: &str,
+    ) -> Result<(), WsErr>;
+}
+
+struct ProductionDispatchRuntime;
+
+impl DispatchRuntime for ProductionDispatchRuntime {
+    fn dispatch_command(&mut self, command: &Value) -> Result<(), WsErr> {
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", command).map(|_| ())
+    }
+
+    fn git_status_details(&mut self, cwd: &str) -> Result<GitStatusDetails, WsErr> {
+        Ok(GitStatusDetails {
+            is_repo: git_is_inside_work_tree(cwd)?,
+        })
+    }
+
+    fn create_detached_worktree(
+        &mut self,
+        request: &CreateWorktreeRequest,
+    ) -> Result<DetachedWorktree, WsErr> {
+        let value = crate::git_domain::handle(
+            "git.createDetachedWorktree",
+            &json!({
+                "cwd": request.cwd,
+                "ref": request.ref_name,
+                "path": Value::Null,
+                "copyChangesFrom": request.copy_changes_from,
+                "newBranch": request.new_branch,
+            }),
+        )?
+        .unwrap_or(Value::Null);
+        let worktree = value.get("worktree").cloned().unwrap_or(Value::Null);
+        let path = worktree
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| err("Failed to create automation worktree."))?;
+        let ref_name = worktree
+            .get("ref")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|reference| !reference.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| err("Failed to create automation worktree."))?;
+        let branch = worktree
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|branch| !branch.is_empty())
+            .map(str::to_string);
+        Ok(DetachedWorktree {
+            path,
+            ref_name,
+            branch,
+        })
+    }
+
+    fn remove_worktree(&mut self, request: &RemoveWorktreeRequest) -> Result<(), WsErr> {
+        crate::git_domain::handle(
+            "git.removeWorktree",
+            &json!({
+                "cwd": request.cwd,
+                "path": request.path,
+                "force": request.force,
+                "reclaimTemporaryBranch": request.reclaim_temporary_branch,
+            }),
+        )
+        .map(|_| ())
+    }
+
+    fn run_worktree_setup_script(
+        &mut self,
+        command: &str,
+        worktree_path: &str,
+    ) -> Result<(), WsErr> {
+        run_worktree_setup_command(command, worktree_path)
+    }
+}
+
+fn git_is_inside_work_tree(cwd: &str) -> Result<bool, WsErr> {
+    if !std::path::Path::new(cwd).is_dir() {
+        return Ok(false);
+    }
+    let args = ["rev-parse", "--is-inside-work-tree"];
+    let output = crate::git_pr::git_timed_output(
+        "GitCore.statusDetails.isInsideWorkTree",
+        cwd,
+        &args,
+        Duration::from_secs(5),
+    )?;
+    if output.code == 0 {
+        return Ok(output.stdout.trim() == "true");
+    }
+    if output.code == 128 && output.stderr.to_lowercase().contains("not a git repository") {
+        return Ok(false);
+    }
+    let detail = {
+        let stderr = output.stderr.trim();
+        if stderr.is_empty() {
+            format!("git {} failed: code={}", args.join(" "), output.code)
+        } else {
+            stderr.to_string()
+        }
+    };
+    Err(crate::git_pr::git_command_error(
+        "GitCore.statusDetails.isInsideWorkTree",
+        cwd,
+        &args,
+        &detail,
+    ))
+}
+
+const WORKTREE_SETUP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const WORKTREE_SETUP_MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+fn find_worktree_setup_script(scripts: &Value) -> Option<String> {
+    scripts.as_array()?.iter().find_map(|script| {
+        if script
+            .get("runOnWorktreeCreate")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            Some(
+                script
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    })
+}
+
+fn build_temporary_worktree_branch_name() -> String {
+    let compact = crate::orchestration_engine::uuid_v4()
+        .replace('-', "")
+        .to_lowercase();
+    format!("synara/{}", compact.chars().take(8).collect::<String>())
+}
+
+fn run_worktree_setup_command(command: &str, worktree_path: &str) -> Result<(), WsErr> {
+    #[cfg(windows)]
+    let (shell, args) = (
+        std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string()),
+        vec![
+            "/d".to_string(),
+            "/s".to_string(),
+            "/c".to_string(),
+            command.to_string(),
+        ],
+    );
+    #[cfg(not(windows))]
+    let (shell, args) = (
+        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()),
+        vec!["-lc".to_string(), command.to_string()],
+    );
+    let mut process = std::process::Command::new(&shell);
+    process
+        .args(&args)
+        .current_dir(worktree_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let label = format!("{shell} {}", args.join(" "));
+    let output = crate::process_command::run_command_capture_with_timeout(
+        process,
+        WORKTREE_SETUP_TIMEOUT,
+        None,
+        crate::process_command::CliCommandOptions {
+            max_buffer_bytes: WORKTREE_SETUP_MAX_BUFFER_BYTES,
+            output_mode: crate::process_command::CliOutputMode::Error,
+        },
+    )
+    .map_err(|error| {
+        let message = match &error {
+            crate::process_command::CliCommandError::Spawn(detail) => {
+                format!("Failed to run {label}: {detail}")
+            }
+            _ => error.message().to_string(),
+        };
+        err(message)
+    })?;
+    let with_stderr = |message: String| {
+        let stderr = output.stderr.trim();
+        if stderr.is_empty() {
+            message
+        } else {
+            format!("{message} {stderr}")
+        }
+    };
+    if output.timed_out {
+        return Err(err(with_stderr(format!("{label} timed out."))));
+    }
+    if output.code != 0 {
+        return Err(err(with_stderr(format!(
+            "{label} failed (code={}, signal=null).",
+            output.code
+        ))));
+    }
+    Ok(())
+}
+
+fn load_dispatch_project(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<DispatchProject, WsErr> {
+    let row = conn
+        .query_row(
+            "SELECT workspace_root, scripts_json FROM projection_projects \
+             WHERE project_id = ?1 AND deleted_at IS NULL",
+            params![project_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(|_| err("Failed to load project snapshot."))?;
+    let Some((workspace_root, scripts_json)) = row else {
+        return Err(err("Automation project was not found."));
+    };
+    let scripts = scripts_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_array)
+        .unwrap_or_else(|| json!([]));
+    Ok(DispatchProject {
+        workspace_root,
+        scripts,
+    })
+}
+
+fn require_local_checkout_acknowledgement(
+    definition: &AutomationDefinitionData,
+) -> Result<(), WsErr> {
+    if definition
+        .acknowledged_risks
+        .iter()
+        .any(|risk| risk == "local-checkout")
+    {
+        Ok(())
+    } else {
+        Err(err(
+            "Automation local checkout fallback requires an explicit acknowledgement.",
+        ))
+    }
+}
+
+fn resolve_thread_environment(
+    definition: &AutomationDefinitionData,
+    project: &DispatchProject,
+    require_before_worktree_create: &mut dyn FnMut() -> Result<(), WsErr>,
+    runtime: &mut dyn DispatchRuntime,
+) -> Result<ThreadEnvironment, WsErr> {
+    if definition.worktree_mode == "local" {
+        require_local_checkout_acknowledgement(definition)?;
+        return Ok(ThreadEnvironment::local());
+    }
+    let resolved = (|| -> Result<ThreadEnvironment, WsErr> {
+        let status = runtime
+            .git_status_details(&project.workspace_root)
+            .map_err(|_| err("Failed to inspect project Git status."))?;
+        if !status.is_repo {
+            if definition.worktree_mode == "worktree" {
+                return Err(err(
+                    "Automation requires a Git worktree, but the project is not a Git repository.",
+                ));
+            }
+            require_local_checkout_acknowledgement(definition)?;
+            return Ok(ThreadEnvironment::local());
+        }
+        require_before_worktree_create()?;
+        let new_branch = build_temporary_worktree_branch_name();
+        let created = runtime
+            .create_detached_worktree(&CreateWorktreeRequest {
+                cwd: project.workspace_root.clone(),
+                ref_name: "HEAD".to_string(),
+                copy_changes_from: project.workspace_root.clone(),
+                new_branch: new_branch.clone(),
+            })
+            .map_err(|_| err("Failed to create automation worktree."))?;
+        let branch = created.branch.clone().or(Some(new_branch));
+        Ok(ThreadEnvironment {
+            env_mode: "worktree".to_string(),
+            branch: branch.clone(),
+            worktree_path: Some(created.path.clone()),
+            associated_worktree_path: Some(created.path),
+            associated_worktree_branch: branch,
+            associated_worktree_ref: Some(created.ref_name),
+        })
+    })();
+    match resolved {
+        Ok(environment) => Ok(environment),
+        Err(error) => {
+            if definition.worktree_mode == "auto" {
+                require_local_checkout_acknowledgement(definition)?;
+                Ok(ThreadEnvironment::local())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn cleanup_unattached_worktree(
+    runtime: &mut dyn DispatchRuntime,
+    definition: &AutomationDefinitionData,
+    run_id: &str,
+    project: &DispatchProject,
+    environment: &ThreadEnvironment,
+    reason: &str,
+) {
+    if environment.env_mode != "worktree" {
+        return;
+    }
+    let Some(path) = environment
+        .associated_worktree_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+    else {
+        return;
+    };
+    if let Err(error) = runtime.remove_worktree(&RemoveWorktreeRequest {
+        cwd: project.workspace_root.clone(),
+        path: path.to_string(),
+        force: true,
+        reclaim_temporary_branch: true,
+    }) {
+        eprintln!(
+            "automation unattached worktree cleanup failed: automationId={} runId={} path={} reason={} error={}",
+            definition.id, run_id, path, reason, error.0
+        );
+    }
+}
+
+fn nullable_env_value(value: &Option<String>) -> Value {
+    match value {
+        Some(value) => json!(value),
+        None => Value::Null,
+    }
+}
+
 fn dispatch_run(
     run_id: &str,
     automation: &DueAutomation,
     scheduled_for: &str,
     now: &str,
 ) -> Result<(), WsErr> {
-    match dispatch_run_inner(run_id, automation, scheduled_for, now) {
+    let mut runtime = ProductionDispatchRuntime;
+    let mut open_state = || open_state_rw();
+    dispatch_run_with(
+        &mut open_state,
+        &mut runtime,
+        run_id,
+        automation,
+        scheduled_for,
+        now,
+    )
+}
+
+fn dispatch_run_with(
+    open_state: &mut dyn FnMut() -> Result<rusqlite::Connection, WsErr>,
+    runtime: &mut dyn DispatchRuntime,
+    run_id: &str,
+    automation: &DueAutomation,
+    scheduled_for: &str,
+    now: &str,
+) -> Result<(), WsErr> {
+    match dispatch_run_inner_on(open_state, runtime, run_id, automation, scheduled_for, now) {
         Ok(()) => Ok(()),
         Err(error) => {
             let failed_at = iso_now();
-            if let Ok(conn) = open_state_rw() {
-                if let Err(mark_error) =
-                    mark_run_dispatch_failed(&conn, run_id, &error.0, &failed_at)
-                {
+            match open_state() {
+                Ok(conn) => {
+                    if let Err(mark_error) =
+                        mark_run_dispatch_failed(&conn, run_id, &error.0, &failed_at)
+                    {
+                        eprintln!(
+                            "automation dispatch failure could not be recorded for {}: {}",
+                            run_id, mark_error.0
+                        );
+                    }
+                }
+                Err(_) => {
                     eprintln!(
-                        "automation dispatch failure could not be recorded for {}: {}",
-                        run_id, mark_error.0
+                        "automation dispatch failure could not be recorded for {}: state db unavailable",
+                        run_id
                     );
                 }
-            } else {
-                eprintln!(
-                    "automation dispatch failure could not be recorded for {}: state db unavailable",
-                    run_id
-                );
             }
             Err(error)
         }
     }
 }
 
-fn dispatch_run_inner(
+fn dispatch_run_inner_on(
+    open_state: &mut dyn FnMut() -> Result<rusqlite::Connection, WsErr>,
+    runtime: &mut dyn DispatchRuntime,
     run_id: &str,
     automation: &DueAutomation,
     scheduled_for: &str,
@@ -1560,6 +1997,7 @@ fn dispatch_run_inner(
             "Heartbeat automation has no target thread to continue.",
         ));
     }
+    let owns_thread = automation.mode == "dedicated";
     let thread_id = continuation
         .clone()
         .unwrap_or_else(|| format!("{run_id}-thread"));
@@ -1571,33 +2009,124 @@ fn dispatch_run_inner(
         None
     };
 
-    {
-        let conn = open_state_rw()?;
-        mark_run_started(
-            &conn,
-            run_id,
-            &thread_id,
-            &message_id,
-            thread_create_command_id.as_deref(),
-            &turn_start_command_id,
-            now,
-        )?;
-        if continuation.is_some() {
+    if continuation.is_none() {
+        let project = {
+            let conn = open_state()?;
+            load_dispatch_project(&conn, &automation.project_id)?
+        };
+        {
+            let conn = open_state()?;
+            mark_run_started(
+                &conn,
+                run_id,
+                &thread_id,
+                &message_id,
+                thread_create_command_id.as_deref(),
+                &turn_start_command_id,
+                now,
+            )?;
+        }
+        let mut require_before_worktree_create = || -> Result<(), WsErr> {
+            let conn = open_state()?;
             require_run_still_dispatching(
                 &conn,
                 run_id,
-                "Automation run was cancelled before continuing the thread.",
-            )?;
-        } else {
+                "Automation run was cancelled before creating the automation worktree.",
+            )
+        };
+        let environment = resolve_thread_environment(
+            automation,
+            &project,
+            &mut require_before_worktree_create,
+            runtime,
+        )?;
+        let still_dispatching = {
+            let conn = open_state()?;
             require_run_still_dispatching(
                 &conn,
                 run_id,
                 "Automation run was cancelled before creating the automation thread.",
+            )
+        };
+        if let Err(error) = still_dispatching {
+            cleanup_unattached_worktree(
+                runtime,
+                automation,
+                run_id,
+                &project,
+                &environment,
+                "cancelled-before-thread-create",
+            );
+            return Err(error);
+        }
+        if let Some(worktree_path) = environment.worktree_path.as_deref()
+            && let Some(script) = find_worktree_setup_script(&project.scripts)
+            && let Err(error) = runtime.run_worktree_setup_script(&script, worktree_path)
+        {
+            cleanup_unattached_worktree(
+                runtime,
+                automation,
+                run_id,
+                &project,
+                &environment,
+                "setup-failed",
+            );
+            return Err(err(format!(
+                "Automation worktree setup failed: {}",
+                error.0
+            )));
+        }
+
+        let title = if owns_thread {
+            automation.name.clone()
+        } else {
+            format!("{} - {}", automation.name, now)
+        };
+        let mut create = json!({
+            "type": "thread.create",
+            "commandId": thread_create_command_id,
+            "threadId": thread_id,
+            "projectId": automation.project_id,
+            "title": title,
+            "createdAt": now,
+            "modelSelection": automation.model_selection,
+            "runtimeMode": automation.runtime_mode,
+            "interactionMode": automation.interaction_mode,
+            "envMode": environment.env_mode,
+            "branch": nullable_env_value(&environment.branch),
+            "worktreePath": nullable_env_value(&environment.worktree_path),
+            "associatedWorktreePath": nullable_env_value(&environment.associated_worktree_path),
+            "associatedWorktreeBranch": nullable_env_value(&environment.associated_worktree_branch),
+            "associatedWorktreeRef": nullable_env_value(&environment.associated_worktree_ref),
+        });
+        if !owns_thread {
+            create["creationSource"] = json!("automation_run");
+        }
+        if runtime.dispatch_command(&create).is_err() {
+            cleanup_unattached_worktree(
+                runtime,
+                automation,
+                run_id,
+                &project,
+                &environment,
+                "thread-create-failed",
+            );
+            return Err(err("Failed to create automation thread."));
+        }
+        // A dedicated automation adopts its first thread as the continuation target.
+        if owns_thread {
+            let conn = open_state()?;
+            attach_dedicated_thread_on(&conn, &automation.id, &thread_id, now)
+                .map_err(|_| err("Failed to attach the automation thread."))?;
+        }
+        {
+            let conn = open_state()?;
+            require_run_still_dispatching(
+                &conn,
+                run_id,
+                "Automation run was cancelled before starting the automation turn.",
             )?;
         }
-    }
-
-    if continuation.is_some() {
         let turn = json!({
             "type": "thread.turn.start",
             "commandId": turn_start_command_id,
@@ -1614,59 +2143,29 @@ fn dispatch_run_inner(
                 "attachments": [],
             },
         });
-        let obj = turn.as_object().expect("object");
-        crate::orchestration_engine::handle(
-            "orchestration.dispatchCommand",
-            &Value::Object(obj.clone()),
-        )
-        .map_err(|_| err("Failed to continue automation thread."))?;
+        runtime
+            .dispatch_command(&turn)
+            .map_err(|_| err("Failed to start automation turn."))?;
         return Ok(());
     }
 
-    // upstream: dedicated threads are titled for the automation itself;
-    // per-run standalone threads get "name - <iso>", plain hyphen, raw ISO.
-    let owns_thread = automation.mode == "dedicated";
-    let title = if owns_thread {
-        automation.name.clone()
-    } else {
-        format!("{} - {}", automation.name, scheduled_for)
-    };
-    let mut create = json!({
-        "type": "thread.create",
-        "commandId": thread_create_command_id,
-        "threadId": thread_id,
-        "projectId": automation.project_id,
-        "title": title,
-        "createdAt": now,
-        "modelSelection": automation.model_selection,
-        "runtimeMode": automation.runtime_mode,
-        "interactionMode": automation.interaction_mode,
-    });
-    if !owns_thread {
-        create["creationSource"] = json!("automation_run");
-    }
-    let obj = create.as_object().expect("object");
-    crate::orchestration_engine::handle(
-        "orchestration.dispatchCommand",
-        &Value::Object(obj.clone()),
-    )
-    .map_err(|_| err("Failed to create automation thread."))?;
-    // A dedicated automation adopts its first thread as the continuation target.
-    if owns_thread {
-        if let Ok(conn) = open_state_rw() {
-            let _ = attach_dedicated_thread_on(&conn, &automation.id, &thread_id, now);
-        }
-    }
-
     {
-        let conn = open_state_rw()?;
+        let conn = open_state()?;
+        mark_run_started(
+            &conn,
+            run_id,
+            &thread_id,
+            &message_id,
+            None,
+            &turn_start_command_id,
+            now,
+        )?;
         require_run_still_dispatching(
             &conn,
             run_id,
-            "Automation run was cancelled before starting the automation turn.",
+            "Automation run was cancelled before continuing the thread.",
         )?;
     }
-
     let turn = json!({
         "type": "thread.turn.start",
         "commandId": turn_start_command_id,
@@ -1683,16 +2182,9 @@ fn dispatch_run_inner(
             "attachments": [],
         },
     });
-    let obj = turn.as_object().expect("object");
-    crate::orchestration_engine::handle(
-        "orchestration.dispatchCommand",
-        &Value::Object(obj.clone()),
-    )
-    .map_err(|_| err("Failed to start automation turn."))?;
-
-    // The turn row does not exist yet: the engine consumes the queued message
-    // asynchronously and only then inserts projection_turns. Reconcile adopts
-    // the turn through pending_message_id = message_id once it appears.
+    runtime
+        .dispatch_command(&turn)
+        .map_err(|_| err("Failed to continue automation thread."))?;
     Ok(())
 }
 
@@ -3249,8 +3741,7 @@ fn limit_section(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
-    fn test_conn() -> rusqlite::Connection {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+    fn init_test_schema(conn: &rusqlite::Connection) {
         conn.execute_batch(
             "CREATE TABLE automation_definitions (
                 automation_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_thread_id TEXT,
@@ -3316,10 +3807,51 @@ mod tests {
             );
             CREATE UNIQUE INDEX idx_automation_runs_unique_occurrence
                 ON automation_runs (automation_id, scheduled_for)
-                WHERE trigger_type = 'scheduled';",
+                WHERE trigger_type = 'scheduled';
+            CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'project',
+                title TEXT NOT NULL DEFAULT '', workspace_root TEXT NOT NULL,
+                default_model_selection_json TEXT, scripts_json TEXT NOT NULL DEFAULT '[]',
+                is_pinned INTEGER NOT NULL DEFAULT 0, space_id TEXT,
+                additional_folders_json TEXT, deleted_at TEXT,
+                created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00.000Z',
+                updated_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00.000Z'
+            );",
         )
         .unwrap();
+    }
+
+    fn test_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        init_test_schema(&conn);
         conn
+    }
+
+    fn test_state_file(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "synara-automation-dispatch-{}-{tag}-{}.sqlite",
+            std::process::id(),
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        init_test_schema(&conn);
+        path
+    }
+
+    fn insert_project(
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        workspace_root: &str,
+        scripts: &Value,
+    ) {
+        conn.execute(
+            "INSERT INTO projection_projects \
+             (project_id, kind, title, workspace_root, scripts_json) \
+             VALUES (?1, 'project', 'Project', ?2, ?3)",
+            params![project_id, workspace_root, scripts.to_string()],
+        )
+        .unwrap();
     }
 
     fn insert_definition(conn: &rusqlite::Connection, id: &str, mode: &str, target: Option<&str>) {
@@ -6288,7 +6820,14 @@ mod tests {
             .is_err()
         );
         let events = drain_subscription(&mut receiver);
-        assert!(run_upserted_for(&events, "run-dispatch-cancelled-pub").is_empty());
+        let cancelled_upserts = run_upserted_for(&events, "run-dispatch-cancelled-pub");
+        assert_eq!(cancelled_upserts.len(), 1);
+        assert_eq!(cancelled_upserts[0]["run"]["status"], json!("cancelled"));
+        assert_eq!(
+            cancelled_upserts[0]["run"]["permissionSnapshot"]
+                .get("providerOptions"),
+            None
+        );
 
         insert_definition(&conn, "auto-dispatch-fail-pub", "standalone", None);
         conn.execute(
@@ -6310,23 +6849,59 @@ mod tests {
         mark_run_dispatch_failed(&conn, "run-dispatch-fail-pub", "boom", now).unwrap();
         let events = drain_subscription(&mut receiver);
         let upserts = run_upserted_for(&events, "run-dispatch-fail-pub");
-        assert_eq!(upserts.len(), 1);
-        let event = &upserts[0];
-        assert_eq!(event["run"]["status"], json!("failed"));
+        assert_eq!(upserts.len(), 2);
+        let base_event = &upserts[0];
+        assert_eq!(base_event["run"]["status"], json!("failed"));
+        assert_eq!(base_event["run"]["result"]["summary"], json!("boom"));
+        assert!(
+            base_event["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+        assert!(!should_wake_scheduler(base_event));
+        let notice_event = &upserts[1];
+        assert_eq!(notice_event["run"]["status"], json!("failed"));
         assert_eq!(
-            event["run"]["result"]["summary"],
+            notice_event["run"]["result"]["summary"],
             json!("boom\n\nAutomation was stopped after 1 consecutive failed runs.")
         );
         assert!(
-            event["run"]["permissionSnapshot"]
+            notice_event["run"]["permissionSnapshot"]
                 .get("providerOptions")
                 .is_none()
         );
         assert_eq!(
-            event["run"]["result"],
+            notice_event["run"]["result"],
             run_result(&conn, "run-dispatch-fail-pub").unwrap()
         );
-        assert!(!should_wake_scheduler(event));
+        assert!(!should_wake_scheduler(notice_event));
+        assert_eq!(definition_upserted_for(&events, "auto-dispatch-fail-pub").len(), 1);
+        let base_pos = events
+            .iter()
+            .position(|entry| {
+                entry["type"] == json!("run-upserted")
+                    && entry["run"]["id"] == json!("run-dispatch-fail-pub")
+                    && entry["run"]["result"]["summary"] == json!("boom")
+            })
+            .unwrap();
+        let def_pos = events
+            .iter()
+            .position(|entry| {
+                entry["type"] == json!("definition-upserted")
+                    && entry["definition"]["id"] == json!("auto-dispatch-fail-pub")
+            })
+            .unwrap();
+        let notice_pos = events
+            .iter()
+            .position(|entry| {
+                entry["type"] == json!("run-upserted")
+                    && entry["run"]["id"] == json!("run-dispatch-fail-pub")
+                    && entry["run"]["result"]["summary"]
+                        == json!("boom\n\nAutomation was stopped after 1 consecutive failed runs.")
+            })
+            .unwrap();
+        assert!(base_pos < def_pos);
+        assert!(def_pos < notice_pos);
 
         insert_deferred_run(
             &conn,
@@ -6339,7 +6914,9 @@ mod tests {
         );
         mark_run_dispatch_failed(&conn, "run-dispatch-terminal-pub", "late", now).unwrap();
         let events = drain_subscription(&mut receiver);
-        assert!(run_upserted_for(&events, "run-dispatch-terminal-pub").is_empty());
+        let terminal_upserts = run_upserted_for(&events, "run-dispatch-terminal-pub");
+        assert_eq!(terminal_upserts.len(), 1);
+        assert_eq!(terminal_upserts[0]["run"]["status"], json!("succeeded"));
     }
 
     #[test]
@@ -6812,7 +7389,42 @@ mod tests {
             defs[0]["definition"],
             crate::automation::load_definition_on(&conn, "auto-fail-pub2").unwrap()
         );
-        assert_eq!(run_upserted_for(&events, "run-fail-pub2-2").len(), 1);
+        let upserts = run_upserted_for(&events, "run-fail-pub2-2");
+        assert_eq!(upserts.len(), 2);
+        assert_eq!(
+            upserts[0]["run"]["result"]["summary"],
+            json!("second")
+        );
+        assert_eq!(
+            upserts[1]["run"]["result"]["summary"],
+            json!("second\n\nAutomation was stopped after 2 consecutive failed runs.")
+        );
+        let base_pos = events
+            .iter()
+            .position(|entry| {
+                entry["type"] == json!("run-upserted")
+                    && entry["run"]["id"] == json!("run-fail-pub2-2")
+                    && entry["run"]["result"]["summary"] == json!("second")
+            })
+            .unwrap();
+        let def_pos = events
+            .iter()
+            .position(|entry| {
+                entry["type"] == json!("definition-upserted")
+                    && entry["definition"]["id"] == json!("auto-fail-pub2")
+            })
+            .unwrap();
+        let notice_pos = events
+            .iter()
+            .position(|entry| {
+                entry["type"] == json!("run-upserted")
+                    && entry["run"]["id"] == json!("run-fail-pub2-2")
+                    && entry["run"]["result"]["summary"]
+                        == json!("second\n\nAutomation was stopped after 2 consecutive failed runs.")
+            })
+            .unwrap();
+        assert!(base_pos < def_pos);
+        assert!(def_pos < notice_pos);
     }
 
     #[test]
@@ -6843,13 +7455,20 @@ mod tests {
         let defs = definition_upserted_for(&events, "auto-fail-max-pub");
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0]["definition"]["disabledReason"], json!("max-iterations"));
+        assert_eq!(run_upserted_for(&events, "run-fail-max-pub").len(), 1);
         let run_pos = events
             .iter()
-            .position(|entry| entry["type"] == json!("run-upserted"))
+            .position(|entry| {
+                entry["type"] == json!("run-upserted")
+                    && entry["run"]["id"] == json!("run-fail-max-pub")
+            })
             .unwrap();
         let def_pos = events
             .iter()
-            .position(|entry| entry["type"] == json!("definition-upserted"))
+            .position(|entry| {
+                entry["type"] == json!("definition-upserted")
+                    && entry["definition"]["id"] == json!("auto-fail-max-pub")
+            })
             .unwrap();
         assert!(run_pos < def_pos);
 
@@ -6864,7 +7483,9 @@ mod tests {
         );
         mark_run_dispatch_failed(&conn, "run-fail-max-terminal", "late", now).unwrap();
         let events = drain_subscription(&mut receiver);
-        assert!(run_upserted_for(&events, "run-fail-max-terminal").is_empty());
+        let terminal_upserts = run_upserted_for(&events, "run-fail-max-terminal");
+        assert_eq!(terminal_upserts.len(), 1);
+        assert_eq!(terminal_upserts[0]["run"]["status"], json!("succeeded"));
         assert!(definition_upserted_for(&events, "auto-fail-max-pub").is_empty());
     }
 
@@ -7046,5 +7667,969 @@ mod tests {
             )
             .unwrap();
         assert_eq!(enabled, 1);
+    }
+
+    fn state_opener(
+        path: std::path::PathBuf,
+    ) -> impl FnMut() -> Result<rusqlite::Connection, WsErr> {
+        move || {
+            rusqlite::Connection::open(&path)
+                .map_err(|error| err(format!("could not open test state db: {error}")))
+        }
+    }
+
+    fn seed_dispatch_automation(
+        conn: &rusqlite::Connection,
+        automation_id: &str,
+        run_id: &str,
+        mode: &str,
+        worktree_mode: &str,
+        risks: &[&str],
+        now: &str,
+    ) {
+        insert_definition(conn, automation_id, mode, None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET worktree_mode = ?2, acknowledged_risks_json = ?3 \
+             WHERE automation_id = ?1",
+            params![automation_id, worktree_mode, json!(risks).to_string()],
+        )
+        .unwrap();
+        insert_deferred_run(conn, run_id, automation_id, "pending", now, None, now);
+    }
+
+    fn run_and_definition_state(
+        conn: &rusqlite::Connection,
+        run_id: &str,
+        automation_id: &str,
+    ) -> (String, Option<String>, Option<String>, i64, i64, i64, Option<String>) {
+        let (run_status, run_thread, run_error): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status, thread_id, error FROM automation_runs WHERE run_id = ?1",
+                params![run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let (enabled, failures, iterations, target): (
+            i64,
+            i64,
+            i64,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT enabled, COALESCE(consecutive_failure_count, 0), \
+                        COALESCE(iteration_count, 0), target_thread_id \
+                 FROM automation_definitions WHERE automation_id = ?1",
+                params![automation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        (
+            run_status,
+            run_thread,
+            run_error,
+            enabled,
+            failures,
+            iterations,
+            target,
+        )
+    }
+
+    fn relevant_events(
+        events: &[Value],
+        run_id: &str,
+        automation_id: &str,
+    ) -> Vec<Value> {
+        events
+            .iter()
+            .filter(|event| {
+                (event["type"] == json!("run-upserted") && event["run"]["id"] == json!(run_id))
+                    || (event["type"] == json!("definition-upserted")
+                        && event["definition"]["id"] == json!(automation_id))
+            })
+            .cloned()
+            .collect()
+    }
+
+    struct TestDispatchRuntime {
+        db_path: std::path::PathBuf,
+        run_id: String,
+        cancel_at: String,
+        is_repo: bool,
+        cancel_on_status: bool,
+        cancel_on_create_worktree: bool,
+        cancel_on_command_type: Option<String>,
+        fail_command_types: HashSet<String>,
+        fail_worktree_create: bool,
+        setup_error: Option<String>,
+        remove_error_on_call: Option<usize>,
+        create_result_path: String,
+        create_result_ref: String,
+        created: Vec<CreateWorktreeRequest>,
+        removed: Vec<RemoveWorktreeRequest>,
+        setup_calls: Vec<(String, String)>,
+        commands: Vec<Value>,
+        events: Vec<String>,
+    }
+
+    impl TestDispatchRuntime {
+        fn new(path: &std::path::Path, run_id: &str) -> Self {
+            Self {
+                db_path: path.to_path_buf(),
+                run_id: run_id.to_string(),
+                cancel_at: "2026-06-16T10:00:30.000Z".to_string(),
+                is_repo: true,
+                cancel_on_status: false,
+                cancel_on_create_worktree: false,
+                cancel_on_command_type: None,
+                fail_command_types: HashSet::new(),
+                fail_worktree_create: false,
+                setup_error: None,
+                remove_error_on_call: None,
+                create_result_path: "/tmp/automation-worktree".to_string(),
+                create_result_ref: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                created: Vec::new(),
+                removed: Vec::new(),
+                setup_calls: Vec::new(),
+                commands: Vec::new(),
+                events: Vec::new(),
+            }
+        }
+
+        fn cancel_run_in_db(&self) {
+            let Ok(conn) = rusqlite::Connection::open(&self.db_path) else {
+                return;
+            };
+            let changed = conn
+                .execute(
+                    "UPDATE automation_runs \
+                     SET status = 'cancelled', finished_at = ?2, updated_at = ?2, \
+                         deferred_until = NULL, lease_expires_at = NULL, claimed_by = NULL \
+                     WHERE run_id = ?1 \
+                       AND status IN ('pending', 'claimed', 'running', 'waiting-for-approval')",
+                    params![self.run_id, self.cancel_at],
+                )
+                .unwrap_or(0);
+            if changed > 0 {
+                crate::automation::publish_run_upserted_for_id(&conn, &self.run_id);
+            }
+        }
+    }
+
+    impl DispatchRuntime for TestDispatchRuntime {
+        fn dispatch_command(&mut self, command: &Value) -> Result<(), WsErr> {
+            self.commands.push(command.clone());
+            let command_type = command
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            self.events.push(format!("command:{command_type}"));
+            if self.cancel_on_command_type.as_deref() == Some(command_type.as_str()) {
+                self.cancel_run_in_db();
+            }
+            if self.fail_command_types.contains(&command_type) {
+                return Err(err(format!("simulated {command_type} failure")));
+            }
+            Ok(())
+        }
+
+        fn git_status_details(&mut self, _cwd: &str) -> Result<GitStatusDetails, WsErr> {
+            self.events.push("git-status".to_string());
+            if self.cancel_on_status {
+                self.cancel_run_in_db();
+            }
+            Ok(GitStatusDetails {
+                is_repo: self.is_repo,
+            })
+        }
+
+        fn create_detached_worktree(
+            &mut self,
+            request: &CreateWorktreeRequest,
+        ) -> Result<DetachedWorktree, WsErr> {
+            self.events.push("create-worktree".to_string());
+            self.created.push(request.clone());
+            if self.fail_worktree_create {
+                return Err(err("simulated worktree creation failure"));
+            }
+            let result = DetachedWorktree {
+                path: self.create_result_path.clone(),
+                ref_name: self.create_result_ref.clone(),
+                branch: Some(request.new_branch.clone()),
+            };
+            if self.cancel_on_create_worktree {
+                self.cancel_run_in_db();
+            }
+            Ok(result)
+        }
+
+        fn remove_worktree(&mut self, request: &RemoveWorktreeRequest) -> Result<(), WsErr> {
+            self.events.push("remove-worktree".to_string());
+            self.removed.push(request.clone());
+            if self.remove_error_on_call == Some(self.removed.len()) {
+                return Err(err("simulated worktree removal failure"));
+            }
+            Ok(())
+        }
+
+        fn run_worktree_setup_script(
+            &mut self,
+            command: &str,
+            worktree_path: &str,
+        ) -> Result<(), WsErr> {
+            self.events.push("setup-script".to_string());
+            self.setup_calls
+                .push((command.to_string(), worktree_path.to_string()));
+            if let Some(error) = &self.setup_error {
+                return Err(err(error.clone()));
+            }
+            Ok(())
+        }
+    }
+
+    fn assert_temporary_branch(branch: &str) {
+        let Some(token) = branch.strip_prefix("synara/") else {
+            panic!("branch missing synara prefix: {branch}");
+        };
+        assert_eq!(token.len(), 8, "branch token: {branch}");
+        assert!(
+            token
+                .chars()
+                .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch)),
+            "branch token must be lowercase hex: {branch}"
+        );
+    }
+
+    #[test]
+    fn dispatch_cancellation_before_worktree_creation_stops_without_creating_or_dispatching() {
+        let path = test_state_file("cancel-before-worktree");
+        let automation_id = "auto-dispatch-cancel-before-wt";
+        let run_id = "run-dispatch-cancel-before-wt";
+        let now = "2026-06-16T10:00:00.000Z";
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            insert_project(&conn, "project-1", "/tmp/project", &json!([]));
+            seed_dispatch_automation(
+                &conn,
+                automation_id,
+                run_id,
+                "standalone",
+                "worktree",
+                &[],
+                now,
+            );
+        }
+        let automation = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            load_automation_any(&conn, automation_id).unwrap()
+        };
+        let mut runtime = TestDispatchRuntime::new(&path, run_id);
+        runtime.cancel_on_status = true;
+        let mut open_state = state_opener(path.clone());
+        let mut receiver = crate::automation::subscribe_events();
+        let error = dispatch_run_with(
+            &mut open_state,
+            &mut runtime,
+            run_id,
+            &automation,
+            now,
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.0,
+            "Automation run was cancelled before creating the automation worktree."
+        );
+        assert!(runtime.created.is_empty());
+        assert!(runtime.removed.is_empty());
+        assert!(runtime.setup_calls.is_empty());
+        assert!(runtime.commands.is_empty());
+        let events = drain_subscription(&mut receiver);
+        let relevant = relevant_events(&events, run_id, automation_id);
+        assert!(
+            relevant
+                .iter()
+                .all(|event| event["run"]["status"] != json!("failed")),
+            "cancelled dispatch must not publish a failed status"
+        );
+        assert_eq!(
+            relevant.last().map(|event| &event["run"]["status"]),
+            Some(&json!("cancelled"))
+        );
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let (status, _, _, enabled, failures, iterations, _) =
+            run_and_definition_state(&conn, run_id, automation_id);
+        assert_eq!(status, "cancelled");
+        assert_eq!(enabled, 1);
+        assert_eq!(failures, 0);
+        assert_eq!(iterations, 0);
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dispatch_cancellation_after_worktree_creation_cleans_up_unattached_worktree() {
+        let path = test_state_file("cancel-after-worktree");
+        let automation_id = "auto-dispatch-cancel-after-wt";
+        let run_id = "run-dispatch-cancel-after-wt";
+        let now = "2026-06-16T10:00:00.000Z";
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            insert_project(
+                &conn,
+                "project-1",
+                "/tmp/project",
+                &json!([{"name": "setup", "command": "echo setup", "runOnWorktreeCreate": true}]),
+            );
+            seed_dispatch_automation(
+                &conn,
+                automation_id,
+                run_id,
+                "standalone",
+                "worktree",
+                &[],
+                now,
+            );
+        }
+        let automation = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            load_automation_any(&conn, automation_id).unwrap()
+        };
+        let mut runtime = TestDispatchRuntime::new(&path, run_id);
+        runtime.cancel_on_create_worktree = true;
+        let mut open_state = state_opener(path.clone());
+        let error = dispatch_run_with(
+            &mut open_state,
+            &mut runtime,
+            run_id,
+            &automation,
+            now,
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.0,
+            "Automation run was cancelled before creating the automation thread."
+        );
+        assert_eq!(runtime.created.len(), 1);
+        assert_eq!(runtime.created[0].cwd, "/tmp/project");
+        assert_eq!(runtime.created[0].ref_name, "HEAD");
+        assert_eq!(runtime.created[0].copy_changes_from, "/tmp/project");
+        assert_temporary_branch(&runtime.created[0].new_branch);
+        assert_eq!(runtime.removed.len(), 1);
+        assert_eq!(
+            runtime.removed[0],
+            RemoveWorktreeRequest {
+                cwd: "/tmp/project".to_string(),
+                path: "/tmp/automation-worktree".to_string(),
+                force: true,
+                reclaim_temporary_branch: true,
+            }
+        );
+        assert!(runtime.setup_calls.is_empty());
+        assert!(runtime.commands.is_empty());
+        assert_eq!(
+            runtime.events,
+            vec![
+                "git-status".to_string(),
+                "create-worktree".to_string(),
+                "remove-worktree".to_string(),
+            ]
+        );
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let (status, _, _, enabled, failures, _, _) =
+            run_and_definition_state(&conn, run_id, automation_id);
+        assert_eq!(status, "cancelled");
+        assert_eq!(enabled, 1);
+        assert_eq!(failures, 0);
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dispatch_cancellation_before_thread_create_after_auto_fallback_does_not_cleanup_or_dispatch() {
+        let path = test_state_file("cancel-before-thread-create");
+        let automation_id = "auto-dispatch-cancel-before-thread";
+        let run_id = "run-dispatch-cancel-before-thread";
+        let now = "2026-06-16T10:00:00.000Z";
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            insert_project(&conn, "project-1", "/tmp/project", &json!([]));
+            seed_dispatch_automation(
+                &conn,
+                automation_id,
+                run_id,
+                "standalone",
+                "auto",
+                &["local-checkout"],
+                now,
+            );
+        }
+        let automation = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            load_automation_any(&conn, automation_id).unwrap()
+        };
+        let mut runtime = TestDispatchRuntime::new(&path, run_id);
+        runtime.is_repo = false;
+        runtime.cancel_on_status = true;
+        let mut open_state = state_opener(path.clone());
+        let error = dispatch_run_with(
+            &mut open_state,
+            &mut runtime,
+            run_id,
+            &automation,
+            now,
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.0,
+            "Automation run was cancelled before creating the automation thread."
+        );
+        assert!(runtime.created.is_empty());
+        assert!(runtime.removed.is_empty());
+        assert!(runtime.commands.is_empty());
+        assert_eq!(runtime.events, vec!["git-status".to_string()]);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let (status, _, _, enabled, failures, _, _) =
+            run_and_definition_state(&conn, run_id, automation_id);
+        assert_eq!(status, "cancelled");
+        assert_eq!(enabled, 1);
+        assert_eq!(failures, 0);
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dispatch_worktree_setup_failure_cleans_up_and_marks_run_failed_in_publication_order() {
+        let path = test_state_file("setup-failure");
+        let automation_id = "auto-dispatch-setup-fail";
+        let run_id = "run-dispatch-setup-fail";
+        let now = "2026-06-16T10:00:00.000Z";
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            insert_project(
+                &conn,
+                "project-1",
+                "/tmp/project",
+                &json!([
+                    {"name": "first", "command": "echo skip", "runOnWorktreeCreate": false},
+                    {"name": "setup", "command": "echo setup", "runOnWorktreeCreate": true}
+                ]),
+            );
+            seed_dispatch_automation(
+                &conn,
+                automation_id,
+                run_id,
+                "standalone",
+                "worktree",
+                &[],
+                now,
+            );
+        }
+        let automation = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            load_automation_any(&conn, automation_id).unwrap()
+        };
+        let mut runtime = TestDispatchRuntime::new(&path, run_id);
+        runtime.setup_error = Some("setup exploded".to_string());
+        let mut open_state = state_opener(path.clone());
+        let mut receiver = crate::automation::subscribe_events();
+        let error = dispatch_run_with(
+            &mut open_state,
+            &mut runtime,
+            run_id,
+            &automation,
+            now,
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.0,
+            "Automation worktree setup failed: setup exploded"
+        );
+        assert_eq!(runtime.created.len(), 1);
+        assert_eq!(
+            runtime.setup_calls,
+            vec![("echo setup".to_string(), "/tmp/automation-worktree".to_string())]
+        );
+        assert_eq!(runtime.removed.len(), 1);
+        assert!(runtime.removed[0].force);
+        assert!(runtime.removed[0].reclaim_temporary_branch);
+        assert_eq!(
+            runtime.removed[0].path,
+            "/tmp/automation-worktree"
+        );
+        assert!(runtime.commands.is_empty());
+        assert_eq!(
+            runtime.events,
+            vec![
+                "git-status".to_string(),
+                "create-worktree".to_string(),
+                "setup-script".to_string(),
+                "remove-worktree".to_string(),
+            ]
+        );
+        let events = drain_subscription(&mut receiver);
+        let relevant = relevant_events(&events, run_id, automation_id);
+        let statuses: Vec<Value> = relevant
+            .iter()
+            .filter(|event| event["type"] == json!("run-upserted"))
+            .map(|event| event["run"]["status"].clone())
+            .collect();
+        assert_eq!(statuses, vec![json!("running"), json!("failed")]);
+        let failed_event = relevant
+            .iter()
+            .rev()
+            .find(|event| event["type"] == json!("run-upserted"))
+            .unwrap();
+        assert_eq!(
+            failed_event["run"]["error"],
+            json!("Automation worktree setup failed: setup exploded")
+        );
+        assert_eq!(
+            failed_event["run"]["result"]["outcome"],
+            json!("needs-attention")
+        );
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let (status, _, run_error, enabled, failures, iterations, _) =
+            run_and_definition_state(&conn, run_id, automation_id);
+        assert_eq!(status, "failed");
+        assert_eq!(
+            run_error.as_deref(),
+            Some("Automation worktree setup failed: setup exploded")
+        );
+        assert_eq!(enabled, 1);
+        assert_eq!(failures, 1);
+        assert_eq!(iterations, 0);
+        let result = run_result(&conn, run_id).unwrap();
+        assert_eq!(failed_event["run"]["result"], result);
+        assert_eq!(result["summary"], json!("Automation worktree setup failed: setup exploded"));
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dispatch_thread_create_failure_cleans_up_worktree_and_marks_run_failed() {
+        let path = test_state_file("thread-create-failure");
+        let automation_id = "auto-dispatch-create-fail";
+        let run_id = "run-dispatch-create-fail";
+        let now = "2026-06-16T10:00:00.000Z";
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            insert_project(&conn, "project-1", "/tmp/project", &json!([]));
+            seed_dispatch_automation(
+                &conn,
+                automation_id,
+                run_id,
+                "standalone",
+                "worktree",
+                &[],
+                now,
+            );
+        }
+        let automation = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            load_automation_any(&conn, automation_id).unwrap()
+        };
+        let mut runtime = TestDispatchRuntime::new(&path, run_id);
+        runtime.fail_command_types.insert("thread.create".to_string());
+        let mut open_state = state_opener(path.clone());
+        let error = dispatch_run_with(
+            &mut open_state,
+            &mut runtime,
+            run_id,
+            &automation,
+            now,
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "Failed to create automation thread.");
+        assert_eq!(runtime.created.len(), 1);
+        assert_eq!(runtime.removed.len(), 1);
+        assert_eq!(runtime.removed[0].path, "/tmp/automation-worktree");
+        assert_eq!(runtime.commands.len(), 1);
+        let create = &runtime.commands[0];
+        assert_eq!(create["type"], json!("thread.create"));
+        assert_eq!(create["envMode"], json!("worktree"));
+        assert_eq!(create["worktreePath"], json!("/tmp/automation-worktree"));
+        assert_eq!(create["associatedWorktreePath"], json!("/tmp/automation-worktree"));
+        assert_eq!(create["creationSource"], json!("automation_run"));
+        assert_eq!(
+            create["title"],
+            json!("Test automation - 2026-06-16T10:00:00.000Z")
+        );
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let (status, _, run_error, enabled, failures, _, _) =
+            run_and_definition_state(&conn, run_id, automation_id);
+        assert_eq!(status, "failed");
+        assert_eq!(run_error.as_deref(), Some("Failed to create automation thread."));
+        assert_eq!(enabled, 1);
+        assert_eq!(failures, 1);
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dispatch_standalone_worktree_success_runs_setup_before_thread_and_keeps_worktree() {
+        let path = test_state_file("worktree-success");
+        let automation_id = "auto-dispatch-worktree-success";
+        let run_id = "run-dispatch-worktree-success";
+        let now = "2026-06-16T10:00:00.000Z";
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            insert_project(
+                &conn,
+                "project-1",
+                "/tmp/project",
+                &json!([{"name": "setup", "command": "echo setup", "runOnWorktreeCreate": true}]),
+            );
+            seed_dispatch_automation(
+                &conn,
+                automation_id,
+                run_id,
+                "standalone",
+                "worktree",
+                &[],
+                now,
+            );
+        }
+        let automation = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            load_automation_any(&conn, automation_id).unwrap()
+        };
+        let mut runtime = TestDispatchRuntime::new(&path, run_id);
+        let mut open_state = state_opener(path.clone());
+        dispatch_run_with(
+            &mut open_state,
+            &mut runtime,
+            run_id,
+            &automation,
+            now,
+            now,
+        )
+        .unwrap();
+        assert_eq!(runtime.created.len(), 1);
+        assert!(runtime.removed.is_empty());
+        assert_eq!(runtime.setup_calls.len(), 1);
+        assert_eq!(
+            runtime.events,
+            vec![
+                "git-status".to_string(),
+                "create-worktree".to_string(),
+                "setup-script".to_string(),
+                "command:thread.create".to_string(),
+                "command:thread.turn.start".to_string(),
+            ]
+        );
+        assert_eq!(runtime.commands.len(), 2);
+        let create = &runtime.commands[0];
+        let branch = create["branch"].as_str().unwrap();
+        assert_temporary_branch(branch);
+        assert_eq!(create["envMode"], json!("worktree"));
+        assert_eq!(create["worktreePath"], json!("/tmp/automation-worktree"));
+        assert_eq!(create["associatedWorktreePath"], json!("/tmp/automation-worktree"));
+        assert_eq!(create["associatedWorktreeBranch"], json!(branch));
+        assert_eq!(
+            create["associatedWorktreeRef"],
+            json!("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(runtime.commands[1]["type"], json!("thread.turn.start"));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let (status, run_thread, _, enabled, failures, _, target) =
+            run_and_definition_state(&conn, run_id, automation_id);
+        assert_eq!(status, "running");
+        assert_eq!(run_thread.as_deref(), Some("run-dispatch-worktree-success-thread"));
+        assert_eq!(enabled, 1);
+        assert_eq!(failures, 0);
+        assert_eq!(target, None);
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dispatch_dedicated_attaches_thread_and_preserves_worktree_after_thread_create() {
+        let path = test_state_file("dedicated-attach");
+        let automation_id = "auto-dispatch-dedicated-attach";
+        let run_id = "run-dispatch-dedicated-attach";
+        let now = "2026-06-16T10:00:00.000Z";
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            insert_project(&conn, "project-1", "/tmp/project", &json!([]));
+            seed_dispatch_automation(
+                &conn,
+                automation_id,
+                run_id,
+                "dedicated",
+                "worktree",
+                &[],
+                now,
+            );
+        }
+        let automation = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            load_automation_any(&conn, automation_id).unwrap()
+        };
+        let mut runtime = TestDispatchRuntime::new(&path, run_id);
+        runtime.fail_command_types.insert("thread.turn.start".to_string());
+        let mut open_state = state_opener(path.clone());
+        let mut receiver = crate::automation::subscribe_events();
+        let error = dispatch_run_with(
+            &mut open_state,
+            &mut runtime,
+            run_id,
+            &automation,
+            now,
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "Failed to start automation turn.");
+        assert_eq!(runtime.created.len(), 1);
+        assert!(
+            runtime.removed.is_empty(),
+            "a worktree attached by thread.create must not be cleaned up"
+        );
+        assert_eq!(runtime.commands.len(), 2);
+        let create = &runtime.commands[0];
+        assert_eq!(create["title"], json!("Test automation"));
+        assert!(create.get("creationSource").is_none());
+        assert_eq!(create["envMode"], json!("worktree"));
+        assert_eq!(create["worktreePath"], json!("/tmp/automation-worktree"));
+        let events = drain_subscription(&mut receiver);
+        let relevant = relevant_events(&events, run_id, automation_id);
+        let def_pos = relevant
+            .iter()
+            .position(|event| {
+                event["type"] == json!("definition-upserted")
+                    && event["definition"]["targetThreadId"]
+                        == json!("run-dispatch-dedicated-attach-thread")
+            })
+            .unwrap();
+        let failed_pos = relevant
+            .iter()
+            .position(|event| {
+                event["type"] == json!("run-upserted")
+                    && event["run"]["status"] == json!("failed")
+            })
+            .unwrap();
+        assert!(
+            def_pos < failed_pos,
+            "definition attach must be published before the failed dispatch result"
+        );
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let (status, run_thread, run_error, enabled, failures, _, target) =
+            run_and_definition_state(&conn, run_id, automation_id);
+        assert_eq!(status, "failed");
+        assert_eq!(
+            run_thread.as_deref(),
+            Some("run-dispatch-dedicated-attach-thread")
+        );
+        assert_eq!(run_error.as_deref(), Some("Failed to start automation turn."));
+        assert_eq!(enabled, 1);
+        assert_eq!(failures, 1);
+        assert_eq!(target.as_deref(), Some("run-dispatch-dedicated-attach-thread"));
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dispatch_cancellation_captured_at_thread_create_preserves_attached_worktree() {
+        let path = test_state_file("cancel-at-thread-create");
+        let automation_id = "auto-dispatch-cancel-at-create";
+        let run_id = "run-dispatch-cancel-at-create";
+        let now = "2026-06-16T10:00:00.000Z";
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            insert_project(&conn, "project-1", "/tmp/project", &json!([]));
+            seed_dispatch_automation(
+                &conn,
+                automation_id,
+                run_id,
+                "dedicated",
+                "worktree",
+                &[],
+                now,
+            );
+        }
+        let automation = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            load_automation_any(&conn, automation_id).unwrap()
+        };
+        let mut runtime = TestDispatchRuntime::new(&path, run_id);
+        runtime.cancel_on_command_type = Some("thread.create".to_string());
+        let mut open_state = state_opener(path.clone());
+        let mut receiver = crate::automation::subscribe_events();
+        let error = dispatch_run_with(
+            &mut open_state,
+            &mut runtime,
+            run_id,
+            &automation,
+            now,
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.0,
+            "Automation run was cancelled before starting the automation turn."
+        );
+        assert_eq!(runtime.created.len(), 1);
+        assert!(runtime.removed.is_empty());
+        assert_eq!(runtime.commands.len(), 1);
+        assert_eq!(runtime.commands[0]["type"], json!("thread.create"));
+        let events = drain_subscription(&mut receiver);
+        let relevant = relevant_events(&events, run_id, automation_id);
+        assert!(
+            relevant
+                .iter()
+                .all(|event| event["run"]["status"] != json!("failed")),
+            "a cancelled run must stay cancelled after a lost dispatch race"
+        );
+        assert_eq!(
+            relevant.last().map(|event| &event["run"]["status"]),
+            Some(&json!("cancelled"))
+        );
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let (status, run_thread, run_error, enabled, failures, _, target) =
+            run_and_definition_state(&conn, run_id, automation_id);
+        assert_eq!(status, "cancelled");
+        assert_eq!(
+            run_thread.as_deref(),
+            Some("run-dispatch-cancel-at-create-thread")
+        );
+        assert_eq!(run_error, None);
+        assert_eq!(enabled, 1);
+        assert_eq!(failures, 0);
+        assert_eq!(target.as_deref(), Some("run-dispatch-cancel-at-create-thread"));
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cleanup_unattached_worktree_is_idempotent_and_swallows_remove_failures() {
+        let path = test_state_file("cleanup-idempotent");
+        let automation_id = "auto-dispatch-cleanup-idempotent";
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            insert_definition(&conn, automation_id, "standalone", None);
+            conn.execute(
+                "UPDATE automation_definitions SET worktree_mode = 'worktree' \
+                 WHERE automation_id = ?1",
+                params![automation_id],
+            )
+            .unwrap();
+        }
+        let automation = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            load_automation_any(&conn, automation_id).unwrap()
+        };
+        let project = DispatchProject {
+            workspace_root: "/tmp/project".to_string(),
+            scripts: json!([]),
+        };
+        let environment = ThreadEnvironment {
+            env_mode: "worktree".to_string(),
+            branch: Some("synara/deadbeef".to_string()),
+            worktree_path: Some("/tmp/automation-worktree".to_string()),
+            associated_worktree_path: Some("/tmp/automation-worktree".to_string()),
+            associated_worktree_branch: Some("synara/deadbeef".to_string()),
+            associated_worktree_ref: Some("HEAD".to_string()),
+        };
+        let mut runtime = TestDispatchRuntime::new(&path, "cleanup-run");
+        runtime.remove_error_on_call = Some(2);
+        cleanup_unattached_worktree(
+            &mut runtime,
+            &automation,
+            "cleanup-run",
+            &project,
+            &environment,
+            "setup-failed",
+        );
+        cleanup_unattached_worktree(
+            &mut runtime,
+            &automation,
+            "cleanup-run",
+            &project,
+            &environment,
+            "setup-failed",
+        );
+        assert_eq!(runtime.removed.len(), 2);
+        assert!(runtime.removed.iter().all(|request| {
+            request.cwd == "/tmp/project"
+                && request.path == "/tmp/automation-worktree"
+                && request.force
+                && request.reclaim_temporary_branch
+        }));
+
+        let local_environment = ThreadEnvironment::local();
+        cleanup_unattached_worktree(
+            &mut runtime,
+            &automation,
+            "cleanup-run",
+            &project,
+            &local_environment,
+            "setup-failed",
+        );
+        assert_eq!(
+            runtime.removed.len(),
+            2,
+            "local environments have nothing to clean up"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dispatch_setup_failure_cleanup_failure_does_not_mask_setup_error() {
+        let path = test_state_file("cleanup-failure-swallow");
+        let automation_id = "auto-dispatch-cleanup-swallow";
+        let run_id = "run-dispatch-cleanup-swallow";
+        let now = "2026-06-16T10:00:00.000Z";
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            insert_project(
+                &conn,
+                "project-1",
+                "/tmp/project",
+                &json!([{"name": "setup", "command": "echo setup", "runOnWorktreeCreate": true}]),
+            );
+            seed_dispatch_automation(
+                &conn,
+                automation_id,
+                run_id,
+                "standalone",
+                "worktree",
+                &[],
+                now,
+            );
+        }
+        let automation = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            load_automation_any(&conn, automation_id).unwrap()
+        };
+        let mut runtime = TestDispatchRuntime::new(&path, run_id);
+        runtime.setup_error = Some("setup exploded".to_string());
+        runtime.remove_error_on_call = Some(1);
+        let mut open_state = state_opener(path.clone());
+        let error = dispatch_run_with(
+            &mut open_state,
+            &mut runtime,
+            run_id,
+            &automation,
+            now,
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "Automation worktree setup failed: setup exploded");
+        assert_eq!(runtime.removed.len(), 1);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let (status, _, run_error, _, _, _, _) =
+            run_and_definition_state(&conn, run_id, automation_id);
+        assert_eq!(status, "failed");
+        assert_eq!(
+            run_error.as_deref(),
+            Some("Automation worktree setup failed: setup exploded")
+        );
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
     }
 }
