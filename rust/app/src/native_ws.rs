@@ -67,6 +67,10 @@ impl Config {
     pub(crate) fn host(&self) -> Option<&str> {
         self.host.as_deref()
     }
+
+    pub(crate) fn public_url(&self) -> Option<&str> {
+        self.public_url.as_deref()
+    }
 }
 
 pub(crate) fn config() -> &'static Config {

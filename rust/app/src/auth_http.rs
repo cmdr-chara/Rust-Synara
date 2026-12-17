@@ -161,6 +161,32 @@ fn json_response(status: StatusCode, body: Value) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
+const OWNER_MANAGE_NETWORK_ACCESS_ERROR: &str = "Only owner sessions can manage network access.";
+
+fn owner_manage_network_access_rejection(session: &AuthenticatedSession) -> Option<Response> {
+    if session.role == "owner" {
+        None
+    } else {
+        Some(json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": OWNER_MANAGE_NETWORK_ACCESS_ERROR}),
+        ))
+    }
+}
+
+fn invalid_payload_response(message: &str) -> Response {
+    json_response(StatusCode::BAD_REQUEST, json!({ "error": message }))
+}
+
+fn trimmed_non_empty_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    let text = value.get(key)?.as_str()?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
 fn mutation_origin_rejection(
     headers: &HeaderMap,
     session: &AuthenticatedSession,
@@ -497,15 +523,32 @@ pub async fn pairing_token(headers: HeaderMap, body: Bytes) -> Response {
             json!({"error": "Only owner sessions can create pairing credentials."}),
         );
     }
-    let payload: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-    let label = payload
-        .get("label")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let role = payload
-        .get("role")
-        .and_then(Value::as_str)
-        .unwrap_or("client");
+    let label: Option<String> = if body.is_empty() {
+        None
+    } else {
+        let payload: Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => {
+                return invalid_payload_response("Invalid pairing credential payload.");
+            }
+        };
+        if !payload.is_object() {
+            return invalid_payload_response("Invalid pairing credential payload.");
+        }
+        match payload.get("label") {
+            None => None,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return invalid_payload_response("Invalid pairing credential payload.");
+                }
+                Some(trimmed.to_string())
+            }
+            Some(_) => {
+                return invalid_payload_response("Invalid pairing credential payload.");
+            }
+        }
+    };
     let credential = generate_pairing_token();
     let id = uuid_v4();
     let now = now_iso();
@@ -517,8 +560,8 @@ pub async fn pairing_token(headers: HeaderMap, body: Bytes) -> Response {
         );
     };
     let inserted = conn.execute(
-        "INSERT INTO auth_pairing_links (id, credential, method, role, subject, label, created_at, expires_at, access_origin) VALUES (?1,?2,'browser-session-cookie',?3,?4,?5,?6,?7,'remote')",
-        params![id, credential, role, session.subject, label, now, expires],
+        "INSERT INTO auth_pairing_links (id, credential, method, role, subject, label, created_at, expires_at, access_origin) VALUES (?1,?2,'browser-session-cookie','client','one-time-token',?3,?4,?5,'remote')",
+        params![id, credential, label.as_deref(), now, expires],
     );
     if inserted.is_err() {
         return json_response(
@@ -526,35 +569,52 @@ pub async fn pairing_token(headers: HeaderMap, body: Bytes) -> Response {
             json!({"error": "failed to create pairing credential"}),
         );
     }
-    json_response(
-        StatusCode::OK,
-        json!({
-            "id": id,
-            "credential": credential,
-            "label": label,
-            "expiresAt": expires,
-        }),
-    )
+    let mut response_body = json!({
+        "id": id,
+        "credential": credential,
+        "expiresAt": expires,
+    });
+    if let Some(label) = label {
+        response_body["label"] = json!(label);
+    }
+    json_response(StatusCode::OK, response_body)
 }
 
 pub async fn logout(headers: HeaderMap) -> Response {
-    let session = match authenticate_http(&headers) {
-        Ok(Some(session)) => session,
-        Ok(None) => return json_response(StatusCode::OK, json!({ "revoked": false })),
+    let session = match authenticate_http_required(&headers) {
+        Ok(session) => session,
         Err(response) => return response,
     };
     if let Some(response) = mutation_origin_rejection(&headers, &session) {
         return response;
     }
-    if let Ok(conn) = open_state_rw() {
-        let _ = conn.execute(
-            "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id = ?1",
-            params![session.session_id, now_iso()],
-        );
+    let revoked = match open_state_rw() {
+        Ok(conn) => conn
+            .execute(
+                "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id = ?1 AND revoked_at IS NULL",
+                params![session.session_id, now_iso()],
+            )
+            .map(|rows| rows > 0)
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    if revoked {
+        crate::auth_sessions::clear_websocket_tickets(&[session.session_id.clone()]);
+        crate::auth_connections::interrupt_sessions(&[session.session_id]);
     }
-    crate::auth_sessions::clear_websocket_tickets(&[session.session_id.clone()]);
-    crate::auth_connections::interrupt_sessions(&[session.session_id]);
-    json_response(StatusCode::OK, json!({ "revoked": true }))
+    let mut cookie = format!(
+        "{}=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; HttpOnly; Path=/; SameSite=Lax",
+        session_cookie_name()
+    );
+    if crate::native_ws::config().public_url().is_some() {
+        cookie.push_str("; Secure");
+    }
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        axum::Json(json!({ "revoked": revoked })),
+    )
+        .into_response()
 }
 
 pub async fn clients(headers: HeaderMap) -> Response {
@@ -562,6 +622,9 @@ pub async fn clients(headers: HeaderMap) -> Response {
         Ok(session) => session,
         Err(response) => return response,
     };
+    if let Some(response) = owner_manage_network_access_rejection(&session) {
+        return response;
+    }
     let Ok(conn) = open_state_rw() else {
         return json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -570,42 +633,60 @@ pub async fn clients(headers: HeaderMap) -> Response {
     };
     let now = now_iso();
     let mut stmt = match conn.prepare(
-        "SELECT session_id, subject, role, method, client_label, client_user_agent, issued_at, expires_at, last_connected_at FROM auth_sessions WHERE revoked_at IS NULL AND expires_at > ?1 ORDER BY issued_at DESC",
+        "SELECT session_id, subject, role, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, last_connected_at FROM auth_sessions WHERE revoked_at IS NULL AND expires_at > ?1 ORDER BY issued_at DESC, session_id DESC",
     ) {
         Ok(s) => s,
         Err(_) => return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "query failed"})),
     };
-    let rows: Vec<Value> = stmt
+    let mut rows: Vec<Value> = stmt
         .query_map(params![now], |r| {
+            let session_id: String = r.get(0)?;
+            let mut client = serde_json::Map::new();
+            if let Some(label) = r.get::<_, Option<String>>(4)? {
+                client.insert("label".into(), json!(label));
+            }
+            if let Some(ip_address) = r.get::<_, Option<String>>(5)? {
+                client.insert("ipAddress".into(), json!(ip_address));
+            }
+            if let Some(user_agent) = r.get::<_, Option<String>>(6)? {
+                client.insert("userAgent".into(), json!(user_agent));
+            }
+            let device_type = r
+                .get::<_, Option<String>>(7)?
+                .unwrap_or_else(|| "unknown".to_string());
+            client.insert("deviceType".into(), json!(device_type));
+            if let Some(os) = r.get::<_, Option<String>>(8)? {
+                client.insert("os".into(), json!(os));
+            }
+            if let Some(browser) = r.get::<_, Option<String>>(9)? {
+                client.insert("browser".into(), json!(browser));
+            }
+            let connected = crate::auth_connections::is_session_connected(&session_id);
+            let current = session_id == session.session_id;
             Ok(json!({
-                "sessionId": r.get::<_, String>(0)?,
+                "sessionId": session_id,
                 "subject": r.get::<_, String>(1)?,
                 "role": r.get::<_, String>(2)?,
-                "sessionMethod": r.get::<_, String>(3)?,
-                "client": {
-                    "label": r.get::<_, Option<String>>(4)?,
-                    "userAgent": r.get::<_, Option<String>>(5)?,
-                },
-                "issuedAt": r.get::<_, String>(6)?,
-                "expiresAt": r.get::<_, String>(7)?,
-                "lastConnectedAt": r.get::<_, Option<String>>(8)?,
-                "connected": crate::auth_connections::is_session_connected(&r.get::<_, String>(0)?),
+                "method": r.get::<_, String>(3)?,
+                "client": Value::Object(client),
+                "issuedAt": r.get::<_, String>(10)?,
+                "expiresAt": r.get::<_, String>(11)?,
+                "lastConnectedAt": r.get::<_, Option<String>>(12)?,
+                "connected": connected,
+                "current": current,
             }))
         })
         .map(|rows| rows.filter_map(|r| r.ok()).collect())
         .unwrap_or_default();
-    // Mark the caller's own session, exactly like upstream's `current` flag.
-    let rows: Vec<Value> = rows
-        .into_iter()
-        .map(|mut row| {
-            if let Value::Object(ref mut m) = row {
-                let current =
-                    m.get("sessionId").and_then(Value::as_str) == Some(&session.session_id);
-                m.insert("current".into(), json!(current));
-            }
-            row
-        })
-        .collect();
+    // Upstream listSessions ordering: owner first, connected first, newest issued.
+    rows.sort_by(|left, right| {
+        let priority = |row: &Value| {
+            let owner = row.get("role").and_then(Value::as_str) == Some("owner");
+            let connected = row.get("connected").and_then(Value::as_bool).unwrap_or(false);
+            (!owner, !connected)
+        };
+        priority(left).cmp(&priority(right))
+    });
     json_response(StatusCode::OK, json!({ "clients": rows }))
 }
 
@@ -617,32 +698,37 @@ pub async fn clients_revoke(headers: HeaderMap, body: Bytes) -> Response {
     if let Some(response) = mutation_origin_rejection(&headers, &session) {
         return response;
     }
-    if session.role != "owner" {
+    if let Some(response) = owner_manage_network_access_rejection(&session) {
+        return response;
+    }
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => return invalid_payload_response("Invalid revoke client payload."),
+    };
+    let Some(target) = trimmed_non_empty_field(&payload, "sessionId") else {
+        return invalid_payload_response("Invalid revoke client payload.");
+    };
+    if target == session.session_id.as_str() {
         return json_response(
             StatusCode::FORBIDDEN,
-            json!({"error": "Only owner sessions can revoke clients."}),
+            json!({"error": "Use revoke other clients to keep the current owner session active."}),
         );
     }
-    let payload: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-    let target = payload
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if target.is_empty() {
-        return json_response(
-            StatusCode::BAD_REQUEST,
-            json!({"error": "sessionId is required"}),
-        );
+    let revoked = match open_state_rw() {
+        Ok(conn) => conn
+            .execute(
+                "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id = ?1 AND revoked_at IS NULL",
+                params![target, now_iso()],
+            )
+            .map(|rows| rows > 0)
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    if revoked {
+        crate::auth_sessions::clear_websocket_tickets(&[target.to_string()]);
+        crate::auth_connections::interrupt_sessions(&[target.to_string()]);
     }
-    if let Ok(conn) = open_state_rw() {
-        let _ = conn.execute(
-            "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id = ?1",
-            params![target, now_iso()],
-        );
-    }
-    crate::auth_sessions::clear_websocket_tickets(&[target.to_string()]);
-    crate::auth_connections::interrupt_sessions(&[target.to_string()]);
-    json_response(StatusCode::OK, json!({ "revoked": true }))
+    json_response(StatusCode::OK, json!({ "revoked": revoked }))
 }
 
 /// Bearer bootstrap variant: same exchange, but the session token travels in
@@ -721,11 +807,8 @@ pub async fn pairing_links(headers: HeaderMap) -> Response {
         Ok(session) => session,
         Err(response) => return response,
     };
-    if session.role != "owner" {
-        return json_response(
-            StatusCode::FORBIDDEN,
-            json!({"error": "Only owner sessions can list pairing links."}),
-        );
+    if let Some(response) = owner_manage_network_access_rejection(&session) {
+        return response;
     }
     let Ok(conn) = open_state_rw() else {
         return json_response(
@@ -735,20 +818,24 @@ pub async fn pairing_links(headers: HeaderMap) -> Response {
     };
     let now = now_iso();
     let mut stmt = match conn.prepare(
-        "SELECT id, label, created_at, expires_at, consumed_at FROM auth_pairing_links WHERE revoked_at IS NULL AND expires_at > ?1 ORDER BY created_at DESC",
+        "SELECT id, credential, role, subject, label, created_at, expires_at FROM auth_pairing_links WHERE purpose = 'local-session' AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?1 AND role = 'client' AND subject <> 'owner-bootstrap' ORDER BY created_at DESC, id DESC",
     ) {
         Ok(s) => s,
         Err(_) => return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "query failed"})),
     };
     let rows: Vec<Value> = stmt
         .query_map(params![now], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "label": r.get::<_, Option<String>>(1)?,
-                "createdAt": r.get::<_, String>(2)?,
-                "expiresAt": r.get::<_, String>(3)?,
-                "consumed": r.get::<_, Option<String>>(4)?.is_some(),
-            }))
+            let mut link = serde_json::Map::new();
+            link.insert("id".into(), json!(r.get::<_, String>(0)?));
+            link.insert("credential".into(), json!(r.get::<_, String>(1)?));
+            link.insert("role".into(), json!(r.get::<_, String>(2)?));
+            link.insert("subject".into(), json!(r.get::<_, String>(3)?));
+            if let Some(label) = r.get::<_, Option<String>>(4)? {
+                link.insert("label".into(), json!(label));
+            }
+            link.insert("createdAt".into(), json!(r.get::<_, String>(5)?));
+            link.insert("expiresAt".into(), json!(r.get::<_, String>(6)?));
+            Ok(Value::Object(link))
         })
         .map(|rows| rows.filter_map(|r| r.ok()).collect())
         .unwrap_or_default();
@@ -763,24 +850,27 @@ pub async fn pairing_links_revoke(headers: HeaderMap, body: Bytes) -> Response {
     if let Some(response) = mutation_origin_rejection(&headers, &session) {
         return response;
     }
-    if session.role != "owner" {
-        return json_response(
-            StatusCode::FORBIDDEN,
-            json!({"error": "Only owner sessions can revoke pairing links."}),
-        );
+    if let Some(response) = owner_manage_network_access_rejection(&session) {
+        return response;
     }
-    let payload: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-    let target = payload.get("id").and_then(Value::as_str).unwrap_or("");
-    if target.is_empty() {
-        return json_response(StatusCode::BAD_REQUEST, json!({"error": "id is required"}));
-    }
-    if let Ok(conn) = open_state_rw() {
-        let _ = conn.execute(
-            "UPDATE auth_pairing_links SET revoked_at = ?2 WHERE id = ?1",
-            params![target, now_iso()],
-        );
-    }
-    json_response(StatusCode::OK, json!({ "revoked": true }))
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => return invalid_payload_response("Invalid revoke pairing link payload."),
+    };
+    let Some(target) = trimmed_non_empty_field(&payload, "id") else {
+        return invalid_payload_response("Invalid revoke pairing link payload.");
+    };
+    let revoked = match open_state_rw() {
+        Ok(conn) => conn
+            .execute(
+                "UPDATE auth_pairing_links SET revoked_at = ?2 WHERE id = ?1 AND purpose = 'local-session' AND revoked_at IS NULL AND consumed_at IS NULL",
+                params![target, now_iso()],
+            )
+            .map(|rows| rows > 0)
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    json_response(StatusCode::OK, json!({ "revoked": revoked }))
 }
 
 pub async fn clients_revoke_others(headers: HeaderMap) -> Response {
@@ -791,27 +881,38 @@ pub async fn clients_revoke_others(headers: HeaderMap) -> Response {
     if let Some(response) = mutation_origin_rejection(&headers, &session) {
         return response;
     }
-    if let Ok(conn) = open_state_rw() {
-        let stmt = conn.prepare(
-            "SELECT session_id FROM auth_sessions WHERE session_id != ?1 AND revoked_at IS NULL",
-        );
-        let revoked_ids: Vec<String> = stmt
-            .ok()
-            .and_then(|mut statement| {
-                statement
-                    .query_map(params![session.session_id], |row| row.get::<_, String>(0))
-                    .ok()
-                    .map(|rows| rows.filter_map(Result::ok).collect())
-            })
-            .unwrap_or_default();
-        let _ = conn.execute(
-            "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id != ?1 AND revoked_at IS NULL",
-            params![session.session_id, now_iso()],
-        );
-        crate::auth_sessions::clear_websocket_tickets(&revoked_ids);
-        crate::auth_connections::interrupt_sessions(&revoked_ids);
+    if let Some(response) = owner_manage_network_access_rejection(&session) {
+        return response;
     }
-    json_response(StatusCode::OK, json!({ "revoked": true }))
+    let revoked_count = match open_state_rw() {
+        Ok(conn) => {
+            let stmt = conn.prepare(
+                "SELECT session_id FROM auth_sessions WHERE session_id != ?1 AND revoked_at IS NULL",
+            );
+            let revoked_ids: Vec<String> = stmt
+                .ok()
+                .and_then(|mut statement| {
+                    statement
+                        .query_map(params![session.session_id], |row| row.get::<_, String>(0))
+                        .ok()
+                        .map(|rows| rows.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default();
+            let updated = conn
+                .execute(
+                    "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id != ?1 AND revoked_at IS NULL",
+                    params![session.session_id, now_iso()],
+                )
+                .unwrap_or(revoked_ids.len());
+            if !revoked_ids.is_empty() {
+                crate::auth_sessions::clear_websocket_tickets(&revoked_ids);
+                crate::auth_connections::interrupt_sessions(&revoked_ids);
+            }
+            updated
+        }
+        Err(_) => 0,
+    };
+    json_response(StatusCode::OK, json!({ "revokedCount": revoked_count }))
 }
 
 #[cfg(test)]
@@ -1065,10 +1166,12 @@ mod tests {
         let release_guard = crate::remote_sessions::register_admission_guard(
             crate::remote_sessions::AdmissionGuard::new("https://account.example", || true),
         );
-        for token in [&lease.token, &unknown_token] {
-            let response = clients(bearer_headers(token)).await;
-            assert_eq!(response.status(), StatusCode::OK);
-        }
+        // Admission now passes for both; the client-role lease is then rejected
+        // by the owner-only clients gate, while the owner session lists normally.
+        let admitted_lease = clients(bearer_headers(&lease.token)).await;
+        assert_eq!(admitted_lease.status(), StatusCode::FORBIDDEN);
+        let admitted_owner = clients(bearer_headers(&unknown_token)).await;
+        assert_eq!(admitted_owner.status(), StatusCode::OK);
         drop(release_guard);
     }
 
@@ -1230,5 +1333,371 @@ mod tests {
         identity_headers.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
         let identity = session_state(identity_headers).await;
         assert_eq!(identity.status(), StatusCode::OK);
+    }
+
+    fn seed_session(
+        session_id: &str,
+        subject: &str,
+        role: &str,
+        method: &str,
+        access_origin: &str,
+    ) -> String {
+        let conn = open_state_rw().unwrap();
+        conn.execute(
+            "INSERT INTO auth_sessions (session_id, subject, role, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, access_origin) VALUES (?1,?2,?3,?4,'Laptop','10.0.0.2','Test UA','desktop','Windows','Chrome','2026-01-01T00:00:00.000Z','2099-01-01T00:00:00.000Z',?5)",
+            params![session_id, subject, role, method, access_origin],
+        )
+        .unwrap();
+        drop(conn);
+        auth_sessions::issue_session_token(session_id, subject, role, method).expect("token")
+    }
+
+    async fn response_json(response: Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn logout_requires_authentication_and_revokes_exact_session() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-logout");
+
+        let unauthenticated = logout(HeaderMap::new()).await;
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response_json(unauthenticated).await["error"],
+            "authentication required"
+        );
+
+        let token = seed_session(
+            "logout-session",
+            "logout-user",
+            "owner",
+            "bearer-session-token",
+            "local",
+        );
+        let response = logout(bearer_headers(&token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cookie.contains(&format!("{}=;", session_cookie_name())));
+        assert!(cookie.contains("Expires=Thu, 01 Jan 1970 00:00:00 GMT"));
+        assert!(cookie.contains("Max-Age=0"));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("Path=/"));
+        assert!(cookie.contains("SameSite=Lax"));
+        assert_eq!(response_json(response).await, json!({ "revoked": true }));
+
+        let state = response_json(session_state(cookie_headers(&token)).await).await;
+        assert_eq!(state["authenticated"], false);
+    }
+
+    #[tokio::test]
+    async fn owner_only_client_and_pairing_routes_reject_client_sessions() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-owner-only");
+        let token = seed_session(
+            "client-session",
+            "client-user",
+            "client",
+            "bearer-session-token",
+            "local",
+        );
+
+        for response in [
+            clients(bearer_headers(&token)).await,
+            pairing_links(bearer_headers(&token)).await,
+            clients_revoke(
+                bearer_headers(&token),
+                Bytes::from(json!({"sessionId": "other"}).to_string()),
+            )
+            .await,
+            clients_revoke_others(bearer_headers(&token)).await,
+            pairing_links_revoke(
+                bearer_headers(&token),
+                Bytes::from(json!({"id": "other"}).to_string()),
+            )
+            .await,
+        ] {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                response_json(response).await["error"],
+                OWNER_MANAGE_NETWORK_ACCESS_ERROR
+            );
+        }
+
+        let response = pairing_token(bearer_headers(&token), Bytes::from("{}")).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response_json(response).await["error"],
+            "Only owner sessions can create pairing credentials."
+        );
+    }
+
+    #[tokio::test]
+    async fn revoke_client_and_revoke_others_match_upstream_results() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-revoke-client");
+        let owner_token = seed_session(
+            "owner-session",
+            "owner-user",
+            "owner",
+            "bearer-session-token",
+            "local",
+        );
+        let other_token = seed_session(
+            "other-session",
+            "other-user",
+            "client",
+            "browser-session-cookie",
+            "local",
+        );
+
+        for raw in [
+            "{",
+            "{}",
+            r#"{"sessionId":"   "}"#,
+            r#"{"sessionId":5}"#,
+            r#"{"sessionId":null}"#,
+        ] {
+            let response =
+                clients_revoke(bearer_headers(&owner_token), Bytes::from(raw)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{raw}");
+            assert_eq!(
+                response_json(response).await["error"],
+                "Invalid revoke client payload."
+            );
+        }
+
+        let self_revoke = clients_revoke(
+            bearer_headers(&owner_token),
+            Bytes::from(json!({"sessionId": "owner-session"}).to_string()),
+        )
+        .await;
+        assert_eq!(self_revoke.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response_json(self_revoke).await["error"],
+            "Use revoke other clients to keep the current owner session active."
+        );
+
+        let missing = clients_revoke(
+            bearer_headers(&owner_token),
+            Bytes::from(json!({"sessionId": "missing"}).to_string()),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::OK);
+        assert_eq!(response_json(missing).await, json!({ "revoked": false }));
+
+        let revoked = clients_revoke(
+            bearer_headers(&owner_token),
+            Bytes::from(json!({"sessionId": "  other-session  "}).to_string()),
+        )
+        .await;
+        assert_eq!(revoked.status(), StatusCode::OK);
+        assert_eq!(response_json(revoked).await, json!({ "revoked": true }));
+
+        let other_state = response_json(session_state(cookie_headers(&other_token)).await).await;
+        assert_eq!(other_state["authenticated"], false);
+
+        let already = clients_revoke(
+            bearer_headers(&owner_token),
+            Bytes::from(json!({"sessionId": "other-session"}).to_string()),
+        )
+        .await;
+        assert_eq!(
+            response_json(already).await,
+            json!({ "revoked": false })
+        );
+
+        seed_session(
+            "extra-1",
+            "extra-user",
+            "client",
+            "browser-session-cookie",
+            "local",
+        );
+        seed_session(
+            "extra-2",
+            "extra-user",
+            "client",
+            "browser-session-cookie",
+            "local",
+        );
+        let others = clients_revoke_others(bearer_headers(&owner_token)).await;
+        assert_eq!(others.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(others).await,
+            json!({ "revokedCount": 2 })
+        );
+        let again = clients_revoke_others(bearer_headers(&owner_token)).await;
+        assert_eq!(
+            response_json(again).await,
+            json!({ "revokedCount": 0 })
+        );
+    }
+
+    #[tokio::test]
+    async fn pairing_link_payload_validation_and_responses_match_upstream() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-pairing");
+        let owner_token = seed_session(
+            "pairing-owner",
+            "owner-user",
+            "owner",
+            "bearer-session-token",
+            "local",
+        );
+
+        for raw in ["{", "[]", r#"{"label":5}"#, r#"{"label":"   "}"#, r#"{"label":null}"#] {
+            let response =
+                pairing_token(bearer_headers(&owner_token), Bytes::from(raw)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{raw}");
+            assert_eq!(
+                response_json(response).await["error"],
+                "Invalid pairing credential payload."
+            );
+        }
+
+        let unlabeled = pairing_token(bearer_headers(&owner_token), Bytes::new()).await;
+        assert_eq!(unlabeled.status(), StatusCode::OK);
+        let unlabeled = response_json(unlabeled).await;
+        assert!(unlabeled.get("label").is_none());
+        assert!(unlabeled["credential"].as_str().is_some());
+        let unlabeled_id = unlabeled["id"].as_str().unwrap().to_string();
+
+        let labeled = pairing_token(
+            bearer_headers(&owner_token),
+            Bytes::from(json!({"label": "  Phone  "}).to_string()),
+        )
+        .await;
+        assert_eq!(labeled.status(), StatusCode::OK);
+        let labeled = response_json(labeled).await;
+        assert_eq!(labeled["label"], "Phone");
+        let labeled_id = labeled["id"].as_str().unwrap().to_string();
+
+        let conn = open_state_rw().unwrap();
+        let row: (String, String, String) = conn
+            .query_row(
+                "SELECT role, subject, credential FROM auth_pairing_links WHERE id = ?1",
+                params![unlabeled_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "client");
+        assert_eq!(row.1, "one-time-token");
+        drop(conn);
+
+        let listed = pairing_links(bearer_headers(&owner_token)).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed = response_json(listed).await;
+        let links = listed["links"].as_array().unwrap();
+        let unlabeled_entry = links
+            .iter()
+            .find(|entry| entry["id"] == unlabeled_id)
+            .expect("unlabeled link listed");
+        assert_eq!(unlabeled_entry["role"], "client");
+        assert_eq!(unlabeled_entry["subject"], "one-time-token");
+        assert!(unlabeled_entry.get("label").is_none());
+        assert!(unlabeled_entry.get("consumed").is_none());
+        assert!(unlabeled_entry["credential"].as_str().is_some());
+        let labeled_entry = links
+            .iter()
+            .find(|entry| entry["id"] == labeled_id)
+            .expect("labeled link listed");
+        assert_eq!(labeled_entry["label"], "Phone");
+
+        for raw in ["{", "{}", r#"{"id":"   "}"#, r#"{"id":1}"#] {
+            let response = pairing_links_revoke(
+                bearer_headers(&owner_token),
+                Bytes::from(raw),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{raw}");
+            assert_eq!(
+                response_json(response).await["error"],
+                "Invalid revoke pairing link payload."
+            );
+        }
+
+        let missing = pairing_links_revoke(
+            bearer_headers(&owner_token),
+            Bytes::from(json!({"id": "missing"}).to_string()),
+        )
+        .await;
+        assert_eq!(response_json(missing).await, json!({ "revoked": false }));
+
+        let revoked = pairing_links_revoke(
+            bearer_headers(&owner_token),
+            Bytes::from(json!({"id": unlabeled_id}).to_string()),
+        )
+        .await;
+        assert_eq!(revoked.status(), StatusCode::OK);
+        assert_eq!(response_json(revoked).await, json!({ "revoked": true }));
+
+        let already = pairing_links_revoke(
+            bearer_headers(&owner_token),
+            Bytes::from(json!({"id": unlabeled_id}).to_string()),
+        )
+        .await;
+        assert_eq!(response_json(already).await, json!({ "revoked": false }));
+    }
+
+    #[tokio::test]
+    async fn clients_list_returns_upstream_shape_for_owner() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-clients-shape");
+        let owner_token = seed_session(
+            "shape-owner",
+            "owner-user",
+            "owner",
+            "bearer-session-token",
+            "local",
+        );
+        let client_token = seed_session(
+            "shape-client",
+            "client-user",
+            "client",
+            "browser-session-cookie",
+            "local",
+        );
+
+        let response = clients(bearer_headers(&owner_token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        let rows = body["clients"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        // Owner sessions sort ahead of client sessions.
+        assert_eq!(rows[0]["sessionId"], "shape-owner");
+        assert!(rows[0].get("sessionMethod").is_none());
+        assert_eq!(rows[0]["method"], "bearer-session-token");
+        assert_eq!(rows[0]["current"], true);
+        assert_eq!(rows[0]["connected"], false);
+        assert_eq!(rows[0]["client"]["deviceType"], "desktop");
+        assert_eq!(rows[0]["client"]["os"], "Windows");
+        assert_eq!(rows[0]["client"]["browser"], "Chrome");
+        assert_eq!(rows[0]["client"]["ipAddress"], "10.0.0.2");
+        assert_eq!(rows[0]["client"]["userAgent"], "Test UA");
+        assert_eq!(rows[0]["client"]["label"], "Laptop");
+        assert_eq!(rows[1]["sessionId"], "shape-client");
+        assert_eq!(rows[1]["current"], false);
+
+        let _ = client_token;
     }
 }
