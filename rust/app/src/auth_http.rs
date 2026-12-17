@@ -25,6 +25,9 @@ const PAIRING_TOKEN_LENGTH: usize = 12;
 const AUTH_JSON_BODY_MAX_BYTES: usize = 16 * 1024;
 const REQUEST_BODY_TOO_LARGE_ERROR: &str = "Request body too large.";
 const INVALID_BOOTSTRAP_PAYLOAD_ERROR: &str = "Invalid bootstrap payload.";
+const INVALID_PAIRING_CREDENTIAL_PAYLOAD_ERROR: &str = "Invalid pairing credential payload.";
+const INVALID_REVOKE_PAIRING_LINK_PAYLOAD_ERROR: &str = "Invalid revoke pairing link payload.";
+const INVALID_REVOKE_CLIENT_PAYLOAD_ERROR: &str = "Invalid revoke client payload.";
 
 fn now_iso() -> String {
     let secs = std::time::SystemTime::now()
@@ -222,7 +225,14 @@ fn read_bootstrap_credential(headers: &HeaderMap, body: &[u8]) -> Result<String,
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or_else(|| invalid_payload_response(INVALID_BOOTSTRAP_PAYLOAD_ERROR))?;
-    Ok(credential.to_uppercase())
+    Ok(credential.to_string())
+}
+
+fn parse_auth_json_object(body: &[u8], message: &str) -> Result<Value, Response> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(value) if value.is_object() => Ok(value),
+        _ => Err(invalid_payload_response(message)),
+    }
 }
 
 fn trimmed_non_empty_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -561,29 +571,28 @@ pub async fn pairing_token(headers: HeaderMap, body: Bytes) -> Response {
             json!({"error": "Only owner sessions can create pairing credentials."}),
         );
     }
+    if auth_json_body_exceeds_limit(&headers, &body) {
+        return body_too_large_response();
+    }
     let label: Option<String> = if body.is_empty() {
         None
     } else {
-        let payload: Value = match serde_json::from_slice(&body) {
+        let payload = match parse_auth_json_object(&body, INVALID_PAIRING_CREDENTIAL_PAYLOAD_ERROR)
+        {
             Ok(value) => value,
-            Err(_) => {
-                return invalid_payload_response("Invalid pairing credential payload.");
-            }
+            Err(response) => return response,
         };
-        if !payload.is_object() {
-            return invalid_payload_response("Invalid pairing credential payload.");
-        }
         match payload.get("label") {
             None => None,
             Some(Value::String(raw)) => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
-                    return invalid_payload_response("Invalid pairing credential payload.");
+                    return invalid_payload_response(INVALID_PAIRING_CREDENTIAL_PAYLOAD_ERROR);
                 }
                 Some(trimmed.to_string())
             }
             Some(_) => {
-                return invalid_payload_response("Invalid pairing credential payload.");
+                return invalid_payload_response(INVALID_PAIRING_CREDENTIAL_PAYLOAD_ERROR);
             }
         }
     };
@@ -739,12 +748,15 @@ pub async fn clients_revoke(headers: HeaderMap, body: Bytes) -> Response {
     if let Some(response) = owner_manage_network_access_rejection(&session) {
         return response;
     }
-    let payload: Value = match serde_json::from_slice(&body) {
+    if auth_json_body_exceeds_limit(&headers, &body) {
+        return body_too_large_response();
+    }
+    let payload = match parse_auth_json_object(&body, INVALID_REVOKE_CLIENT_PAYLOAD_ERROR) {
         Ok(value) => value,
-        Err(_) => return invalid_payload_response("Invalid revoke client payload."),
+        Err(response) => return response,
     };
     let Some(target) = trimmed_non_empty_field(&payload, "sessionId") else {
-        return invalid_payload_response("Invalid revoke client payload.");
+        return invalid_payload_response(INVALID_REVOKE_CLIENT_PAYLOAD_ERROR);
     };
     if target == session.session_id.as_str() {
         return json_response(
@@ -882,12 +894,15 @@ pub async fn pairing_links_revoke(headers: HeaderMap, body: Bytes) -> Response {
     if let Some(response) = owner_manage_network_access_rejection(&session) {
         return response;
     }
-    let payload: Value = match serde_json::from_slice(&body) {
+    if auth_json_body_exceeds_limit(&headers, &body) {
+        return body_too_large_response();
+    }
+    let payload = match parse_auth_json_object(&body, INVALID_REVOKE_PAIRING_LINK_PAYLOAD_ERROR) {
         Ok(value) => value,
-        Err(_) => return invalid_payload_response("Invalid revoke pairing link payload."),
+        Err(response) => return response,
     };
     let Some(target) = trimmed_non_empty_field(&payload, "id") else {
-        return invalid_payload_response("Invalid revoke pairing link payload.");
+        return invalid_payload_response(INVALID_REVOKE_PAIRING_LINK_PAYLOAD_ERROR);
     };
     let revoked = match open_state_rw() {
         Ok(conn) => conn
@@ -1746,6 +1761,29 @@ mod tests {
             .unwrap()
     }
 
+    fn pairing_link_count() -> i64 {
+        open_state_rw()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM auth_pairing_links", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn content_length_headers(length: usize) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_LENGTH,
+            length.to_string().parse().unwrap(),
+        );
+        headers
+    }
+
+    fn merge_headers(mut base: HeaderMap, extra: &HeaderMap) -> HeaderMap {
+        for (name, value) in extra.iter() {
+            base.insert(name.clone(), value.clone());
+        }
+        base
+    }
+
     async fn assert_invalid_bootstrap_payload(response: Response, label: &str) {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{label}");
         assert_eq!(
@@ -1942,5 +1980,213 @@ mod tests {
         assert_eq!(session.role, "client");
         assert_eq!(session.method, "bearer-session-token");
         assert_eq!(session.access_origin.as_deref(), Some("remote"));
+    }
+
+    #[tokio::test]
+    async fn auth_mutation_routes_reject_oversized_declared_and_buffered_bodies() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-mutation-oversize");
+        let owner_token = seed_session(
+            "oversize-owner",
+            "owner-user",
+            "owner",
+            "bearer-session-token",
+            "local",
+        );
+        let oversized_body = json!({ "label": "x".repeat(AUTH_JSON_BODY_MAX_BYTES) }).to_string();
+        assert!(oversized_body.len() > AUTH_JSON_BODY_MAX_BYTES);
+        let baseline_links = pairing_link_count();
+        let baseline_sessions = auth_session_count();
+
+        let cases = [
+            (
+                "declared",
+                content_length_headers(oversized_body.len()),
+                Bytes::new(),
+            ),
+            (
+                "streamed",
+                HeaderMap::new(),
+                Bytes::from(oversized_body.clone()),
+            ),
+            (
+                "understated",
+                content_length_headers(10),
+                Bytes::from(oversized_body.clone()),
+            ),
+        ];
+        for (label, extra_headers, body) in cases {
+            let response = pairing_token(
+                merge_headers(bearer_headers(&owner_token), &extra_headers),
+                body.clone(),
+            )
+            .await;
+            assert_body_too_large(response, &format!("pairing-token {label}")).await;
+
+            let response = clients_revoke(
+                merge_headers(bearer_headers(&owner_token), &extra_headers),
+                body.clone(),
+            )
+            .await;
+            assert_body_too_large(response, &format!("clients-revoke {label}")).await;
+
+            let response = pairing_links_revoke(
+                merge_headers(bearer_headers(&owner_token), &extra_headers),
+                body.clone(),
+            )
+            .await;
+            assert_body_too_large(response, &format!("pairing-links-revoke {label}")).await;
+        }
+        assert_eq!(pairing_link_count(), baseline_links);
+        assert_eq!(auth_session_count(), baseline_sessions);
+    }
+
+    #[tokio::test]
+    async fn auth_mutation_routes_return_exact_validation_errors_and_preserve_success_shapes() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-mutation-validation");
+        let owner = bearer_headers(&seed_session(
+            "validation-owner",
+            "owner-user",
+            "owner",
+            "bearer-session-token",
+            "local",
+        ));
+
+        for raw in [
+            "{",
+            "[]",
+            "null",
+            "5",
+            "\"text\"",
+            r#"{"label":5}"#,
+            r#"{"label":"   "}"#,
+            r#"{"label":null}"#,
+        ] {
+            let response = pairing_token(owner.clone(), Bytes::from(raw)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{raw}");
+            assert_eq!(
+                response_json(response).await["error"],
+                INVALID_PAIRING_CREDENTIAL_PAYLOAD_ERROR
+            );
+        }
+
+        for raw in [
+            "{",
+            "[]",
+            "null",
+            "5",
+            "\"text\"",
+            "{}",
+            r#"{"sessionId":"   "}"#,
+            r#"{"sessionId":5}"#,
+            r#"{"sessionId":null}"#,
+        ] {
+            let response = clients_revoke(owner.clone(), Bytes::from(raw)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{raw}");
+            assert_eq!(
+                response_json(response).await["error"],
+                INVALID_REVOKE_CLIENT_PAYLOAD_ERROR
+            );
+        }
+
+        for raw in [
+            "{",
+            "[]",
+            "null",
+            "5",
+            "\"text\"",
+            "{}",
+            r#"{"id":"   "}"#,
+            r#"{"id":1}"#,
+            r#"{"id":null}"#,
+        ] {
+            let response = pairing_links_revoke(owner.clone(), Bytes::from(raw)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{raw}");
+            assert_eq!(
+                response_json(response).await["error"],
+                INVALID_REVOKE_PAIRING_LINK_PAYLOAD_ERROR
+            );
+        }
+
+        let unlabeled = pairing_token(owner.clone(), Bytes::from("{}")).await;
+        assert_eq!(unlabeled.status(), StatusCode::OK);
+        let unlabeled = response_json(unlabeled).await;
+        assert!(unlabeled.get("label").is_none());
+        assert!(unlabeled["id"].as_str().is_some());
+        assert!(unlabeled["credential"].as_str().is_some());
+        assert!(unlabeled["expiresAt"].as_str().is_some());
+        let link_id = unlabeled["id"].as_str().unwrap().to_string();
+
+        let labeled = pairing_token(
+            owner.clone(),
+            Bytes::from(json!({ "label": "  Phone  " }).to_string()),
+        )
+        .await;
+        assert_eq!(labeled.status(), StatusCode::OK);
+        let labeled = response_json(labeled).await;
+        assert_eq!(labeled["label"], "Phone");
+        assert!(labeled["id"].as_str().is_some());
+        assert!(labeled["credential"].as_str().is_some());
+        assert!(labeled["expiresAt"].as_str().is_some());
+
+        let revoked = pairing_links_revoke(
+            owner.clone(),
+            Bytes::from(json!({ "id": link_id }).to_string()),
+        )
+        .await;
+        assert_eq!(revoked.status(), StatusCode::OK);
+        assert_eq!(response_json(revoked).await, json!({ "revoked": true }));
+
+        let target_token = seed_session(
+            "validation-target",
+            "target-user",
+            "client",
+            "browser-session-cookie",
+            "local",
+        );
+        let revoked = clients_revoke(
+            owner.clone(),
+            Bytes::from(json!({ "sessionId": "validation-target" }).to_string()),
+        )
+        .await;
+        assert_eq!(revoked.status(), StatusCode::OK);
+        assert_eq!(response_json(revoked).await, json!({ "revoked": true }));
+        let target_state = response_json(session_state(cookie_headers(&target_token)).await).await;
+        assert_eq!(target_state["authenticated"], false);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_credential_lookup_is_case_sensitive_and_trims() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-bootstrap-case");
+        let credential = "CASEUPPER12";
+        insert_active_link(credential, "browser-session-cookie", "local");
+        let baseline = auth_session_count();
+
+        for route in ["cookie", "bearer"] {
+            let body = json!({ "credential": credential.to_lowercase() }).to_string();
+            let response = if route == "cookie" {
+                bootstrap(HeaderMap::new(), Bytes::from(body)).await
+            } else {
+                bootstrap_bearer(HeaderMap::new(), Bytes::from(body)).await
+            };
+            assert_invalid_bootstrap_credential(response, route).await;
+        }
+        assert_eq!(auth_session_count(), baseline);
+
+        let response = bootstrap(
+            HeaderMap::new(),
+            Bytes::from(json!({ "credential": format!("  {credential}  ") }).to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(auth_session_count(), baseline + 1);
     }
 }
