@@ -3272,13 +3272,14 @@ fn verification_satisfied(value: &Value) -> bool {
 }
 
 /// One `if_element`/`unless_element` guard as upstream parses it: the same
-/// label/role/window identity an action names. The Rust port has no stable
-/// element-ref table on this path yet, so a ref must arrive with its label
-/// rather than resolving the identity a prior listing minted.
+/// label/role/window identity an action names, with a numeric ref exchanged
+/// for the identity the thread's listing minted. Presence is still checked
+/// against fresh state at execution; only the identity is fixed at prepare.
 struct StepCondition {
     label: String,
     role: Option<String>,
     window_id: Option<String>,
+    ref_ordinal: Option<usize>,
 }
 
 /// Upstream `normalizeLabelSpaces`: non-breaking and narrow spaces look like
@@ -3294,41 +3295,70 @@ fn condition_node_label(node: &Value) -> &str {
         .unwrap_or("")
 }
 
-/// Upstream `readStepElementCondition`: only a label-carrying target is a
-/// usable condition; a bare window or role matches everything.
+/// Upstream `readStepElementCondition`: the condition target is parsed like an
+/// action target so shapes, ref claims and ref+x/y conflicts are refused
+/// whole-batch. A ref is bound now to its listed identity; only a
+/// label-carrying target is usable, since a bare window or role matches
+/// everything.
 fn step_condition(
     step: &Value,
     name: &str,
     index: usize,
+    thread: Option<&str>,
 ) -> Result<Option<StepCondition>, String> {
     let Some(value) = step.get(name).filter(|value| !value.is_null()) else {
         return Ok(None);
     };
-    let Some(object) = value.as_object() else {
+    if !value.is_object() {
         return Err(format!("Step {index}: \"{name}\" must be an object."));
-    };
-    let Some(label) = object.get("label").and_then(Value::as_str) else {
+    }
+    let target = read_screenshot_target(value)?;
+    if target.reference.is_some() {
+        let resolved = semantic_action_target_from(value, &target, thread)?.ok_or_else(|| {
+            format!(
+                "Step {index}: \"{name}\" needs a label, or a ref whose element has one."
+            )
+        })?;
+        let Some(label) = resolved.get("label").and_then(Value::as_str) else {
+            return Err(format!(
+                "Step {index}: \"{name}\" needs a label, or a ref whose element has one."
+            ));
+        };
+        return Ok(Some(StepCondition {
+            label: label.to_string(),
+            role: resolved
+                .get("role")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            window_id: resolved
+                .get("windowId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            ref_ordinal: resolved
+                .get("refOrdinal")
+                .and_then(Value::as_u64)
+                .map(|ordinal| ordinal as usize),
+        }));
+    }
+    let Some(label) = target.label else {
         return Err(format!(
             "Step {index}: \"{name}\" needs a label, or a ref whose element has one."
         ));
     };
     Ok(Some(StepCondition {
-        label: label.to_string(),
-        role: object
-            .get("role")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        window_id: object
-            .get("window_id")
-            .or_else(|| object.get("windowId"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        label,
+        role: target.role,
+        window_id: target.window_id,
+        ref_ordinal: target.ref_ordinal.map(|ordinal| ordinal as usize),
     }))
 }
 
 /// Upstream `elementConditionPresent`: one fresh tree read, then the same
-/// semantic match an action would use. Ambiguous matches still prove presence;
-/// a single off-screen match, a missing tree or an unreadable window is absent.
+/// semantic match an action would use. A ref-bound identity takes the exact
+/// listed-label duplicate ordinal path; a label/role-only target takes exact
+/// label before case-insensitive substring. Ambiguous matches still prove
+/// presence; a single off-screen match, a missing tree or an unreadable window
+/// is absent.
 fn condition_element_present_in(state: &Value, condition: &StepCondition) -> bool {
     if state
         .pointer("/accessibility/status")
@@ -3366,11 +3396,30 @@ fn condition_element_present_in(state: &Value, condition: &StepCondition) -> boo
         })
         .collect();
     let exact = normalize_label_spaces(&condition.label);
-    let mut matches: Vec<&Value> = scoped
+    let exact_matches: Vec<&Value> = scoped
         .iter()
         .copied()
         .filter(|node| normalize_label_spaces(condition_node_label(node)) == exact)
         .collect();
+    let on_screen = |node: &&Value| {
+        node.get("onScreen").and_then(Value::as_bool) == Some(true)
+    };
+    if let Some(ordinal) = condition.ref_ordinal {
+        let visible: Vec<&Value> = exact_matches
+            .iter()
+            .copied()
+            .filter(on_screen)
+            .collect();
+        let ordered = if visible.is_empty() {
+            exact_matches
+        } else {
+            visible
+        };
+        return ordered
+            .get(ordinal)
+            .is_some_and(|node| on_screen(node));
+    }
+    let mut matches: Vec<&Value> = exact_matches;
     if matches.is_empty() {
         let wanted = exact.to_lowercase();
         matches = scoped
@@ -3388,7 +3437,7 @@ fn condition_element_present_in(state: &Value, condition: &StepCondition) -> boo
     if matches.len() > 1 {
         return true;
     }
-    matches[0].get("onScreen").and_then(Value::as_bool) != Some(false)
+    on_screen(&matches[0])
 }
 
 async fn condition_element_present(
@@ -3465,10 +3514,81 @@ const COMPUTER_SEMANTIC_ACTION_MAX_LENGTH: usize = 256;
 const COMPUTER_SELECT_TEXT_RANGE_MAX: i64 = 4 * 1024 * 1024;
 const BATCH_STEP_CONDITION_FIELDS: &[&str] = &["if_element", "unless_element", "continue_on_error"];
 
-/// Upstream `RUN_STEP_FIELDS` for the semantic batch step kinds. Exact field
-/// admission keeps a mistyped field from being silently dropped.
-fn semantic_step_fields(step_type: &str) -> Option<&'static [&'static str]> {
+/// Upstream `RUN_STEP_FIELDS` for the target-bearing batch step kinds Rune can
+/// dispatch. Exact field admission keeps a mistyped field from being silently
+/// dropped before the whole batch is refused.
+fn batch_target_step_fields(step_type: &str) -> Option<&'static [&'static str]> {
     Some(match step_type {
+        "click" => &[
+            "x",
+            "y",
+            "screenshot_id",
+            "screenshotId",
+            "label",
+            "role",
+            "ref",
+            "ref_ordinal",
+            "refOrdinal",
+            "window_id",
+            "windowId",
+            "node_path",
+            "modifiers",
+            "count",
+            "button",
+        ],
+        "move_cursor" => &[
+            "x",
+            "y",
+            "screenshot_id",
+            "screenshotId",
+            "label",
+            "role",
+            "ref",
+            "ref_ordinal",
+            "refOrdinal",
+            "window_id",
+            "windowId",
+        ],
+        "drag" => &["from", "to", "duration_ms"],
+        "scroll" => &[
+            "x",
+            "y",
+            "screenshot_id",
+            "screenshotId",
+            "label",
+            "role",
+            "ref",
+            "ref_ordinal",
+            "refOrdinal",
+            "window_id",
+            "windowId",
+            "delta_x",
+            "delta_y",
+            "modifiers",
+        ],
+        "type_text" => &[
+            "text",
+            "typing_mode",
+            "node_path",
+            "label",
+            "role",
+            "ref",
+            "ref_ordinal",
+            "refOrdinal",
+            "window_id",
+            "windowId",
+        ],
+        "press_key" => &[
+            "key",
+            "modifiers",
+            "label",
+            "role",
+            "ref",
+            "ref_ordinal",
+            "refOrdinal",
+            "window_id",
+            "windowId",
+        ],
         "set_value" => &[
             "x",
             "y",
@@ -3507,6 +3627,20 @@ fn semantic_step_fields(step_type: &str) -> Option<&'static [&'static str]> {
             "windowId",
             "start",
             "length",
+        ],
+        "wait" => &[
+            "duration_ms",
+            "label",
+            "role",
+            "ref",
+            "ref_ordinal",
+            "refOrdinal",
+            "window_id",
+            "windowId",
+            "absent",
+            "value_equals",
+            "stable_ms",
+            "settle",
         ],
         _ => return None,
     })
@@ -3567,21 +3701,71 @@ fn read_select_text_range_arg(args: &Value) -> Result<(u64, u64), String> {
     Ok((start, length))
 }
 
-/// Upstream `prepareRunStep`'s semantic kinds. Every argument reader runs now
-/// so a malformed batch is refused whole before step zero dispatches. A numeric
-/// ref is also bound now to the identity recorded in the thread's table; the
-/// step still resolves that identity against live state when it runs.
-fn validate_semantic_batch_step(
+/// Target fields a prepared step replaces when a numeric ref was bound during
+/// whole-batch preparation.
+#[derive(Default)]
+struct BoundBatchTargets {
+    top_level: Option<Value>,
+    from: Option<Value>,
+    to: Option<Value>,
+}
+
+/// Upstream `readNestedScreenshotTarget`: a drag endpoint must be a present
+/// object, and its target fields are read exactly like a top-level target.
+fn read_nested_screenshot_target(
+    step: &Value,
+    name: &str,
+) -> Result<(Value, ScreenshotTarget), String> {
+    let value = match step.get(name) {
+        None | Some(Value::Null) => {
+            return Err(format!("Missing required argument \"{name}\"."));
+        }
+        Some(Value::Object(_)) => step.get(name).cloned().unwrap_or(Value::Null),
+        Some(_) => return Err(format!("Argument \"{name}\" must be an object.")),
+    };
+    let target = read_screenshot_target(&value)?;
+    Ok((value, target))
+}
+
+/// Upstream `resolveTarget`'s ref branch for one target object. Without a ref
+/// the target keeps its original fields so label/role-only targets still
+/// resolve against live state when the step runs.
+fn bind_step_target_ref(
+    args: &Value,
+    target: &ScreenshotTarget,
+    thread: Option<&str>,
+) -> Result<Option<Value>, String> {
+    if target.reference.is_none() {
+        return Ok(None);
+    }
+    if target.x.is_some() || target.y.is_some() {
+        return Err(
+            "A ref target takes no x/y; it names an element from the elements listing.".into(),
+        );
+    }
+    semantic_action_target_from(args, target, thread)
+}
+
+/// Upstream `prepareRunStep` over every target-bearing step kind Rune can
+/// dispatch. Every target reader runs now so a malformed batch, a ref/x-y
+/// conflict, or a claim that disagrees with the listed identity is refused
+/// whole before step zero dispatches. A bound ref is replaced by its recorded
+/// label/role/window/ordinal; a label/role-only target is left untouched so
+/// the native layer resolves it against live state at execution. Rune has no
+/// screenshot-frame registry: `screenshot_id` is shape-checked only and x/y
+/// pass through, and a ref-bound drag endpoint carries identity without a
+/// native coordinate-resolution step.
+fn validate_batch_target_step(
     step: &Value,
     step_type: &str,
     index: usize,
     thread: Option<&str>,
-) -> Result<Option<Value>, String> {
-    let Some(fields) = semantic_step_fields(step_type) else {
-        return Ok(None);
+) -> Result<BoundBatchTargets, String> {
+    let Some(fields) = batch_target_step_fields(step_type) else {
+        return Ok(BoundBatchTargets::default());
     };
     let Some(object) = step.as_object() else {
-        return Ok(None);
+        return Ok(BoundBatchTargets::default());
     };
     let unknown: Vec<String> = object
         .keys()
@@ -3597,6 +3781,17 @@ fn validate_semantic_batch_step(
             "Step {index} ({step_type}): unknown field {}.",
             unknown.join(", ")
         ));
+    }
+    if step_type == "drag" {
+        let (from_args, from_target) = read_nested_screenshot_target(step, "from")?;
+        let from = bind_step_target_ref(&from_args, &from_target, thread)?;
+        let (to_args, to_target) = read_nested_screenshot_target(step, "to")?;
+        let to = bind_step_target_ref(&to_args, &to_target, thread)?;
+        return Ok(BoundBatchTargets {
+            top_level: None,
+            from,
+            to,
+        });
     }
     let target = if step_type == "select_text" {
         read_select_text_target(step)?
@@ -3620,11 +3815,58 @@ fn validate_semantic_batch_step(
         }
         _ => {}
     }
-    if target.reference.is_some() {
-        semantic_action_target_from(step, &target, thread)
+    let top_level = if target.reference.is_some() {
+        semantic_action_target_from(step, &target, thread)?
     } else {
-        Ok(None)
+        None
+    };
+    Ok(BoundBatchTargets {
+        top_level,
+        ..BoundBatchTargets::default()
+    })
+}
+
+/// The arguments one prepared step dispatches. A bound ref's target fields are
+/// exchanged for the recorded identity, including a `window_id` alias so
+/// window-only readers (`type_text`, `wait`, `press_key`) reach the same window.
+fn prepare_batch_step_arguments(step: &Value, bound: &BoundBatchTargets) -> Value {
+    let mut arguments = step.clone();
+    let Some(object) = arguments.as_object_mut() else {
+        return arguments;
+    };
+    object.remove("type");
+    if let Some(target) = &bound.top_level {
+        for key in [
+            "ref",
+            "ref_ordinal",
+            "refOrdinal",
+            "label",
+            "role",
+            "window_id",
+            "windowId",
+            "x",
+            "y",
+            "screenshot_id",
+            "screenshotId",
+        ] {
+            object.remove(key);
+        }
+        if let Some(target_object) = target.as_object() {
+            for (key, value) in target_object {
+                object.insert(key.clone(), value.clone());
+            }
+            if let Some(window_id) = target_object.get("windowId") {
+                object.insert("window_id".to_string(), window_id.clone());
+            }
+        }
     }
+    if let Some(from) = &bound.from {
+        object.insert("from".to_string(), from.clone());
+    }
+    if let Some(to) = &bound.to {
+        object.insert("to".to_string(), to.clone());
+    }
+    arguments
 }
 
 /// Upstream `readBooleanArg` over one prepared step.
@@ -4233,7 +4475,7 @@ struct PreparedBatchStep {
     require_satisfied: bool,
     if_element: Option<StepCondition>,
     unless_element: Option<StepCondition>,
-    semantic_ref_target: Option<Value>,
+    arguments: Value,
 }
 
 async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, String> {
@@ -4324,9 +4566,10 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
                 "Step {index}: require_satisfied needs an unconditional verify_state step that stops on error. Omit if_element, unless_element and continue_on_error:true."
             ));
         }
-        let semantic_ref_target = validate_semantic_batch_step(step, &step_type, index, thread)?;
-        let if_element = step_condition(step, "if_element", index)?;
-        let unless_element = step_condition(step, "unless_element", index)?;
+        let bound_targets = validate_batch_target_step(step, &step_type, index, thread)?;
+        let if_element = step_condition(step, "if_element", index, thread)?;
+        let unless_element = step_condition(step, "unless_element", index, thread)?;
+        let arguments = prepare_batch_step_arguments(step, &bound_targets);
         prepared.push(PreparedBatchStep {
             index,
             step_type,
@@ -4335,7 +4578,7 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
             require_satisfied,
             if_element,
             unless_element,
-            semantic_ref_target,
+            arguments,
         });
     }
     let mut results = Vec::new();
@@ -4344,7 +4587,6 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
     let mut last_window_id: Option<String> = None;
     for prepared_step in &prepared {
         let index = prepared_step.index;
-        let step = &steps[index];
         let step_type = prepared_step.step_type.as_str();
         // Element conditions evaluate against live state at the moment the
         // step would run. A skipped step satisfied its condition check, not
@@ -4373,29 +4615,13 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
                 continue;
             }
         }
-        let mut arguments = step.clone();
-        if let Some(object) = arguments.as_object_mut() {
-            object.remove("type");
-            if let Some(target) = &prepared_step.semantic_ref_target {
-                for key in [
-                    "ref",
-                    "ref_ordinal",
-                    "refOrdinal",
-                    "label",
-                    "role",
-                    "window_id",
-                    "windowId",
-                ] {
-                    object.remove(key);
-                }
-                if let Some(target_object) = target.as_object() {
-                    for (key, value) in target_object {
-                        object.insert(key.clone(), value.clone());
-                    }
-                }
-            }
-        }
-        match call_simple_tool(prepared_step.tool_name, &arguments, thread).await {
+        match call_simple_tool(
+            prepared_step.tool_name,
+            &prepared_step.arguments,
+            thread,
+        )
+        .await
+        {
             Ok(value) => {
                 // The window the last successful step touched scopes the
                 // closing state read.
@@ -7436,6 +7662,15 @@ mod computer_tool_guidance_tests {
         .unwrap();
     }
 
+    /// The same listing for an unscoped batch: seed the thread-local anonymous
+    /// element table directly so refs resolve without needing a caller thread.
+    fn mint_anonymous_ref_resolution_table() {
+        let tree = ref_resolution_tree();
+        let root = tree.get("root").cloned().unwrap_or(Value::Null);
+        let elements = actionable_elements(&root, Some("w1"));
+        sync_element_refs(&element_scope_key(None), elements);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn ref_target_resolves_recorded_identity_and_duplicate_ordinal() {
         let _guard = NativeMockGuard::new();
@@ -8292,5 +8527,442 @@ mod computer_tool_guidance_tests {
                 .unwrap_err();
             assert!(error.contains(expected), "unexpected error: {error}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_target_kinds_bind_refs_before_earlier_batch_steps() {
+        let _guard = NativeMockGuard::new();
+        mint_anonymous_ref_resolution_table();
+        set_native_test_response(
+            "computer.performAction",
+            Ok(json!({"computerId": "desktop", "windowId": "w1"})),
+        );
+        set_native_test_response(
+            "computer.setValue",
+            Ok(json!({"computerId": "desktop", "windowId": "w1"})),
+        );
+        set_native_test_response(
+            "computer.drag",
+            Ok(json!({"computerId": "desktop", "windowId": "w1"})),
+        );
+        let scope_key = element_scope_key(None);
+        let mutated = std::cell::Cell::new(false);
+        set_native_test_handler("computer.getState", move |_| {
+            if !mutated.replace(true) {
+                let mut state = computer_element_state()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(table) = state.tables.get_mut(&scope_key) {
+                    table.entries.insert(
+                        2,
+                        ActionableElementRef {
+                            label: "Moved".into(),
+                            role: "AXButton".into(),
+                            window_id: "w1".into(),
+                            ordinal: 0,
+                        },
+                    );
+                }
+            }
+            Ok(ref_resolution_tree())
+        });
+
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {"type": "get_state", "window_id": "w1"},
+                    {"type": "click", "ref": 2},
+                    {"type": "type_text", "typing_mode": "semantic", "ref": 1, "text": "hi"},
+                    {"type": "drag", "from": {"ref": 2}, "to": {"ref": 1}}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch["completed"], json!(4));
+        assert_eq!(batch["stopped"], json!(false));
+
+        // Every bound target used the identity prepared before step zero ran,
+        // even though the earlier get_state step repointed ref 2.
+        let click = native_test_payload("computer.performAction").unwrap();
+        assert_eq!(click["label"], json!("Search"));
+        assert_eq!(click["role"], json!("AXTextField"));
+        assert_eq!(click["windowId"], json!("w1"));
+        assert_eq!(click["refOrdinal"], json!(0));
+        assert_eq!(click["action"], json!("press"));
+        assert!(click.get("ref").is_none());
+
+        let typed = native_test_payload("computer.setValue").unwrap();
+        assert_eq!(typed["label"], json!("Save"));
+        assert_eq!(typed["role"], json!("AXButton"));
+        assert_eq!(typed["refOrdinal"], json!(1));
+        assert_eq!(typed["value"], json!("hi"));
+        assert!(typed.get("ref").is_none());
+
+        let drag = native_test_payload("computer.drag").unwrap();
+        assert_eq!(drag["from"]["label"], json!("Search"));
+        assert_eq!(drag["from"]["role"], json!("AXTextField"));
+        assert_eq!(drag["from"]["refOrdinal"], json!(0));
+        assert_eq!(drag["from"]["windowId"], json!("w1"));
+        assert!(drag["from"].get("ref").is_none());
+        assert_eq!(drag["to"]["label"], json!("Save"));
+        assert_eq!(drag["to"]["role"], json!("AXButton"));
+        assert_eq!(drag["to"]["refOrdinal"], json!(1));
+        assert!(drag["to"].get("ref").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_target_claims_and_malformed_shapes_fail_before_dispatch() {
+        let _guard = NativeMockGuard::new();
+        mint_anonymous_ref_resolution_table();
+        let dispatched = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let probe = std::rc::Rc::clone(&dispatched);
+        set_native_test_handler("computer.setValue", move |_| {
+            probe.set(probe.get() + 1);
+            Ok(json!({"computerId": "desktop", "windowId": "w1"}))
+        });
+        let cases: Vec<(Value, &str)> = vec![
+            (
+                json!({"type": "click", "ref": 2, "label": "Save"}),
+                "ref 2 is the AXTextField \"Search\", not \"Save\"",
+            ),
+            (
+                json!({"type": "click", "ref": 2, "role": "AXButton"}),
+                "ref 2 is a AXTextField, not \"AXButton\"",
+            ),
+            (
+                json!({"type": "click", "ref": 2, "x": 5}),
+                "A ref target takes no x/y; it names an element from the elements listing.",
+            ),
+            (
+                json!({"type": "type_text", "typing_mode": "semantic", "ref": 2, "text": "hi", "label": "Save"}),
+                "ref 2 is the AXTextField \"Search\", not \"Save\"",
+            ),
+            (
+                json!({"type": "press_key", "key": "enter", "ref": 2, "label": "Save"}),
+                "ref 2 is the AXTextField \"Search\", not \"Save\"",
+            ),
+            (
+                json!({"type": "scroll", "ref": 2, "role": "AXButton", "delta_y": 10}),
+                "ref 2 is a AXTextField, not \"AXButton\"",
+            ),
+            (
+                json!({"type": "wait", "ref": 2, "label": "Save", "duration_ms": 0}),
+                "ref 2 is the AXTextField \"Search\", not \"Save\"",
+            ),
+            (
+                json!({"type": "drag", "from": {"ref": 2, "label": "Save"}, "to": {"x": 1, "y": 2}}),
+                "ref 2 is the AXTextField \"Search\", not \"Save\"",
+            ),
+            (
+                json!({"type": "drag", "from": {"x": 1, "y": 2}, "to": {"ref": 1, "refOrdinal": 0}}),
+                "ref 1 is duplicate 2 of its label, not 1",
+            ),
+            (
+                json!({"type": "drag", "from": {"x": 1, "y": 2}}),
+                "Missing required argument \"to\".",
+            ),
+            (
+                json!({"type": "drag", "from": "nope", "to": {"x": 1, "y": 2}}),
+                "Argument \"from\" must be an object.",
+            ),
+            (
+                json!({"type": "press_key", "key": "enter", "if_element": {"ref": 2, "label": "Save"}}),
+                "ref 2 is the AXTextField \"Search\", not \"Save\"",
+            ),
+            (
+                json!({"type": "press_key", "key": "enter", "unless_element": {"ref": 2, "window_id": "w2"}}),
+                "ref 2 is in window \"w1\", not \"w2\"",
+            ),
+            (
+                json!({"type": "press_key", "key": "enter", "if_element": [1]}),
+                "\"if_element\" must be an object",
+            ),
+            (
+                json!({"type": "press_key", "key": "enter", "if_element": {"label": 42}}),
+                "Argument \"label\" must be a non-empty string.",
+            ),
+            (
+                json!({"type": "click", "typo": true}),
+                "Step 1 (click): unknown field \"typo\".",
+            ),
+        ];
+        for (bad_step, expected) in cases {
+            let error = computer_batch(
+                &json!({
+                    "steps": [
+                        {
+                            "type": "set_value",
+                            "label": "Search",
+                            "role": "AXTextField",
+                            "window_id": "w1",
+                            "value": "probe"
+                        },
+                        bad_step
+                    ]
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains(expected),
+                "expected {expected:?}, got {error:?}"
+            );
+            assert_eq!(
+                dispatched.get(),
+                0,
+                "step zero dispatched before validation: {error}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_ref_conditions_bind_identity_and_evaluate_live_state() {
+        let _guard = NativeMockGuard::new();
+        let thread = "thread-batch-condition-ref";
+        mint_ref_resolution_table(thread).await;
+        fn condition_tree(search: bool) -> Value {
+            let children = if search {
+                json!([{
+                    "role": "AXTextField",
+                    "label": "Search",
+                    "windowId": "w1",
+                    "onScreen": true,
+                    "children": []
+                }])
+            } else {
+                json!([{
+                    "role": "AXButton",
+                    "label": "Other",
+                    "windowId": "w1",
+                    "onScreen": true,
+                    "children": []
+                }])
+            };
+            json!({
+                "windowId": "w1",
+                "root": {
+                    "role": "AXWindow",
+                    "windowId": "w1",
+                    "onScreen": true,
+                    "children": children
+                }
+            })
+        }
+        let scope_key = element_scope_key(Some(thread));
+        let calls = std::cell::Cell::new(0usize);
+        set_native_test_handler("computer.getState", move |_| {
+            let call = calls.get();
+            calls.set(call + 1);
+            if call == 0 {
+                let mut state = computer_element_state()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(table) = state.tables.get_mut(&scope_key) {
+                    table.entries.insert(
+                        2,
+                        ActionableElementRef {
+                            label: "Moved".into(),
+                            role: "AXButton".into(),
+                            window_id: "w1".into(),
+                            ordinal: 0,
+                        },
+                    );
+                }
+                return Ok(condition_tree(false));
+            }
+            match call {
+                1 => Ok(condition_tree(true)),
+                2 => Ok(condition_tree(false)),
+                3 => Ok(condition_tree(true)),
+                _ => Ok(condition_tree(true)),
+            }
+        });
+        let values = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let recorded = std::rc::Rc::clone(&values);
+        set_native_test_handler("computer.setValue", move |payload| {
+            recorded.borrow_mut().push(
+                payload
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            Ok(json!({"computerId": "desktop", "windowId": "w1", "ok": true}))
+        });
+
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {"type": "get_state", "window_id": "w1"},
+                    {
+                        "type": "set_value",
+                        "label": "Search",
+                        "role": "AXTextField",
+                        "window_id": "w1",
+                        "value": "one",
+                        "if_element": {"ref": 2}
+                    },
+                    {
+                        "type": "set_value",
+                        "label": "Search",
+                        "role": "AXTextField",
+                        "window_id": "w1",
+                        "value": "two",
+                        "if_element": {"ref": 2}
+                    },
+                    {
+                        "type": "set_value",
+                        "label": "Search",
+                        "role": "AXTextField",
+                        "window_id": "w1",
+                        "value": "three",
+                        "unless_element": {"ref": 2}
+                    }
+                ]
+            }),
+            Some(thread),
+        )
+        .await
+        .unwrap();
+
+        // The ref bound to "Search" before step zero still names that identity
+        // after step zero repoints ref 2, and presence is evaluated live: the
+        // second check sees Search, the third does not, the fourth sees it.
+        assert_eq!(values.borrow().join(","), "one");
+        assert_eq!(batch["completed"], json!(2));
+        assert_eq!(batch["skipped"], json!(2));
+        let steps = batch["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0]["ok"], json!(true));
+        assert_eq!(steps[1]["ok"], json!(true));
+        assert_eq!(steps[1]["result"]["ok"], json!(true));
+        assert!(steps[1].get("skipped").is_none());
+        assert_eq!(steps[2]["skipped"], json!(true));
+        assert_eq!(steps[2]["skippedReason"], json!("if_element_absent"));
+        assert_eq!(steps[3]["skipped"], json!(true));
+        assert_eq!(steps[3]["skippedReason"], json!("unless_element_present"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_label_and_role_only_conditions_stay_live() {
+        let _guard = NativeMockGuard::new();
+        fn condition_tree(ready: bool) -> Value {
+            let children = if ready {
+                json!([{
+                    "role": "AXButton",
+                    "label": "Ready",
+                    "windowId": "w1",
+                    "onScreen": true,
+                    "children": []
+                }])
+            } else {
+                json!([{
+                    "role": "AXButton",
+                    "label": "Waiting",
+                    "windowId": "w1",
+                    "onScreen": true,
+                    "children": []
+                }])
+            };
+            json!({
+                "windowId": "w1",
+                "root": {
+                    "role": "AXWindow",
+                    "windowId": "w1",
+                    "onScreen": true,
+                    "children": children
+                }
+            })
+        }
+        let calls = std::cell::Cell::new(0usize);
+        set_native_test_handler("computer.getState", move |_| {
+            let call = calls.get();
+            calls.set(call + 1);
+            Ok(condition_tree(call == 1 || call == 2))
+        });
+        let pressed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let recorded = std::rc::Rc::clone(&pressed);
+        set_native_test_handler("computer.pressKey", move |payload| {
+            recorded.borrow_mut().push(
+                payload
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            Ok(json!({"computerId": "desktop", "windowId": "w1", "ok": true}))
+        });
+
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {
+                        "type": "press_key",
+                        "key": "a",
+                        "if_element": {"label": "Ready", "role": "AXButton", "window_id": "w1"}
+                    },
+                    {
+                        "type": "press_key",
+                        "key": "b",
+                        "if_element": {"label": "Ready", "role": "AXButton", "window_id": "w1"}
+                    },
+                    {
+                        "type": "press_key",
+                        "key": "c",
+                        "unless_element": {"label": "Ready", "role": "AXButton", "window_id": "w1"}
+                    }
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Checks see absent, then present, then present in live state order.
+        assert_eq!(pressed.borrow().join(","), "b");
+        let steps = batch["steps"].as_array().unwrap();
+        assert_eq!(steps[0]["skippedReason"], json!("if_element_absent"));
+        assert!(steps[1].get("skipped").is_none());
+        assert_eq!(steps[1]["result"]["ok"], json!(true));
+        assert_eq!(steps[2]["skippedReason"], json!("unless_element_present"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_label_and_role_action_target_is_not_prebound() {
+        let _guard = NativeMockGuard::new();
+        let thread = "thread-batch-label-live";
+        mint_ref_resolution_table(thread).await;
+        set_native_test_response(
+            "computer.performAction",
+            Ok(json!({"computerId": "desktop", "windowId": "w1"})),
+        );
+        set_native_test_response("computer.getState", Ok(ref_resolution_tree()));
+
+        let batch = computer_batch(
+            &json!({
+                "steps": [{
+                    "type": "click",
+                    "label": "Search",
+                    "role": "AXTextField",
+                    "window_id": "w1"
+                }]
+            }),
+            Some(thread),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch["completed"], json!(1));
+        let payload = native_test_payload("computer.performAction").unwrap();
+        assert_eq!(payload["label"], json!("Search"));
+        assert_eq!(payload["role"], json!("AXTextField"));
+        assert_eq!(payload["windowId"], json!("w1"));
+        assert_eq!(payload["action"], json!("press"));
+        // A label/role-only target stays a live semantic selector rather than
+        // inheriting the duplicate ordinal of a same-labelled listed ref.
+        assert!(payload.get("refOrdinal").is_none());
+        assert!(payload.get("ref").is_none());
     }
 }
