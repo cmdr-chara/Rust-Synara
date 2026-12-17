@@ -367,6 +367,18 @@ fn finite_counter(row: &Value, key: &str) -> Option<f64> {
     member(row, key).as_f64().filter(|v| v.is_finite())
 }
 
+fn non_negative_counter(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|x| x.is_finite() && *x >= 0.0)
+}
+
+/// `tokenAccountingVersion = 1` in upstream SQLite JSON comparisons.
+fn token_accounting_version_is_one(payload: &Value) -> bool {
+    member(payload, "tokenAccountingVersion")
+        .as_f64()
+        .filter(|v| v.is_finite())
+        == Some(1.0)
+}
+
 fn resolve_pm(row: &Value, fb: &Value) -> (Option<String>, Option<String>, Option<String>) {
     let stamped = str_field(row, "provider");
     let fb_provider = str_field(fb, "provider");
@@ -1344,13 +1356,33 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
         }
     };
 
+    let from_ms = date_parse_ms(&Value::String(from.clone()));
+    let to_ms = date_parse_ms(&Value::String(to.clone()));
+    let in_window = |ms: f64| ms.is_finite() && ms >= from_ms && ms < to_ms;
+    let mut claude_legacy_usage: HashMap<String, f64> = HashMap::new();
+    for row in query_rows(
+        conn,
+        "SELECT thread_id AS threadId, turn_id AS turnId, tokens \
+         FROM profile_stats_claude_legacy_usage",
+    ) {
+        if let (Some(thread), Some(turn)) = (
+            s(member(&row, "threadId")),
+            s(member(&row, "turnId")),
+        ) {
+            claude_legacy_usage.insert(
+                format!("{thread}\u{0}{turn}"),
+                n(member(&row, "tokens")),
+            );
+        }
+    }
+
     // Token rows: quarter-hour buckets over all-origins deltas + Claude usage.
     let mut token_rows: Vec<Value> = Vec::new();
     for (thread, fb, rows) in token_activity_rows(conn, &turn_sel, &selections) {
         let (pid, title) = project_of(&thread);
         for d in token_deltas(&rows, &fb) {
             let ms = date_parse_ms(&d.created_at);
-            if !ms.is_finite() {
+            if !in_window(ms) {
                 continue;
             }
             token_rows.push(json!({
@@ -1389,19 +1421,34 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
         let (pid, title) = project_of(&thread);
         let key = format!("{}\u{0}{}", thread, s(member(&row, "turnId")).unwrap_or(""));
         let ms = turn_sel.get(&key).cloned().unwrap_or(Value::Null);
-        let payload_provider = s(member(&payload, "provider")).unwrap_or("").to_string();
-        let provider = s(member(&payload, "provider"))
-            .map(str::to_string)
-            .or_else(|| str_field(&ms, "provider"))
+        let fb = selections
+            .get(&thread)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let payload_provider = match member(&payload, "provider") {
+            Value::Null => None,
+            Value::String(provider) => Some(provider.clone()),
+            _ => Some(String::new()),
+        };
+        let provider_column = str_field(&ms, "provider")
+            .or_else(|| str_field(&fb, "provider"))
             .unwrap_or_else(|| "unknown".into());
+        let provider = payload_provider
+            .clone()
+            .or_else(|| str_field(&ms, "provider"))
+            .or_else(|| str_field(&fb, "provider"))
+            .unwrap_or_else(|| "unknown".into());
+        let payload_provider_key = payload_provider.clone().unwrap_or_default();
+        let version_one = token_accounting_version_is_one(&payload);
         // `totalCostUsd` is one turn's cost; `cumulativeCostUsd` (ACP, Cursor)
         // is a running session total, so each turn costs its increase over the
         // same provider's previous total in the thread.
-        let cost = if let Some(cumulative) = member(&payload, "cumulativeCostUsd")
+        let cumulative_cost = member(&payload, "cumulativeCostUsd")
             .as_f64()
-            .filter(|value| value.is_finite())
-        {
-            let cost_key = (thread.clone(), payload_provider);
+            .filter(|value| value.is_finite());
+        let is_cumulative = cumulative_cost.is_some();
+        let cost = if let Some(cumulative) = cumulative_cost {
+            let cost_key = (thread.clone(), payload_provider_key);
             let delta = match latest_cumulative_cost.get(&cost_key) {
                 Some(previous) if cumulative >= *previous => cumulative - *previous,
                 _ => cumulative,
@@ -1409,56 +1456,172 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
             latest_cumulative_cost.insert(cost_key, cumulative);
             Some(delta)
         } else {
-            member(&payload, "totalCostUsd").as_f64()
+            member(&payload, "totalCostUsd")
+                .as_f64()
+                .filter(|value| value.is_finite())
         };
-        if let Some(cost) = cost.filter(|cost| cost.is_finite() && *cost > 0.0) {
-            let hour_ms = date_parse_ms(&created_at);
-            if hour_ms.is_finite() {
-                cost_rows.push(json!({
-                    "hour": hour_bucket(hour_ms),
-                    "provider": provider,
-                    "model": str_field(&ms, "model").map(Value::String).unwrap_or(Value::Null),
-                    "projectId": pid,
-                    "title": title,
-                    "costUsd": cost,
-                    "turns": 1,
-                }));
+        // Before per-turn accounting (tokenAccountingVersion 1), Claude stored
+        // the SDK's running process total as each turn's cost; summing those
+        // would count earlier turns again. Cumulative rows carry no accounting
+        // version in the upstream cost projection, so they never pass for Claude.
+        let cost_provider = if is_cumulative {
+            provider_column.as_str()
+        } else {
+            payload_provider
+                .as_deref()
+                .unwrap_or(provider_column.as_str())
+        };
+        let claude_cost_excluded =
+            cost_provider == "claudeAgent" && (is_cumulative || !version_one);
+        if !claude_cost_excluded {
+            if let Some(cost) = cost.filter(|cost| *cost > 0.0) {
+                let hour_ms = date_parse_ms(&created_at);
+                if in_window(hour_ms) {
+                    cost_rows.push(json!({
+                        "hour": hour_bucket(hour_ms),
+                        "provider": provider,
+                        "model": str_field(&ms, "model")
+                            .or_else(|| str_field(&fb, "model"))
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
+                        "projectId": pid,
+                        "title": title,
+                        "costUsd": cost,
+                        "turns": 1,
+                    }));
+                }
             }
         }
-        // Claude per-model usage as token rows with full input/output splits.
-        if let Some(usage) = member(&payload, "modelUsage").as_object() {
-            for (model, u) in usage {
-                let num = |k: &str| finite_counter(u, k).unwrap_or(0.0);
-                let input = num("inputTokens");
-                let output = num("outputTokens");
-                let cache_read = num("cacheReadInputTokens");
-                let cache_write = num("cacheCreationInputTokens");
-                let total = num("totalTokens");
-                let tokens = if total > 0.0 {
-                    total
-                } else {
-                    input + output + cache_read + cache_write
-                };
-                if tokens <= 0.0 {
-                    continue;
+        // Claude token rows: versioned modelUsage first, with retained per-turn
+        // main-loop usage as the fallback when no positive model row exists.
+        let fallback_model = str_field(&ms, "model").unwrap_or_else(|| {
+            let thread_provider = member(&fb, "provider");
+            let same_provider = member(&payload, "provider").is_null()
+                || member(&payload, "provider").as_str() == thread_provider.as_str();
+            if same_provider {
+                str_field(&fb, "model").unwrap_or_else(|| "unknown".into())
+            } else {
+                "unknown".into()
+            }
+        });
+        let mut claude_models: Vec<(String, f64, f64)> = Vec::new();
+        if version_one {
+            if let Some(usage) = member(&payload, "modelUsage").as_object() {
+                for (model, u) in usage {
+                    let input = non_negative_counter(member(u, "inputTokens")).unwrap_or(0.0);
+                    let output = non_negative_counter(member(u, "outputTokens")).unwrap_or(0.0);
+                    let cache_read =
+                        non_negative_counter(member(u, "cacheReadInputTokens")).unwrap_or(0.0);
+                    let cache_write =
+                        non_negative_counter(member(u, "cacheCreationInputTokens")).unwrap_or(0.0);
+                    let total = non_negative_counter(member(u, "totalTokens"))
+                        .filter(|total| *total > 0.0);
+                    let tokens = total.unwrap_or(input + output + cache_read + cache_write);
+                    if tokens <= 0.0 {
+                        continue;
+                    }
+                    let name = if model.trim().is_empty() {
+                        fallback_model.clone()
+                    } else {
+                        model.clone()
+                    };
+                    claude_models.push((name, tokens, cache_read));
                 }
-                token_rows.push(json!({
-                    "hour": hour_bucket(date_parse_ms(&created_at)),
-                    "provider": s(member(&payload, "provider"))
-                        .map(str::to_string)
-                        .or_else(|| str_field(&ms, "provider"))
-                        .unwrap_or_else(|| "claudeAgent".into()),
-                    "model": model,
-                    "projectId": pid,
-                    "title": title,
-                    "origin": origin_str(&str_field(&ms, "dispatchOrigin").unwrap_or_default()),
-                    "tokens": tokens,
-                    "cacheTokens": cache_read,
-                    "splitTokens": tokens,
-                    "splitCacheTokens": cache_read,
-                    "cacheWriteTokens": cache_write,
-                    "outputTokens": output,
-                }));
+            }
+        }
+        if provider == "claudeAgent" {
+            let hour_ms = date_parse_ms(&created_at);
+            if in_window(hour_ms) {
+                let hour = hour_bucket(hour_ms);
+                let origin =
+                    origin_str(&str_field(&ms, "dispatchOrigin").unwrap_or_default());
+                if claude_models.is_empty() {
+                    let main_tokens = if version_one {
+                        non_negative_counter(member(&payload, "mainLoopTokens"))
+                            .map(|tokens| tokens.trunc())
+                    } else {
+                        None
+                    }
+                    .or_else(|| claude_legacy_usage.get(&key).copied());
+                    let main_tokens = main_tokens.unwrap_or(0.0);
+                    if main_tokens > 0.0 {
+                        let main_cache = if version_one {
+                            non_negative_counter(member(&payload, "mainLoopCacheReadTokens"))
+                                .map(|tokens| tokens.trunc())
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        token_rows.push(json!({
+                            "hour": hour,
+                            "provider": "claudeAgent",
+                            "model": fallback_model,
+                            "projectId": pid,
+                            "title": title,
+                            "origin": origin,
+                            "tokens": main_tokens,
+                            "cacheTokens": main_cache.min(main_tokens).max(0.0),
+                            "splitTokens": 0,
+                            "splitCacheTokens": 0,
+                            "cacheWriteTokens": 0,
+                            "outputTokens": 0,
+                        }));
+                    }
+                } else {
+                    for (model, tokens, cache_read) in &claude_models {
+                        token_rows.push(json!({
+                            "hour": hour,
+                            "provider": "claudeAgent",
+                            "model": model,
+                            "projectId": pid,
+                            "title": title,
+                            "origin": origin,
+                            "tokens": tokens,
+                            "cacheTokens": cache_read,
+                            "splitTokens": 0,
+                            "splitCacheTokens": 0,
+                            "cacheWriteTokens": 0,
+                            "outputTokens": 0,
+                        }));
+                    }
+                }
+            }
+        } else if let Some(usage) = member(&payload, "modelUsage").as_object() {
+            let hour_ms = date_parse_ms(&created_at);
+            if in_window(hour_ms) {
+                for (model, u) in usage {
+                    let num = |k: &str| finite_counter(u, k).unwrap_or(0.0);
+                    let input = num("inputTokens");
+                    let output = num("outputTokens");
+                    let cache_read = num("cacheReadInputTokens");
+                    let cache_write = num("cacheCreationInputTokens");
+                    let total = num("totalTokens");
+                    let tokens = if total > 0.0 {
+                        total
+                    } else {
+                        input + output + cache_read + cache_write
+                    };
+                    if tokens <= 0.0 {
+                        continue;
+                    }
+                    token_rows.push(json!({
+                        "hour": hour_bucket(hour_ms),
+                        "provider": s(member(&payload, "provider"))
+                            .map(str::to_string)
+                            .or_else(|| str_field(&ms, "provider"))
+                            .unwrap_or_else(|| "claudeAgent".into()),
+                        "model": model,
+                        "projectId": pid,
+                        "title": title,
+                        "origin": origin_str(&str_field(&ms, "dispatchOrigin").unwrap_or_default()),
+                        "tokens": tokens,
+                        "cacheTokens": cache_read,
+                        "splitTokens": tokens,
+                        "splitCacheTokens": cache_read,
+                        "cacheWriteTokens": cache_write,
+                        "outputTokens": output,
+                    }));
+                }
             }
         }
     }
@@ -1487,6 +1650,44 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
             "projectId": pid,
             "title": title,
             "origin": origin_str(&str_field(&row, "dispatchOrigin").unwrap_or_default()),
+            "tokens": n(member(&row, "tokens")).max(0.0),
+            "cacheTokens": 0,
+            "splitTokens": 0,
+            "splitCacheTokens": 0,
+            "cacheWriteTokens": 0,
+            "outputTokens": 0,
+        }));
+    }
+    // Pre-Claude-accounting archive: only versioned Claude rows are trusted.
+    for row in query_rows(
+        conn,
+        &format!(
+            "SELECT d.created_at AS createdAt, COALESCE(d.provider, 'unknown') AS provider, \
+             COALESCE(d.model, 'unknown') AS model, d.tokens AS tokens, \
+             dt.project_id AS projectId \
+             FROM profile_stats_deleted_tokens d \
+             LEFT JOIN profile_stats_deleted_threads dt ON dt.thread_id = d.thread_id \
+             WHERE d.created_at >= '{from}' AND d.created_at < '{to}' \
+               AND (COALESCE(d.provider, 'unknown') != 'claudeAgent' \
+                 OR d.token_accounting_version = 1)"
+        ),
+    ) {
+        let ms = date_parse_ms(member(&row, "createdAt"));
+        if !ms.is_finite() {
+            continue;
+        }
+        let pid = member(&row, "projectId").clone();
+        let title = s(&pid)
+            .and_then(|id| projects.get(id))
+            .map(|p| member(p, "title").clone())
+            .unwrap_or(Value::Null);
+        token_rows.push(json!({
+            "hour": hour_bucket(ms),
+            "provider": member(&row, "provider"),
+            "model": member(&row, "model"),
+            "projectId": pid,
+            "title": title,
+            "origin": "user",
             "tokens": n(member(&row, "tokens")).max(0.0),
             "cacheTokens": 0,
             "splitTokens": 0,
@@ -1748,6 +1949,259 @@ fn sanitize_handle(basename: &str) -> String {
         .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
         .collect();
     format!("@{}", if slug.is_empty() { "synara" } else { &slug })
+}
+
+#[cfg(test)]
+mod usage_analytics_tests {
+    use super::get_usage_analytics;
+    use rusqlite::params;
+    use serde_json::{Value, json};
+
+    struct HomeGuard {
+        previous: Option<String>,
+        dir: std::path::PathBuf,
+    }
+
+    impl HomeGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}-{}",
+                crate::orchestration_engine::uuid_v4()
+            ));
+            std::fs::create_dir_all(dir.join("userdata")).unwrap();
+            let previous = std::env::var("SYNARA_HOME").ok();
+            unsafe {
+                std::env::set_var("SYNARA_HOME", &dir);
+            }
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            crate::migrations::run_pending(&conn).unwrap();
+            Self { previous, dir }
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => unsafe { std::env::set_var("SYNARA_HOME", value) },
+                None => unsafe { std::env::remove_var("SYNARA_HOME") },
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn insert_turn_start(
+        conn: &rusqlite::Connection,
+        sequence: i64,
+        thread: &str,
+        turn: &str,
+        provider: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json) \
+             VALUES (?1,'thread',?2,?3,'thread.turn-start-requested',?4,NULL,NULL,NULL,'user',?5,'{}')",
+            params![
+                format!("start-{sequence}"),
+                thread,
+                sequence,
+                "2026-01-01T00:00:00.000Z",
+                json!({
+                    "turnId": turn,
+                    "dispatchOrigin": "user",
+                    "modelSelection": {"provider": provider, "model": "claude-sonnet"},
+                })
+                .to_string(),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_completed(
+        conn: &rusqlite::Connection,
+        sequence: i64,
+        thread: &str,
+        turn: &str,
+        created_at: &str,
+        payload: Value,
+    ) {
+        conn.execute(
+            "INSERT INTO projection_thread_activities \
+             (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
+             VALUES (?1,?2,?3,'info','turn.completed','turn completed',?4,?5,?6)",
+            params![
+                format!("completed-{sequence}"),
+                thread,
+                turn,
+                payload.to_string(),
+                created_at,
+                sequence,
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn claude_usage_accounting_requires_token_accounting_version_one() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-usage-accounting");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            conn.execute(
+                "INSERT INTO projection_projects \
+                 (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+                 VALUES ('project-1','project','Project','/repo/project','[]','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_threads \
+                 (thread_id, project_id, title, created_at, updated_at, model_selection_json) \
+                 VALUES ('thread-1','project-1','Thread','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',?1)",
+                [json!({"provider":"claudeAgent","model":"claude-sonnet"}).to_string()],
+            )
+            .unwrap();
+            for (index, turn) in ["turn-1", "turn-2", "turn-3", "turn-4", "turn-5", "turn-6", "turn-7"]
+                .iter()
+                .enumerate()
+            {
+                insert_turn_start(
+                    &conn,
+                    index as i64 + 1,
+                    "thread-1",
+                    turn,
+                    if *turn == "turn-6" { "cursor" } else { "claudeAgent" },
+                );
+            }
+            insert_completed(
+                &conn,
+                1,
+                "thread-1",
+                "turn-1",
+                "2026-01-01T00:01:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "totalCostUsd": 0.5,
+                    "modelUsage": {
+                        "claude-sonnet": {
+                            "inputTokens": 10,
+                            "outputTokens": 5,
+                            "cacheReadInputTokens": 4,
+                            "cacheCreationInputTokens": 3
+                        }
+                    }
+                }),
+            );
+            insert_completed(
+                &conn,
+                2,
+                "thread-1",
+                "turn-2",
+                "2026-01-01T00:02:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "totalCostUsd": 2.0,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 100}}
+                }),
+            );
+            insert_completed(
+                &conn,
+                3,
+                "thread-1",
+                "turn-3",
+                "2026-01-01T00:03:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 2,
+                    "totalCostUsd": 3.0,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 200}}
+                }),
+            );
+            insert_completed(
+                &conn,
+                4,
+                "thread-1",
+                "turn-4",
+                "2026-01-01T00:20:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "mainLoopTokens": 70,
+                    "mainLoopCacheReadTokens": 30
+                }),
+            );
+            insert_completed(
+                &conn,
+                5,
+                "thread-1",
+                "turn-5",
+                "2026-01-01T00:21:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "cumulativeCostUsd": 2.0
+                }),
+            );
+            insert_completed(
+                &conn,
+                6,
+                "thread-1",
+                "turn-6",
+                "2026-01-01T00:22:00.000Z",
+                json!({"provider": "cursor", "totalCostUsd": 1.5}),
+            );
+            insert_completed(
+                &conn,
+                7,
+                "thread-1",
+                "turn-7",
+                "2026-01-01T02:00:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "totalCostUsd": 9.0,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 900}}
+                }),
+            );
+        }
+
+        let out = get_usage_analytics(&json!({
+            "from": "2026-01-01T00:00:00.000Z",
+            "to": "2026-01-01T01:00:00.000Z",
+        }))
+        .expect("usage analytics");
+        let tokens = out["tokens"].as_array().expect("token rows");
+        let claude_tokens: Vec<&Value> = tokens
+            .iter()
+            .filter(|row| row["provider"] == "claudeAgent")
+            .collect();
+        assert_eq!(claude_tokens.len(), 2, "only versioned Claude rows count: {tokens:?}");
+        assert_eq!(claude_tokens[0]["tokens"], json!(22));
+        assert_eq!(claude_tokens[0]["cacheReadTokens"], json!(4));
+        assert_eq!(claude_tokens[1]["tokens"], json!(70));
+        assert_eq!(claude_tokens[1]["cacheReadTokens"], json!(30));
+        assert!(
+            tokens.iter().all(|row| row["tokens"] != 900),
+            "rows outside the requested window are excluded: {tokens:?}"
+        );
+
+        let costs = out["costs"].as_array().expect("cost rows");
+        let claude_cost: f64 = costs
+            .iter()
+            .filter(|row| row["provider"] == "claudeAgent")
+            .map(|row| row["costUsd"].as_f64().unwrap_or(0.0))
+            .sum();
+        let cursor_cost: f64 = costs
+            .iter()
+            .filter(|row| row["provider"] == "cursor")
+            .map(|row| row["costUsd"].as_f64().unwrap_or(0.0))
+            .sum();
+        assert_eq!(claude_cost, 0.5, "unversioned/newer/cumulative Claude costs excluded: {costs:?}");
+        assert_eq!(cursor_cost, 1.5, "non-Claude costs still count: {costs:?}");
+    }
 }
 
 #[cfg(test)]
