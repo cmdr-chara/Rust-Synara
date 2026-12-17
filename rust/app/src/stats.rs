@@ -3,6 +3,7 @@
 //! exclusive lock). Aggregation logic lives in the ported `*-rs` crates; this
 //! module owns the SQL and the row shaping.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -214,6 +215,122 @@ fn iso_of(ms: f64) -> String {
         (sod / 1000) % 60,
         sod % 1000
     )
+}
+
+const HEATMAP_WINDOW_DAYS: i64 = 274;
+
+fn add_days_iso(day: &str, delta: i64) -> String {
+    let ms = date_parse_ms(&Value::String(format!("{day}T00:00:00Z"))) + delta as f64 * 86_400_000.0;
+    local_day(ms, 0.0).0
+}
+
+fn weekday_of(day: &str) -> i64 {
+    let ms = date_parse_ms(&Value::String(format!("{day}T00:00:00Z")));
+    local_day(ms, 0.0).1
+}
+
+fn percent1(part: f64, total: f64) -> f64 {
+    if total > 0.0 {
+        ((part / total) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    }
+}
+
+/// Approximation of JS `localeCompare` for the short ASCII provider, instance
+/// and model identifiers sorted by the profile token models list.
+fn compare_text(left: &str, right: &str) -> Ordering {
+    let mut left_chars = left.chars();
+    let mut right_chars = right.chars();
+    loop {
+        match (left_chars.next(), right_chars.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(l), Some(r)) => {
+                let l_lower: String = l.to_lowercase().collect();
+                let r_lower: String = r.to_lowercase().collect();
+                let ord = l_lower.cmp(&r_lower);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                if l != r {
+                    if l.is_uppercase() != r.is_uppercase() {
+                        return if l.is_uppercase() {
+                            Ordering::Greater
+                        } else {
+                            Ordering::Less
+                        };
+                    }
+                    return l.cmp(&r);
+                }
+            }
+        }
+    }
+}
+
+fn normalize_provider_instance_id(value: Option<&str>) -> String {
+    let Some(raw) = value else {
+        return "unknown".to_string();
+    };
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if trimmed.is_empty() || trimmed.chars().count() > 64 {
+        return "unknown".to_string();
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return "unknown".to_string();
+    };
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return "unknown".to_string();
+    }
+    trimmed.to_string()
+}
+
+fn normalized_model(value: Option<String>) -> String {
+    let Some(raw) = value else {
+        return "unknown".to_string();
+    };
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_heatmap(count_by_day: &HashMap<String, (f64, i64)>, today_key: &str) -> Vec<Value> {
+    let window_start = add_days_iso(today_key, -(HEATMAP_WINDOW_DAYS - 1));
+    let mut active_counts: Vec<f64> = count_by_day
+        .iter()
+        .filter(|(day, (count, _))| {
+            day.as_str() >= window_start.as_str()
+                && day.as_str() <= today_key
+                && *count > 0.0
+        })
+        .map(|(_, (count, _))| *count)
+        .collect();
+    active_counts.sort_by(|a, b| a.total_cmp(b));
+
+    let mut heatmap = Vec::with_capacity(HEATMAP_WINDOW_DAYS as usize);
+    for offset in 0..HEATMAP_WINDOW_DAYS {
+        let day = add_days_iso(&window_start, offset);
+        let count = count_by_day.get(&day).map(|(c, _)| *c).unwrap_or(0.0);
+        let weekday = weekday_of(&day);
+        let intensity =
+            profilestats_rs::port::heatmap_intensity(count, active_counts.clone())
+                .unwrap_or(0.0)
+                .max(0.0);
+        heatmap.push(json!({
+            "day": day,
+            "count": count,
+            "weekday": weekday,
+            "intensity": intensity,
+        }));
+    }
+    heatmap
 }
 
 // ── Shared row sources ──────────────────────────────────────────────────────
@@ -1719,12 +1836,13 @@ fn get_profile_token_stats(payload: &Value) -> Result<Value, WsErr> {
         if tokens <= 0.0 {
             continue;
         }
-        lifetime += tokens;
         let ms = date_parse_ms(member(row, "createdAt"));
-        if ms.is_finite() {
-            let (day, weekday) = local_day(ms, offset);
-            by_day.entry(day).or_insert((0.0, weekday)).0 += tokens;
+        if !ms.is_finite() {
+            continue;
         }
+        lifetime += tokens;
+        let (day, weekday) = local_day(ms, offset);
+        by_day.entry(day).or_insert((0.0, weekday)).0 += tokens;
         let provider = profilestats_rs::port::normalize_provider_kind(
             member(row, "provider").clone(),
             Some(member(row, "model").clone()),
@@ -1732,8 +1850,9 @@ fn get_profile_token_stats(payload: &Value) -> Result<Value, WsErr> {
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "unknown".into());
-        let instance = str_field(row, "instanceId").unwrap_or_else(|| "unknown".into());
-        let model = str_field(row, "model").unwrap_or_else(|| "unknown".into());
+        let instance_value = str_field(row, "instanceId");
+        let instance = normalize_provider_instance_id(instance_value.as_deref());
+        let model = normalized_model(str_field(row, "model"));
         match by_model
             .iter_mut()
             .find(|m| m.0 == provider && m.1 == instance && m.2 == model)
@@ -1792,51 +1911,50 @@ fn get_profile_token_stats(payload: &Value) -> Result<Value, WsErr> {
         .collect();
     unavailable.sort();
 
+    let total_provider_tokens: f64 = provider_tokens.iter().map(|p| p.1).sum();
     provider_tokens.sort_by(|a, b| b.1.total_cmp(&a.1));
-    by_model.sort_by(|a, b| b.3.total_cmp(&a.3));
+    by_model.sort_by(|a, b| {
+        b.3.total_cmp(&a.3)
+            .then_with(|| compare_text(&a.0, &b.0))
+            .then_with(|| compare_text(&a.1, &b.1))
+            .then_with(|| compare_text(&a.2, &b.2))
+    });
+    by_model.truncate(8);
     let mut days: Vec<(String, i64, f64)> = by_day
         .iter()
         .map(|(d, (c, w))| (d.clone(), *w, *c))
         .collect();
     days.sort_by(|a, b| a.0.cmp(&b.0));
-    let sorted_active: Vec<f64> = {
-        let mut v: Vec<f64> = days.iter().map(|d| d.2).collect();
-        v.sort_by(|a, b| a.total_cmp(b));
-        v
-    };
-    let heatmap: Vec<Value> = days
-        .iter()
-        .map(|(d, w, c)| {
-            json!({
-                "day": d,
-                "count": c,
-                "weekday": w,
-                "intensity": profilestats_rs::port::heatmap_intensity(*c, sorted_active.clone())
-                    .unwrap_or(0.0)
-                    .max(0.0),
-            })
-        })
-        .collect();
-    let peak = days.iter().max_by(|a, b| a.2.total_cmp(&b.2));
+    let today_key = local_day(now_ms(), offset).0;
+    let heatmap = build_heatmap(&by_day, &today_key);
+    let mut peak: Option<&(String, i64, f64)> = None;
+    for day in &days {
+        if peak.is_none_or(|current| day.2 > current.2) {
+            peak = Some(day);
+        }
+    }
 
-    let available = lifetime > 0.0 || !deltas.is_empty();
+    let available = lifetime > 0.0;
     Ok(json!({
         "available": available,
-        "lifetimeTotalTokens": if lifetime > 0.0 { json!(lifetime) } else { Value::Null },
+        "lifetimeTotalTokens": if available { json!(lifetime) } else { Value::Null },
         "peakDayTokens": peak.map(|p| json!(p.2)).unwrap_or(Value::Null),
         "peakDay": peak.map(|p| json!(p.0)).unwrap_or(Value::Null),
         "providers": provider_tokens.iter().map(|p| json!(p.0)).collect::<Vec<_>>(),
         "unavailableProviders": unavailable,
         "topProvider": provider_tokens.first().map(|p| json!(p.0)).unwrap_or(Value::Null),
-        "topProviderPercent": provider_tokens.first().map(|p| {
-            json!(if lifetime > 0.0 { p.1 / lifetime * 100.0 } else { 0.0 })
-        }).unwrap_or(Value::Null),
+        "topProviderPercent": match provider_tokens.first() {
+            Some(top) if total_provider_tokens > 0.0 => {
+                json!(percent1(top.1, total_provider_tokens))
+            }
+            _ => Value::Null,
+        },
         "models": by_model.iter().map(|(p, i, m, t)| json!({
             "provider": p,
             "instanceId": i,
             "model": m,
             "tokens": t,
-            "percent": if lifetime > 0.0 { t / lifetime * 100.0 } else { 0.0 },
+            "percent": percent1(*t, lifetime),
         })).collect::<Vec<_>>(),
         "heatmapMetric": "tokens",
         "heatmap": heatmap,
@@ -2605,7 +2723,10 @@ fn sanitize_handle(basename: &str) -> String {
 
 #[cfg(test)]
 mod usage_analytics_tests {
-    use super::{get_profile_token_stats, get_usage_analytics};
+    use super::{
+        HEATMAP_WINDOW_DAYS, add_days_iso, build_heatmap, get_profile_token_stats,
+        get_usage_analytics,
+    };
     use rusqlite::params;
     use serde_json::{Value, json};
 
@@ -4503,16 +4624,6 @@ mod usage_analytics_tests {
         get_profile_token_stats(&json!({"utcOffsetMinutes": 0})).expect("profile token stats")
     }
 
-    fn heatmap_day(out: &Value, day: &str) -> Value {
-        out["heatmap"]
-            .as_array()
-            .expect("heatmap")
-            .iter()
-            .find(|row| row["day"] == day)
-            .cloned()
-            .unwrap_or(Value::Null)
-    }
-
     #[test]
     fn profile_token_stats_count_duplicate_child_and_resumed_claude_once() {
         let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
@@ -4718,7 +4829,8 @@ mod usage_analytics_tests {
 
         let stats = profile_token_stats();
         assert_eq!(stats["lifetimeTotalTokens"], json!(450.0), "{stats}");
-        assert_eq!(heatmap_day(&stats, "2026-01-01")["count"], json!(450.0));
+        assert_eq!(stats["peakDay"], json!("2026-01-01"), "{stats}");
+        assert_eq!(stats["peakDayTokens"], json!(450.0), "{stats}");
         assert_eq!(
             stats["models"],
             json!([{
@@ -4851,7 +4963,8 @@ mod usage_analytics_tests {
 
         let stats = profile_token_stats();
         assert_eq!(stats["lifetimeTotalTokens"], json!(29696.0), "{stats}");
-        assert_eq!(heatmap_day(&stats, "2026-01-04")["count"], json!(29696.0));
+        assert_eq!(stats["peakDay"], json!("2026-01-04"), "{stats}");
+        assert_eq!(stats["peakDayTokens"], json!(29696.0), "{stats}");
         let models = stats["models"].as_array().expect("models");
         assert_eq!(models.len(), 2, "{stats}");
         assert_eq!(models[0]["provider"], json!("claudeAgent"));
@@ -5111,6 +5224,8 @@ mod usage_analytics_tests {
 
         let stats = profile_token_stats();
         assert_eq!(stats["lifetimeTotalTokens"], json!(1350.0), "{stats}");
+        assert_eq!(stats["peakDay"], json!("2026-01-01"), "{stats}");
+        assert_eq!(stats["peakDayTokens"], json!(1350.0), "{stats}");
         assert_eq!(
             stats["models"],
             json!([{
@@ -5330,7 +5445,8 @@ mod usage_analytics_tests {
 
         let stats = profile_token_stats();
         assert_eq!(stats["lifetimeTotalTokens"], json!(932.0), "{stats}");
-        assert_eq!(heatmap_day(&stats, "2026-01-01")["count"], json!(932.0));
+        assert_eq!(stats["peakDay"], json!("2026-01-01"), "{stats}");
+        assert_eq!(stats["peakDayTokens"], json!(932.0), "{stats}");
         assert_eq!(
             stats["models"],
             json!([{
@@ -5411,8 +5527,8 @@ mod usage_analytics_tests {
 
         let stats = profile_token_stats();
         assert_eq!(stats["lifetimeTotalTokens"], json!(1370.0), "{stats}");
-        assert_eq!(heatmap_day(&stats, "2026-01-02")["count"], json!(1300.0));
-        assert_eq!(heatmap_day(&stats, "2026-01-03")["count"], json!(70.0));
+        assert_eq!(stats["peakDay"], json!("2026-01-02"), "{stats}");
+        assert_eq!(stats["peakDayTokens"], json!(1300.0), "{stats}");
         let models = stats["models"].as_array().expect("models");
         let codex = models
             .iter()
@@ -5431,6 +5547,277 @@ mod usage_analytics_tests {
         assert!(
             !stats.to_string().contains("9999") && !stats.to_string().contains("500"),
             "unversioned Claude tombstones and unattached legacy rows are excluded: {stats}"
+        );
+    }
+
+    #[test]
+    fn profile_token_stats_build_heatmap_rolls_274_day_window_ending_today() {
+        let today = "2026-06-13";
+        let window_start = add_days_iso(today, -(HEATMAP_WINDOW_DAYS - 1));
+        let yesterday = add_days_iso(today, -1);
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(yesterday.clone(), (10.0, 5));
+        counts.insert(window_start.clone(), (20.0, 0));
+        // Outside the 274-day window: neither a cell nor an active rank input.
+        counts.insert(add_days_iso(today, -HEATMAP_WINDOW_DAYS), (30.0, 0));
+
+        let heatmap = build_heatmap(&counts, today);
+        assert_eq!(heatmap.len(), 274);
+        assert_eq!(heatmap[0]["day"], json!("2025-09-13"));
+        assert_eq!(heatmap[0]["count"], json!(20.0));
+        assert_eq!(heatmap[0]["weekday"], json!(6));
+        assert_eq!(
+            heatmap[0]["intensity"],
+            json!(4.0),
+            "outside-window 30 must not dilute the active-day rank"
+        );
+        assert_eq!(heatmap[273]["day"], json!("2026-06-13"));
+        assert_eq!(heatmap[273]["weekday"], json!(6));
+        assert_eq!(heatmap[273]["count"], json!(0.0));
+        assert_eq!(heatmap[273]["intensity"], json!(0.0));
+        let yesterday_cell = heatmap
+            .iter()
+            .find(|cell| cell["day"] == json!(yesterday))
+            .expect("yesterday cell");
+        assert_eq!(yesterday_cell["count"], json!(10.0));
+        assert_eq!(yesterday_cell["intensity"], json!(2.0));
+    }
+
+    #[test]
+    fn profile_token_stats_orders_caps_and_rounds_models_and_top_provider() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-profile-shaping");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            let rows: [(&str, &str, &str, i64, &str); 11] = [
+                ("codex", "codex", "  m01  ", 1000, "t1"),
+                ("codex", "codex_work", "m04", 400, "t2"),
+                ("codex", "codex", "m05", 300, "t3"),
+                ("codex", "codex", "m06", 200, "t4"),
+                ("codex", "codex", "m07", 100, "t5"),
+                ("codex", "codex", "m08", 50, "t6"),
+                ("codex", "codex", "m09", 25, "t7"),
+                ("codex", "codex", "m10", 10, "t8"),
+                ("claudeAgent", "claudeAgent", "m02", 500, "t9"),
+                ("antigravity", "antigravity", "m03", 600, "t10"),
+                // Empty model + invalid instance normalize to "unknown"; the
+                // unrecognized provider is excluded from the provider ranking.
+                ("weird", "bad id!", "", 300, "t11"),
+            ];
+            for (provider, instance, model, tokens, thread) in rows {
+                conn.execute(
+                    "INSERT INTO profile_stats_deleted_tokens \
+                     (thread_id, created_at, provider, provider_instance_id, tokens, model) \
+                     VALUES (?1, '2026-01-02T10:00:00.000Z', ?2, ?3, ?4, ?5)",
+                    params![thread, provider, instance, tokens, model],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "UPDATE profile_stats_deleted_tokens SET token_accounting_version = 1 \
+                 WHERE provider = 'claudeAgent'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let stats = profile_token_stats();
+        assert_eq!(stats["available"], json!(true), "{stats}");
+        assert_eq!(stats["lifetimeTotalTokens"], json!(3485.0), "{stats}");
+        assert_eq!(stats["peakDay"], json!("2026-01-02"), "{stats}");
+        assert_eq!(stats["peakDayTokens"], json!(3485.0), "{stats}");
+        assert_eq!(
+            stats["providers"],
+            json!(["codex", "antigravity", "claudeAgent"]),
+            "{stats}"
+        );
+        assert_eq!(stats["topProvider"], json!("codex"), "{stats}");
+        assert_eq!(
+            stats["topProviderPercent"],
+            json!(65.5),
+            "provider percent denominator is known-provider tokens (3185), not lifetime (3485): {stats}"
+        );
+        assert_eq!(
+            stats["models"],
+            json!([
+                {
+                    "provider": "codex",
+                    "instanceId": "codex",
+                    "model": "m01",
+                    "tokens": 1000.0,
+                    "percent": 28.7,
+                },
+                {
+                    "provider": "antigravity",
+                    "instanceId": "antigravity",
+                    "model": "m03",
+                    "tokens": 600.0,
+                    "percent": 17.2,
+                },
+                {
+                    "provider": "claudeAgent",
+                    "instanceId": "claudeAgent",
+                    "model": "m02",
+                    "tokens": 500.0,
+                    "percent": 14.3,
+                },
+                {
+                    "provider": "codex",
+                    "instanceId": "codex_work",
+                    "model": "m04",
+                    "tokens": 400.0,
+                    "percent": 11.5,
+                },
+                {
+                    "provider": "codex",
+                    "instanceId": "codex",
+                    "model": "m05",
+                    "tokens": 300.0,
+                    "percent": 8.6,
+                },
+                {
+                    "provider": "unknown",
+                    "instanceId": "unknown",
+                    "model": "unknown",
+                    "tokens": 300.0,
+                    "percent": 8.6,
+                },
+                {
+                    "provider": "codex",
+                    "instanceId": "codex",
+                    "model": "m06",
+                    "tokens": 200.0,
+                    "percent": 5.7,
+                },
+                {
+                    "provider": "codex",
+                    "instanceId": "codex",
+                    "model": "m07",
+                    "tokens": 100.0,
+                    "percent": 2.9,
+                },
+            ]),
+            "{stats}"
+        );
+        assert_eq!(stats["heatmap"].as_array().expect("heatmap").len(), 274);
+    }
+
+    #[test]
+    fn profile_token_stats_model_ties_break_by_provider_instance_and_model() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-profile-ties");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            let rows: [(&str, &str, &str, &str); 5] = [
+                ("codex", "inst-b", "B", "t1"),
+                ("codex", "inst-b", "A", "t2"),
+                ("codex", "inst-b", "a", "t3"),
+                ("codex", "inst-a", "z", "t4"),
+                ("antigravity", "inst-z", "y", "t5"),
+            ];
+            for (provider, instance, model, thread) in rows {
+                conn.execute(
+                    "INSERT INTO profile_stats_deleted_tokens \
+                     (thread_id, created_at, provider, provider_instance_id, tokens, model) \
+                     VALUES (?1, '2026-01-02T10:00:00.000Z', ?2, ?3, 100, ?4)",
+                    params![thread, provider, instance, model],
+                )
+                .unwrap();
+            }
+        }
+
+        let stats = profile_token_stats();
+        let models = stats["models"].as_array().expect("models");
+        let order: Vec<(&str, &str, &str)> = models
+            .iter()
+            .map(|row| {
+                (
+                    row["provider"].as_str().unwrap_or(""),
+                    row["instanceId"].as_str().unwrap_or(""),
+                    row["model"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("antigravity", "inst-z", "y"),
+                ("codex", "inst-a", "z"),
+                ("codex", "inst-b", "a"),
+                ("codex", "inst-b", "A"),
+                ("codex", "inst-b", "B"),
+            ],
+            "{stats}"
+        );
+        assert!(models.iter().all(|row| row["percent"] == json!(20.0)));
+    }
+
+    #[test]
+    fn profile_token_stats_available_requires_positive_lifetime_tokens() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-profile-availability");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            let rows: [(&str, &str, i64); 2] = [
+                // Observed zero tokens and invalid dates are not positive lifetime rows.
+                ("zero-tokens", "2026-01-02T10:00:00.000Z", 0),
+                ("invalid-date", "not-a-date", 100),
+            ];
+            for (thread, created_at, tokens) in rows {
+                conn.execute(
+                    "INSERT INTO profile_stats_deleted_tokens \
+                     (thread_id, created_at, provider, provider_instance_id, tokens, model) \
+                     VALUES (?1, ?2, 'codex', 'codex', ?3, 'gpt-5-codex')",
+                    params![thread, created_at, tokens],
+                )
+                .unwrap();
+            }
+        }
+
+        let stats = profile_token_stats();
+        assert_eq!(stats["available"], json!(false), "{stats}");
+        assert_eq!(stats["lifetimeTotalTokens"], Value::Null, "{stats}");
+        assert_eq!(stats["peakDay"], Value::Null, "{stats}");
+        assert_eq!(stats["peakDayTokens"], Value::Null, "{stats}");
+        assert_eq!(stats["providers"], json!([]), "{stats}");
+        assert_eq!(stats["topProvider"], Value::Null, "{stats}");
+        assert_eq!(stats["topProviderPercent"], Value::Null, "{stats}");
+        assert_eq!(stats["models"], json!([]), "{stats}");
+        let heatmap = stats["heatmap"].as_array().expect("heatmap");
+        assert_eq!(heatmap.len(), 274);
+        assert!(heatmap.iter().all(|cell| cell["count"] == json!(0.0)));
+
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            conn.execute(
+                "INSERT INTO profile_stats_deleted_tokens \
+                 (thread_id, created_at, provider, provider_instance_id, tokens, model) \
+                 VALUES ('positive', '2026-01-02T10:00:00.000Z', 'codex', 'codex', 500, 'gpt-5-codex')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let stats = profile_token_stats();
+        assert_eq!(stats["available"], json!(true), "{stats}");
+        assert_eq!(stats["lifetimeTotalTokens"], json!(500.0), "{stats}");
+        assert_eq!(stats["topProviderPercent"], json!(100.0), "{stats}");
+        assert_eq!(
+            stats["models"],
+            json!([{
+                "provider": "codex",
+                "instanceId": "codex",
+                "model": "gpt-5-codex",
+                "tokens": 500.0,
+                "percent": 100.0,
+            }]),
+            "{stats}"
         );
     }
 }
