@@ -6346,6 +6346,163 @@ pub fn archive_inactive_threads() -> usize {
 /// same write, so a runaway turn cannot grow the table without bound.
 const RUNTIME_EVENTS_RETENTION_PER_THREAD: i64 = 5_000;
 const RUNTIME_EVENTS_PRUNE_INTERVAL: u64 = 64;
+const PROVIDER_RUNTIME_INGRESS_EVENT_MAX_BYTES: usize = 512 * 1024;
+const PROVIDER_RUNTIME_EVENT_MAX_BYTES: usize = 2 * 1024 * 1024;
+const JOURNAL_STRING_LEAF_BUDGET_BYTES: usize = 64 * 1024;
+
+fn truncate_utf8_to_bytes(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
+}
+
+fn shrink_runtime_event_strings(value: &Value) -> Value {
+    match value {
+        Value::String(text) => {
+            Value::String(truncate_utf8_to_bytes(text, JOURNAL_STRING_LEAF_BUDGET_BYTES))
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(shrink_runtime_event_strings).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, leaf)| (key.clone(), shrink_runtime_event_strings(leaf)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn raw_event_marker(raw: &Value, reason: &str, original_bytes: usize) -> Value {
+    let mut compacted_raw = Map::new();
+    if let Some(source) = raw.get("source").and_then(Value::as_str) {
+        compacted_raw.insert("source".to_string(), json!(source));
+    }
+    for key in ["method", "messageType"] {
+        if let Some(value) = raw.get(key).and_then(Value::as_str) {
+            compacted_raw.insert(key.to_string(), json!(value));
+        }
+    }
+    compacted_raw.insert(
+        "payload".to_string(),
+        json!({
+            "synaraTruncated": true,
+            "reason": reason,
+            "originalBytes": original_bytes,
+        }),
+    );
+    Value::Object(compacted_raw)
+}
+
+fn compact_provider_runtime_event_for_ingress(mut event: Value) -> Value {
+    let original_bytes = event.to_string().len();
+    if original_bytes <= PROVIDER_RUNTIME_INGRESS_EVENT_MAX_BYTES {
+        return event;
+    }
+    let raw = event.get("raw").cloned();
+    let Some(raw) = raw else {
+        return event;
+    };
+    let Some(object) = event.as_object_mut() else {
+        return event;
+    };
+    object.insert(
+        "raw".to_string(),
+        raw_event_marker(
+            &raw,
+            "provider runtime event exceeded the callback ingress size limit",
+            original_bytes,
+        ),
+    );
+    event
+}
+
+fn encode_persistable_provider_runtime_event(mut event: Value) -> Result<String, WsErr> {
+    let encoded = event.to_string();
+    if encoded.len() <= PROVIDER_RUNTIME_EVENT_MAX_BYTES {
+        return Ok(encoded);
+    }
+    let original_bytes = encoded.len();
+    let raw = event.get("raw").cloned();
+    let payload = event.get("payload").cloned();
+    let Some(object) = event.as_object_mut() else {
+        return Err(err(
+            "Provider runtime event exceeds the durable journal size limit.",
+        ));
+    };
+    if let Some(payload) = payload {
+        object.insert(
+            "payload".to_string(),
+            shrink_runtime_event_strings(&payload),
+        );
+    }
+    if let Some(raw) = raw {
+        object.insert(
+            "raw".to_string(),
+            raw_event_marker(
+                &raw,
+                "provider runtime event exceeded the durable journal size limit",
+                original_bytes,
+            ),
+        );
+    }
+    let compacted = event.to_string();
+    if compacted.len() <= PROVIDER_RUNTIME_EVENT_MAX_BYTES {
+        Ok(compacted)
+    } else {
+        Err(err(format!(
+            "Provider runtime event exceeds {PROVIDER_RUNTIME_EVENT_MAX_BYTES} bytes after payload truncation and raw compaction."
+        )))
+    }
+}
+
+pub(crate) fn persist_provider_runtime_event_sync(
+    conn: &Connection,
+    event_id: &str,
+    thread_id: &str,
+    turn_id: Option<&str>,
+    event_type: &str,
+    event: Value,
+) -> Result<(), WsErr> {
+    let ingress_compacted = compact_provider_runtime_event_for_ingress(event);
+    let serialized = encode_persistable_provider_runtime_event(ingress_compacted)?;
+    let inserted = conn
+        .execute(
+            "INSERT OR IGNORE INTO provider_runtime_events \
+             (event_id, thread_id, turn_id, event_type, event_json, persisted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event_id,
+                thread_id,
+                turn_id,
+                event_type,
+                serialized,
+                iso_now_ms(),
+            ],
+        )
+        .map_err(|e| err(format!("provider runtime event: {e}")))?;
+    if inserted == 0 {
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT event_json FROM provider_runtime_events WHERE event_id = ?1",
+                params![event_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| err(format!("provider runtime event conflict: {e}")))?;
+        if existing.as_deref() != Some(serialized.as_str()) {
+            return Err(err(format!(
+                "Provider event '{event_id}' was reused with different content."
+            )));
+        }
+    }
+    Ok(())
+}
 
 struct RuntimeEventWrite {
     state_dir: String,

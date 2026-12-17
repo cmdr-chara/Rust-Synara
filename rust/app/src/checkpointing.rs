@@ -13,10 +13,10 @@
 
 use base64::Engine;
 use regex::Regex;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -958,6 +958,407 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
     result
 }
 
+/// Capture the exact pre-turn workspace state under the turn's hidden
+/// turn-start ref. An existing baseline is never moved.
+pub(crate) fn capture_turn_start_baseline(
+    thread_id: &str,
+    turn_id: &str,
+    root: &Path,
+) -> Result<Option<String>, WsErr> {
+    if !is_git_repo(root) {
+        return Ok(None);
+    }
+    let reference = ref_for_turn_start(thread_id, turn_id);
+    capture(root, &reference)
+}
+
+/// Capture a revision-scoped immutable live snapshot for a turn. The revision
+/// hash makes each published snapshot addressable independently; repeating the
+/// capture for the same revision leaves the first commit untouched.
+#[allow(dead_code)]
+pub(crate) fn capture_turn_live_snapshot(
+    thread_id: &str,
+    turn_id: &str,
+    revision: &str,
+    root: &Path,
+) -> Result<Option<String>, WsErr> {
+    if !is_git_repo(root) {
+        return Ok(None);
+    }
+    let reference = ref_for_turn_live(thread_id, turn_id, revision);
+    capture(root, &reference)
+}
+
+#[derive(Clone, Default)]
+struct ParsedDiffSection {
+    path: String,
+    old_path: Option<String>,
+    kind: &'static str,
+    additions: i64,
+    deletions: i64,
+    has_git_header: bool,
+    saw_old_header: bool,
+}
+
+fn decode_diff_quoted_path(value: &str) -> String {
+    let trimmed = value.trim_end_matches('\r');
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                out.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        }
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn diff_marker_path(raw: &str) -> String {
+    let value = raw.split('\t').next().unwrap_or(raw).trim_end();
+    decode_diff_quoted_path(value)
+}
+
+fn read_diff_header_token(input: &str) -> Option<(String, &str)> {
+    let trimmed = input.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let start = trimmed.len() - rest.len();
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((index, ch)) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some((_, next)) => match next {
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    },
+                    None => out.push('\\'),
+                }
+            } else if ch == '"' {
+                return Some((out, &trimmed[start + index + ch.len_utf8()..]));
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    } else {
+        let split = trimmed
+            .find(char::is_whitespace)
+            .unwrap_or(trimmed.len());
+        Some((trimmed[..split].to_string(), &trimmed[split..]))
+    }
+}
+
+fn parse_git_diff_header(rest: &str) -> Option<(String, String)> {
+    let (old_raw, remaining) = read_diff_header_token(rest)?;
+    let (new_raw, _) = read_diff_header_token(remaining)?;
+    let old = old_raw
+        .strip_prefix("a/")
+        .unwrap_or(old_raw.as_str())
+        .to_string();
+    let new = new_raw
+        .strip_prefix("b/")
+        .unwrap_or(new_raw.as_str())
+        .to_string();
+    Some((old, new))
+}
+
+fn diff_range_line_count(range: &str) -> usize {
+    let mut parts = range.splitn(2, ',');
+    let _start = parts.next();
+    parts
+        .next()
+        .and_then(|count| count.parse::<usize>().ok())
+        .unwrap_or(1)
+}
+
+fn parse_hunk_counts(header: &str) -> Option<(usize, usize)> {
+    let body = header.strip_prefix("@@ ")?;
+    let end = body.find(" @@")?;
+    let mut ranges = body[..end].split(' ');
+    let old = ranges.next()?;
+    let new = ranges.next()?;
+    Some((
+        diff_range_line_count(old.trim_start_matches('-')),
+        diff_range_line_count(new.trim_start_matches('+')),
+    ))
+}
+
+fn flush_diff_section(
+    files: &mut BTreeMap<String, (String, i64, i64)>,
+    section: &mut Option<ParsedDiffSection>,
+) {
+    let Some(parsed) = section.take() else {
+        return;
+    };
+    if parsed.path.is_empty() {
+        return;
+    }
+    let entry = files
+        .entry(parsed.path)
+        .or_insert_with(|| (parsed.kind.to_string(), 0, 0));
+    entry.0 = parsed.kind.to_string();
+    entry.1 += parsed.additions;
+    entry.2 += parsed.deletions;
+}
+
+/// Upstream `parseCheckpointFilesFromUnifiedDiff`: summarize each file in a
+/// unified diff (with or without Git headers) into checkpoint file stats.
+pub(crate) fn parse_unified_diff_files(diff: &str) -> Vec<Value> {
+    let normalized = diff.replace("\r\n", "\n");
+    let normalized = normalized.trim();
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let mut files: BTreeMap<String, (String, i64, i64)> = BTreeMap::new();
+    let mut section: Option<ParsedDiffSection> = None;
+    let mut old_remaining = 0usize;
+    let mut new_remaining = 0usize;
+    let mut in_hunk = false;
+    for line in normalized.split('\n') {
+        if in_hunk {
+            if old_remaining > 0 || new_remaining > 0 {
+                if line.starts_with('+') {
+                    if let Some(current) = section.as_mut() {
+                        current.additions += 1;
+                    }
+                    new_remaining = new_remaining.saturating_sub(1);
+                    if old_remaining == 0 && new_remaining == 0 {
+                        in_hunk = false;
+                    }
+                    continue;
+                }
+                if line.starts_with('-') {
+                    if let Some(current) = section.as_mut() {
+                        current.deletions += 1;
+                    }
+                    old_remaining = old_remaining.saturating_sub(1);
+                    if old_remaining == 0 && new_remaining == 0 {
+                        in_hunk = false;
+                    }
+                    continue;
+                }
+                if line.starts_with(' ') {
+                    old_remaining = old_remaining.saturating_sub(1);
+                    new_remaining = new_remaining.saturating_sub(1);
+                    if old_remaining == 0 && new_remaining == 0 {
+                        in_hunk = false;
+                    }
+                    continue;
+                }
+                if line.starts_with('\\') {
+                    continue;
+                }
+                if line.is_empty() && old_remaining > 0 && new_remaining > 0 {
+                    old_remaining -= 1;
+                    new_remaining -= 1;
+                    if old_remaining == 0 && new_remaining == 0 {
+                        in_hunk = false;
+                    }
+                    continue;
+                }
+                in_hunk = false;
+            } else {
+                in_hunk = false;
+            }
+        }
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_diff_section(&mut files, &mut section);
+            let mut parsed = ParsedDiffSection {
+                has_git_header: true,
+                kind: "modified",
+                ..Default::default()
+            };
+            if let Some((old, new)) = parse_git_diff_header(rest) {
+                if old != new {
+                    parsed.kind = "renamed";
+                }
+                parsed.path = new;
+                parsed.old_path = Some(old);
+            }
+            section = Some(parsed);
+            old_remaining = 0;
+            new_remaining = 0;
+            continue;
+        }
+        if line.starts_with("new file mode ") {
+            if let Some(current) = section.as_mut() {
+                current.kind = "added";
+            }
+            continue;
+        }
+        if line.starts_with("deleted file mode ") {
+            if let Some(current) = section.as_mut() {
+                current.kind = "deleted";
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("rename from ") {
+            let old = diff_marker_path(rest);
+            if let Some(current) = section.as_mut() {
+                current.old_path = Some(old);
+                current.kind = "renamed";
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("rename to ") {
+            let new = diff_marker_path(rest);
+            if let Some(current) = section.as_mut() {
+                current.path = new;
+                current.kind = "renamed";
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            if section
+                .as_ref()
+                .is_some_and(|current| !current.has_git_header && current.saw_old_header)
+            {
+                flush_diff_section(&mut files, &mut section);
+            }
+            let current = section.get_or_insert_with(ParsedDiffSection::default);
+            current.old_path = Some(diff_marker_path(rest));
+            current.saw_old_header = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let marker_path = diff_marker_path(rest);
+            let current = section.get_or_insert_with(ParsedDiffSection::default);
+            if !current.has_git_header {
+                if current.old_path.as_deref() == Some("/dev/null") {
+                    current.kind = "added";
+                    current.path = marker_path;
+                } else if marker_path == "/dev/null" {
+                    current.kind = "deleted";
+                    current.path = current.old_path.clone().unwrap_or_default();
+                } else if current
+                    .old_path
+                    .as_deref()
+                    .is_some_and(|old| old != marker_path.as_str())
+                {
+                    current.kind = "renamed";
+                    current.path = marker_path;
+                } else {
+                    current.kind = "modified";
+                    current.path = marker_path;
+                }
+            } else if marker_path == "/dev/null" {
+                current.kind = "deleted";
+                if current.path.is_empty() {
+                    current.path = current.old_path.clone().unwrap_or_default();
+                }
+            } else if current.path.is_empty() {
+                current.path = marker_path;
+            }
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            if let Some((old_count, new_count)) = parse_hunk_counts(line) {
+                old_remaining = old_count;
+                new_remaining = new_count;
+                in_hunk = old_remaining > 0 || new_remaining > 0;
+            }
+            continue;
+        }
+    }
+    flush_diff_section(&mut files, &mut section);
+    files
+        .into_iter()
+        .map(|(path, (kind, additions, deletions))| {
+            json!({
+                "path": path,
+                "kind": kind,
+                "additions": additions,
+                "deletions": deletions,
+            })
+        })
+        .collect()
+}
+
+/// Project a live Codex turn diff placeholder onto the turn's checkpoint row:
+/// `provider-diff:<eventId>` with status `missing`, parsed file stats, and the
+/// turn's stable checkpoint turn count. A real checkpoint is never clobbered.
+pub(crate) fn project_provider_diff_placeholder(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    event_id: &str,
+    unified_diff: &str,
+) -> Result<bool, WsErr> {
+    let existing: Option<(Option<i64>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT checkpoint_turn_count, checkpoint_ref, checkpoint_status \
+             FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2 \
+             ORDER BY rowid DESC LIMIT 1",
+            params![thread_id, turn_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| err(format!("provider diff placeholder lookup: {e}")))?;
+    let Some((existing_count, existing_ref, _existing_status)) = existing else {
+        return Ok(false);
+    };
+    let existing_ref_text = existing_ref.as_deref().unwrap_or("");
+    let existing_provider_placeholder = existing_ref_text.starts_with("provider-diff:");
+    if !existing_ref_text.is_empty() && !existing_provider_placeholder {
+        return Ok(false);
+    }
+    let checkpoint_turn_count = match existing_count {
+        Some(count) if existing_provider_placeholder => count,
+        _ => {
+            let max_other: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(checkpoint_turn_count), 0) FROM projection_turns \
+                     WHERE thread_id = ?1 AND COALESCE(turn_id, '') <> ?2",
+                    params![thread_id, turn_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            max_other + 1
+        }
+    };
+    let files = parse_unified_diff_files(unified_diff);
+    let reference = format!("provider-diff:{event_id}");
+    let updated = conn
+        .execute(
+            "UPDATE projection_turns SET checkpoint_turn_count = ?3, checkpoint_ref = ?4, \
+             checkpoint_status = 'missing', checkpoint_files_json = ?5 \
+             WHERE thread_id = ?1 AND turn_id = ?2",
+            params![
+                thread_id,
+                turn_id,
+                checkpoint_turn_count,
+                reference,
+                json!(files).to_string(),
+            ],
+        )
+        .map_err(|e| err(format!("provider diff placeholder projection: {e}")))?;
+    Ok(updated > 0)
+}
+
 fn git_command_label(args: &[&str]) -> String {
     format!("git {}", args.join(" "))
 }
@@ -1391,12 +1792,17 @@ fn uuid_v4() -> String {
     )
 }
 
-/// Latest checkpoint turn count recorded for the thread, 0 when none.
-fn latest_turn_count(conn: &Connection, thread_id: &str) -> i64 {
+/// Latest checkpoint turn count recorded for other turns of the thread.
+fn latest_turn_count_excluding(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+) -> i64 {
     conn.query_row(
         "SELECT COALESCE(MAX(checkpoint_turn_count), 0) FROM projection_turns \
-         WHERE thread_id = ?1 AND checkpoint_turn_count IS NOT NULL",
-        params![thread_id],
+         WHERE thread_id = ?1 AND checkpoint_turn_count IS NOT NULL \
+           AND COALESCE(turn_id, '') <> ?2",
+        params![thread_id, turn_id],
         |r| r.get::<_, i64>(0),
     )
     .unwrap_or(0)
@@ -1417,23 +1823,51 @@ fn capture_turn_checkpoint_inner(thread_id: &str, turn_id: &str, root: &Path) ->
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
+    capture_turn_checkpoint_with_conn(&conn, thread_id, turn_id, root)
+}
 
-    // Turns with no recorded row (or an existing checkpoint) are not recaptured.
-    let already: Option<String> = conn
+fn capture_turn_checkpoint_with_conn(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    root: &Path,
+) -> Result<(), WsErr> {
+    if !is_git_repo(root) {
+        return Ok(());
+    }
+    // A real checkpoint is authoritative and not recaptured. A live
+    // provider-diff placeholder is replaced by the terminal checkpoint and
+    // keeps its reserved checkpoint turn count.
+    let existing: Option<(Option<i64>, Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT checkpoint_ref FROM projection_turns \
-             WHERE thread_id = ?1 AND turn_id = ?2",
+            "SELECT checkpoint_turn_count, checkpoint_ref, checkpoint_status \
+             FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2 \
+             ORDER BY rowid DESC LIMIT 1",
             params![thread_id, turn_id],
-            |r| r.get::<_, Option<String>>(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .ok()
-        .flatten();
-    if already.as_deref().is_some_and(|v| !v.is_empty()) {
+        .optional()
+        .map_err(|e| err(format!("checkpoint lookup: {e}")))?;
+    let existing_count = existing.as_ref().and_then(|(count, _, _)| *count);
+    let existing_ref = existing
+        .as_ref()
+        .and_then(|(_, reference, _)| reference.as_deref())
+        .unwrap_or("");
+    let existing_status = existing
+        .as_ref()
+        .and_then(|(_, _, status)| status.as_deref());
+    let provider_placeholder =
+        existing_status == Some("missing") && existing_ref.starts_with("provider-diff:");
+    if !existing_ref.is_empty() && !provider_placeholder {
         return Ok(());
     }
 
-    let prev_count = latest_turn_count(&conn, thread_id);
-    let turn_count = prev_count + 1;
+    let max_other = latest_turn_count_excluding(conn, thread_id, turn_id);
+    let turn_count = if provider_placeholder {
+        existing_count.unwrap_or(max_other + 1)
+    } else {
+        max_other + 1
+    };
     let reference = ref_for_turn(thread_id, turn_count);
     let commit = capture(root, &reference)?;
     let Some(_commit) = commit else {
@@ -1446,7 +1880,7 @@ fn capture_turn_checkpoint_inner(thread_id: &str, turn_id: &str, root: &Path) ->
     // diff at the first checkpoint's parent, which is the same worktree state
     // for threads that began inside Synara.
     let files_json;
-    if prev_count == 0 {
+    if turn_count == 1 {
         // First checkpoint of the thread: capture the parent state as turn/0
         // when HEAD exists, so the full-thread range has a real anchor.
         if head_commit(root).is_some() {
@@ -2385,6 +2819,400 @@ mod tests {
             bounded.0.contains("output exceeded 8 bytes and was truncated."),
             "{bounded:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn placeholder_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+                thread_id TEXT NOT NULL,
+                turn_id TEXT,
+                state TEXT NOT NULL,
+                requested_at TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                checkpoint_turn_count INTEGER,
+                checkpoint_ref TEXT,
+                checkpoint_status TEXT,
+                checkpoint_files_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE checkpoint_diff_blobs (
+                thread_id TEXT NOT NULL,
+                from_turn_count INTEGER NOT NULL,
+                to_turn_count INTEGER NOT NULL,
+                diff TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (thread_id, from_turn_count, to_turn_count)
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn parses_unified_diff_files_like_upstream() {
+        let diff = concat!(
+            "diff --git a/a.txt b/a.txt\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/a.txt\n",
+            "+++ b/a.txt\n",
+            "@@ -1,2 +1,3 @@\n",
+            " one\n",
+            "-two\n",
+            "+two updated\n",
+            "+three\n",
+            "diff --git a/src/b.ts b/src/b.ts\n",
+            "--- a/src/b.ts\n",
+            "+++ b/src/b.ts\n",
+            "@@ -3,2 +3,0 @@\n",
+            "-old\n",
+            "-stale\n",
+        );
+        assert_eq!(
+            parse_unified_diff_files(diff),
+            vec![
+                json!({"path": "a.txt", "kind": "modified", "additions": 2, "deletions": 1}),
+                json!({"path": "src/b.ts", "kind": "modified", "additions": 0, "deletions": 2}),
+            ]
+        );
+
+        let rename = concat!(
+            "diff --git a/src/old.ts b/src/new.ts\n",
+            "similarity index 100%\n",
+            "rename from src/old.ts\n",
+            "rename to src/new.ts\n",
+        );
+        assert_eq!(
+            parse_unified_diff_files(rename),
+            vec![json!({
+                "path": "src/new.ts",
+                "kind": "renamed",
+                "additions": 0,
+                "deletions": 0,
+            })]
+        );
+
+        let provider = concat!(
+            "--- a/file.txt\n",
+            "+++ a/file.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "--- previous.txt\n",
+            "+++ renamed.txt\n",
+            "@@ -1 +1,2 @@\n",
+            " retained\n",
+            "+added\n",
+        );
+        assert_eq!(
+            parse_unified_diff_files(provider),
+            vec![
+                json!({"path": "a/file.txt", "kind": "modified", "additions": 1, "deletions": 1}),
+                json!({"path": "renamed.txt", "kind": "renamed", "additions": 1, "deletions": 0}),
+            ]
+        );
+
+        let duplicate = concat!(
+            "diff --git a/CLAUDE.md b/CLAUDE.md\n",
+            "--- a/CLAUDE.md\n",
+            "+++ b/CLAUDE.md\n",
+            "@@ -1 +1,2 @@\n",
+            "-one\n",
+            "+one updated\n",
+            "+two\n",
+            "diff --git a/CLAUDE.md b/CLAUDE.md\n",
+            "--- a/CLAUDE.md\n",
+            "+++ b/CLAUDE.md\n",
+            "@@ -4,2 +5,0 @@\n",
+            "-three\n",
+            "-four\n",
+        );
+        assert_eq!(
+            parse_unified_diff_files(duplicate),
+            vec![json!({
+                "path": "CLAUDE.md",
+                "kind": "modified",
+                "additions": 2,
+                "deletions": 3,
+            })]
+        );
+
+        let added_deleted = concat!(
+            "diff --git a/new.txt b/new.txt\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/new.txt\n",
+            "@@ -0,0 +1 @@\n",
+            "+hello\n",
+            "diff --git a/gone.txt b/gone.txt\n",
+            "deleted file mode 100644\n",
+            "--- a/gone.txt\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-bye\n",
+        );
+        assert_eq!(
+            parse_unified_diff_files(added_deleted),
+            vec![
+                json!({"path": "gone.txt", "kind": "deleted", "additions": 0, "deletions": 1}),
+                json!({"path": "new.txt", "kind": "added", "additions": 1, "deletions": 0}),
+            ]
+        );
+    }
+
+    #[test]
+    fn turn_start_baseline_captures_exact_pre_turn_tree_once() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("a.txt"), "pre-turn dirty\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "pre-turn new\n").unwrap();
+        let thread_id = "thread-1";
+        let turn_id = "turn-1";
+        let reference = ref_for_turn_start(thread_id, turn_id);
+        let first = capture_turn_start_baseline(thread_id, turn_id, &dir)
+            .unwrap()
+            .expect("turn-start baseline");
+        assert_eq!(ref_commit(&dir, &reference).as_deref(), Some(first.as_str()));
+        assert_eq!(
+            git_stdout(&dir, OP_TEST, &["show", &format!("{reference}:a.txt")]).unwrap(),
+            "pre-turn dirty"
+        );
+        assert_eq!(
+            git_stdout(&dir, OP_TEST, &["show", &format!("{reference}:new.txt")]).unwrap(),
+            "pre-turn new"
+        );
+
+        std::fs::write(dir.join("a.txt"), "provider edit\n").unwrap();
+        std::fs::remove_file(dir.join("new.txt")).unwrap();
+        let repeated = capture_turn_start_baseline(thread_id, turn_id, &dir)
+            .unwrap()
+            .expect("existing baseline");
+        assert_eq!(repeated, first);
+        assert_eq!(
+            git_stdout(&dir, OP_TEST, &["show", &format!("{reference}:a.txt")]).unwrap(),
+            "pre-turn dirty"
+        );
+        assert_eq!(
+            git_stdout(&dir, OP_TEST, &["show", &format!("{reference}:new.txt")]).unwrap(),
+            "pre-turn new"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_live_snapshot_refs_are_immutable_per_revision() {
+        let dir = temp_repo();
+        let thread_id = "thread-live";
+        let turn_id = "turn-live";
+        std::fs::write(dir.join("a.txt"), "live one\n").unwrap();
+        let first = capture_turn_live_snapshot(thread_id, turn_id, "event-1", &dir)
+            .unwrap()
+            .expect("first live snapshot");
+        let first_ref = ref_for_turn_live(thread_id, turn_id, "event-1");
+        assert_eq!(git_stdout(&dir, OP_TEST, &["rev-parse", &first_ref]).unwrap(), first);
+
+        std::fs::write(dir.join("a.txt"), "live two\n").unwrap();
+        let repeated = capture_turn_live_snapshot(thread_id, turn_id, "event-1", &dir)
+            .unwrap()
+            .expect("existing live snapshot");
+        assert_eq!(repeated, first);
+        assert_eq!(
+            git_stdout(&dir, OP_TEST, &["show", &format!("{first_ref}:a.txt")]).unwrap(),
+            "live one"
+        );
+
+        let second = capture_turn_live_snapshot(thread_id, turn_id, "event-2", &dir)
+            .unwrap()
+            .expect("second live snapshot");
+        let second_ref = ref_for_turn_live(thread_id, turn_id, "event-2");
+        assert_ne!(first_ref, second_ref);
+        assert_ne!(first, second);
+        assert_eq!(
+            git_stdout(&dir, OP_TEST, &["show", &format!("{second_ref}:a.txt")]).unwrap(),
+            "live two"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_diff_placeholder_updates_live_turn_and_preserves_real_checkpoint() {
+        let conn = placeholder_conn();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, checkpoint_files_json) \
+             VALUES ('thread-1', 'turn-1', 'running', '2026-01-01T00:00:00.000Z', '[]')",
+            [],
+        )
+        .unwrap();
+        let one_file = concat!(
+            "diff --git a/file.txt b/file.txt\n",
+            "--- a/file.txt\n",
+            "+++ b/file.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        assert!(project_provider_diff_placeholder(
+            &conn,
+            "thread-1",
+            "turn-1",
+            "evt-first",
+            one_file
+        )
+        .unwrap());
+        let (count, reference, status, files): (i64, String, String, String) = conn
+            .query_row(
+                "SELECT checkpoint_turn_count, checkpoint_ref, checkpoint_status, \
+                 checkpoint_files_json FROM projection_turns \
+                 WHERE thread_id = 'thread-1' AND turn_id = 'turn-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(reference, "provider-diff:evt-first");
+        assert_eq!(status, "missing");
+        let parsed_files: Value = serde_json::from_str(&files).unwrap();
+        assert_eq!(
+            parsed_files,
+            json!([{"path": "file.txt", "kind": "modified", "additions": 1, "deletions": 1}])
+        );
+
+        let two_files = concat!(
+            "diff --git a/file.txt b/file.txt\n",
+            "--- a/file.txt\n",
+            "+++ b/file.txt\n",
+            "@@ -1 +1,2 @@\n",
+            "-old\n",
+            "+new\n",
+            "+again\n",
+            "diff --git a/src/next.ts b/src/next.ts\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/src/next.ts\n",
+            "@@ -0,0 +1 @@\n",
+            "+export {};\n",
+        );
+        assert!(project_provider_diff_placeholder(
+            &conn,
+            "thread-1",
+            "turn-1",
+            "evt-second",
+            two_files
+        )
+        .unwrap());
+        let (count, reference, status, files): (i64, String, String, String) = conn
+            .query_row(
+                "SELECT checkpoint_turn_count, checkpoint_ref, checkpoint_status, \
+                 checkpoint_files_json FROM projection_turns \
+                 WHERE thread_id = 'thread-1' AND turn_id = 'turn-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(reference, "provider-diff:evt-second");
+        assert_eq!(status, "missing");
+        let parsed_files: Value = serde_json::from_str(&files).unwrap();
+        assert_eq!(
+            parsed_files,
+            json!([
+                {"path": "file.txt", "kind": "modified", "additions": 2, "deletions": 1},
+                {"path": "src/next.ts", "kind": "added", "additions": 1, "deletions": 0},
+            ])
+        );
+
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, checkpoint_turn_count, \
+              checkpoint_ref, checkpoint_status, checkpoint_files_json) \
+             VALUES ('thread-2', 'turn-prev', 'completed', '2026-01-01T00:00:00.000Z', \
+                     1, 'refs/synara/checkpoints/t/turn/1', 'ready', '[]'), \
+                    ('thread-2', 'turn-2', 'running', '2026-01-01T00:00:01.000Z', \
+                     NULL, NULL, NULL, '[]')",
+            [],
+        )
+        .unwrap();
+        assert!(project_provider_diff_placeholder(
+            &conn,
+            "thread-2",
+            "turn-2",
+            "evt-next",
+            one_file
+        )
+        .unwrap());
+        let next_count: i64 = conn
+            .query_row(
+                "SELECT checkpoint_turn_count FROM projection_turns \
+                 WHERE thread_id = 'thread-2' AND turn_id = 'turn-2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(next_count, 2);
+
+        assert!(!project_provider_diff_placeholder(
+            &conn,
+            "thread-2",
+            "turn-prev",
+            "evt-late",
+            one_file
+        )
+        .unwrap());
+        let preserved_ref: String = conn
+            .query_row(
+                "SELECT checkpoint_ref FROM projection_turns \
+                 WHERE thread_id = 'thread-2' AND turn_id = 'turn-prev'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved_ref, "refs/synara/checkpoints/t/turn/1");
+    }
+
+    #[test]
+    fn turn_completion_capture_reuses_provider_diff_placeholder_slot() {
+        let dir = temp_repo();
+        let thread_id = "thread-cap";
+        let turn_id = "turn-cap";
+        let baseline_ref = ref_for_turn_start(thread_id, turn_id);
+        capture_turn_start_baseline(thread_id, turn_id, &dir)
+            .unwrap()
+            .expect("turn-start baseline");
+        let conn = placeholder_conn();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, checkpoint_turn_count, \
+              checkpoint_ref, checkpoint_status, checkpoint_files_json) \
+             VALUES (?1, ?2, 'running', '2026-01-01T00:00:00.000Z', \
+                     1, 'provider-diff:evt-live', 'missing', '[]')",
+            params![thread_id, turn_id],
+        )
+        .unwrap();
+        std::fs::write(dir.join("a.txt"), "after\n").unwrap();
+        capture_turn_checkpoint_with_conn(&conn, thread_id, turn_id, &dir).unwrap();
+        let (count, reference, status): (i64, String, String) = conn
+            .query_row(
+                "SELECT checkpoint_turn_count, checkpoint_ref, checkpoint_status \
+                 FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2",
+                params![thread_id, turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(reference, ref_for_turn(thread_id, 1));
+        assert_eq!(status, "ready");
+        assert!(ref_commit(&dir, &reference).is_some());
+        assert!(ref_commit(&dir, &baseline_ref).is_some());
+        let blob: String = conn
+            .query_row(
+                "SELECT diff FROM checkpoint_diff_blobs \
+                 WHERE thread_id = ?1 AND from_turn_count = 0 AND to_turn_count = 1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(blob.contains("+after"), "{blob}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

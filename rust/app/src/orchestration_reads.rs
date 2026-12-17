@@ -1304,4 +1304,94 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn production_turn_diff_notification_projects_placeholder_and_selects_provider_patch() {
+        let dir = provider_test_repo();
+        let thread_id = "thread-flow";
+        let turn_id = "turn-synara-1";
+        crate::checkpointing::capture_turn_start_baseline(thread_id, turn_id, &dir)
+            .unwrap()
+            .expect("turn-start baseline");
+
+        std::fs::write(dir.join("a.txt"), "after\n").unwrap();
+        std::fs::write(dir.join("ws.txt"), "hello  world\n").unwrap();
+        let baseline = crate::checkpointing::ref_for_turn_start(thread_id, turn_id);
+        let patch = git_run(&dir, &["diff", "--binary", "--full-index", &baseline]);
+        assert!(patch.contains("+after"), "{patch}");
+
+        let conn = turn_diff_fixture();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES ('p', ?1)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, project_id, working_directory) \
+             VALUES (?1, 'p', ?2)",
+            params![thread_id, dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns (thread_id, turn_id, checkpoint_files_json) \
+             VALUES (?1, ?2, '[]')",
+            params![thread_id, turn_id],
+        )
+        .unwrap();
+
+        crate::codex_runner::ingest_codex_turn_diff_notification(
+            &conn,
+            thread_id,
+            turn_id,
+            "codex-thread-1",
+            "provider-turn-1",
+            &json!({"diff": patch}),
+            Some(&dir),
+        )
+        .unwrap();
+
+        let (checkpoint_ref, checkpoint_status): (String, String) = conn
+            .query_row(
+                "SELECT checkpoint_ref, checkpoint_status FROM projection_turns \
+                 WHERE thread_id = ?1 AND turn_id = ?2",
+                params![thread_id, turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let event_id = checkpoint_ref
+            .strip_prefix("provider-diff:")
+            .expect("provider diff placeholder ref");
+        assert_eq!(checkpoint_status, "missing");
+        let event_json: String = conn
+            .query_row(
+                "SELECT event_json FROM provider_runtime_events WHERE event_id = ?1",
+                params![event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let event: Value = serde_json::from_str(&event_json).unwrap();
+        assert_eq!(event["eventId"], event_id);
+        assert_eq!(event["provider"], "codex");
+        assert_eq!(event["threadId"], thread_id);
+        assert_eq!(event["turnId"], turn_id);
+        assert_eq!(event["type"], "turn.diff.updated");
+        assert_eq!(event["payload"]["unifiedDiff"], patch);
+        assert_eq!(event["raw"]["source"], "codex.app-server.notification");
+        assert_eq!(event["raw"]["method"], "turn/diff/updated");
+        assert_eq!(event["raw"]["payload"]["unifiedDiffBytes"], patch.len());
+        assert!(event["raw"]["payload"].get("synaraTruncated").is_none());
+
+        let index_before = std::fs::read(dir.join(".git").join("index")).unwrap();
+        let sensitive = resolve_turn_diff(&conn, thread_id, 0, 1, false, false).unwrap();
+        assert!(sensitive.contains("+after"), "{sensitive}");
+        assert!(sensitive.contains("ws.txt"), "{sensitive}");
+        let ignored = resolve_turn_diff(&conn, thread_id, 0, 1, true, false).unwrap();
+        assert!(ignored.contains("+after"), "{ignored}");
+        assert!(!ignored.contains("ws.txt"), "{ignored}");
+        assert_eq!(
+            std::fs::read(dir.join(".git").join("index")).unwrap(),
+            index_before
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

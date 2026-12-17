@@ -1480,6 +1480,102 @@ fn codex_event_turn_id(params: &Value) -> Option<String> {
     None
 }
 
+fn codex_turn_diff_text(params: &Value) -> String {
+    params
+        .get("unifiedDiff")
+        .and_then(Value::as_str)
+        .or_else(|| params.get("diff").and_then(Value::as_str))
+        .or_else(|| params.get("patch").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string()
+}
+
+pub(crate) fn codex_turn_diff_runtime_event(
+    event_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    provider_thread_id: &str,
+    provider_turn_id: &str,
+    created_at: &str,
+    unified_diff: &str,
+) -> Value {
+    let mut event = json!({
+        "eventId": event_id,
+        "provider": "codex",
+        "threadId": thread_id,
+        "createdAt": created_at,
+        "turnId": turn_id,
+        "type": "turn.diff.updated",
+        "payload": {
+            "unifiedDiff": unified_diff,
+        },
+        "raw": {
+            "source": "codex.app-server.notification",
+            "method": "turn/diff/updated",
+            "payload": {
+                "unifiedDiffBytes": unified_diff.len(),
+            },
+        },
+    });
+    let mut provider_refs = serde_json::Map::new();
+    if !provider_thread_id.is_empty() {
+        provider_refs.insert(
+            "providerThreadId".to_string(),
+            json!(provider_thread_id),
+        );
+    }
+    if !provider_turn_id.is_empty() {
+        provider_refs.insert("providerTurnId".to_string(), json!(provider_turn_id));
+    }
+    if !provider_refs.is_empty()
+        && let Some(object) = event.as_object_mut()
+    {
+        object.insert("providerRefs".to_string(), Value::Object(provider_refs));
+    }
+    event
+}
+
+pub(crate) fn ingest_codex_turn_diff_notification(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    provider_thread_id: &str,
+    provider_turn_id: &str,
+    params: &Value,
+    root: Option<&std::path::Path>,
+) -> Result<(), WsErr> {
+    let event_id = uuid_v4();
+    let unified_diff = codex_turn_diff_text(params);
+    let event = codex_turn_diff_runtime_event(
+        &event_id,
+        thread_id,
+        turn_id,
+        provider_thread_id,
+        provider_turn_id,
+        &iso_now_ms(),
+        &unified_diff,
+    );
+    crate::orchestration_engine::persist_provider_runtime_event_sync(
+        conn,
+        &event_id,
+        thread_id,
+        Some(turn_id),
+        "turn.diff.updated",
+        event,
+    )?;
+    if root.is_some_and(|path| !crate::checkpointing::is_git_repo(path)) {
+        return Ok(());
+    }
+    crate::checkpointing::project_provider_diff_placeholder(
+        conn,
+        thread_id,
+        turn_id,
+        &event_id,
+        &unified_diff,
+    )?;
+    Ok(())
+}
+
 fn register_late_codex_assistant(
     thread_id: &str,
     provider_turn_id: &str,
@@ -1716,6 +1812,40 @@ fn route_late_codex_notification(thread_id: &str, v: &Value) -> bool {
     let Ok(conn) = open_state_rw() else {
         return false;
     };
+    if method == "turn/diff/updated" {
+        let entry = LATE_CODEX_ASSISTANTS.lock().ok().and_then(|map| {
+            map.get(thread_id).map(|entry| {
+                (
+                    entry.provider_turn_id.clone(),
+                    entry.provider_thread_id.clone(),
+                    entry.tracker.turn_id().to_string(),
+                )
+            })
+        });
+        let Some((provider_turn_id, provider_thread_id, turn_id)) = entry else {
+            return false;
+        };
+        if codex_event_turn_id(params)
+            .is_some_and(|event_turn| !provider_turn_id.is_empty() && event_turn != provider_turn_id)
+        {
+            return false;
+        }
+        return match ingest_codex_turn_diff_notification(
+            &conn,
+            thread_id,
+            &turn_id,
+            &provider_thread_id,
+            &provider_turn_id,
+            params,
+            None,
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("codex_runner: late turn diff ingestion failed: {}", error.0);
+                true
+            }
+        };
+    }
     let sequence = next_provider_runtime_sequence();
     match try_apply_codex_late_runtime_event(&conn, thread_id, method, params, sequence) {
         Ok(true) => {
@@ -3340,6 +3470,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     } else {
         std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
     };
+    if let Err(error) = crate::checkpointing::capture_turn_start_baseline(
+        thread_id,
+        &turn_id,
+        std::path::Path::new(&cwd),
+    ) {
+        eprintln!("codex_runner: turn-start checkpoint baseline failed: {}", error.0);
+    }
     let (model_selection_raw, interaction_mode): (Option<String>, String) = conn
         .query_row(
             "SELECT model_selection_json, interaction_mode FROM projection_threads WHERE thread_id = ?1",
@@ -3667,12 +3804,26 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 Some(next_provider_runtime_sequence())
             };
             if !method.is_empty() {
-                crate::orchestration_engine::persist_runtime_event(
-                    thread_id,
-                    Some(&turn_id),
-                    method,
-                    params,
-                );
+                if method == "turn/diff/updated" {
+                    if let Err(error) = ingest_codex_turn_diff_notification(
+                        &conn,
+                        thread_id,
+                        &turn_id,
+                        &provider_thread_id,
+                        &provider_turn_id,
+                        params,
+                        Some(std::path::Path::new(&cwd)),
+                    ) {
+                        eprintln!("codex_runner: turn diff ingestion failed: {}", error.0);
+                    }
+                } else {
+                    crate::orchestration_engine::persist_runtime_event(
+                        thread_id,
+                        Some(&turn_id),
+                        method,
+                        params,
+                    );
+                }
             }
             let owner = event_thread_id(&v);
             let child_owned = owner
@@ -3904,6 +4055,20 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             if !belongs_to_turn {
                 continue;
             }
+            if method == "turn/diff/updated" {
+                if let Err(error) = ingest_codex_turn_diff_notification(
+                    &conn,
+                    thread_id,
+                    &turn_id,
+                    &provider_thread_id,
+                    &provider_turn_id,
+                    params,
+                    Some(std::path::Path::new(&cwd)),
+                ) {
+                    eprintln!("codex_runner: late turn diff ingestion failed: {}", error.0);
+                }
+                continue;
+            }
             let sequence = next_provider_runtime_sequence();
             match try_apply_codex_late_runtime_event(
                 &conn, thread_id, method, params, sequence,
@@ -4107,7 +4272,8 @@ fn event_thread_id(v: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use rusqlite::params;
+    use serde_json::{Value, json};
 
     #[test]
     fn parses_plugin_list_response_metadata() {
@@ -6105,5 +6271,212 @@ exec python3 '{}' \"$@\"
         );
         assert!(assistant_delivery_test_payloads(&conn).is_empty());
         super::clear_late_codex_assistants_for_thread(key);
+    }
+
+    #[test]
+    fn turn_diff_runtime_event_matches_upstream_provenance_shape() {
+        let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-π\n+π2\n";
+        let event = super::codex_turn_diff_runtime_event(
+            "evt-diff-1",
+            "thread-1",
+            "turn-canonical-1",
+            "codex-thread-1",
+            "provider-turn-1",
+            "2026-01-01T00:00:00.000Z",
+            patch,
+        );
+        assert_eq!(event["eventId"], "evt-diff-1");
+        assert_eq!(event["provider"], "codex");
+        assert_eq!(event["threadId"], "thread-1");
+        assert_eq!(event["turnId"], "turn-canonical-1");
+        assert_eq!(event["type"], "turn.diff.updated");
+        assert_eq!(event["payload"]["unifiedDiff"], patch);
+        assert_eq!(event["raw"]["source"], "codex.app-server.notification");
+        assert_eq!(event["raw"]["method"], "turn/diff/updated");
+        assert_eq!(event["raw"]["payload"]["unifiedDiffBytes"], patch.len());
+        assert!(event["raw"]["payload"].get("synaraTruncated").is_none());
+        assert_eq!(event["providerRefs"]["providerThreadId"], "codex-thread-1");
+        assert_eq!(event["providerRefs"]["providerTurnId"], "provider-turn-1");
+        assert!(!event["raw"].to_string().contains("diff --git"));
+    }
+
+    #[test]
+    fn extracts_turn_diff_payload_fields_like_codex_adapter() {
+        assert_eq!(
+            super::codex_turn_diff_text(&json!({"unifiedDiff": "a", "diff": "b", "patch": "c"})),
+            "a"
+        );
+        assert_eq!(super::codex_turn_diff_text(&json!({"diff": "b"})), "b");
+        assert_eq!(super::codex_turn_diff_text(&json!({"patch": "c"})), "c");
+        assert_eq!(super::codex_turn_diff_text(&json!({})), "");
+    }
+
+    fn turn_diff_ingestion_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+                thread_id TEXT NOT NULL,
+                turn_id TEXT,
+                state TEXT NOT NULL,
+                requested_at TEXT NOT NULL,
+                checkpoint_turn_count INTEGER,
+                checkpoint_ref TEXT,
+                checkpoint_status TEXT,
+                checkpoint_files_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE provider_runtime_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE,
+                thread_id TEXT NOT NULL,
+                turn_id TEXT,
+                event_type TEXT NOT NULL,
+                event_json TEXT NOT NULL CHECK (length(CAST(event_json AS BLOB)) <= 2097152),
+                persisted_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn turn_diff_notification_persists_runtime_row_and_updates_placeholder() {
+        let conn = turn_diff_ingestion_conn();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, checkpoint_files_json) \
+             VALUES ('thread-1', 'turn-canonical-1', 'running', '2026-01-01T00:00:00.000Z', '[]')",
+            [],
+        )
+        .unwrap();
+        let first_patch = concat!(
+            "diff --git a/a.txt b/a.txt\n",
+            "--- a/a.txt\n",
+            "+++ b/a.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        super::ingest_codex_turn_diff_notification(
+            &conn,
+            "thread-1",
+            "turn-canonical-1",
+            "codex-thread-1",
+            "provider-turn-1",
+            &json!({"diff": first_patch}),
+            None,
+        )
+        .unwrap();
+        let (checkpoint_ref, status, files): (String, String, String) = conn
+            .query_row(
+                "SELECT checkpoint_ref, checkpoint_status, checkpoint_files_json \
+                 FROM projection_turns WHERE thread_id = 'thread-1' \
+                   AND turn_id = 'turn-canonical-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let first_event_id = checkpoint_ref
+            .strip_prefix("provider-diff:")
+            .expect("provider diff placeholder")
+            .to_string();
+        assert_eq!(status, "missing");
+        assert_eq!(
+            serde_json::from_str::<Value>(&files).unwrap(),
+            json!([{"path": "a.txt", "kind": "modified", "additions": 1, "deletions": 1}])
+        );
+        let (event_type, turn_id, event_json): (String, String, String) = conn
+            .query_row(
+                "SELECT event_type, turn_id, event_json FROM provider_runtime_events \
+                 WHERE event_id = ?1",
+                params![first_event_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(event_type, "turn.diff.updated");
+        assert_eq!(turn_id, "turn-canonical-1");
+        let event: Value = serde_json::from_str(&event_json).unwrap();
+        assert_eq!(event["eventId"], first_event_id);
+        assert_eq!(event["payload"]["unifiedDiff"], first_patch);
+        assert_eq!(event["raw"]["payload"]["unifiedDiffBytes"], first_patch.len());
+
+        let second_patch = concat!(
+            "diff --git a/a.txt b/a.txt\n",
+            "--- a/a.txt\n",
+            "+++ b/a.txt\n",
+            "@@ -1 +1,2 @@\n",
+            "-old\n",
+            "+new\n",
+            "+again\n",
+        );
+        super::ingest_codex_turn_diff_notification(
+            &conn,
+            "thread-1",
+            "turn-canonical-1",
+            "codex-thread-1",
+            "provider-turn-1",
+            &json!({"unifiedDiff": second_patch}),
+            None,
+        )
+        .unwrap();
+        let (count, second_ref): (i64, String) = conn
+            .query_row(
+                "SELECT checkpoint_turn_count, checkpoint_ref FROM projection_turns \
+                 WHERE thread_id = 'thread-1' AND turn_id = 'turn-canonical-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(second_ref.starts_with("provider-diff:"));
+        assert_ne!(second_ref, checkpoint_ref);
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM provider_runtime_events WHERE thread_id = 'thread-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2);
+
+        let large_patch = format!(
+            "diff --git a/huge.txt b/huge.txt\n--- a/huge.txt\n+++ b/huge.txt\n@@ -1 +1 @@\n-{}\n+{}\n",
+            "x".repeat(2 * 1024 * 1024),
+            "y".repeat(2 * 1024 * 1024),
+        );
+        super::ingest_codex_turn_diff_notification(
+            &conn,
+            "thread-1",
+            "turn-canonical-1",
+            "codex-thread-1",
+            "provider-turn-1",
+            &json!({"diff": large_patch}),
+            None,
+        )
+        .unwrap();
+        let (large_event_json,): (String,) = conn
+            .query_row(
+                "SELECT event_json FROM provider_runtime_events \
+                 WHERE thread_id = 'thread-1' ORDER BY sequence DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?,)),
+            )
+            .unwrap();
+        assert!(large_event_json.len() <= 2 * 1024 * 1024);
+        let large_event: Value = serde_json::from_str(&large_event_json).unwrap();
+        assert_eq!(
+            large_event["raw"]["payload"]["synaraTruncated"],
+            json!(true)
+        );
+        assert_eq!(
+            large_event["raw"]["payload"]["reason"],
+            json!("provider runtime event exceeded the durable journal size limit")
+        );
+        assert!(
+            large_event["payload"]["unifiedDiff"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= 64 * 1024
+        );
     }
 }
