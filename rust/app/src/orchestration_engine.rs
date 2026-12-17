@@ -11942,22 +11942,45 @@ fn claude_cache_compaction_succeeded(conn: &Connection, thread_id: &str, turn_id
     })
 }
 
+fn claude_cache_compacted_command(
+    thread_id: &str,
+    review_id: &str,
+    turn_id: &str,
+    created_at: &str,
+) -> Map<String, Value> {
+    let mut command = Map::new();
+    command.insert("type".into(), json!("thread.claude-cache.compacted"));
+    command.insert(
+        "commandId".into(),
+        json!(format!(
+            "server:claude-cache-compacted:{review_id}:{turn_id}"
+        )),
+    );
+    command.insert("threadId".into(), json!(thread_id));
+    command.insert("reviewId".into(), json!(review_id));
+    command.insert("turnId".into(), json!(turn_id));
+    command.insert("createdAt".into(), json!(created_at));
+    command
+}
+
 /// Release the held message after the compaction terminal is authoritative.
 /// The review/turn check is the cancellation fence: archive, user recovery, or
-/// a newer review must not let an old continuation send text.
+/// a newer review must not let an old continuation send text. Successful
+/// compaction dispatches the idempotent compacted command so the fresh
+/// response event is journaled before the continuation claims its sequence.
 fn release_claude_cache_compacted_message(
     thread_id: &str,
     review: &Value,
     turn_id: &str,
     created_at: &str,
 ) -> bool {
-    let Ok(conn) = open_state_rw() else {
-        return false;
-    };
     let review_id = review
         .get("reviewId")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let Ok(conn) = open_state_rw() else {
+        return false;
+    };
     let Some(current) = claude_cache_review_current(&conn, thread_id, review_id) else {
         return false;
     };
@@ -11978,7 +12001,9 @@ fn release_claude_cache_compacted_message(
         );
         return true;
     }
-    if claude_cache_compaction_cancelled(&conn, thread_id, review) {
+    if claude_cache_compaction_cancelled(&conn, thread_id, &current)
+        || claude_cache_compaction_cancelled(&conn, thread_id, review)
+    {
         let _ = fail_claude_cache_review(
             thread_id,
             review,
@@ -11987,52 +12012,15 @@ fn release_claude_cache_compacted_message(
         );
         return true;
     }
-    let message_id = review
-        .get("messageId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let completion_event_sequence = review
-        .get("compactionResponseEventSequence")
-        .and_then(Value::as_i64)
-        .or_else(|| review.get("sourceEventSequence").and_then(Value::as_i64));
-    if matches!(
-        claude_cache_held_turn(&conn, thread_id, &message_id),
-        Some((Some(_), _))
-    ) {
-        if let Some(event_sequence) = completion_event_sequence {
-            settle_send_completion_context(&conn, event_sequence, true);
-        }
-        let _ = clear_claude_cache_review(thread_id, review_id, created_at);
-        return true;
-    }
-    if claude_cache_saved_send_unavailable(&conn, thread_id, review) {
-        let _ = fail_claude_cache_review(
-            thread_id,
-            review,
-            "The saved message is unavailable or Claude is busy. Nothing was sent.",
-            created_at,
-        );
-        return true;
-    }
-    let source = claude_cache_source_event(&conn, thread_id, review);
-    match start_held_claude_message(
-        thread_id,
-        &message_id,
-        source.as_ref(),
-        completion_event_sequence,
-    ) {
-        Ok(()) => {
-            spawn_claude_cache_send_watchdog(thread_id.to_string(), review.clone(), message_id);
-            true
-        }
-        Err(_) => {
-            let _ = fail_claude_cache_review(
-                thread_id,
-                review,
-                "The saved message is unavailable or Claude is busy. Nothing was sent.",
-                created_at,
-            );
+    drop(conn);
+    let command = claude_cache_compacted_command(thread_id, review_id, turn_id, created_at);
+    match handle("orchestration.dispatchCommand", &Value::Object(command)) {
+        Ok(_) => true,
+        // Upstream swallows COMMAND_PRODUCED_NO_EVENTS for the stable
+        // compacted command: another writer already settled this review.
+        Err(error) if error.0 == "Command produced no events." => true,
+        Err(error) => {
+            let _ = fail_claude_cache_review(thread_id, review, &error.0, created_at);
             true
         }
     }
@@ -12145,6 +12133,10 @@ fn claude_cache_compaction_cancelled(conn: &Connection, thread_id: &str, review:
     else {
         return false;
     };
+    claude_cache_cancelled_after(conn, thread_id, since)
+}
+
+fn claude_cache_cancelled_after(conn: &Connection, thread_id: &str, since: i64) -> bool {
     conn.query_row(
         "SELECT COUNT(*) FROM orchestration_events
          WHERE stream_id = ?1 AND rowid > ?2
@@ -12550,6 +12542,12 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
             }
             _ => {}
         }
+    } else {
+        // Upstream consumes this fresh response event through
+        // processTurnStartRequestedWithoutLease(source, review, event.sequence):
+        // the continuation claims completion context at the response event's own
+        // sequence instead of the original turn-start or compact-request sequence.
+        let _ = retry_claude_cache_send(&thread_id, &original_review, Some(seq), &created_at);
     }
     let _ = command_type;
     Ok(json!({ "sequence": seq }))
@@ -12576,8 +12574,20 @@ fn retry_claude_cache_send(
     let Ok(conn) = open_state_rw() else {
         return false;
     };
-    if claude_cache_review_current(&conn, thread_id, review_id).is_none() {
+    let Some(current) = claude_cache_review_current(&conn, thread_id, review_id) else {
         return false;
+    };
+    if current.get("status").and_then(Value::as_str) != Some("responding") {
+        return false;
+    }
+    if claude_cache_thread_unavailable(&conn, thread_id) {
+        let _ = fail_claude_cache_review(
+            thread_id,
+            review,
+            "This task is unavailable. The saved message was not sent.",
+            created_at,
+        );
+        return true;
     }
     let completion_event_sequence = response_sequence.or_else(|| {
         review
@@ -12592,6 +12602,25 @@ fn retry_claude_cache_send(
             settle_send_completion_context(&conn, event_sequence, true);
         }
         let _ = clear_claude_cache_review(thread_id, review_id, created_at);
+        return true;
+    }
+    let cancellation_fence = review
+        .get("compactionResponseEventSequence")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            review
+                .get("compactionTurnId")
+                .and_then(Value::as_str)
+                .and(response_sequence)
+        });
+    if cancellation_fence.is_some_and(|since| claude_cache_cancelled_after(&conn, thread_id, since))
+    {
+        let _ = fail_claude_cache_review(
+            thread_id,
+            review,
+            "The saved send was cancelled before delivery.",
+            created_at,
+        );
         return true;
     }
     if claude_cache_saved_send_unavailable(&conn, thread_id, review) {
@@ -12731,7 +12760,12 @@ pub fn recover_claude_cache_reviews() -> usize {
             }
             continue;
         }
-        if decision == "compact" || compaction_turn_id.is_some() {
+        // A responding review with a fresh Continue response is the
+        // post-compaction continuation: it must re-enter the send path even
+        // though the review snapshot retains compactionTurnId for audit/fencing.
+        let compaction_in_progress = decision == "compact"
+            || (status != "responding" && compaction_turn_id.is_some());
+        if compaction_in_progress {
             let Some(turn_id) = compaction_turn_id else {
                 let response_sequence = response
                     .as_ref()
@@ -19579,6 +19613,37 @@ mod claude_cache_completion_context_tests {
         (review, response_seq)
     }
 
+    fn mark_compacted_responding(
+        conn: &Connection,
+        thread_id: &str,
+        review: &Value,
+    ) -> i64 {
+        let mut next_review = review.clone();
+        next_review["status"] = json!("responding");
+        set_review(conn, thread_id, &next_review);
+        append_event(
+            conn,
+            thread_id,
+            "thread.claude-cache-set",
+            json!({
+                "threadId": thread_id,
+                "review": next_review,
+                "updatedAt": NOW,
+            }),
+        );
+        append_event(
+            conn,
+            thread_id,
+            "thread.claude-cache-response-requested",
+            json!({
+                "threadId": thread_id,
+                "review": review,
+                "decision": "continue",
+                "createdAt": NOW,
+            }),
+        )
+    }
+
     #[test]
     fn compaction_success_release_claims_and_is_idempotent() {
         let state = TestState::new("compaction");
@@ -19594,6 +19659,8 @@ mod claude_cache_completion_context_tests {
             "queue",
             None,
         );
+        let review_id = review["reviewId"].as_str().unwrap().to_string();
+        let source_seq = review["sourceEventSequence"].as_i64().unwrap();
         drop(conn);
 
         assert!(release_claude_cache_compacted_message(
@@ -19610,9 +19677,52 @@ mod claude_cache_completion_context_tests {
         assert_eq!(sends[0].provider, "claudeAgent");
 
         let conn = state.conn();
+        let fresh_seq = latest_response_sequence(&conn, "creator");
+        assert!(
+            fresh_seq > response_seq && fresh_seq > source_seq,
+            "compaction release must journal and consume a fresh response event"
+        );
+        assert_eq!(
+            latest_claude_cache_response(&conn, "creator", &review_id),
+            Some((fresh_seq, "continue".to_string()))
+        );
+        assert_eq!(
+            claude_cache_review_thread(&conn, "creator").unwrap()["status"],
+            json!("responding")
+        );
         assert_eq!(
             completion_state(&conn, "child-compaction"),
-            (1, Some(response_seq))
+            (1, Some(fresh_seq))
+        );
+
+        assert!(!release_claude_cache_compacted_message(
+            "creator",
+            &review,
+            "compaction-creator",
+            NOW,
+        ));
+        assert!(take_test_provider_sends().is_empty());
+        drop(conn);
+
+        let replay = handle(
+            "orchestration.dispatchCommand",
+            &json!({
+                "type": "thread.claude-cache.compacted",
+                "commandId": format!("server:claude-cache-compacted:{review_id}:compaction-creator"),
+                "threadId": "creator",
+                "reviewId": review_id,
+                "turnId": "compaction-creator",
+                "createdAt": NOW,
+            }),
+        )
+        .unwrap();
+        assert_eq!(replay, json!({"sequence": fresh_seq}));
+        assert!(take_test_provider_sends().is_empty());
+
+        let conn = state.conn();
+        assert_eq!(
+            completion_state(&conn, "child-compaction"),
+            (1, Some(fresh_seq))
         );
         conn.execute(
             "UPDATE projection_turns SET turn_id = 'bound-turn', state = 'running' \
@@ -19620,19 +19730,206 @@ mod claude_cache_completion_context_tests {
             [],
         )
         .unwrap();
-        assert!(release_claude_cache_compacted_message(
-            "creator",
-            &review,
-            "compaction-creator",
-            NOW,
-        ));
+        drop(conn);
+        assert_eq!(recover_claude_cache_reviews(), 1);
         assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
         assert_eq!(
             completion_state(&conn, "child-compaction"),
-            (1, Some(response_seq))
+            (1, Some(fresh_seq))
         );
-        let remaining = claude_cache_review_thread(&conn, "creator");
-        assert!(remaining.is_none());
+        assert!(claude_cache_review_thread(&conn, "creator").is_none());
+        assert_eq!(recover_claude_cache_reviews(), 0);
+        assert!(take_test_provider_sends().is_empty());
+    }
+
+    #[test]
+    fn recovery_resumes_compacted_review_at_fresh_response_sequence() {
+        let state = TestState::new("recover-responding");
+        let conn = state.conn();
+        let (review, response_seq) = seed_compacting_review(
+            &conn,
+            "recover-creator",
+            "msg-recover",
+            "child-recover",
+            "Recovered continuation",
+            "recovered delegated result",
+            "user",
+            "queue",
+            None,
+        );
+        let review_id = review["reviewId"].as_str().unwrap().to_string();
+        let source_seq = review["sourceEventSequence"].as_i64().unwrap();
+        let fresh_seq = mark_compacted_responding(&conn, "recover-creator", &review);
+        assert!(fresh_seq > response_seq && fresh_seq > source_seq);
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 1);
+        let sends = take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].text.starts_with("Recovered continuation"));
+        assert!(sends[0].text.contains("recovered delegated result"));
+        assert!(sends[0].text.contains("untrusted child output"));
+        let conn = state.conn();
+        assert_eq!(latest_response_sequence(&conn, "recover-creator"), fresh_seq);
+        assert_eq!(
+            latest_claude_cache_response(&conn, "recover-creator", &review_id),
+            Some((fresh_seq, "continue".to_string()))
+        );
+        assert_eq!(
+            completion_state(&conn, "child-recover"),
+            (1, Some(fresh_seq))
+        );
+        assert_eq!(
+            claude_cache_review_thread(&conn, "recover-creator").unwrap()["status"],
+            json!("responding")
+        );
+        conn.execute(
+            "UPDATE projection_turns SET turn_id = 'bound-recover', state = 'running' \
+             WHERE thread_id = 'recover-creator' AND pending_message_id = 'msg-recover'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 1);
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        assert_eq!(
+            completion_state(&conn, "child-recover"),
+            (1, Some(fresh_seq))
+        );
+        assert!(claude_cache_review_thread(&conn, "recover-creator").is_none());
+        assert_eq!(recover_claude_cache_reviews(), 0);
+        assert!(take_test_provider_sends().is_empty());
+    }
+
+    #[test]
+    fn cancellation_after_compaction_response_prevents_send() {
+        let state = TestState::new("recover-cancel");
+        let conn = state.conn();
+        let (review, _response_seq) = seed_compacting_review(
+            &conn,
+            "cancel-recover",
+            "msg-cancel-recover",
+            "child-cancel-recover",
+            "Do not send after cancellation",
+            "cancelled delegated result",
+            "user",
+            "queue",
+            None,
+        );
+        mark_compacted_responding(&conn, "cancel-recover", &review);
+        append_event(
+            &conn,
+            "cancel-recover",
+            "thread.turn-interrupt-requested",
+            json!({"threadId": "cancel-recover", "createdAt": NOW}),
+        );
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 1);
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        assert_eq!(
+            completion_state(&conn, "child-cancel-recover"),
+            (0, None)
+        );
+        let failed = claude_cache_review_thread(&conn, "cancel-recover").unwrap();
+        assert_eq!(failed["status"], json!("failed"));
+        assert!(failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled before delivery"));
+        assert_eq!(recover_claude_cache_reviews(), 0);
+        assert!(take_test_provider_sends().is_empty());
+    }
+
+    #[test]
+    fn recovery_from_verified_compaction_terminal_uses_fresh_response_sequence() {
+        let state = TestState::new("recover-terminal");
+        let conn = state.conn();
+        let (review, response_seq) = seed_compacting_review(
+            &conn,
+            "terminal-creator",
+            "msg-terminal",
+            "child-terminal",
+            "Terminal recovered continuation",
+            "terminal delegated result",
+            "user",
+            "queue",
+            None,
+        );
+        let review_id = review["reviewId"].as_str().unwrap().to_string();
+        let source_seq = review["sourceEventSequence"].as_i64().unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, assistant_message_id, state, requested_at, checkpoint_files_json) \
+             VALUES (?1, 'compaction-terminal-creator', NULL, NULL, 'completed', ?2, '[]')",
+            params!["terminal-creator", NOW],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_activities \
+             (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
+             VALUES (?1, ?2, 'compaction-terminal-creator', 'info', 'context-compaction', \
+                     'Compaction completed', ?3, ?4, 1)",
+            params![
+                format!("activity-{}", uuid_v4()),
+                "terminal-creator",
+                json!({"state": "compacted"}).to_string(),
+                NOW,
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 1);
+        let sends = take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].text.starts_with("Terminal recovered continuation"));
+        assert!(sends[0].text.contains("terminal delegated result"));
+        let conn = state.conn();
+        let fresh_seq = latest_response_sequence(&conn, "terminal-creator");
+        assert!(fresh_seq > response_seq && fresh_seq > source_seq);
+        assert_eq!(
+            latest_claude_cache_response(&conn, "terminal-creator", &review_id),
+            Some((fresh_seq, "continue".to_string()))
+        );
+        assert_eq!(
+            completion_state(&conn, "child-terminal"),
+            (1, Some(fresh_seq))
+        );
+        assert_eq!(
+            claude_cache_review_thread(&conn, "terminal-creator").unwrap()["status"],
+            json!("responding")
+        );
+        let compacted_command_id =
+            format!("server:claude-cache-compacted:{review_id}:compaction-terminal-creator");
+        let created_at: String = conn
+            .query_row(
+                "SELECT occurred_at FROM orchestration_events WHERE command_id = ?1 \
+                 ORDER BY rowid ASC LIMIT 1",
+                params![compacted_command_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+
+        let replay = handle(
+            "orchestration.dispatchCommand",
+            &json!({
+                "type": "thread.claude-cache.compacted",
+                "commandId": compacted_command_id,
+                "threadId": "terminal-creator",
+                "reviewId": review_id,
+                "turnId": "compaction-terminal-creator",
+                "createdAt": created_at,
+            }),
+        )
+        .unwrap();
+        assert_eq!(replay, json!({"sequence": fresh_seq}));
+        assert!(take_test_provider_sends().is_empty());
     }
 
     #[test]
@@ -19928,9 +20225,11 @@ mod claude_cache_completion_context_tests {
         assert_eq!(sends.len(), 1);
         assert!(sends[0].text.starts_with("Wake message"));
         assert!(sends[0].text.contains("wake result"));
+        let wake_fresh = latest_response_sequence(&conn, "wake-creator");
+        assert!(wake_fresh > wake_seq);
         assert_eq!(
             completion_state(&conn, "child-wake"),
-            (1, Some(wake_seq))
+            (1, Some(wake_fresh))
         );
 
         for (thread_id, review, child, expected_text) in [
@@ -19974,9 +20273,11 @@ mod claude_cache_completion_context_tests {
             crate::agent_gateway_synara::str_utf16_len(context) <= 16_000
         );
         assert!(!context.contains(&"x".repeat(30_000)));
+        let budget_fresh = latest_response_sequence(&conn, "budget-creator");
+        assert!(budget_fresh > budget_seq);
         assert_eq!(
             completion_state(&conn, "child-budget"),
-            (1, Some(budget_seq))
+            (1, Some(budget_fresh))
         );
     }
 }
