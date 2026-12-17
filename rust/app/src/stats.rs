@@ -373,10 +373,42 @@ fn non_negative_counter(v: &Value) -> Option<f64> {
 
 /// `tokenAccountingVersion = 1` in upstream SQLite JSON comparisons.
 fn token_accounting_version_is_one(payload: &Value) -> bool {
-    member(payload, "tokenAccountingVersion")
-        .as_f64()
-        .filter(|v| v.is_finite())
-        == Some(1.0)
+    match member(payload, "tokenAccountingVersion") {
+        Value::Number(number) => number.as_f64().filter(|v| v.is_finite()) == Some(1.0),
+        Value::Bool(flag) => *flag,
+        _ => false,
+    }
+}
+
+fn claude_result_observed(payload: &Value) -> bool {
+    match member(payload, "claudeResultObserved") {
+        Value::Null => true,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_none_or(|v| v != 0.0),
+        _ => true,
+    }
+}
+
+fn claude_model_usage_tokens(entry: &Value) -> f64 {
+    let total = non_negative_counter(member(entry, "totalTokens")).unwrap_or(0.0);
+    if total > 0.0 {
+        return total;
+    }
+    ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "outputTokens"]
+        .iter()
+        .map(|key| non_negative_counter(member(entry, key)).unwrap_or(0.0))
+        .sum()
+}
+
+fn claude_settled_trusted(payload: &Value) -> bool {
+    if !token_accounting_version_is_one(payload) {
+        return false;
+    }
+    member(payload, "modelUsage").as_object().is_some_and(|usage| {
+        usage
+            .values()
+            .any(|entry| entry.is_object() && claude_model_usage_tokens(entry) > 0.0)
+    })
 }
 
 /// Textual form of a JSON scalar as SQLite's `json_extract` + `||` coerces it.
@@ -399,9 +431,16 @@ fn min_opt_string(slot: &mut Option<String>, value: Option<String>) {
     }
 }
 
+struct ClaudeProcessStart {
+    generation: String,
+    started_at: Option<String>,
+}
+
 struct ClaudeRequestAccounting {
     cache_reads: HashMap<String, f64>,
     resumed_first_turns: HashSet<String>,
+    turn_generations: HashMap<String, Option<String>>,
+    ordered_processes: HashMap<String, Vec<ClaudeProcessStart>>,
 }
 
 /// Read-time Claude request accounting from context-window observations
@@ -610,14 +649,207 @@ fn claude_request_accounting(
         }
     }
 
+    let turn_generations = requests
+        .iter()
+        .map(|(key, request)| (key.clone(), request.generation.clone()))
+        .collect();
     let cache_reads = requests
         .into_iter()
         .map(|(key, request)| (key, request.cache_read_tokens))
         .collect();
+
+    let mut starts_by_thread: HashMap<String, Vec<(Option<String>, String, String)>> =
+        HashMap::new();
+    for ((thread, native_session, generation), started_at) in starts {
+        starts_by_thread
+            .entry(thread)
+            .or_default()
+            .push((started_at, generation, native_session));
+    }
+    let mut ordered_processes: HashMap<String, Vec<ClaudeProcessStart>> = HashMap::new();
+    for (thread, mut entries) in starts_by_thread {
+        entries.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let processes = entries
+            .into_iter()
+            .map(
+                |(started_at, generation, _native_session)| ClaudeProcessStart {
+                    generation,
+                    started_at,
+                },
+            )
+            .collect();
+        ordered_processes.insert(thread, processes);
+    }
+
     ClaudeRequestAccounting {
         cache_reads,
         resumed_first_turns,
+        turn_generations,
+        ordered_processes,
     }
+}
+
+struct ClaudeCompletedRow {
+    thread: String,
+    turn: String,
+    turn_id_present: bool,
+    activity_id: String,
+    sequence: Option<i64>,
+    created_at: Value,
+    payload: Value,
+    ms: Value,
+    fb: Value,
+    provider: String,
+}
+
+struct ThreadLineage {
+    creation_source: Option<String>,
+    parent_thread_id: Option<String>,
+}
+
+struct ClaudeSettledResult {
+    activity_id: String,
+    sequence: Option<i64>,
+    created_at: Option<String>,
+    generation: Option<String>,
+    trusted: bool,
+}
+
+struct ClaudeTimelineItem {
+    created_at: Option<String>,
+    is_result: bool,
+    sequence: Option<i64>,
+    activity_id: String,
+    settlement_index: Option<usize>,
+    parent_generation: Option<String>,
+}
+
+fn claude_children_in_parent(
+    completed: &[ClaudeCompletedRow],
+    accounting: &ClaudeRequestAccounting,
+    thread_lineage: &HashMap<String, ThreadLineage>,
+) -> HashSet<String> {
+    let mut settled_by_thread: HashMap<String, Vec<ClaudeSettledResult>> = HashMap::new();
+    for row in completed.iter().filter(|row| row.turn_id_present) {
+        if !claude_result_observed(&row.payload) {
+            continue;
+        }
+        let key = format!("{}\u{0}{}", row.thread, row.turn);
+        settled_by_thread
+            .entry(row.thread.clone())
+            .or_default()
+            .push(ClaudeSettledResult {
+                activity_id: row.activity_id.clone(),
+                sequence: row.sequence,
+                created_at: row.created_at.as_str().map(str::to_string),
+                generation: accounting.turn_generations.get(&key).cloned().flatten(),
+                trusted: !accounting.resumed_first_turns.contains(&key)
+                    && claude_settled_trusted(&row.payload),
+            });
+    }
+    let mut items_by_thread: HashMap<String, Vec<ClaudeTimelineItem>> = HashMap::new();
+    for (thread, rows) in settled_by_thread.iter_mut() {
+        rows.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.sequence.cmp(&b.sequence))
+                .then_with(|| a.activity_id.cmp(&b.activity_id))
+        });
+        let items = items_by_thread.entry(thread.clone()).or_default();
+        for (index, row) in rows.iter().enumerate() {
+            items.push(ClaudeTimelineItem {
+                created_at: row.created_at.clone(),
+                is_result: true,
+                sequence: row.sequence,
+                activity_id: row.activity_id.clone(),
+                settlement_index: Some(index + 1),
+                parent_generation: None,
+            });
+        }
+    }
+    for row in completed.iter().filter(|row| row.turn_id_present) {
+        let Some(lineage) = thread_lineage.get(&row.thread) else {
+            continue;
+        };
+        if lineage.creation_source.as_deref() != Some("provider_native") {
+            continue;
+        }
+        let Some(parent_thread) = lineage.parent_thread_id.as_ref() else {
+            continue;
+        };
+        let created_at = row.created_at.as_str().map(str::to_string);
+        let mut parent_generation = None;
+        if let Some(processes) = accounting.ordered_processes.get(parent_thread) {
+            for process in processes {
+                if process.started_at.cmp(&created_at) == std::cmp::Ordering::Greater {
+                    break;
+                }
+                parent_generation = Some(process.generation.clone());
+            }
+        }
+        items_by_thread
+            .entry(parent_thread.clone())
+            .or_default()
+            .push(ClaudeTimelineItem {
+                created_at: created_at.clone(),
+                is_result: false,
+                sequence: None,
+                activity_id: row.activity_id.clone(),
+                settlement_index: None,
+                parent_generation,
+            });
+    }
+
+    let mut children_in_parent = HashSet::new();
+    for (thread, items) in items_by_thread.iter_mut() {
+        items.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.is_result.cmp(&b.is_result))
+                .then_with(|| a.sequence.cmp(&b.sequence))
+                .then_with(|| a.activity_id.cmp(&b.activity_id))
+        });
+        let mut suffix_min: Vec<Option<usize>> = vec![None; items.len()];
+        let mut min_settlement: Option<usize> = None;
+        for index in (0..items.len()).rev() {
+            if let Some(settlement_index) = items[index].settlement_index {
+                min_settlement = Some(match min_settlement {
+                    Some(existing) => existing.min(settlement_index),
+                    None => settlement_index,
+                });
+            }
+            suffix_min[index] = min_settlement;
+        }
+        for (index, item) in items.iter().enumerate() {
+            if item.is_result {
+                continue;
+            }
+            let Some(next_settlement) = suffix_min[index] else {
+                continue;
+            };
+            let Some(settled) = settled_by_thread
+                .get(thread)
+                .and_then(|rows| rows.get(next_settlement - 1))
+            else {
+                continue;
+            };
+            if !settled.trusted {
+                continue;
+            }
+            let compatible = match (&item.parent_generation, &settled.generation) {
+                (None, _) | (_, None) => true,
+                (Some(child), Some(parent)) => child == parent,
+            };
+            if compatible {
+                children_in_parent.insert(item.activity_id.clone());
+            }
+        }
+    }
+    children_in_parent
 }
 
 fn resolve_pm(row: &Value, fb: &Value) -> (Option<String>, Option<String>, Option<String>) {
@@ -1583,6 +1815,22 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
     let turn_sel = turn_selections(conn);
     let selections = thread_model_selections(conn);
     let (thread_project, projects) = thread_projects(conn);
+    let mut thread_lineage: HashMap<String, ThreadLineage> = HashMap::new();
+    for row in query_rows(
+        conn,
+        "SELECT thread_id AS threadId, creation_source AS creationSource, \
+         parent_thread_id AS parentThreadId FROM projection_threads",
+    ) {
+        if let Some(thread) = s(member(&row, "threadId")) {
+            thread_lineage.insert(
+                thread.to_string(),
+                ThreadLineage {
+                    creation_source: s(member(&row, "creationSource")).map(str::to_string),
+                    parent_thread_id: s(member(&row, "parentThreadId")).map(str::to_string),
+                },
+            );
+        }
+    }
     let project_of = |thread: &str| -> (Value, Value) {
         let pid = thread_project.get(thread).cloned().map(Value::String);
         match &pid {
@@ -1643,19 +1891,7 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
     }
     let mut cost_rows: Vec<Value> = Vec::new();
     let mut latest_cumulative_cost: HashMap<(String, String), f64> = HashMap::new();
-    struct CompletedRow {
-        thread: String,
-        turn: String,
-        turn_id_present: bool,
-        activity_id: String,
-        sequence: Option<i64>,
-        created_at: Value,
-        payload: Value,
-        ms: Value,
-        fb: Value,
-        provider: String,
-    }
-    let mut completed_rows: Vec<CompletedRow> = Vec::new();
+    let mut completed_rows: Vec<ClaudeCompletedRow> = Vec::new();
     for row in query_rows(
         conn,
         "SELECT thread_id AS threadId, turn_id AS turnId, activity_id AS activityId, \
@@ -1682,7 +1918,7 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
         .or_else(|| str_field(&ms, "provider"))
         .or_else(|| str_field(&fb, "provider"))
         .unwrap_or_else(|| "unknown".into());
-        completed_rows.push(CompletedRow {
+        completed_rows.push(ClaudeCompletedRow {
             thread,
             turn,
             turn_id_present,
@@ -1709,11 +1945,15 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
         })
         .collect();
     let accounting = claude_request_accounting(conn, &completed_source);
+    let children_in_parent =
+        claude_children_in_parent(&completed_rows, &accounting, &thread_lineage);
     let request_cache_reads = accounting.cache_reads;
     let resumed_first_turns = accounting.resumed_first_turns;
     // `claude_completed_ranked`: repeated turn.completed rows for a Claude turn
     // count once, with the latest row by upstream ordering winning.
     let mut claude_winner: HashMap<String, ((Option<i64>, Option<String>, String), String)> =
+        HashMap::new();
+    let mut claude_token_winner: HashMap<String, ((Option<i64>, Option<String>, String), String)> =
         HashMap::new();
     for row in &completed_rows {
         if row.provider != "claudeAgent" {
@@ -1729,22 +1969,33 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
             .get(&key)
             .is_none_or(|(existing, _)| &order > existing)
         {
-            claude_winner.insert(key, (order, row.activity_id.clone()));
+            claude_winner.insert(key.clone(), (order.clone(), row.activity_id.clone()));
+        }
+        if row.turn_id_present && !children_in_parent.contains(&row.activity_id) {
+            if claude_token_winner
+                .get(&key)
+                .is_none_or(|(existing, _)| &order > existing)
+            {
+                claude_token_winner.insert(key, (order, row.activity_id.clone()));
+            }
         }
     }
     for row in completed_rows {
-        if row.provider == "claudeAgent" {
-            let key = format!("{}\u{0}{}", row.thread, row.turn);
-            if claude_winner
+        let key = format!("{}\u{0}{}", row.thread, row.turn);
+        let is_claude = row.provider == "claudeAgent";
+        let emit_cost_row = !is_claude
+            || claude_winner
                 .get(&key)
-                .is_some_and(|(_, winner)| winner != &row.activity_id)
-            {
-                continue;
-            }
+                .is_some_and(|(_, winner)| winner == &row.activity_id);
+        let emit_token_row = !is_claude
+            || claude_token_winner
+                .get(&key)
+                .is_some_and(|(_, winner)| winner == &row.activity_id);
+        if !emit_cost_row && !emit_token_row {
+            continue;
         }
-        let CompletedRow {
+        let ClaudeCompletedRow {
             thread,
-            turn,
             created_at,
             payload,
             ms,
@@ -1753,68 +2004,72 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
             ..
         } = row;
         let (pid, title) = project_of(&thread);
-        let key = format!("{thread}\u{0}{turn}");
-        let payload_provider = match member(&payload, "provider") {
-            Value::Null => None,
-            Value::String(provider) => Some(provider.clone()),
-            _ => Some(String::new()),
-        };
-        let provider_column = str_field(&ms, "provider")
-            .or_else(|| str_field(&fb, "provider"))
-            .unwrap_or_else(|| "unknown".into());
-        let payload_provider_key = payload_provider.clone().unwrap_or_default();
         let version_one = token_accounting_version_is_one(&payload);
-        // `totalCostUsd` is one turn's cost; `cumulativeCostUsd` (ACP, Cursor)
-        // is a running session total, so each turn costs its increase over the
-        // same provider's previous total in the thread.
-        let cumulative_cost = member(&payload, "cumulativeCostUsd")
-            .as_f64()
-            .filter(|value| value.is_finite());
-        let is_cumulative = cumulative_cost.is_some();
-        let cost = if let Some(cumulative) = cumulative_cost {
-            let cost_key = (thread.clone(), payload_provider_key);
-            let delta = match latest_cumulative_cost.get(&cost_key) {
-                Some(previous) if cumulative >= *previous => cumulative - *previous,
-                _ => cumulative,
+        if emit_cost_row {
+            let payload_provider = match member(&payload, "provider") {
+                Value::Null => None,
+                Value::String(provider) => Some(provider.clone()),
+                _ => Some(String::new()),
             };
-            latest_cumulative_cost.insert(cost_key, cumulative);
-            Some(delta)
-        } else {
-            member(&payload, "totalCostUsd")
+            let provider_column = str_field(&ms, "provider")
+                .or_else(|| str_field(&fb, "provider"))
+                .unwrap_or_else(|| "unknown".into());
+            let payload_provider_key = payload_provider.clone().unwrap_or_default();
+            // `totalCostUsd` is one turn's cost; `cumulativeCostUsd` (ACP, Cursor)
+            // is a running session total, so each turn costs its increase over the
+            // same provider's previous total in the thread.
+            let cumulative_cost = member(&payload, "cumulativeCostUsd")
                 .as_f64()
-                .filter(|value| value.is_finite())
-        };
-        // Before per-turn accounting (tokenAccountingVersion 1), Claude stored
-        // the SDK's running process total as each turn's cost; summing those
-        // would count earlier turns again. Cumulative rows carry no accounting
-        // version in the upstream cost projection, so they never pass for Claude.
-        let cost_provider = if is_cumulative {
-            provider_column.as_str()
-        } else {
-            payload_provider
-                .as_deref()
-                .unwrap_or(provider_column.as_str())
-        };
-        let claude_cost_excluded =
-            cost_provider == "claudeAgent" && (is_cumulative || !version_one);
-        if !claude_cost_excluded {
-            if let Some(cost) = cost.filter(|cost| *cost > 0.0) {
-                let hour_ms = date_parse_ms(&created_at);
-                if in_window(hour_ms) {
-                    cost_rows.push(json!({
-                        "hour": hour_bucket(hour_ms),
-                        "provider": provider,
-                        "model": str_field(&ms, "model")
-                            .or_else(|| str_field(&fb, "model"))
-                            .map(Value::String)
-                            .unwrap_or(Value::Null),
-                        "projectId": pid,
-                        "title": title,
-                        "costUsd": cost,
-                        "turns": 1,
-                    }));
+                .filter(|value| value.is_finite());
+            let is_cumulative = cumulative_cost.is_some();
+            let cost = if let Some(cumulative) = cumulative_cost {
+                let cost_key = (thread.clone(), payload_provider_key);
+                let delta = match latest_cumulative_cost.get(&cost_key) {
+                    Some(previous) if cumulative >= *previous => cumulative - *previous,
+                    _ => cumulative,
+                };
+                latest_cumulative_cost.insert(cost_key, cumulative);
+                Some(delta)
+            } else {
+                member(&payload, "totalCostUsd")
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+            };
+            // Before per-turn accounting (tokenAccountingVersion 1), Claude stored
+            // the SDK's running process total as each turn's cost; summing those
+            // would count earlier turns again. Cumulative rows carry no accounting
+            // version in the upstream cost projection, so they never pass for Claude.
+            let cost_provider = if is_cumulative {
+                provider_column.as_str()
+            } else {
+                payload_provider
+                    .as_deref()
+                    .unwrap_or(provider_column.as_str())
+            };
+            let claude_cost_excluded =
+                cost_provider == "claudeAgent" && (is_cumulative || !version_one);
+            if !claude_cost_excluded {
+                if let Some(cost) = cost.filter(|cost| *cost > 0.0) {
+                    let hour_ms = date_parse_ms(&created_at);
+                    if in_window(hour_ms) {
+                        cost_rows.push(json!({
+                            "hour": hour_bucket(hour_ms),
+                            "provider": provider,
+                            "model": str_field(&ms, "model")
+                                .or_else(|| str_field(&fb, "model"))
+                                .map(Value::String)
+                                .unwrap_or(Value::Null),
+                            "projectId": pid,
+                            "title": title,
+                            "costUsd": cost,
+                            "turns": 1,
+                        }));
+                    }
                 }
             }
+        }
+        if !emit_token_row {
+            continue;
         }
         // Claude token rows: versioned modelUsage first, with retained per-turn
         // main-loop usage as the fallback when no positive model row exists.
@@ -2449,6 +2704,35 @@ mod usage_analytics_tests {
         .unwrap();
     }
 
+    fn insert_native_child_thread(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        parent_thread_id: &str,
+        provider: &str,
+        model: &str,
+    ) {
+        conn.execute(
+            "INSERT OR IGNORE INTO projection_projects \
+             (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+             VALUES ('project-1','project','Project','/repo/project','[]','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, created_at, updated_at, model_selection_json, \
+              parent_thread_id, creation_source) \
+             VALUES (?1,'project-1','Subagent','2026-01-01T00:00:00.000Z',\
+                     '2026-01-01T00:00:00.000Z',?2,?3,'provider_native')",
+            params![
+                thread_id,
+                json!({"provider": provider, "model": model}).to_string(),
+                parent_thread_id
+            ],
+        )
+        .unwrap();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn insert_claude_observation(
         conn: &rusqlite::Connection,
@@ -2510,6 +2794,10 @@ mod usage_analytics_tests {
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         rows
+    }
+
+    fn usage_analytics(from: &str, to: &str) -> Value {
+        get_usage_analytics(&json!({"from": from, "to": to})).expect("usage analytics")
     }
 
     #[test]
@@ -3429,6 +3717,716 @@ mod usage_analytics_tests {
                 ("2026-01-01T01:15:00.000Z".to_string(), 600.0, 0.0),
             ],
             "missing or malformed generation metadata never withholds modelUsage: {:?}",
+            out["tokens"]
+        );
+    }
+
+    #[test]
+    fn claude_child_counted_by_trusted_parent_result() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-usage-child-trusted");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_project_and_thread(&conn, "thread-parent", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "thread-child",
+                "thread-parent",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_completed(
+                &conn,
+                1,
+                "thread-child",
+                "child-turn",
+                "2026-01-01T00:05:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": true,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 50}}
+                }),
+            );
+            insert_completed(
+                &conn,
+                2,
+                "thread-parent",
+                "parent-turn",
+                "2026-01-01T00:10:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": true,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 100}}
+                }),
+            );
+        }
+        let out = usage_analytics("2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z");
+        assert_eq!(
+            claude_token_rows(&out),
+            vec![("2026-01-01T00:00:00.000Z".to_string(), 100.0, 0.0)],
+            "trusted parent result accounts for the child: {:?}",
+            out["tokens"]
+        );
+    }
+
+    #[test]
+    fn claude_child_retained_after_interrupted_resultless_or_untrusted_parent() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-usage-child-retained");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_project_and_thread(&conn, "parent-int", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "child-int",
+                "parent-int",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_completed(
+                &conn,
+                1,
+                "child-int",
+                "child-int-turn",
+                "2026-01-01T00:02:00.000Z",
+                claude_usage_payload(51),
+            );
+            insert_completed(
+                &conn,
+                2,
+                "parent-int",
+                "parent-int-turn",
+                "2026-01-01T00:06:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": true
+                }),
+            );
+            insert_project_and_thread(&conn, "parent-rless", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "child-rless",
+                "parent-rless",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_completed(
+                &conn,
+                3,
+                "child-rless",
+                "child-rless-turn",
+                "2026-01-01T00:17:00.000Z",
+                claude_usage_payload(52),
+            );
+            insert_completed(
+                &conn,
+                4,
+                "parent-rless",
+                "parent-rless-turn",
+                "2026-01-01T00:21:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": false
+                }),
+            );
+            insert_project_and_thread(&conn, "parent-version", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "child-version",
+                "parent-version",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_completed(
+                &conn,
+                5,
+                "child-version",
+                "child-version-turn",
+                "2026-01-01T00:32:00.000Z",
+                claude_usage_payload(53),
+            );
+            insert_completed(
+                &conn,
+                6,
+                "parent-version",
+                "parent-version-turn",
+                "2026-01-01T00:36:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 2,
+                    "claudeResultObserved": true,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 800}}
+                }),
+            );
+            insert_project_and_thread(&conn, "parent-zero", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "child-zero",
+                "parent-zero",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_completed(
+                &conn,
+                7,
+                "child-zero",
+                "child-zero-turn",
+                "2026-01-01T00:47:00.000Z",
+                claude_usage_payload(54),
+            );
+            insert_completed(
+                &conn,
+                8,
+                "parent-zero",
+                "parent-zero-turn",
+                "2026-01-01T00:51:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": true,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 0}}
+                }),
+            );
+        }
+        let out = usage_analytics("2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z");
+        assert_eq!(
+            claude_token_rows(&out),
+            vec![
+                ("2026-01-01T00:00:00.000Z".to_string(), 51.0, 0.0),
+                ("2026-01-01T00:15:00.000Z".to_string(), 52.0, 0.0),
+                ("2026-01-01T00:30:00.000Z".to_string(), 53.0, 0.0),
+                ("2026-01-01T00:45:00.000Z".to_string(), 54.0, 0.0),
+            ],
+            "children stay counted when their parent result does not retain usage: {:?}",
+            out["tokens"]
+        );
+    }
+
+    #[test]
+    fn claude_child_retained_after_withheld_parent_result() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-usage-child-withheld");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_project_and_thread(&conn, "parent-withheld", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "child-withheld",
+                "parent-withheld",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_claude_observation(
+                &conn,
+                "ctx-prev",
+                1,
+                "parent-withheld",
+                None,
+                "2025-12-31T23:00:00.000Z",
+                "msg-prev",
+                0,
+                json!({
+                    "processId": "proc-1",
+                    "lifecycleGeneration": "gen-1",
+                    "nativeSessionId": "session-1"
+                }),
+            );
+            insert_claude_observation(
+                &conn,
+                "ctx-res",
+                2,
+                "parent-withheld",
+                Some("resumed-turn"),
+                "2026-01-01T00:30:00.000Z",
+                "msg-res",
+                0,
+                json!({
+                    "processId": "proc-2",
+                    "lifecycleGeneration": "gen-2",
+                    "nativeSessionId": "session-1"
+                }),
+            );
+            insert_completed(
+                &conn,
+                1,
+                "child-withheld",
+                "child-withheld-turn",
+                "2026-01-01T00:32:00.000Z",
+                claude_usage_payload(60),
+            );
+            insert_completed(
+                &conn,
+                2,
+                "parent-withheld",
+                "resumed-turn",
+                "2026-01-01T00:34:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": true,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 999}}
+                }),
+            );
+        }
+        let out = usage_analytics("2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z");
+        let rows = claude_token_rows(&out);
+        assert_eq!(
+            rows,
+            vec![("2026-01-01T00:30:00.000Z".to_string(), 60.0, 0.0)],
+            "a withheld resumed result does not count its child: {:?}",
+            out["tokens"]
+        );
+        assert!(rows.iter().all(|row| row.1 != 999.0));
+    }
+
+    #[test]
+    fn claude_resultless_and_ambiguous_parent_completions_bound_child_spans() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-usage-child-spans");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_project_and_thread(&conn, "parent-resultless", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "child-resultless",
+                "parent-resultless",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_completed(
+                &conn,
+                1,
+                "child-resultless",
+                "child-resultless-turn",
+                "2026-01-01T00:05:00.000Z",
+                claude_usage_payload(70),
+            );
+            insert_completed(
+                &conn,
+                2,
+                "parent-resultless",
+                "resultless-turn",
+                "2026-01-01T00:10:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": false
+                }),
+            );
+            insert_completed(
+                &conn,
+                3,
+                "parent-resultless",
+                "later-result-turn",
+                "2026-01-01T00:20:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": true,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 100}}
+                }),
+            );
+            insert_project_and_thread(&conn, "parent-ambiguous", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "child-ambiguous",
+                "parent-ambiguous",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_completed(
+                &conn,
+                4,
+                "child-ambiguous",
+                "child-ambiguous-turn",
+                "2026-01-01T00:25:00.000Z",
+                claude_usage_payload(80),
+            );
+            insert_completed(
+                &conn,
+                5,
+                "parent-ambiguous",
+                "ambiguous-turn",
+                "2026-01-01T00:30:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1
+                }),
+            );
+            insert_completed(
+                &conn,
+                6,
+                "parent-ambiguous",
+                "later-result-turn",
+                "2026-01-01T00:40:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": true,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 200}}
+                }),
+            );
+        }
+        let out = usage_analytics("2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z");
+        let mut rows = claude_token_rows(&out);
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        assert_eq!(
+            rows,
+            vec![
+                ("2026-01-01T00:15:00.000Z".to_string(), 180.0, 0.0),
+                ("2026-01-01T00:30:00.000Z".to_string(), 200.0, 0.0),
+            ],
+            "resultless completions leave the span open; ambiguous ones close it: {:?}",
+            out["tokens"]
+        );
+    }
+
+    #[test]
+    fn claude_child_retained_on_parent_generation_mismatch() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-usage-child-generation");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_project_and_thread(&conn, "parent-gen", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "child-gen",
+                "parent-gen",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_claude_observation(
+                &conn,
+                "ctx-p1",
+                1,
+                "parent-gen",
+                Some("p1"),
+                "2026-01-01T00:00:00.000Z",
+                "msg-p1",
+                0,
+                json!({
+                    "processId": "proc-1",
+                    "lifecycleGeneration": "gen-1",
+                    "nativeSessionId": "session-1"
+                }),
+            );
+            insert_claude_observation(
+                &conn,
+                "ctx-p2a",
+                2,
+                "parent-gen",
+                Some("p2a"),
+                "2026-01-01T00:20:00.000Z",
+                "msg-p2a",
+                0,
+                json!({
+                    "processId": "proc-2",
+                    "lifecycleGeneration": "gen-2",
+                    "nativeSessionId": "session-1"
+                }),
+            );
+            insert_claude_observation(
+                &conn,
+                "ctx-p2b",
+                3,
+                "parent-gen",
+                Some("p2b"),
+                "2026-01-01T00:25:00.000Z",
+                "msg-p2b",
+                0,
+                json!({
+                    "processId": "proc-2",
+                    "lifecycleGeneration": "gen-2",
+                    "nativeSessionId": "session-1"
+                }),
+            );
+            insert_completed(
+                &conn,
+                1,
+                "child-gen",
+                "child-gen-turn",
+                "2026-01-01T00:10:00.000Z",
+                claude_usage_payload(40),
+            );
+            insert_completed(
+                &conn,
+                2,
+                "parent-gen",
+                "p2a",
+                "2026-01-01T00:21:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": false
+                }),
+            );
+            insert_completed(
+                &conn,
+                3,
+                "parent-gen",
+                "p2b",
+                "2026-01-01T00:30:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": true,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 100}}
+                }),
+            );
+        }
+        let out = usage_analytics("2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z");
+        assert_eq!(
+            claude_token_rows(&out),
+            vec![
+                ("2026-01-01T00:00:00.000Z".to_string(), 40.0, 0.0),
+                ("2026-01-01T00:30:00.000Z".to_string(), 100.0, 0.0),
+            ],
+            "the child ran in an earlier generation than the settling result: {:?}",
+            out["tokens"]
+        );
+    }
+
+    #[test]
+    fn claude_child_settlement_ordering_ties_follow_upstream() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-usage-child-ties");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_project_and_thread(&conn, "parent-tie-1", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "child-tie-1",
+                "parent-tie-1",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_completed(
+                &conn,
+                1,
+                "child-tie-1",
+                "child-tie-1-turn",
+                "2026-01-01T00:10:00.000Z",
+                claude_usage_payload(50),
+            );
+            insert_completed(
+                &conn,
+                2,
+                "parent-tie-1",
+                "parent-tie-1-turn",
+                "2026-01-01T00:10:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": true,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 100}}
+                }),
+            );
+            insert_project_and_thread(&conn, "parent-tie-2", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "child-tie-2",
+                "parent-tie-2",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_completed(
+                &conn,
+                3,
+                "child-tie-2",
+                "child-tie-2-turn",
+                "2026-01-01T00:20:00.000Z",
+                claude_usage_payload(70),
+            );
+            insert_completed_activity(
+                &conn,
+                "result-a-tie",
+                4,
+                "parent-tie-2",
+                "tie-a",
+                "2026-01-01T00:20:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 2,
+                    "claudeResultObserved": true
+                }),
+            );
+            insert_completed_activity(
+                &conn,
+                "result-b-tie",
+                4,
+                "parent-tie-2",
+                "tie-b",
+                "2026-01-01T00:20:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": true,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 80}}
+                }),
+            );
+            insert_project_and_thread(&conn, "parent-tie-3", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "child-tie-3",
+                "parent-tie-3",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_completed(
+                &conn,
+                4,
+                "child-tie-3",
+                "child-tie-3-turn",
+                "2026-01-01T00:30:00.000Z",
+                claude_usage_payload(90),
+            );
+            insert_completed_activity(
+                &conn,
+                "result-z-tie",
+                4,
+                "parent-tie-3",
+                "tie-z",
+                "2026-01-01T00:30:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 2,
+                    "claudeResultObserved": true
+                }),
+            );
+            insert_completed_activity(
+                &conn,
+                "result-a-tie-3",
+                5,
+                "parent-tie-3",
+                "tie-a3",
+                "2026-01-01T00:30:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": true,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 110}}
+                }),
+            );
+        }
+        let out = usage_analytics("2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z");
+        let mut rows = claude_token_rows(&out);
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        assert_eq!(
+            rows,
+            vec![
+                ("2026-01-01T00:00:00.000Z".to_string(), 100.0, 0.0),
+                ("2026-01-01T00:15:00.000Z".to_string(), 150.0, 0.0),
+                ("2026-01-01T00:30:00.000Z".to_string(), 200.0, 0.0),
+            ],
+            "a child at a result's timestamp precedes it; result ties settle by sequence then activity id: {:?}",
+            out["tokens"]
+        );
+    }
+
+    #[test]
+    fn claude_process_generation_ties_assign_latest_generation() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-usage-child-generations");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_project_and_thread(&conn, "parent-multi", "claudeAgent", "claude-sonnet");
+            insert_native_child_thread(
+                &conn,
+                "child-multi",
+                "parent-multi",
+                "claudeAgent",
+                "claude-sonnet",
+            );
+            insert_claude_observation(
+                &conn,
+                "ctx-a",
+                1,
+                "parent-multi",
+                Some("ta"),
+                "2026-01-01T00:00:00.000Z",
+                "msg-ta",
+                0,
+                json!({
+                    "processId": "proc-a",
+                    "lifecycleGeneration": "gen-1",
+                    "nativeSessionId": "session-1"
+                }),
+            );
+            insert_claude_observation(
+                &conn,
+                "ctx-b",
+                2,
+                "parent-multi",
+                Some("tb"),
+                "2026-01-01T00:00:00.000Z",
+                "msg-tb",
+                0,
+                json!({
+                    "processId": "proc-b",
+                    "lifecycleGeneration": "gen-1",
+                    "nativeSessionId": "session-1"
+                }),
+            );
+            insert_claude_observation(
+                &conn,
+                "ctx-result",
+                3,
+                "parent-multi",
+                Some("result-turn"),
+                "2026-01-01T00:15:00.000Z",
+                "msg-result",
+                0,
+                json!({
+                    "processId": "proc-b",
+                    "lifecycleGeneration": "gen-1",
+                    "nativeSessionId": "session-1"
+                }),
+            );
+            insert_completed(
+                &conn,
+                1,
+                "child-multi",
+                "child-multi-turn",
+                "2026-01-01T00:05:00.000Z",
+                claude_usage_payload(60),
+            );
+            insert_completed(
+                &conn,
+                2,
+                "parent-multi",
+                "result-turn",
+                "2026-01-01T00:20:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "claudeResultObserved": true,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": 100}}
+                }),
+            );
+        }
+        let out = usage_analytics("2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z");
+        assert_eq!(
+            claude_token_rows(&out),
+            vec![("2026-01-01T00:15:00.000Z".to_string(), 100.0, 0.0)],
+            "equal process start ties order by generation and assign the latest process: {:?}",
             out["tokens"]
         );
     }
