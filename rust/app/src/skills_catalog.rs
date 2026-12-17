@@ -1431,12 +1431,136 @@ fn pi_migrate_settings(value: &mut Value) {
     }
 }
 
+const PI_SETTINGS_LOCK_MAX_ATTEMPTS: usize = 10;
+const PI_SETTINGS_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+const PI_SETTINGS_LOCK_STALE_AFTER: std::time::Duration = std::time::Duration::from_millis(10_000);
+
+struct PiSettingsLock {
+    path: PathBuf,
+    released: bool,
+}
+
+impl PiSettingsLock {
+    fn release(&mut self) -> Result<(), std::io::Error> {
+        if self.released {
+            return Ok(());
+        }
+        self.released = true;
+        match fs::remove_dir(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for PiSettingsLock {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
+enum PiSettingsLockAttempt {
+    Acquired(PiSettingsLock),
+    Busy,
+    Failed,
+}
+
+fn pi_settings_lock_path(path: &Path) -> PathBuf {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    PathBuf::from(lock_path)
+}
+
+fn pi_settings_lock_is_stale(metadata: &fs::Metadata) -> Option<bool> {
+    let modified = metadata.modified().ok()?;
+    Some(
+        std::time::SystemTime::now()
+            .duration_since(modified)
+            .is_ok_and(|elapsed| elapsed > PI_SETTINGS_LOCK_STALE_AFTER),
+    )
+}
+
+fn pi_settings_lock_create(lock_path: &Path) -> PiSettingsLockAttempt {
+    match fs::create_dir(lock_path) {
+        Ok(()) => PiSettingsLockAttempt::Acquired(PiSettingsLock {
+            path: lock_path.to_path_buf(),
+            released: false,
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            PiSettingsLockAttempt::Busy
+        }
+        Err(_) => PiSettingsLockAttempt::Failed,
+    }
+}
+
+fn pi_settings_lock_attempt(lock_path: &Path) -> PiSettingsLockAttempt {
+    match fs::create_dir(lock_path) {
+        Ok(()) => PiSettingsLockAttempt::Acquired(PiSettingsLock {
+            path: lock_path.to_path_buf(),
+            released: false,
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = match fs::metadata(lock_path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return pi_settings_lock_create(lock_path);
+                }
+                Err(_) => return PiSettingsLockAttempt::Failed,
+            };
+            match pi_settings_lock_is_stale(&metadata) {
+                Some(true) => {
+                    match fs::remove_dir(lock_path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return PiSettingsLockAttempt::Failed,
+                    }
+                    pi_settings_lock_create(lock_path)
+                }
+                Some(false) => PiSettingsLockAttempt::Busy,
+                None => PiSettingsLockAttempt::Failed,
+            }
+        }
+        Err(_) => PiSettingsLockAttempt::Failed,
+    }
+}
+
+fn pi_settings_lock_acquire(path: &Path) -> Option<PiSettingsLock> {
+    let lock_path = pi_settings_lock_path(path);
+    for attempt in 1..=PI_SETTINGS_LOCK_MAX_ATTEMPTS {
+        match pi_settings_lock_attempt(&lock_path) {
+            PiSettingsLockAttempt::Acquired(lock) => return Some(lock),
+            PiSettingsLockAttempt::Failed => return None,
+            PiSettingsLockAttempt::Busy => {
+                if attempt == PI_SETTINGS_LOCK_MAX_ATTEMPTS {
+                    return None;
+                }
+                std::thread::sleep(PI_SETTINGS_LOCK_RETRY_DELAY);
+            }
+        }
+    }
+    None
+}
+
 fn pi_settings_record(path: &Path) -> Option<serde_json::Map<String, Value>> {
-    let raw = fs::read_to_string(path).ok()?;
-    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let mut value: Value = serde_json::from_str(raw).ok()?;
-    pi_migrate_settings(&mut value);
-    value.as_object().cloned()
+    if !path.exists() {
+        return None;
+    }
+    let mut lock = pi_settings_lock_acquire(path)?;
+    let parsed = (|| {
+        let raw = fs::read_to_string(path).ok()?;
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let mut value: Value = serde_json::from_str(raw).ok()?;
+        pi_migrate_settings(&mut value);
+        value.as_object().cloned()
+    })();
+    if lock.release().is_err() {
+        return None;
+    }
+    parsed
 }
 
 fn pi_settings_resource_entries(
@@ -5244,6 +5368,22 @@ mod tests {
         std::env::temp_dir().join(unique)
     }
 
+    fn set_path_modified(path: &Path, modified: std::time::SystemTime) {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .expect("open directory for mtime update")
+        };
+        #[cfg(not(windows))]
+        let file = std::fs::File::open(path).expect("open path for mtime update");
+        file.set_modified(modified).expect("set modification time");
+    }
+
     #[test]
     fn resolve_plugin_path_accepts_child_after_platform_canonicalization() {
         let root = test_root("child");
@@ -6352,6 +6492,140 @@ mod tests {
         pi_migrate_settings(&mut array);
         assert_eq!(array["skills"], json!(["a"]));
         assert_eq!(array["enableSkillCommands"], json!(true));
+    }
+
+    #[test]
+    fn pi_settings_read_lock_retries_until_busy_lock_is_released() {
+        let root = test_root("pi-settings-lock-retry");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&fake_bin).expect("create bin");
+        write_test_skill(
+            &agent_dir.join("local-extra").join("locked-skill"),
+            "SKILL.md",
+            "name: locked-skill\ndescription: Settings skill behind a lock",
+        );
+        let settings_path = agent_dir.join("settings.json");
+        fs::write(
+            &settings_path,
+            json!({"skills": ["local-extra"]}).to_string(),
+        )
+        .expect("write settings");
+        let lock_path = pi_settings_lock_path(&settings_path);
+        fs::create_dir(&lock_path).expect("create competing settings lock");
+        let releaser_lock = lock_path.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            fs::remove_dir(&releaser_lock).expect("release competing settings lock");
+        });
+        let environment = pi_test_environment(&fake_bin);
+        let skills = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("discover settings behind a briefly held lock");
+        releaser.join().expect("join lock releaser");
+        assert_eq!(pi_skill_names(&skills), vec!["locked-skill"]);
+        assert!(!lock_path.exists(), "settings lock must be released");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_settings_read_lock_timeout_continues_with_empty_settings_scope() {
+        let root = test_root("pi-settings-lock-timeout");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&fake_bin).expect("create bin");
+        write_test_skill(
+            &agent_dir.join("local-extra").join("configured-skill"),
+            "SKILL.md",
+            "name: configured-skill\ndescription: Needs locked settings",
+        );
+        write_test_skill(
+            &agent_dir.join("skills").join("auto-skill"),
+            "SKILL.md",
+            "name: auto-skill\ndescription: Auto-discovered skill",
+        );
+        let settings_path = agent_dir.join("settings.json");
+        fs::write(
+            &settings_path,
+            json!({"skills": ["local-extra"]}).to_string(),
+        )
+        .expect("write settings");
+        let lock_path = pi_settings_lock_path(&settings_path);
+        fs::create_dir(&lock_path).expect("create held settings lock");
+        let environment = pi_test_environment(&fake_bin);
+        let skills = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("locked settings scope must not fail discovery");
+        assert_eq!(pi_skill_names(&skills), vec!["auto-skill"]);
+        assert!(lock_path.exists(), "foreign held lock must not be removed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_settings_read_lock_recovers_stale_lock() {
+        let root = test_root("pi-settings-lock-stale");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&fake_bin).expect("create bin");
+        write_test_skill(
+            &agent_dir.join("local-extra").join("stale-skill"),
+            "SKILL.md",
+            "name: stale-skill\ndescription: Settings skill behind a stale lock",
+        );
+        let settings_path = agent_dir.join("settings.json");
+        fs::write(
+            &settings_path,
+            json!({"skills": ["local-extra"]}).to_string(),
+        )
+        .expect("write settings");
+        let lock_path = pi_settings_lock_path(&settings_path);
+        fs::create_dir(&lock_path).expect("create stale settings lock");
+        let recent = std::time::SystemTime::now() - std::time::Duration::from_secs(9);
+        set_path_modified(&lock_path, recent);
+        assert_eq!(
+            pi_settings_lock_is_stale(&fs::metadata(&lock_path).expect("stat lock")),
+            Some(false)
+        );
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(11);
+        set_path_modified(&lock_path, stale);
+        assert_eq!(
+            pi_settings_lock_is_stale(&fs::metadata(&lock_path).expect("stat lock")),
+            Some(true)
+        );
+        let environment = pi_test_environment(&fake_bin);
+        let skills = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("recover stale settings lock");
+        assert_eq!(pi_skill_names(&skills), vec!["stale-skill"]);
+        assert!(!lock_path.exists(), "stale lock is replaced and released");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
