@@ -25,51 +25,132 @@ struct Proc {
     addresses: Vec<(String, u32, &'static str)>,
 }
 
-/// `lsof -nP -iTCP -sTCP:LISTEN -F pcn` → per-pid command + listen addresses.
-fn listeners() -> BTreeMap<u32, Proc> {
-    let mut map: BTreeMap<u32, Proc> = BTreeMap::new();
-    let Ok(out) = Command::new("lsof")
-        .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])
-        .output()
-    else {
-        return map;
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut pid: u32 = 0;
-    let mut command = String::new();
-    for line in text.lines() {
-        let (tag, val) = line.split_at(line.len().min(1));
-        match tag {
-            "p" => {
-                pid = val.trim_start_matches('p').parse().unwrap_or(0);
+fn strip_lsof_listen_suffix(name: &str) -> &str {
+    const SUFFIX: &[u8] = b"(LISTEN)";
+    let trimmed = name.trim_end();
+    if trimmed.len() >= SUFFIX.len()
+        && trimmed.as_bytes()[trimmed.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+    {
+        let before = &trimmed[..trimmed.len() - SUFFIX.len()];
+        let before_trimmed = before.trim_end();
+        if before_trimmed.len() < before.len() {
+            return before_trimmed.trim();
+        }
+    }
+    trimmed.trim()
+}
+
+fn parse_lsof_port(raw: &str) -> Option<u32> {
+    let raw = raw.trim();
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let port = raw.parse::<u32>().ok()?;
+    (1..=65535).contains(&port).then_some(port)
+}
+
+fn parse_lsof_endpoint(name: &str, protocol: &str) -> Option<(String, u32, &'static str)> {
+    let cleaned = strip_lsof_listen_suffix(name);
+    if let Some(rest) = cleaned.strip_prefix('[') {
+        if let Some(close) = rest.find(']') {
+            if close > 0 {
+                let host = &rest[..close];
+                if let Some(port_part) = rest[close + 1..].strip_prefix(':') {
+                    if !port_part.is_empty()
+                        && port_part.bytes().all(|byte| byte.is_ascii_digit())
+                    {
+                        let port = port_part.parse::<u32>().ok()?;
+                        return if (1..=65535).contains(&port) {
+                            Some((host.to_string(), port, "tcp6"))
+                        } else {
+                            None
+                        };
+                    }
+                }
             }
-            "c" => command = val.to_string(),
-            "n" if pid > 1 => {
-                let name = val;
-                // "*:8080", "127.0.0.1:8080", "[::1]:8080"
-                let Some((host, port_s)) = name.rsplit_once(':') else {
+        }
+    }
+
+    let separator_index = cleaned.rfind(':')?;
+    let raw_host = cleaned[..separator_index].trim();
+    let raw_port = cleaned[separator_index + 1..].trim();
+    let port = parse_lsof_port(raw_port)?;
+    let host = if raw_host.is_empty() { "*" } else { raw_host };
+    let family = if host.contains(':') {
+        "tcp6"
+    } else if protocol == "tcp" && host == "*" {
+        "tcp"
+    } else {
+        "tcp4"
+    };
+    Some((host.to_string(), port, family))
+}
+
+fn parse_lsof_tcp_listen_output(output: &str) -> BTreeMap<u32, Proc> {
+    let mut map: BTreeMap<u32, Proc> = BTreeMap::new();
+    let mut current_pid: Option<u32> = None;
+    let mut current_command = String::new();
+    let mut current_protocol = "tcp";
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.len() < 2 {
+            continue;
+        }
+        let mut chars = line.chars();
+        let Some(field) = chars.next() else {
+            continue;
+        };
+        let value = chars.as_str();
+        match field {
+            'p' => {
+                current_pid = value
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|pid| *pid > 0);
+                current_command.clear();
+                current_protocol = "tcp";
+            }
+            'c' => current_command = value.trim().to_string(),
+            'P' => current_protocol = "tcp",
+            'n' => {
+                let Some(pid) = current_pid else {
                     continue;
                 };
-                let Ok(port) = port_s.parse::<u32>() else {
+                let endpoint = parse_lsof_endpoint(value, current_protocol);
+                let Some((host, port, family)) = endpoint else {
                     continue;
                 };
-                let family = if host.contains(':') || host.contains(']') {
-                    "tcp6"
+                let command = if current_command.is_empty() {
+                    "unknown".to_string()
                 } else {
-                    "tcp4"
+                    current_command.clone()
                 };
                 map.entry(pid)
                     .or_insert_with(|| Proc {
-                        command: command.clone(),
+                        command,
                         addresses: Vec::new(),
                     })
                     .addresses
-                    .push((host.trim_matches(['[', ']']).to_string(), port, family));
+                    .push((host, port, family));
             }
             _ => {}
         }
     }
     map
+}
+
+fn listeners() -> BTreeMap<u32, Proc> {
+    if cfg!(windows) {
+        return BTreeMap::new();
+    }
+    let Ok(out) = Command::new("lsof")
+        .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcPn"])
+        .output()
+    else {
+        return BTreeMap::new();
+    };
+    parse_lsof_tcp_listen_output(&String::from_utf8_lossy(&out.stdout))
 }
 
 static PS_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1535,7 +1616,8 @@ mod tests {
         find_local_server_row, first_resolved_page_title, is_ignored_local_server_process,
         is_local_page_title_host, is_local_page_title_probe_url, localeish_host_compare,
         map_indices_with_concurrency, normalize_command_name, normalize_page_title,
-        parse_lsof_cwd_output, parse_process_info, public_local_server_args,
+        parse_lsof_cwd_output, parse_lsof_tcp_listen_output, parse_process_info,
+        public_local_server_args,
         read_process_cwd_with_lineage_with, read_process_info_with_ancestors_with,
         resolve_local_page_title_redirect, resolve_page_title_from_url, settle_message,
         signal_failure_message, stop_local_server, stop_local_server_target_with,
@@ -2205,6 +2287,129 @@ mod tests {
         );
         assert_eq!(cwds.get(&789), Some(&"/Users/dev/web".to_string()));
         assert_eq!(cwds.len(), 1);
+    }
+
+    #[test]
+    fn lsof_tcp_listen_parser_groups_fields_and_labels_families() {
+        let output = [
+            "p123",
+            "cnode",
+            "f12",
+            "PTCP",
+            "n127.0.0.1:5173",
+            "f13",
+            "PTCP",
+            "n[::1]:5173",
+            "p456",
+            "cPython",
+            "f9",
+            "PTCP",
+            "n*:8000",
+        ]
+        .join("\n");
+        let listeners = parse_lsof_tcp_listen_output(&output);
+        let node = listeners.get(&123).expect("pid 123 listener");
+        assert_eq!(node.command, "node");
+        assert_eq!(
+            node.addresses,
+            vec![
+                ("127.0.0.1".to_string(), 5173, "tcp4"),
+                ("::1".to_string(), 5173, "tcp6"),
+            ]
+        );
+        let python = listeners.get(&456).expect("pid 456 listener");
+        assert_eq!(python.command, "Python");
+        assert_eq!(python.addresses, vec![("*".to_string(), 8000, "tcp")]);
+        assert_eq!(listeners.len(), 2);
+    }
+
+    #[test]
+    fn lsof_tcp_listen_parser_strips_listen_suffix_and_validates_ports() {
+        let output = [
+            "p10",
+            "cvite",
+            "PTCP",
+            "n127.0.0.1:5173 (LISTEN)",
+            "PTCP",
+            "n*:3000   (listen)",
+            "PTCP",
+            "n:8080",
+            "PTCP",
+            "n[::1]:5174 (LISTEN)",
+            "PTCP",
+            "n[::]:65535",
+            "PTCP",
+            "n::1:9000",
+            "PTCP",
+            "n0.0.0.0:0",
+            "PTCP",
+            "n0.0.0.0:65536",
+            "PTCP",
+            "n0.0.0.0:",
+            "PTCP",
+            "n0.0.0.0:8000abc",
+            "PTCP",
+            "n[::1]:0",
+            "PTCP",
+            "n[::1]:70000",
+        ]
+        .join("\n");
+        let listeners = parse_lsof_tcp_listen_output(&output);
+        let vite = listeners.get(&10).expect("pid 10 listener");
+        assert_eq!(vite.command, "vite");
+        assert_eq!(
+            vite.addresses,
+            vec![
+                ("127.0.0.1".to_string(), 5173, "tcp4"),
+                ("*".to_string(), 3000, "tcp"),
+                ("*".to_string(), 8080, "tcp"),
+                ("::1".to_string(), 5174, "tcp6"),
+                ("::".to_string(), 65535, "tcp6"),
+                ("::1".to_string(), 9000, "tcp6"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lsof_tcp_listen_parser_excludes_malformed_rows_and_resets_groups() {
+        let output = [
+            "p0",
+            "cvite",
+            "PTCP",
+            "n127.0.0.1:8000",
+            "pnotapid",
+            "cghost",
+            "PTCP",
+            "n127.0.0.1:8001",
+            "p",
+            "n127.0.0.1:8002",
+            "p55",
+            "c  first  ",
+            "PTCP",
+            "n127.0.0.1:5000",
+            "p66",
+            "PTCP",
+            "n127.0.0.1:6000",
+            "n",
+            "xwhatever",
+            "PTCP",
+            "nmissing-port",
+            "p1",
+            "cnode",
+            "PTCP",
+            "n127.0.0.1:7000",
+        ]
+        .join("\n");
+        let listeners = parse_lsof_tcp_listen_output(&output);
+        assert!(!listeners.contains_key(&0));
+        assert_eq!(listeners.get(&1).expect("pid 1 listener").command, "node");
+        let p55 = listeners.get(&55).expect("pid 55 listener");
+        assert_eq!(p55.command, "first");
+        assert_eq!(p55.addresses, vec![("127.0.0.1".to_string(), 5000, "tcp4")]);
+        let p66 = listeners.get(&66).expect("pid 66 listener");
+        assert_eq!(p66.command, "unknown");
+        assert_eq!(p66.addresses, vec![("127.0.0.1".to_string(), 6000, "tcp4")]);
+        assert_eq!(listeners.len(), 3);
     }
 
     #[test]
