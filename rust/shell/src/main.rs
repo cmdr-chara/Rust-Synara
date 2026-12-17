@@ -23727,6 +23727,59 @@ mod terminal_search_tests {
     }
 }
 
+fn workspace_surface_tabs(s: &ShellState, k: &Kit) -> El {
+    // upstream workspace surface tabs: chat and terminal share one workspace, and the
+    // active surface is a segmented switch rather than a mode the user cannot leave.
+    let workspace = selected_terminal_workspace(s);
+    let terminal_active = workspace.workspace_layout == "terminal-only"
+        || workspace.workspace_active_tab == "terminal";
+    let chat_active = !terminal_active;
+    let chat_fill = if chat_active { k.c.layer_02 } else { rune::Color::TRANSPARENT };
+    let terminal_fill = if terminal_active { k.c.layer_02 } else { rune::Color::TRANSPARENT };
+    let chat_color = if chat_active { k.c.text_base } else { k.c.text_muted };
+    let terminal_color = if terminal_active { k.c.text_base } else { k.c.text_muted };
+    row().key("workspace-surface-tabs")
+        .items_center()
+        .gap(2.0)
+        .px(2.0)
+        .py(2.0)
+        .radius(8.0)
+        .border(1.0, k.c.border_base)
+        .child(
+            el().key("workspace-surface-tab-chat")
+                .role("button")
+                .label("Chat")
+                .px(10.0)
+                .py(2.0)
+                .center()
+                .radius(6.0)
+                .fill(chat_fill)
+                .child(
+                    text("Chat".to_string()).font(type_::MONO_CAPTION).color(chat_color),
+                )
+                .on_press(move |s: &mut ShellState| {
+                    set_terminal_workspace_tab(s, "chat");
+                }),
+        )
+        .child(
+            el().key("workspace-surface-tab-terminal")
+                .role("button")
+                .label("Terminal")
+                .px(10.0)
+                .py(2.0)
+                .center()
+                .radius(6.0)
+                .fill(terminal_fill)
+                .child(
+                    text("Terminal".to_string()).font(type_::MONO_CAPTION).color(terminal_color),
+                )
+                .on_press(move |s: &mut ShellState| {
+                    set_terminal_workspace_tab(s, "terminal");
+                }),
+        )
+        .into()
+}
+
 fn terminal_workspace_overlay(s: &ShellState, k: &Kit) -> El {
     let (thread_id, terminal_id) = s.workspace_terminal_key();
     let output = s.terminal_output_for(&thread_id, &terminal_id);
@@ -23740,6 +23793,9 @@ fn terminal_workspace_overlay(s: &ShellState, k: &Kit) -> El {
         .px(6.0)
         .gap(4.0)
         .fill(strip_fill);
+    if workspace.workspace_layout != "terminal-only" {
+        strip = strip.child(workspace_surface_tabs(s, k));
+    }
     for id in workspace.terminal_ids.iter() {
         let active = id == &workspace.active_terminal_id;
         let label = workspace
@@ -27577,6 +27633,19 @@ fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, env_scale: f32, ca
         col().key("main")
             .grow(1.0)
             .min_h(0.0)
+            .child(if terminal_workspace_chat_tab_active(s) {
+                row().key("workspace-chat-strip")
+                    .w_full()
+                    .h(34.0)
+                    .items_center()
+                    .px(6.0)
+                    .gap(4.0)
+                    .fill(crate::theme::c(if s.ui_dark_theme() { "#111111" } else { "#f5f5f5" }))
+                    .child(workspace_surface_tabs(s, &k))
+                    .into()
+            } else {
+                el().key("workspace-chat-strip-hidden").h(0.0).into()
+            })
             .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
                 transcript(s, &k, win_h)
             } else {
