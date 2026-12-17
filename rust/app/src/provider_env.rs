@@ -209,6 +209,88 @@ fn provider_credential_key_matches(key: &str) -> bool {
     })
 }
 
+/// Native runtime capability hooks never inherited by provider children,
+/// upstream `INHERITED_NATIVE_CAPABILITY_KEYS`.
+const INHERITED_NATIVE_CAPABILITY_KEYS: &[&str] = &[
+    "BUN_OPTIONS",
+    "ELECTRON_RUN_AS_NODE",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_REPL_SANDBOX_ALLOWED_UNIX_SOCKETS",
+];
+
+/// Per-driver credential grants, upstream `PROVIDER_CREDENTIAL_GRANTS`: only
+/// the credentials the provider actually consumes survive into its child
+/// process. `None` means the profile deliberately supports arbitrary upstream
+/// model providers (acp/codex/opencode/pi/omp) and keeps every credential.
+fn provider_credential_grants(driver: &str) -> Option<&'static [&'static str]> {
+    Some(match driver {
+        "antigravity" => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"][..],
+        "claude" | "claudeAgent" => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ][..],
+        "cursor" => &["CURSOR_API_KEY"][..],
+        "devin" => &["DEVIN_API_KEY", "WINDSURF_API_KEY"][..],
+        "droid" => &["FACTORY_API_KEY"][..],
+        "grok" => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"][..],
+        _ => return None,
+    })
+}
+
+/// Upstream `buildProviderChildEnvironment`: filter a fully overlaid launch
+/// environment down to what the provider child may inherit. Synara
+/// control-plane keys and native injection hooks never cross the boundary;
+/// ambient credentials survive only inside the driver's grant set, so one
+/// provider's keys cannot leak into another provider's process. Deliberate
+/// test overrides (`SYNARA_PROVIDER_ENV_PASS`) are applied last.
+pub(crate) fn provider_child_environment(
+    driver: &str,
+    base: &[(String, String)],
+) -> Vec<(String, String)> {
+    let grants = provider_credential_grants(driver);
+    let mut environment: Vec<(String, String)> = base
+        .iter()
+        .filter(|(key, _)| {
+            let upper = key.to_uppercase();
+            if upper.starts_with("SYNARA_") {
+                return false;
+            }
+            if INHERITED_NATIVE_CAPABILITY_KEYS
+                .iter()
+                .any(|candidate| upper == *candidate)
+            {
+                return false;
+            }
+            if provider_credential_key_matches(key) {
+                if let Some(grants) = grants {
+                    return grants.iter().any(|grant| upper == *grant);
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    if let Ok(pass) = std::env::var("SYNARA_PROVIDER_ENV_PASS") {
+        for key in pass.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            if let Ok(value) = std::env::var(key) {
+                if cfg!(windows) {
+                    environment.retain(|(existing, _)| !existing.eq_ignore_ascii_case(key));
+                } else {
+                    environment.retain(|(existing, _)| existing != key);
+                }
+                environment.push((key.to_string(), value));
+            }
+        }
+    }
+    environment
+}
+
 /// Sanitized parent environment as key/value pairs. This is the env-aware
 /// counterpart of `sanitize_provider_child` for launch sites that must resolve
 /// a bare executable against the exact child environment before spawning.
@@ -297,6 +379,45 @@ pub(crate) fn apply_claude_artifact_opt_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_child_environment_applies_driver_credential_grants() {
+        let base: Vec<(String, String)> = [
+            ("HOME", "/home/user"),
+            ("ANTHROPIC_API_KEY", "sk-ant"),
+            ("OPENAI_API_KEY", "sk-openai"),
+            ("FACTORY_API_KEY", "factory"),
+            ("NODE_OPTIONS", "--inspect"),
+            ("SYNARA_INTERNAL", "control-plane"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+        let claude = provider_child_environment("claudeAgent", &base);
+        assert!(claude.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY"));
+        assert!(!claude.iter().any(|(k, _)| k == "OPENAI_API_KEY"));
+        assert!(!claude.iter().any(|(k, _)| k == "FACTORY_API_KEY"));
+        assert!(claude.iter().any(|(k, _)| k == "HOME"));
+
+        let droid = provider_child_environment("droid", &base);
+        assert!(droid.iter().any(|(k, _)| k == "FACTORY_API_KEY"));
+        assert!(!droid.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY"));
+
+        // Open-profile providers keep every credential, upstream `"all"`.
+        for driver in ["codex", "opencode", "pi", "omp", "acp"] {
+            let env = provider_child_environment(driver, &base);
+            assert!(env.iter().any(|(k, _)| k == "OPENAI_API_KEY"), "{driver}");
+            assert!(env.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY"), "{driver}");
+        }
+
+        // Control-plane keys and native injection hooks never cross.
+        for driver in ["codex", "claudeAgent", "droid"] {
+            let env = provider_child_environment(driver, &base);
+            assert!(!env.iter().any(|(k, _)| k == "SYNARA_INTERNAL"), "{driver}");
+            assert!(!env.iter().any(|(k, _)| k == "NODE_OPTIONS"), "{driver}");
+        }
+    }
 
     #[test]
     fn sanitize_removes_ambient_keys() {

@@ -285,10 +285,12 @@ pub(crate) fn resolve_provider_authentication_launch(
     let cli_command = cli_command_for_driver(&instance.driver)
         .ok_or_else(|| "This provider account is missing or disabled.".to_string())?;
 
-    // Environment: sanitized provider boundary first, then the deliberate
-    // instance configuration, then the account home mirror. Credentials
-    // written by the login land where probes and sessions read them.
-    let mut env = crate::provider_env::sanitized_provider_environment();
+    // Environment: the inherited process environment overlaid with the
+    // deliberate instance configuration and the account home mirror, then
+    // filtered down to the provider child boundary upstream
+    // (`buildProviderChildEnvironment`): control-plane keys, native injection
+    // hooks, and credentials outside the driver's grant set never cross.
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
     for (key, value) in instance_start_environment(&instance) {
         upsert_env(&mut env, &key, value);
     }
@@ -297,12 +299,18 @@ pub(crate) fn resolve_provider_authentication_launch(
     let state_dir = crate::todo::state_dir();
     let configured_home = crate::provider_instances::instance_home_path(&instance)
         .map(|value| expand_home_path(&value, &home_dir));
-    let env_home = env
+    // Only the deliberate instance environment is an account home boundary;
+    // the ambient user HOME must not trigger mirroring that would clobber
+    // inherited XDG variables.
+    let env_home = instance
+        .environment
         .iter()
         .find(|(key, _)| canonical_env_key(key) == canonical_env_key("HOME"))
         .map(|(_, value)| value.clone())
         .or_else(|| {
-            env.iter()
+            instance
+                .environment
+                .iter()
                 .find(|(key, _)| canonical_env_key(key) == canonical_env_key("USERPROFILE"))
                 .map(|(_, value)| value.clone())
         });
@@ -319,6 +327,7 @@ pub(crate) fn resolve_provider_authentication_launch(
             upsert_env(&mut env, &key, value);
         }
     }
+    let env = crate::provider_env::provider_child_environment(&instance.driver, &env);
 
     let cwd = std::path::Path::new(&state_dir)
         .join("provider-auth")
