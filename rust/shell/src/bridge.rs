@@ -1468,12 +1468,26 @@ pub fn start(handle: AppHandle<ShellState>) {
                     .unwrap_or_default()
                     .trim()
                     .to_string();
+                let home_dir = config
+                    .get("homeDir")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let chat_workspace_root = config
+                    .get("chatWorkspaceRoot")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
                 handle.update(move |s, _tx| {
                     s.keybindings = keybindings;
                     s.default_keybindings = default_keybindings;
                     s.keybindings_loaded = true;
                     s.keybindings_config_path = keybindings_config_path;
                     s.server_cwd = server_cwd;
+                    s.home_dir = home_dir;
+                    s.chat_workspace_root = chat_workspace_root;
                 });
             }
             {
@@ -1598,7 +1612,6 @@ pub fn start(handle: AppHandle<ShellState>) {
             {
                 std::thread::spawn(|| {
                     crate::commands::send(crate::commands::ShellCommand::FetchDevServers);
-                    crate::commands::send(crate::commands::ShellCommand::FetchLocalServers);
                 });
             }
             {

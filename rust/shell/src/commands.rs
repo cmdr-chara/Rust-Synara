@@ -628,45 +628,6 @@ fn persist_project_run_scripts(
     let _ = client.call_result("orchestration.dispatchCommand", cmd);
 }
 
-fn primary_discovered_run_command(payload: &Value) -> Option<(String, String)> {
-    let targets = payload.get("targets").and_then(Value::as_array)?;
-    for script_name in ["dev", "start"] {
-        for target in targets {
-            let Some(target_cwd) = target
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|cwd| !cwd.is_empty())
-            else {
-                continue;
-            };
-            let Some(scripts) = target.get("scripts").and_then(Value::as_array) else {
-                continue;
-            };
-            for script in scripts {
-                let is_match = script
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    == Some(script_name);
-                if !is_match {
-                    continue;
-                }
-                let Some(command) = script
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|command| !command.is_empty())
-                else {
-                    continue;
-                };
-                return Some((command.to_string(), target_cwd.to_string()));
-            }
-        }
-    }
-    None
-}
-
 fn discover_project_scripts(
     client: &Arc<Client>,
     handle: &AppHandle<ShellState>,
@@ -680,18 +641,9 @@ fn discover_project_scripts(
     let Ok(Some(value)) = result else {
         return;
     };
-    let Some((command, selected_cwd)) = primary_discovered_run_command(&value) else {
-        return;
-    };
+    let targets = crate::state::parse_project_discovered_targets(&value);
     handle.update(move |s, _tx| {
-        if s.project_run_dialog_project.as_deref() != Some(project_id.as_str()) {
-            return;
-        }
-        if !s.project_run_dialog_input.text.trim().is_empty() {
-            return;
-        }
-        s.project_run_dialog_input = rune::TextEdit::new(command.clone());
-        s.project_run_dialog_cwd = selected_cwd.clone();
+        crate::state::apply_project_discovered_targets(s, &project_id, targets);
     });
 }
 
@@ -4519,12 +4471,26 @@ fn refresh_keybindings(client: &Client, handle: &AppHandle<ShellState>) {
             .unwrap_or_default()
             .trim()
             .to_string();
+        let home_dir = config
+            .get("homeDir")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let chat_workspace_root = config
+            .get("chatWorkspaceRoot")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         handle.update(move |s, _tx| {
             s.keybindings = keybindings;
             s.default_keybindings = default_keybindings;
             s.keybindings_loaded = true;
             s.keybindings_config_path = keybindings_config_path;
             s.server_cwd = server_cwd;
+            s.home_dir = home_dir;
+            s.chat_workspace_root = chat_workspace_root;
         });
     }
 }

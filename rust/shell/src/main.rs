@@ -1722,9 +1722,14 @@ mod state {
         pub thread_menu_delete_confirm: Option<String>,
         pub project_menu: Option<(String, f32, f32)>,
         pub project_menu_space_open: bool,
+        pub home_dir: String,
+        pub chat_workspace_root: String,
         pub dev_servers: Vec<DevServerRow>,
         pub local_servers: Vec<LocalServerRow>,
         pub local_servers_refresh_due_clock: f64,
+        pub local_servers_initial_fetch_done: bool,
+        pub project_discovered_targets: std::collections::HashMap<String, Vec<ProjectDiscoveredTargetRow>>,
+        pub project_discovery_requested: std::collections::HashMap<String, String>,
         pub project_run_dialog_project: Option<String>,
         pub project_run_dialog_input: TextEdit,
         pub project_run_dialog_cwd: String,
@@ -2126,10 +2131,11 @@ mod state {
         pub runtime_mode: String,
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub struct ProjectRow {
         pub id: String,
         pub name: String,
+        pub remote_name: String,
         pub root: String,
         pub kind: String,
         pub pinned: bool,
@@ -2145,6 +2151,27 @@ mod state {
         pub command: String,
         pub icon: String,
         pub run_on_worktree_create: bool,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ProjectDiscoveredScriptRow {
+        pub name: String,
+        pub command: String,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ProjectDiscoveredTargetRow {
+        pub cwd: String,
+        pub relative_path: String,
+        pub package_name: String,
+        pub scripts: Vec<ProjectDiscoveredScriptRow>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProjectRunCommandTarget {
+        pub source: &'static str,
+        pub command: String,
+        pub cwd: String,
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2552,9 +2579,14 @@ mod state {
             thread_menu_delete_confirm: None,
             project_menu: None,
             project_menu_space_open: false,
+            home_dir: String::new(),
+            chat_workspace_root: String::new(),
             dev_servers: Vec::new(),
             local_servers: Vec::new(),
             local_servers_refresh_due_clock: 0.0,
+            local_servers_initial_fetch_done: false,
+            project_discovered_targets: std::collections::HashMap::new(),
+            project_discovery_requested: std::collections::HashMap::new(),
             project_run_dialog_project: None,
             project_run_dialog_input: TextEdit::default(),
             project_run_dialog_cwd: String::new(),
@@ -3342,6 +3374,174 @@ mod state {
         })
     }
 
+    pub fn parse_project_discovered_targets(payload: &Value) -> Vec<ProjectDiscoveredTargetRow> {
+        let Some(targets) = payload.get("targets").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        targets
+            .iter()
+            .filter_map(|target| {
+                let cwd = target.get("cwd").and_then(Value::as_str)?.trim();
+                if cwd.is_empty() {
+                    return None;
+                }
+                let relative_path = target
+                    .get("relativePath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let package_name = target
+                    .get("packageName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let scripts = target
+                    .get("scripts")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|row| {
+                                let name = row.get("name").and_then(Value::as_str)?.trim();
+                                let command = row.get("command").and_then(Value::as_str)?.trim();
+                                if name.is_empty() || command.is_empty() {
+                                    return None;
+                                }
+                                Some(ProjectDiscoveredScriptRow {
+                                    name: name.to_string(),
+                                    command: command.to_string(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(ProjectDiscoveredTargetRow {
+                    cwd: cwd.to_string(),
+                    relative_path,
+                    package_name,
+                    scripts,
+                })
+            })
+            .collect()
+    }
+
+    fn project_workspace_roots_equal(left: &str, right: &str) -> bool {
+        super::normalize_workspace_root_for_comparison(left)
+            == super::normalize_workspace_root_for_comparison(right)
+    }
+
+    pub fn project_is_home_chat_container(
+        project: &ProjectRow,
+        home_dir: &str,
+        chat_workspace_root: &str,
+    ) -> bool {
+        let home = home_dir.trim();
+        let chat = chat_workspace_root.trim();
+        if home.is_empty() && chat.is_empty() {
+            return project.kind == "chat";
+        }
+        if home.is_empty() {
+            return false;
+        }
+        let is_managed = !chat.is_empty()
+            && project.kind == "chat"
+            && super::workspace_root_within(&project.root, chat)
+            && !project_workspace_roots_equal(&project.root, chat);
+        let chat_container_root = if !chat.is_empty() { chat } else { home };
+        let legacy_root = !chat_container_root.is_empty()
+            && (project_workspace_roots_equal(&project.root, chat_container_root)
+                || project_workspace_roots_equal(&project.root, home));
+        let is_legacy = legacy_root
+            && (project.kind == "chat"
+                || project.remote_name == "Home"
+                || project.name == "Home");
+        is_managed || is_legacy
+    }
+
+    pub fn project_is_runnable_for_run(
+        project: &ProjectRow,
+        home_dir: &str,
+        chat_workspace_root: &str,
+    ) -> bool {
+        project.kind == "project"
+            && !project_is_home_chat_container(project, home_dir, chat_workspace_root)
+    }
+
+    pub fn select_primary_project_run_command(
+        project: &ProjectRow,
+        discovered_targets: &[ProjectDiscoveredTargetRow],
+    ) -> Option<ProjectRunCommandTarget> {
+        if let Some(saved) = project
+            .scripts
+            .iter()
+            .find(|script| !script.run_on_worktree_create)
+        {
+            return Some(ProjectRunCommandTarget {
+                source: "saved",
+                command: saved.command.clone(),
+                cwd: project.root.clone(),
+            });
+        }
+        for script_name in ["dev", "start"] {
+            for target in discovered_targets {
+                if target.cwd.trim().is_empty() {
+                    continue;
+                }
+                let Some(script) = target
+                    .scripts
+                    .iter()
+                    .find(|script| script.name.trim() == script_name)
+                else {
+                    continue;
+                };
+                if script.command.trim().is_empty() {
+                    continue;
+                }
+                return Some(ProjectRunCommandTarget {
+                    source: "discovered",
+                    command: script.command.clone(),
+                    cwd: target.cwd.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    pub fn apply_project_discovered_targets(
+        s: &mut ShellState,
+        project_id: &str,
+        targets: Vec<ProjectDiscoveredTargetRow>,
+    ) {
+        s.project_discovered_targets
+            .insert(project_id.to_string(), targets);
+        let Some(project) = s
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .cloned()
+        else {
+            return;
+        };
+        s.project_discovery_requested
+            .entry(project_id.to_string())
+            .or_insert_with(|| project.root.trim().to_string());
+        if s.project_run_dialog_project.as_deref() != Some(project_id) {
+            return;
+        }
+        if !s.project_run_dialog_input.text.trim().is_empty() {
+            return;
+        }
+        let discovered = s
+            .project_discovered_targets
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(target) = select_primary_project_run_command(&project, &discovered) {
+            s.project_run_dialog_input = rune::TextEdit::new(target.command);
+            s.project_run_dialog_cwd = target.cwd;
+        }
+    }
+
     pub fn parse_dev_server_row(row: &Value) -> Option<DevServerRow> {
         let project_id = row.get("projectId").and_then(Value::as_str)?.trim();
         if project_id.is_empty() {
@@ -3654,6 +3854,11 @@ mod state {
                                 .or_else(|| r.get("name"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("Project")
+                                .to_string(),
+                            remote_name: r
+                                .get("remoteName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
                                 .to_string(),
                             root: r
                                 .get("workspaceRoot")
@@ -16381,14 +16586,25 @@ fn workspace_root_within(candidate: &str, ancestor_root: &str) -> bool {
     candidate_norm.starts_with(&prefix)
 }
 
+fn project_is_runnable_in_shell(s: &ShellState, project: &state::ProjectRow) -> bool {
+    state::project_is_runnable_for_run(project, &s.home_dir, &s.chat_workspace_root)
+}
+
+fn project_run_runnable_projects(s: &ShellState) -> Vec<&state::ProjectRow> {
+    s.projects
+        .iter()
+        .filter(|project| project_is_runnable_in_shell(s, project))
+        .collect()
+}
+
 fn deepest_project_for_cwd<'a>(
-    projects: &'a [state::ProjectRow],
+    s: &'a ShellState,
     target_path: &str,
 ) -> Option<&'a state::ProjectRow> {
     let mut best: Option<&state::ProjectRow> = None;
     let mut best_len: isize = -1;
-    for project in projects {
-        if !matches!(project.kind.as_str(), "" | "project") {
+    for project in &s.projects {
+        if !project_is_runnable_in_shell(s, project) {
             continue;
         }
         if !workspace_root_within(target_path, &project.root) {
@@ -16433,7 +16649,7 @@ fn project_menu_local_server<'a>(
         else {
             continue;
         };
-        if let Some(project) = deepest_project_for_cwd(&s.projects, cwd) {
+        if let Some(project) = deepest_project_for_cwd(s, cwd) {
             if project.id == project_id {
                 return Some(server);
             }
@@ -16483,28 +16699,39 @@ fn project_saved_primary_run_script(project: &state::ProjectRow) -> Option<&stat
 }
 
 fn open_project_run_dialog(s: &mut ShellState, project_id: &str) {
-    let Some((root, command)) = s
+    let Some(project) = s
         .projects
         .iter()
         .find(|project| project.id == project_id)
-        .map(|project| {
-            let command = project_saved_primary_run_script(project)
-                .map(|script| script.command.clone())
-                .unwrap_or_default();
-            (project.root.clone(), command)
-        })
+        .cloned()
     else {
         return;
+    };
+    let discovered = s
+        .project_discovered_targets
+        .get(project_id)
+        .cloned()
+        .unwrap_or_default();
+    let (command, cwd) = match state::select_primary_project_run_command(&project, &discovered) {
+        Some(target) => (target.command, target.cwd),
+        None => (String::new(), project.root.clone()),
     };
     s.project_menu = None;
     s.project_menu_space_open = false;
     s.project_run_dialog_project = Some(project_id.to_string());
-    s.project_run_dialog_input = TextEdit::new(command.clone());
-    s.project_run_dialog_cwd = root.clone();
-    if command.trim().is_empty() {
+    s.project_run_dialog_input = TextEdit::new(command);
+    s.project_run_dialog_cwd = cwd;
+    let root_cwd = project.root.trim().to_string();
+    let needs_discovery = project_saved_primary_run_script(&project).is_none()
+        && !root_cwd.is_empty()
+        && s.project_discovery_requested.get(project_id).map(String::as_str)
+            != Some(root_cwd.as_str());
+    if needs_discovery {
+        s.project_discovery_requested
+            .insert(project_id.to_string(), root_cwd.clone());
         crate::commands::send(crate::commands::ShellCommand::DiscoverProjectScripts {
             project_id: project_id.to_string(),
-            cwd: root,
+            cwd: root_cwd,
         });
     }
 }
@@ -16599,26 +16826,34 @@ fn submit_project_run_dialog(s: &mut ShellState) {
         return;
     }
     let dialog_cwd = s.project_run_dialog_cwd.clone();
-    let Some((project_name, project_root, scripts)) = s
+    let Some(project) = s
         .projects
         .iter()
         .find(|project| project.id == project_id)
-        .map(|project| {
-            (
-                project.name.clone(),
-                project.root.clone(),
-                project.scripts.clone(),
-            )
-        })
+        .cloned()
     else {
         close_project_run_dialog(s);
         return;
     };
-    let cwd = if dialog_cwd.trim().is_empty() {
-        project_root.clone()
-    } else {
-        dialog_cwd
-    };
+    let project_name = project.name.clone();
+    let project_root = project.root.clone();
+    let scripts = project.scripts.clone();
+    let discovered = s
+        .project_discovered_targets
+        .get(&project_id)
+        .cloned()
+        .unwrap_or_default();
+    let selection_cwd = state::select_primary_project_run_command(&project, &discovered)
+        .map(|target| target.cwd)
+        .filter(|cwd| !cwd.trim().is_empty());
+    let cwd = selection_cwd
+        .unwrap_or_else(|| {
+            if dialog_cwd.trim().is_empty() {
+                project_root.clone()
+            } else {
+                dialog_cwd
+            }
+        });
     let existing_run = s
         .dev_servers
         .iter()
@@ -21496,33 +21731,123 @@ fn effort_bars_ladder_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) ->
     changed
 }
 
-fn project_dev_servers_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
-    if s.dev_servers.is_empty() {
-        if s.local_servers_refresh_due_clock != 0.0 {
-            s.local_servers_refresh_due_clock = 0.0;
-            return true;
+fn project_run_discovery_poll(s: &mut ShellState) -> Vec<(String, String)> {
+    let present_ids: std::collections::HashSet<String> =
+        s.projects.iter().map(|project| project.id.clone()).collect();
+    s.project_discovery_requested
+        .retain(|project_id, _| present_ids.contains(project_id));
+    s.project_discovered_targets
+        .retain(|project_id, _| present_ids.contains(project_id));
+    let candidates: Vec<(String, String)> = s
+        .projects
+        .iter()
+        .filter_map(|project| {
+            if !project_is_runnable_in_shell(s, project) {
+                return None;
+            }
+            if project_saved_primary_run_script(project).is_some() {
+                return None;
+            }
+            let cwd = project.root.trim();
+            if cwd.is_empty() {
+                return None;
+            }
+            if s.project_discovery_requested
+                .get(&project.id)
+                .map(String::as_str)
+                == Some(cwd)
+            {
+                return None;
+            }
+            Some((project.id.clone(), cwd.to_string()))
+        })
+        .collect();
+    for (project_id, cwd) in &candidates {
+        let previous = s
+            .project_discovery_requested
+            .insert(project_id.clone(), cwd.clone());
+        if previous
+            .as_deref()
+            .is_some_and(|previous| previous != cwd)
+        {
+            s.project_discovered_targets.remove(project_id);
         }
-        return false;
     }
-    if s.local_servers_refresh_due_clock <= 0.0 {
-        s.local_servers_refresh_due_clock = clock + 10.0;
-        crate::commands::send(crate::commands::ShellCommand::FetchLocalServers);
-        tx.wake_after(std::time::Duration::from_secs_f64(10.0));
-        return false;
+    candidates
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ProjectLocalServersPollAction {
+    Idle,
+    FetchOnce,
+    FetchAndPoll,
+    Wait(f64),
+}
+
+fn sidebar_local_servers_poll_action(
+    s: &mut ShellState,
+    clock: f64,
+) -> ProjectLocalServersPollAction {
+    let has_active_project_run = !s.dev_servers.is_empty();
+    let has_projects = !project_run_runnable_projects(s).is_empty();
+    let enabled = has_projects || has_active_project_run;
+    if !enabled {
+        s.local_servers_refresh_due_clock = 0.0;
+        s.local_servers_initial_fetch_done = false;
+        return ProjectLocalServersPollAction::Idle;
     }
-    if clock >= s.local_servers_refresh_due_clock {
+    if !has_active_project_run {
+        s.local_servers_refresh_due_clock = 0.0;
+        if s.local_servers_initial_fetch_done {
+            return ProjectLocalServersPollAction::Idle;
+        }
+        s.local_servers_initial_fetch_done = true;
+        return ProjectLocalServersPollAction::FetchOnce;
+    }
+    s.local_servers_initial_fetch_done = true;
+    if s.local_servers_refresh_due_clock <= 0.0 || clock >= s.local_servers_refresh_due_clock {
         s.local_servers_refresh_due_clock = clock + 10.0;
-        crate::commands::send(crate::commands::ShellCommand::FetchLocalServers);
-        tx.wake_after(std::time::Duration::from_secs_f64(10.0));
+        ProjectLocalServersPollAction::FetchAndPoll
     } else {
-        let due = s.local_servers_refresh_due_clock;
-        tx.wake_after(std::time::Duration::from_secs_f64((due - clock).max(0.01)));
+        ProjectLocalServersPollAction::Wait((s.local_servers_refresh_due_clock - clock).max(0.01))
     }
-    false
+}
+
+fn project_dev_servers_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
+    let before_due = s.local_servers_refresh_due_clock;
+    let before_initial = s.local_servers_initial_fetch_done;
+    let action = sidebar_local_servers_poll_action(s, clock);
+    match action {
+        ProjectLocalServersPollAction::Idle => {
+            before_due != s.local_servers_refresh_due_clock
+                || before_initial != s.local_servers_initial_fetch_done
+        }
+        ProjectLocalServersPollAction::FetchOnce => {
+            crate::commands::send(crate::commands::ShellCommand::FetchLocalServers);
+            true
+        }
+        ProjectLocalServersPollAction::FetchAndPoll => {
+            crate::commands::send(crate::commands::ShellCommand::FetchLocalServers);
+            tx.wake_after(std::time::Duration::from_secs_f64(10.0));
+            false
+        }
+        ProjectLocalServersPollAction::Wait(seconds) => {
+            tx.wake_after(std::time::Duration::from_secs_f64(seconds));
+            false
+        }
+    }
 }
 
 fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
-    let mut changed = crate::composer::composer_footer_poll(s, clock, tx);
+    let discovery_requests = project_run_discovery_poll(s);
+    let mut changed = !discovery_requests.is_empty();
+    for (project_id, cwd) in discovery_requests {
+        crate::commands::send(crate::commands::ShellCommand::DiscoverProjectScripts {
+            project_id,
+            cwd,
+        });
+    }
+    changed |= crate::composer::composer_footer_poll(s, clock, tx);
     changed |= terminal_search_poll(s, clock, tx);
     changed |= effort_bars_ladder_poll(s, clock, tx);
     changed |= fast_badge_tooltip_poll(s, clock, tx);
@@ -24170,6 +24495,374 @@ mod project_bulk_archive_entry_tests {
         assert_eq!(added_after_setup.len(), 2);
         assert_eq!(added_after_setup[1].id, "dev-2");
         assert_eq!(added_after_setup[1].name, "dev");
+    }
+
+    #[test]
+    fn project_run_runnable_projects_exclude_home_chat_container_rows() {
+        let mut s = state::ShellState::default();
+        s.home_dir = "/Users/demo".into();
+        s.chat_workspace_root = "/Users/demo/Documents/Synara".into();
+        s.projects = vec![
+            state::ProjectRow {
+                id: "app".into(),
+                name: "App".into(),
+                root: "/Users/demo/Developer/app".into(),
+                kind: "project".into(),
+                ..Default::default()
+            },
+            state::ProjectRow {
+                id: "chat-thread".into(),
+                name: "Chat".into(),
+                root: "/Users/demo/Documents/Synara/thread-1".into(),
+                kind: "chat".into(),
+                ..Default::default()
+            },
+            state::ProjectRow {
+                id: "chat-root".into(),
+                name: "Chats".into(),
+                root: "/Users/demo/Documents/Synara".into(),
+                kind: "chat".into(),
+                ..Default::default()
+            },
+            state::ProjectRow {
+                id: "home".into(),
+                name: "Home".into(),
+                root: "/Users/demo".into(),
+                kind: "project".into(),
+                ..Default::default()
+            },
+            state::ProjectRow {
+                id: "legacy-remote".into(),
+                name: "Other".into(),
+                remote_name: "Home".into(),
+                root: "/Users/demo".into(),
+                kind: "project".into(),
+                ..Default::default()
+            },
+        ];
+        let runnable = project_run_runnable_projects(&s);
+        let ids: Vec<&str> = runnable.iter().map(|project| project.id.as_str()).collect();
+        assert_eq!(ids, vec!["app"]);
+
+        let mut unresolved = state::ShellState::default();
+        unresolved.projects = vec![
+            state::ProjectRow {
+                id: "chat".into(),
+                name: "Chat".into(),
+                root: "/anywhere".into(),
+                kind: "chat".into(),
+                ..Default::default()
+            },
+            state::ProjectRow {
+                id: "home".into(),
+                name: "Home".into(),
+                root: "/home".into(),
+                kind: "project".into(),
+                ..Default::default()
+            },
+        ];
+        let runnable = project_run_runnable_projects(&unresolved);
+        let ids: Vec<&str> = runnable.iter().map(|project| project.id.as_str()).collect();
+        assert_eq!(ids, vec!["home"]);
+    }
+
+    #[test]
+    fn local_server_attribution_ignores_home_chat_container_projects() {
+        let mut s = state::ShellState::default();
+        s.home_dir = "/Users/demo".into();
+        s.chat_workspace_root = "/Users/demo/Documents/Synara".into();
+        s.projects.push(state::ProjectRow {
+            id: "chat".into(),
+            name: "Chat".into(),
+            root: "/Users/demo/Documents/Synara/thread-1".into(),
+            kind: "chat".into(),
+            ..Default::default()
+        });
+        s.local_servers.push(state::LocalServerRow {
+            id: "server".into(),
+            cwd: Some("/Users/demo/Documents/Synara/thread-1".into()),
+            ..Default::default()
+        });
+        assert!(project_menu_local_server(&s, "chat").is_none());
+    }
+
+    #[test]
+    fn select_primary_project_run_command_prefers_saved_then_dev_start_target_cwd() {
+        let saved_project = state::ProjectRow {
+            id: "saved".into(),
+            root: "/repo".into(),
+            kind: "project".into(),
+            scripts: vec![state::ProjectScriptRow {
+                id: "dev".into(),
+                name: "Dev".into(),
+                command: "bun saved".into(),
+                icon: "play".into(),
+                run_on_worktree_create: false,
+            }],
+            ..Default::default()
+        };
+        let discovered = vec![
+            state::ProjectDiscoveredTargetRow {
+                cwd: "/repo/packages/api".into(),
+                relative_path: "packages/api".into(),
+                package_name: "api".into(),
+                scripts: vec![state::ProjectDiscoveredScriptRow {
+                    name: "start".into(),
+                    command: "bun start".into(),
+                }],
+            },
+            state::ProjectDiscoveredTargetRow {
+                cwd: "/repo/apps/web".into(),
+                relative_path: "apps/web".into(),
+                package_name: "web".into(),
+                scripts: vec![state::ProjectDiscoveredScriptRow {
+                    name: "dev".into(),
+                    command: "bun dev".into(),
+                }],
+            },
+        ];
+        let selected =
+            state::select_primary_project_run_command(&saved_project, &discovered).expect("saved");
+        assert_eq!(selected.source, "saved");
+        assert_eq!(selected.command, "bun saved");
+        assert_eq!(selected.cwd, "/repo");
+
+        let mut discovered_only = saved_project.clone();
+        discovered_only.scripts = vec![state::ProjectScriptRow {
+            id: "setup".into(),
+            name: "Setup".into(),
+            command: "bun install".into(),
+            icon: "configure".into(),
+            run_on_worktree_create: true,
+        }];
+        let selected = state::select_primary_project_run_command(&discovered_only, &discovered)
+            .expect("discovered dev");
+        assert_eq!(selected.source, "discovered");
+        assert_eq!(selected.command, "bun dev");
+        assert_eq!(selected.cwd, "/repo/apps/web");
+
+        let start_only = vec![discovered[0].clone()];
+        let selected =
+            state::select_primary_project_run_command(&discovered_only, &start_only).expect("start");
+        assert_eq!(selected.command, "bun start");
+        assert_eq!(selected.cwd, "/repo/packages/api");
+
+        assert!(state::select_primary_project_run_command(&discovered_only, &[]).is_none());
+    }
+
+    #[test]
+    fn parse_project_discovered_targets_keeps_trimmed_contract_fields() {
+        let targets = state::parse_project_discovered_targets(&serde_json::json!({
+            "targets": [
+                {
+                    "cwd": " /repo/apps/web ",
+                    "relativePath": "apps/web",
+                    "packageName": " web ",
+                    "scripts": [
+                        {"name": " dev ", "command": " bun dev "},
+                        {"name": "", "command": "skipped"},
+                        {"name": "start", "command": "   "}
+                    ]
+                },
+                {"cwd": "   ", "scripts": []}
+            ]
+        }));
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].cwd, "/repo/apps/web");
+        assert_eq!(targets[0].relative_path, "apps/web");
+        assert_eq!(targets[0].package_name, "web");
+        assert_eq!(
+            targets[0].scripts,
+            vec![state::ProjectDiscoveredScriptRow {
+                name: "dev".into(),
+                command: "bun dev".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn background_discovery_requests_runnable_projects_once_and_prefills_run_dialog() {
+        let mut s = state::ShellState::default();
+        s.home_dir = "/Users/demo".into();
+        s.chat_workspace_root = "/Users/demo/Documents/Synara".into();
+        s.projects = vec![
+            state::ProjectRow {
+                id: "app".into(),
+                name: "App".into(),
+                root: "/repo/app".into(),
+                kind: "project".into(),
+                ..Default::default()
+            },
+            state::ProjectRow {
+                id: "saved".into(),
+                name: "Saved".into(),
+                root: "/repo/saved".into(),
+                kind: "project".into(),
+                scripts: vec![state::ProjectScriptRow {
+                    id: "dev".into(),
+                    name: "Dev".into(),
+                    command: "bun saved".into(),
+                    icon: "play".into(),
+                    run_on_worktree_create: false,
+                }],
+                ..Default::default()
+            },
+            state::ProjectRow {
+                id: "setup".into(),
+                name: "Setup".into(),
+                root: "/repo/setup".into(),
+                kind: "project".into(),
+                scripts: vec![state::ProjectScriptRow {
+                    id: "setup".into(),
+                    name: "Setup".into(),
+                    command: "bun install".into(),
+                    icon: "configure".into(),
+                    run_on_worktree_create: true,
+                }],
+                ..Default::default()
+            },
+            state::ProjectRow {
+                id: "chat".into(),
+                name: "Chat".into(),
+                root: "/Users/demo/Documents/Synara/thread-1".into(),
+                kind: "chat".into(),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            project_run_discovery_poll(&mut s),
+            vec![
+                ("app".to_string(), "/repo/app".to_string()),
+                ("setup".to_string(), "/repo/setup".to_string()),
+            ]
+        );
+        assert!(project_run_discovery_poll(&mut s).is_empty());
+
+        let web_target = state::ProjectDiscoveredTargetRow {
+            cwd: "/repo/apps/web".into(),
+            relative_path: "apps/web".into(),
+            package_name: "web".into(),
+            scripts: vec![state::ProjectDiscoveredScriptRow {
+                name: "dev".into(),
+                command: "bun web".into(),
+            }],
+        };
+        let api_target = state::ProjectDiscoveredTargetRow {
+            cwd: "/repo/packages/api".into(),
+            relative_path: "packages/api".into(),
+            package_name: "api".into(),
+            scripts: vec![state::ProjectDiscoveredScriptRow {
+                name: "start".into(),
+                command: "bun start".into(),
+            }],
+        };
+        state::apply_project_discovered_targets(
+            &mut s,
+            "app",
+            vec![api_target.clone(), web_target.clone()],
+        );
+        s.projects[0].root = "/repo/app-renamed".into();
+        assert_eq!(
+            project_run_discovery_poll(&mut s),
+            vec![("app".to_string(), "/repo/app-renamed".to_string())]
+        );
+        assert!(!s.project_discovered_targets.contains_key("app"));
+
+        state::apply_project_discovered_targets(
+            &mut s,
+            "app",
+            vec![api_target.clone(), web_target.clone()],
+        );
+        open_project_run_dialog(&mut s, "app");
+        assert_eq!(s.project_run_dialog_project.as_deref(), Some("app"));
+        assert_eq!(s.project_run_dialog_input.text.trim(), "bun web");
+        assert_eq!(s.project_run_dialog_cwd, "/repo/apps/web");
+
+        open_project_run_dialog(&mut s, "saved");
+        assert_eq!(s.project_run_dialog_input.text.trim(), "bun saved");
+        assert_eq!(s.project_run_dialog_cwd, "/repo/saved");
+
+        close_project_run_dialog(&mut s);
+        s.project_discovered_targets.remove("app");
+        s.project_run_dialog_project = Some("app".into());
+        s.project_run_dialog_input = rune::TextEdit::default();
+        s.project_run_dialog_cwd = "/repo/app-renamed".into();
+        state::apply_project_discovered_targets(&mut s, "app", vec![web_target]);
+        assert_eq!(s.project_run_dialog_input.text.trim(), "bun web");
+        assert_eq!(s.project_run_dialog_cwd, "/repo/apps/web");
+    }
+
+    #[test]
+    fn local_server_poll_activation_follows_runnable_projects_and_active_runs() {
+        let mut s = state::ShellState::default();
+        s.home_dir = "/Users/demo".into();
+        s.chat_workspace_root = "/Users/demo/Documents/Synara".into();
+        s.projects = vec![state::ProjectRow {
+            id: "chat".into(),
+            name: "Chat".into(),
+            root: "/Users/demo/Documents/Synara/thread-1".into(),
+            kind: "chat".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            sidebar_local_servers_poll_action(&mut s, 5.0),
+            ProjectLocalServersPollAction::Idle
+        );
+        assert!(!s.local_servers_initial_fetch_done);
+        assert_eq!(s.local_servers_refresh_due_clock, 0.0);
+
+        s.projects.push(state::ProjectRow {
+            id: "app".into(),
+            name: "App".into(),
+            root: "/repo/app".into(),
+            kind: "project".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            sidebar_local_servers_poll_action(&mut s, 5.0),
+            ProjectLocalServersPollAction::FetchOnce
+        );
+        assert!(s.local_servers_initial_fetch_done);
+        assert_eq!(
+            sidebar_local_servers_poll_action(&mut s, 6.0),
+            ProjectLocalServersPollAction::Idle
+        );
+        assert_eq!(s.local_servers_refresh_due_clock, 0.0);
+
+        s.dev_servers.push(state::DevServerRow {
+            project_id: "app".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            sidebar_local_servers_poll_action(&mut s, 10.0),
+            ProjectLocalServersPollAction::FetchAndPoll
+        );
+        assert_eq!(s.local_servers_refresh_due_clock, 20.0);
+        assert_eq!(
+            sidebar_local_servers_poll_action(&mut s, 12.0),
+            ProjectLocalServersPollAction::Wait(8.0)
+        );
+        assert_eq!(
+            sidebar_local_servers_poll_action(&mut s, 20.0),
+            ProjectLocalServersPollAction::FetchAndPoll
+        );
+        assert_eq!(s.local_servers_refresh_due_clock, 30.0);
+
+        s.dev_servers.clear();
+        assert_eq!(
+            sidebar_local_servers_poll_action(&mut s, 21.0),
+            ProjectLocalServersPollAction::Idle
+        );
+        assert_eq!(s.local_servers_refresh_due_clock, 0.0);
+        assert!(s.local_servers_initial_fetch_done);
+
+        s.projects.clear();
+        assert_eq!(
+            sidebar_local_servers_poll_action(&mut s, 22.0),
+            ProjectLocalServersPollAction::Idle
+        );
+        assert!(!s.local_servers_initial_fetch_done);
     }
 }
 
