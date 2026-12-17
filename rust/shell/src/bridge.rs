@@ -1791,6 +1791,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     s.terminal_running.insert(key.clone());
                                     s.terminal_activity_running.remove(&key);
                                     s.terminal_activity_agent.remove(&key);
+                                    s.terminal_cli_kind.remove(&key);
                                     if terminal_id == "dock-terminal" {
                                         s.terminal_active = true;
                                     } else {
@@ -1818,6 +1819,10 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     .get("agentState")
                                     .and_then(serde_json::Value::as_str)
                                     .map(str::to_string);
+                                let cli_kind = ev
+                                    .get("cliKind")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_string);
                                 term_handle.update(move |s, _tx| {
                                     let key = crate::state::ShellState::terminal_storage_key(
                                         &thread_id,
@@ -1833,10 +1838,21 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     // when the backend reports none.
                                     match agent_state {
                                         Some(state) => {
-                                            s.terminal_activity_agent.insert(key, state);
+                                            s.terminal_activity_agent.insert(key.clone(), state);
                                         }
                                         None => {
                                             s.terminal_activity_agent.remove(&key);
+                                        }
+                                    }
+                                    // Provider CLI attribution brands the
+                                    // terminal with the detected CLI kind;
+                                    // cleared attribution removes the branding.
+                                    match cli_kind {
+                                        Some(kind) => {
+                                            s.terminal_cli_kind.insert(key, kind);
+                                        }
+                                        None => {
+                                            s.terminal_cli_kind.remove(&key);
                                         }
                                     }
                                 });
@@ -1849,6 +1865,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     s.terminal_running.remove(&exited_key);
                                     s.terminal_activity_running.remove(&exited_key);
                                     s.terminal_activity_agent.remove(&exited_key);
+                                    s.terminal_cli_kind.remove(&exited_key);
                                     s.remove_terminal_emulator(&thread_id, &terminal_id);
                                     if s
                                         .terminal_close_confirm

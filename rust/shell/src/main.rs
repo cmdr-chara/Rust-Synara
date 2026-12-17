@@ -1695,6 +1695,7 @@ mod state {
         pub terminal_running: std::collections::HashSet<String>,
         pub terminal_activity_running: std::collections::HashSet<String>,
         pub terminal_activity_agent: std::collections::HashMap<String, String>,
+        pub terminal_cli_kind: std::collections::HashMap<String, String>,
         pub terminal_close_confirm: Option<(String, String)>,
         pub terminal_workspaces: std::collections::HashMap<String, TerminalWorkspaceState>,
         pub terminal_active: bool,
@@ -2567,6 +2568,7 @@ mod state {
             terminal_running: std::collections::HashSet::new(),
             terminal_activity_running: std::collections::HashSet::new(),
             terminal_activity_agent: std::collections::HashMap::new(),
+            terminal_cli_kind: std::collections::HashMap::new(),
             terminal_close_confirm: None,
             terminal_workspaces: std::collections::HashMap::new(),
             terminal_active: false,
@@ -4349,6 +4351,17 @@ fn provider_glyph(provider: &str) -> &'static rune::Icon {
     }
 }
 
+/// The provider CLI kind detected in any of the thread's terminals, upstream
+/// terminal identity: a branded icon replaces the generic terminal glyph once
+/// the backend attributes the terminal to codex/claude/antigravity.
+fn thread_terminal_cli_kind<'a>(s: &'a ShellState, thread_id: &str) -> Option<&'a str> {
+    let prefix = format!("{thread_id}:");
+    s.terminal_cli_kind
+        .iter()
+        .find(|(key, _)| key.starts_with(&prefix))
+        .map(|(_, kind)| kind.as_str())
+}
+
 /// Upstream terminal visual state for a thread row: the most urgent agent
 /// state across the thread's terminals wins — attention (permission request)
 /// over review (agent finished) over plain running — falling back to whether
@@ -4386,7 +4399,7 @@ fn terminal_activity_color(agent_state: Option<&str>) -> Color {
     }
 }
 
-fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize, density: usize, terminal_entry: bool, terminal_activity: (bool, Option<String>)) -> El {
+fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize, density: usize, terminal_entry: bool, terminal_activity: (bool, Option<String>, Option<String>)) -> El {
     // upstream renderThreadRow: a 28px row — provider avatar (size-3) in the
     // leading glyph gutter, truncate-fade title, then the trailing cluster:
     // status slot (w-[15px]) with a 7px accent dot for a completed unread
@@ -4408,9 +4421,14 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
             .radius(8.0)
             .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
             .child(if terminal_entry {
-                rune::icon(&rune_theme_opencode::icons::TERMINAL, 12.0)
-                    .color(if terminal_activity.0 || matches!(terminal_activity.1.as_deref(), Some("attention") | Some("review")) { terminal_activity_color(terminal_activity.1.as_deref()) } else { k.c.text_muted })
-                    .into()
+                match terminal_activity.2.as_deref() {
+                    Some(kind) => rune::icon(provider_glyph(kind), 12.0)
+                        .color(if terminal_activity.0 || matches!(terminal_activity.1.as_deref(), Some("attention") | Some("review")) { terminal_activity_color(terminal_activity.1.as_deref()) } else { k.c.text_muted })
+                        .into(),
+                    None => rune::icon(&rune_theme_opencode::icons::TERMINAL, 12.0)
+                        .color(if terminal_activity.0 || matches!(terminal_activity.1.as_deref(), Some("attention") | Some("review")) { terminal_activity_color(terminal_activity.1.as_deref()) } else { k.c.text_muted })
+                        .into(),
+                }
             } else {
                 rune::icon(provider_glyph(&t.provider), 12.0)
                     .color(k.c.text_muted)
@@ -4425,9 +4443,14 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
                 ),
             )
             .child(if (terminal_activity.0 || matches!(terminal_activity.1.as_deref(), Some("attention") | Some("review"))) && !terminal_entry {
-                rune::icon(&rune_theme_opencode::icons::TERMINAL, 10.0)
-                    .color(terminal_activity_color(terminal_activity.1.as_deref()))
-                    .into()
+                match terminal_activity.2.as_deref() {
+                    Some(kind) => rune::icon(provider_glyph(kind), 10.0)
+                        .color(terminal_activity_color(terminal_activity.1.as_deref()))
+                        .into(),
+                    None => rune::icon(&rune_theme_opencode::icons::TERMINAL, 10.0)
+                        .color(terminal_activity_color(terminal_activity.1.as_deref()))
+                        .into(),
+                }
             } else {
                 el().key(format!("tta-{}", t.id)).w(0.0).into()
             })
@@ -4536,7 +4559,10 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
             sub = sub.child(
                 el().key(format!("space-thread-pad-{tid}"))
                     .pl(14.0)
-                    .child(thread_card(t, proj, selected, tid.clone(), k, 10, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", thread_terminal_activity(s, &t.id))),
+                    .child(thread_card(t, proj, selected, tid.clone(), k, 10, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", {
+            let activity = thread_terminal_activity(s, &t.id);
+            (activity.0, activity.1, thread_terminal_cli_kind(s, &t.id).map(str::to_string))
+        })),
             );
             let _ = pid.clone();
         }
@@ -4838,7 +4864,10 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     row().key(format!("pnest-{}", t.id))
                         .w_full()
                         .pl(18.0)
-                        .child(thread_card(t, p.name.clone(), selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", thread_terminal_activity(s, &t.id))),
+                        .child(thread_card(t, p.name.clone(), selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", {
+            let activity = thread_terminal_activity(s, &t.id);
+            (activity.0, activity.1, thread_terminal_cli_kind(s, &t.id).map(str::to_string))
+        })),
                 );
             }
         }
@@ -4873,7 +4902,10 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .find(|p| p.id == t.project_id)
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
-            list = list.child(thread_card(t, proj, selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", thread_terminal_activity(s, &t.id)));
+            list = list.child(thread_card(t, proj, selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", {
+            let activity = thread_terminal_activity(s, &t.id);
+            (activity.0, activity.1, thread_terminal_cli_kind(s, &t.id).map(str::to_string))
+        }));
         }
     }
     let chats_open = s.sidebar_chats_open;
@@ -4932,7 +4964,10 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
             kbd_index += 1;
-            list = list.child(thread_card(t, proj, selected, tid, k, kbd_index, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", thread_terminal_activity(s, &t.id)));
+            list = list.child(thread_card(t, proj, selected, tid, k, kbd_index, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", {
+            let activity = thread_terminal_activity(s, &t.id);
+            (activity.0, activity.1, thread_terminal_cli_kind(s, &t.id).map(str::to_string))
+        }));
         }
     }
     let sidebar_border = crate::theme::c(if s.ui_dark_theme() { "#2a2a2a" } else { "#e0e0e0" });
