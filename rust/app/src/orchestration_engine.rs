@@ -1106,8 +1106,21 @@ pub fn handles(tag: &str) -> bool {
 }
 
 #[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TestProviderSend {
+    pub(crate) provider: String,
+    pub(crate) thread_id: String,
+    pub(crate) message_id: String,
+    pub(crate) text: String,
+}
+
+#[cfg(test)]
 thread_local! {
     static TEST_PROVIDER_TURNS_SUPPRESSED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static TEST_PROVIDER_SEND_CAPTURE: std::cell::RefCell<Option<Vec<TestProviderSend>>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_PROVIDER_SEND_REJECTED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
@@ -1123,6 +1136,43 @@ fn test_provider_turns_suppressed() -> bool {
 
 #[cfg(not(test))]
 fn test_provider_turns_suppressed() -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn begin_test_provider_send_capture() {
+    TEST_PROVIDER_SEND_CAPTURE.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    TEST_PROVIDER_SEND_REJECTED.with(|slot| slot.set(false));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_provider_send_capture() {
+    TEST_PROVIDER_SEND_CAPTURE.with(|slot| *slot.borrow_mut() = None);
+    TEST_PROVIDER_SEND_REJECTED.with(|slot| slot.set(false));
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_provider_sends() -> Vec<TestProviderSend> {
+    TEST_PROVIDER_SEND_CAPTURE.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_provider_send_rejected(rejected: bool) {
+    TEST_PROVIDER_SEND_REJECTED.with(|slot| slot.set(rejected));
+}
+
+#[cfg(test)]
+fn test_provider_send_capture_active() -> bool {
+    TEST_PROVIDER_SEND_CAPTURE.with(|slot| slot.borrow().is_some())
+}
+
+#[cfg(not(test))]
+fn test_provider_send_capture_active() -> bool {
     false
 }
 
@@ -4375,6 +4425,167 @@ pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr
 }
 
 const PROVIDER_SEND_TURN_MAX_INPUT_CHARS: usize = 120_000;
+const PROVIDER_INPUT_SAFETY_MARGIN_CHARS: usize = 1_000;
+const GATEWAY_COMPLETION_CONTEXT_MAX_CHARS: usize = 16_000;
+
+fn provider_turn_dispatch_available() -> bool {
+    test_provider_send_capture_active() || !test_provider_turns_suppressed()
+}
+
+fn provider_supports_runner(provider: &str) -> bool {
+    crate::codex_runner::supports_provider(provider)
+        || crate::claude_runner::supports_provider(provider)
+        || crate::opencode_runner::supports_provider(provider)
+        || crate::pi_runner::supports_provider(provider)
+        || crate::commandcode_runner::supports_provider(provider)
+        || crate::acp_runner::supports_provider(provider)
+}
+
+fn start_provider_turn(
+    provider: &str,
+    thread_id: String,
+    message_id: String,
+    text: String,
+    cwd: String,
+) -> bool {
+    #[cfg(test)]
+    if test_provider_send_capture_active() {
+        let rejected = TEST_PROVIDER_SEND_REJECTED.with(|slot| slot.get());
+        TEST_PROVIDER_SEND_CAPTURE.with(|slot| {
+            if let Some(sends) = slot.borrow_mut().as_mut() {
+                sends.push(TestProviderSend {
+                    provider: provider.to_string(),
+                    thread_id: thread_id.clone(),
+                    message_id: message_id.clone(),
+                    text: text.clone(),
+                });
+            }
+        });
+        return !rejected;
+    }
+    if test_provider_turns_suppressed() {
+        return false;
+    }
+    if crate::codex_runner::supports_provider(provider) {
+        crate::codex_runner::start_turn(thread_id, message_id, text, cwd);
+        true
+    } else if crate::claude_runner::supports_provider(provider) {
+        crate::claude_runner::start_turn(thread_id, message_id, text, cwd);
+        true
+    } else if crate::opencode_runner::supports_provider(provider) {
+        crate::opencode_runner::start_turn(thread_id, message_id, text, cwd);
+        true
+    } else if crate::pi_runner::supports_provider(provider) {
+        crate::pi_runner::start_turn(thread_id, message_id, text, cwd);
+        true
+    } else if crate::commandcode_runner::supports_provider(provider) {
+        crate::commandcode_runner::start_turn(thread_id, message_id, text, cwd);
+        true
+    } else if crate::acp_runner::supports_provider(provider) {
+        crate::acp_runner::start_turn(provider.to_string(), thread_id, message_id, text, cwd);
+        true
+    } else {
+        false
+    }
+}
+
+fn completion_context_eligible(
+    dispatch_origin: &str,
+    message_id: &str,
+    dispatch_mode: &str,
+    review_target: Option<&Value>,
+    message_text: &str,
+) -> bool {
+    if dispatch_mode == "steer" {
+        return false;
+    }
+    if review_target.is_some() {
+        return false;
+    }
+    if message_text.trim_start().starts_with('/') {
+        return false;
+    }
+    dispatch_origin == "user"
+        || crate::agent_gateway_synara::gateway_wake_operation_id(Some(message_id)).is_some()
+}
+
+fn completion_context_budget(thread_id: &str, message_id: &str, message_text: &str) -> usize {
+    let message_units = crate::agent_gateway_synara::str_utf16_len(message_text);
+    let message_bytes = message_text.len();
+    let prompt = crate::bots::provider_prompt_text(thread_id, message_id, message_text);
+    let prompt_overhead_units =
+        crate::agent_gateway_synara::str_utf16_len(&prompt).saturating_sub(message_units);
+    let prompt_overhead_bytes = prompt.len().saturating_sub(message_bytes);
+    let unit_budget = PROVIDER_SEND_TURN_MAX_INPUT_CHARS
+        .saturating_sub(message_units)
+        .saturating_sub(prompt_overhead_units)
+        .saturating_sub(PROVIDER_INPUT_SAFETY_MARGIN_CHARS);
+    let byte_budget = PROVIDER_SEND_TURN_MAX_INPUT_CHARS
+        .saturating_sub(message_bytes)
+        .saturating_sub(prompt_overhead_bytes)
+        .saturating_sub(PROVIDER_INPUT_SAFETY_MARGIN_CHARS);
+    GATEWAY_COMPLETION_CONTEXT_MAX_CHARS.min(unit_budget.min(byte_budget))
+}
+
+fn append_completion_context(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: &str,
+    message_text: &str,
+    event_sequence: i64,
+    dispatch_origin: &str,
+    dispatch_mode: &str,
+    review_target: Option<&Value>,
+) -> (String, bool) {
+    if !completion_context_eligible(
+        dispatch_origin,
+        message_id,
+        dispatch_mode,
+        review_target,
+        message_text,
+    ) {
+        return (message_text.to_string(), false);
+    }
+    let budget = completion_context_budget(thread_id, message_id, message_text);
+    if budget == 0 {
+        return (message_text.to_string(), false);
+    }
+    let context = match crate::agent_gateway_synara::claim_completion_context(
+        conn,
+        thread_id,
+        event_sequence,
+        budget,
+    ) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!(
+                "orchestration: delegated completion context claim failed for {thread_id}: {error}"
+            );
+            return (message_text.to_string(), false);
+        }
+    };
+    if context.is_empty() {
+        return (message_text.to_string(), false);
+    }
+    (format!("{message_text}{context}"), true)
+}
+
+fn settle_send_completion_context(
+    conn: &Connection,
+    event_sequence: i64,
+    accepted: bool,
+) {
+    if let Err(error) = crate::agent_gateway_synara::settle_completion_context(
+        conn,
+        event_sequence,
+        accepted,
+        || Ok(true),
+    ) {
+        eprintln!(
+            "orchestration: delegated completion context settlement failed for sequence {event_sequence}: {error}"
+        );
+    }
+}
 
 fn project_thread_created(conn: &Connection, p: &Map<String, Value>) -> Result<(), WsErr> {
     let g = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
@@ -5138,6 +5349,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         && row.claude_cache_review.is_none()
         && provider_turn_live;
     let queued_turn_event_id = turn_event.event_id.clone();
+    let turn_event_index = events.len();
     events.push(turn_event);
     if interrupt_after_queue {
         let mut interrupt_ev = out_event(
@@ -5175,6 +5387,8 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     }
 
     let seq = commit_events(&conn, &events, command)?;
+    let turn_event_sequence =
+        seq - (events.len() as i64 - 1 - turn_event_index as i64);
     if let (Some(resp), Some(index)) = (
         async_response.as_ref().and_then(Value::as_object),
         async_answer_index,
@@ -5417,81 +5631,42 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         )
         .map_err(|e| err(e.to_string()))?;
         let provider = start_provider;
-        if !test_provider_turns_suppressed()
-            && (provider
-                .as_deref()
-                .is_some_and(crate::codex_runner::supports_provider)
-                || provider
-                    .as_deref()
-                    .is_some_and(crate::claude_runner::supports_provider)
-                || provider
-                    .as_deref()
-                    .is_some_and(crate::opencode_runner::supports_provider)
-                || provider
-                    .as_deref()
-                    .is_some_and(crate::pi_runner::supports_provider)
-                || provider
-                    .as_deref()
-                    .is_some_and(crate::commandcode_runner::supports_provider)
-                || provider
-                    .as_deref()
-                    .is_some_and(crate::acp_runner::supports_provider))
-        {
-            let cwd: Option<String> = conn
-                .query_row(
-                    "SELECT p.workspace_root FROM projection_projects p \
-                     JOIN projection_threads t ON t.project_id = p.project_id \
-                     WHERE t.thread_id = ?1",
-                    params![thread_id],
-                    |r| r.get(0),
-                )
-                .ok();
-            if let Some(cwd) = cwd {
-                let pname = provider.clone().expect("supported provider");
-                if crate::codex_runner::supports_provider(&pname) {
-                    crate::codex_runner::start_turn(
-                        thread_id.clone(),
-                        message_id.clone(),
-                        text.clone(),
-                        cwd,
-                    );
-                } else if crate::claude_runner::supports_provider(&pname) {
-                    crate::claude_runner::start_turn(
-                        thread_id.clone(),
-                        message_id.clone(),
-                        text.clone(),
-                        cwd,
-                    );
-                } else if crate::opencode_runner::supports_provider(&pname) {
-                    crate::opencode_runner::start_turn(
-                        thread_id.clone(),
-                        message_id.clone(),
-                        text.clone(),
-                        cwd,
-                    );
-                } else if crate::pi_runner::supports_provider(&pname) {
-                    crate::pi_runner::start_turn(
-                        thread_id.clone(),
-                        message_id.clone(),
-                        text.clone(),
-                        cwd,
-                    );
-                } else if crate::commandcode_runner::supports_provider(&pname) {
-                    crate::commandcode_runner::start_turn(
-                        thread_id.clone(),
-                        message_id.clone(),
-                        text.clone(),
-                        cwd,
-                    );
-                } else {
-                    crate::acp_runner::start_turn(
+        if provider_turn_dispatch_available() {
+            let (start_text, claimed) = append_completion_context(
+                &conn,
+                &thread_id,
+                &message_id,
+                &text,
+                turn_event_sequence,
+                &dispatch_origin,
+                &dispatch_mode,
+                command.get("reviewTarget"),
+            );
+            let accepted = if provider.as_deref().is_some_and(provider_supports_runner) {
+                let cwd: Option<String> = conn
+                    .query_row(
+                        "SELECT p.workspace_root FROM projection_projects p \
+                         JOIN projection_threads t ON t.project_id = p.project_id \
+                         WHERE t.thread_id = ?1",
+                        params![thread_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                match (provider.as_deref(), cwd) {
+                    (Some(pname), Some(cwd)) => start_provider_turn(
                         pname,
                         thread_id.clone(),
                         message_id.clone(),
-                        text.clone(),
+                        start_text,
                         cwd,
-                    );
+                    ),
+                    _ => false,
                 }
+            } else {
+                false
+            };
+            if claimed {
+                settle_send_completion_context(&conn, turn_event_sequence, accepted);
             }
         }
     }
@@ -6840,17 +7015,28 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
     // ordinary queue entries: cancel must mean "never send", and compact must
     // release the message only through the review continuation. The immutable
     // review journal is the durable tombstone even after the row is cleared.
-    let next: Option<(String, String)> = conn
+    let next: Option<(String, String, String, String)> = conn
         .query_row(
-            "SELECT message_id, text FROM projection_thread_messages              WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') AND starts_new_turn = 1              AND message_id NOT IN (                SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1              )              AND message_id NOT IN (                SELECT COALESCE(json_extract(payload_json, '$.review.messageId'), '')                FROM orchestration_events                WHERE stream_id = ?1 AND event_type = 'thread.claude-cache-set'              )              ORDER BY created_at ASC LIMIT 1",
+            "SELECT message_id, text, COALESCE(dispatch_origin, 'user'), \
+                    COALESCE(dispatch_mode, 'queue') FROM projection_thread_messages \
+             WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') AND starts_new_turn = 1 \
+             AND message_id NOT IN ( \
+               SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1 \
+             ) \
+             AND message_id NOT IN ( \
+               SELECT COALESCE(json_extract(payload_json, '$.review.messageId'), '') \
+               FROM orchestration_events \
+               WHERE stream_id = ?1 AND event_type = 'thread.claude-cache-set' \
+             ) \
+             ORDER BY created_at ASC LIMIT 1",
             params![thread_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
         )
         .ok();
     if next.is_none() {
         fire_auto_review(thread_id);
     }
-    let Some((message_id, text)) = next else {
+    let Some((message_id, text, message_dispatch_origin, message_dispatch_mode)) = next else {
         return;
     };
     let provider: Option<String> = conn
@@ -6877,6 +7063,9 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
     let (Some(provider), Some(cwd)) = (provider, cwd) else {
         return;
     };
+    if !provider_turn_dispatch_available() {
+        return;
+    }
     let (auto_resume, policy_epoch) = crate::server_settings::usage_limit_recovery_policy();
     let parent_thread_id: Option<String> = conn
         .query_row(
@@ -6908,19 +7097,62 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
             None,
         );
     }
-    let tid = thread_id.to_string();
-    if crate::codex_runner::supports_provider(&provider) {
-        crate::codex_runner::start_turn(tid, message_id, text, cwd);
-    } else if crate::claude_runner::supports_provider(&provider) {
-        crate::claude_runner::start_turn(tid, message_id, text, cwd);
-    } else if crate::opencode_runner::supports_provider(&provider) {
-        crate::opencode_runner::start_turn(tid, message_id, text, cwd);
-    } else if crate::pi_runner::supports_provider(&provider) {
-        crate::pi_runner::start_turn(tid, message_id, text, cwd);
-    } else if crate::commandcode_runner::supports_provider(&provider) {
-        crate::commandcode_runner::start_turn(tid, message_id, text, cwd);
-    } else if crate::acp_runner::supports_provider(&provider) {
-        crate::acp_runner::start_turn(provider, tid, message_id, text, cwd);
+    let queued_event: Option<(i64, Value)> = conn
+        .query_row(
+            "SELECT sequence, payload_json FROM orchestration_events \
+             WHERE stream_id = ?1 \
+               AND event_type IN ('thread.turn-queued', 'thread.turn-start-requested') \
+               AND json_extract(payload_json, '$.messageId') = ?2 \
+             ORDER BY sequence DESC LIMIT 1",
+            params![thread_id, message_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .ok()
+        .and_then(|(sequence, raw)| {
+            serde_json::from_str::<Value>(&raw)
+                .ok()
+                .map(|payload| (sequence, payload))
+        });
+    let dispatch_origin = queued_event
+        .as_ref()
+        .and_then(|(_, payload)| payload.get("dispatchOrigin").and_then(Value::as_str))
+        .map(str::to_string)
+        .unwrap_or_else(|| message_dispatch_origin.clone());
+    let dispatch_mode = queued_event
+        .as_ref()
+        .and_then(|(_, payload)| payload.get("dispatchMode").and_then(Value::as_str))
+        .map(str::to_string)
+        .unwrap_or_else(|| message_dispatch_mode.clone());
+    let review_target = queued_event
+        .as_ref()
+        .and_then(|(_, payload)| payload.get("reviewTarget").cloned());
+    let event_sequence = queued_event.as_ref().map(|(sequence, _)| *sequence);
+    let (start_text, claimed) = match event_sequence {
+        Some(event_sequence) => append_completion_context(
+            &conn,
+            thread_id,
+            &message_id,
+            &text,
+            event_sequence,
+            &dispatch_origin,
+            &dispatch_mode,
+            review_target.as_ref(),
+        ),
+        None => (text, false),
+    };
+    let accepted = if provider_supports_runner(&provider) {
+        start_provider_turn(
+            &provider,
+            thread_id.to_string(),
+            message_id.clone(),
+            start_text,
+            cwd,
+        )
+    } else {
+        false
+    };
+    if let (Some(event_sequence), true) = (event_sequence, claimed) {
+        settle_send_completion_context(&conn, event_sequence, accepted);
     }
 }
 
@@ -12662,34 +12894,35 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
 
     // A queued provider turn starts the same runner once dispatched.
     let provider = provider_for_start;
-    if provider
-        .as_deref()
-        .is_some_and(crate::codex_runner::supports_provider)
-        || provider
-            .as_deref()
-            .is_some_and(crate::claude_runner::supports_provider)
-        || provider
-            .as_deref()
-            .is_some_and(crate::opencode_runner::supports_provider)
-        || provider
-            .as_deref()
-            .is_some_and(crate::pi_runner::supports_provider)
-        || provider
-            .as_deref()
-            .is_some_and(crate::commandcode_runner::supports_provider)
-        || provider
-            .as_deref()
-            .is_some_and(crate::acp_runner::supports_provider)
-    {
-        let message = conn
-            .query_row(
+    if provider_turn_dispatch_available() {
+        let message = if let Some(message_id) = requested_message_id.as_deref() {
+            conn.query_row(
+                "SELECT message_id, text FROM projection_thread_messages \
+                 WHERE thread_id = ?1 AND role = 'user' AND message_id = ?2",
+                params![thread_id, message_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .or_else(|| {
+                conn.query_row(
+                    "SELECT message_id, text FROM projection_thread_messages \
+                     WHERE thread_id = ?1 AND role = 'user' \
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![thread_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .ok()
+            })
+        } else {
+            conn.query_row(
                 "SELECT message_id, text FROM projection_thread_messages \
                  WHERE thread_id = ?1 AND role = 'user' \
                  ORDER BY created_at DESC LIMIT 1",
                 params![thread_id],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
-            .ok();
+            .ok()
+        };
         let cwd: Option<String> = conn
             .query_row(
                 "SELECT p.workspace_root FROM projection_projects p \
@@ -12699,20 +12932,44 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 |r| r.get(0),
             )
             .ok();
-        if let (Some((message_id, text)), Some(cwd)) = (message, cwd) {
-            let pname = provider.clone().expect("supported provider");
-            if crate::codex_runner::supports_provider(&pname) {
-                crate::codex_runner::start_turn(thread_id.clone(), message_id, text, cwd);
-            } else if crate::claude_runner::supports_provider(&pname) {
-                crate::claude_runner::start_turn(thread_id.clone(), message_id, text, cwd);
-            } else if crate::opencode_runner::supports_provider(&pname) {
-                crate::opencode_runner::start_turn(thread_id.clone(), message_id, text, cwd);
-            } else if crate::pi_runner::supports_provider(&pname) {
-                crate::pi_runner::start_turn(thread_id.clone(), message_id, text, cwd);
-            } else if crate::commandcode_runner::supports_provider(&pname) {
-                crate::commandcode_runner::start_turn(thread_id.clone(), message_id, text, cwd);
+        if let Some((message_id, text)) = message {
+            let dispatch_origin = command
+                .get("dispatchOrigin")
+                .and_then(Value::as_str)
+                .unwrap_or("user");
+            let dispatch_mode = command
+                .get("dispatchMode")
+                .and_then(Value::as_str)
+                .unwrap_or("queue");
+            let (start_text, claimed) = append_completion_context(
+                &conn,
+                &thread_id,
+                &message_id,
+                &text,
+                seq,
+                dispatch_origin,
+                dispatch_mode,
+                command.get("reviewTarget"),
+            );
+            let accepted = if let Some(pname) = provider
+                .as_deref()
+                .filter(|provider| provider_supports_runner(provider))
+            {
+                match cwd {
+                    Some(cwd) => start_provider_turn(
+                        pname,
+                        thread_id.clone(),
+                        message_id,
+                        start_text,
+                        cwd,
+                    ),
+                    None => false,
+                }
             } else {
-                crate::acp_runner::start_turn(pname, thread_id.clone(), message_id, text, cwd);
+                false
+            };
+            if claimed {
+                settle_send_completion_context(&conn, seq, accepted);
             }
         }
     }
@@ -13983,6 +14240,7 @@ pub(crate) fn synchronize_claude_launch_binding(
     let mut existing_payload = Map::new();
     let mut existing_cursor_json: Option<String> = None;
     let mut stored_instance_id: Option<String> = None;
+    let mut persisted_request_instance_id: Option<String> = None;
     let mut adapter_key = "claudeAgent".to_string();
     let mut runtime_mode = "full-access".to_string();
     let mut status = "stopped".to_string();
@@ -14012,28 +14270,35 @@ pub(crate) fn synchronize_claude_launch_binding(
             adapter_key = row_adapter_key;
             runtime_mode = row_runtime_mode;
             status = row_status;
-            stored_instance_id = non_empty_string(instance_id.as_deref())
+            let persisted_column_or_payload_id = non_empty_string(instance_id.as_deref())
                 .or_else(|| {
                     non_empty_string(
                         payload
                             .get("providerInstanceId")
                             .and_then(Value::as_str),
                     )
-                })
-                .or_else(|| {
-                    non_empty_string(
-                        payload
-                            .get("modelSelection")
-                            .and_then(Value::as_object)
-                            .and_then(|selection| selection.get("instanceId"))
-                            .and_then(Value::as_str),
-                    )
                 });
+            persisted_request_instance_id = Some(
+                persisted_column_or_payload_id
+                    .clone()
+                    .unwrap_or_else(|| provider_name.clone()),
+            );
+            stored_instance_id = persisted_column_or_payload_id.or_else(|| {
+                non_empty_string(
+                    payload
+                        .get("modelSelection")
+                        .and_then(Value::as_object)
+                        .and_then(|selection| selection.get("instanceId"))
+                        .and_then(Value::as_str),
+                )
+            });
             existing_cursor_json = non_empty_string(cursor_json.as_deref());
             existing_payload = payload;
         }
     }
 
+    let persisted_binding_matches_request = !provider_changed
+        && persisted_request_instance_id.as_deref() == Some(instance.instance_id.as_str());
     let has_persisted_launch = existing_payload.contains_key("continuationIdentity")
         || existing_payload.contains_key("providerOptions")
         || existing_payload.contains_key("providerOptionsCredentialsFingerprint");
@@ -14044,6 +14309,7 @@ pub(crate) fn synchronize_claude_launch_binding(
             Some(&persisted_payload),
             Some("claudeAgent"),
             stored_instance_id.as_deref(),
+            persisted_binding_matches_request,
             &instance,
         ) {
             let previous_instance_id = stored_instance_id
@@ -14089,13 +14355,23 @@ pub(crate) fn synchronize_claude_launch_binding(
         .0
         .to_string_lossy()
         .into_owned();
-    let identity = crate::usage_limit_binding::claude_continuation_identity_for_instance(
+    let persisted_options_seed = persisted_binding_matches_request
+        .then(|| {
+            existing_payload
+                .get("providerOptions")
+                .filter(|value| value.is_object())
+        })
+        .flatten();
+    let options = crate::provider_resume::resolved_provider_options_for_target(
+        &instance,
+        persisted_options_seed,
+    );
+    let identity = Some(crate::usage_limit_binding::claude_continuation_identity(
         crate::usage_limit_binding::current_platform(),
         &base_env,
         &home_dir,
-        &instance,
-    );
-    let options = crate::usage_limit_binding::claude_provider_start_options(&instance);
+        options.as_ref(),
+    ));
     let fingerprint = crate::usage_limit_binding::credentials_fingerprint_for_provider(
         "claudeAgent",
         options.as_ref(),
@@ -24464,5 +24740,197 @@ mod protected_continuation_tests {
         assert!(result.get("sequence").is_some());
         assert_eq!(fixture.model_selection(&conn, &thread_id), target);
         assert_eq!(fixture.runtime_row(&conn, &thread_id), runtime_before);
+    }
+
+    fn legacy_claude_options(
+        home: &std::path::Path,
+        claude_home: &str,
+        binary_path: &str,
+    ) -> Value {
+        json!({
+            "claudeAgent": {
+                "homePath": home.join(claude_home).to_string_lossy(),
+                "binaryPath": binary_path,
+            },
+        })
+    }
+
+    fn rewrite_runtime_payload(
+        fixture: &Fixture,
+        thread_id: &str,
+        options: &Value,
+        identity: &str,
+    ) {
+        let conn = fixture.conn();
+        let runtime = fixture.runtime_row(&conn, thread_id);
+        let mut payload: Value = runtime
+            .3
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .expect("seeded runtime payload");
+        payload["providerOptions"] = crate::orchestration_engine::sanitize_provider_options(options);
+        payload["continuationIdentity"] = json!(identity);
+        if let Some(object) = payload.as_object_mut() {
+            object.remove("providerOptionsCredentialsFingerprint");
+        }
+        conn.execute(
+            "UPDATE provider_session_runtime SET runtime_payload_json = ?2 WHERE thread_id = ?1",
+            params![thread_id, payload.to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ordinary_meta_update_allows_persisted_extra_provider_options_for_matching_instance() {
+        let fixture = Fixture::new("legacy-extra", &[("claude_a", "claudeAgent")]);
+        let claude_id = fixture.instance("claude_a");
+        let thread_id = fixture.create_thread(
+            "legacy-extra",
+            &json!({
+                "provider": "claudeAgent",
+                "instanceId": claude_id,
+                "model": "claude-opus-5-5",
+            }),
+        );
+        fixture.seed_claude_binding(
+            &thread_id,
+            &claude_id,
+            "claude-opus-5-5",
+            "claude-native-cursor-legacy-extra",
+        );
+
+        // A legacy binding can carry launch options the current instance no
+        // longer configures. Target resolution must seed from those persisted
+        // options before comparing the launch.
+        crate::server_settings::update_settings(&json!({
+            "providerInstances": {
+                claude_id.clone(): {
+                    "driver": "claudeAgent",
+                    "enabled": true,
+                    "config": {},
+                },
+            },
+        }))
+        .unwrap();
+
+        let legacy_options =
+            legacy_claude_options(&fixture.home, "legacy-claude-home", "/legacy/claude");
+        let base_env: Vec<(String, String)> = std::env::vars().collect();
+        let home_dir = crate::server_lifecycle::canonical_workspace_roots()
+            .0
+            .to_string_lossy()
+            .into_owned();
+        let identity = crate::usage_limit_binding::claude_continuation_identity(
+            crate::usage_limit_binding::current_platform(),
+            &base_env,
+            &home_dir,
+            Some(&legacy_options),
+        );
+        rewrite_runtime_payload(&fixture, &thread_id, &legacy_options, &identity);
+
+        let result = fixture
+            .dispatch_meta_update(
+                &thread_id,
+                json!({
+                    "provider": "claudeAgent",
+                    "instanceId": claude_id,
+                    "model": "claude-sonnet-4-6",
+                }),
+                false,
+            )
+            .expect("persisted extra options for the matching instance must remain compatible");
+        assert!(result.get("sequence").is_some());
+        assert_eq!(
+            fixture
+                .model_selection(&fixture.conn(), &thread_id)
+                .get("model")
+                .and_then(Value::as_str),
+            Some("claude-sonnet-4-6")
+        );
+    }
+
+    #[test]
+    fn ordinary_meta_update_respects_configured_option_override_over_persisted_launch() {
+        let fixture = Fixture::new("configured-override", &[("claude_a", "claudeAgent")]);
+        let claude_id = fixture.instance("claude_a");
+        let thread_id = fixture.create_thread(
+            "configured-override",
+            &json!({
+                "provider": "claudeAgent",
+                "instanceId": claude_id,
+                "model": "claude-opus-5-5",
+            }),
+        );
+        fixture.seed_claude_binding(
+            &thread_id,
+            &claude_id,
+            "claude-opus-5-5",
+            "claude-native-cursor-override",
+        );
+
+        // The persisted launch is internally consistent but has no environment
+        // or fingerprint, so a caller-priority merge would reuse it unchanged.
+        let persisted_options =
+            legacy_claude_options(&fixture.home, "persisted-claude-home", "/persisted/claude");
+        let base_env: Vec<(String, String)> = std::env::vars().collect();
+        let home_dir = crate::server_lifecycle::canonical_workspace_roots()
+            .0
+            .to_string_lossy()
+            .into_owned();
+        let persisted_identity = crate::usage_limit_binding::claude_continuation_identity(
+            crate::usage_limit_binding::current_platform(),
+            &base_env,
+            &home_dir,
+            Some(&persisted_options),
+        );
+        rewrite_runtime_payload(&fixture, &thread_id, &persisted_options, &persisted_identity);
+
+        // The configured instance now owns an overlapping homePath. Instance
+        // precedence must override the persisted value and reject the change.
+        let configured_home = fixture.home.join("configured-claude-home");
+        std::fs::create_dir_all(&configured_home).unwrap();
+        crate::server_settings::update_settings(&json!({
+            "providerInstances": {
+                claude_id.clone(): {
+                    "driver": "claudeAgent",
+                    "enabled": true,
+                    "config": {
+                        "homePath": configured_home.to_string_lossy(),
+                        "binaryPath": "claude",
+                    },
+                },
+            },
+        }))
+        .unwrap();
+
+        let conn = fixture.conn();
+        let runtime_before = fixture.runtime_row(&conn, &thread_id);
+        let selection_before = fixture.model_selection(&conn, &thread_id);
+        let events_before = fixture.event_count(&conn, &thread_id);
+        let error = fixture
+            .dispatch_meta_update(
+                &thread_id,
+                json!({
+                    "provider": "claudeAgent",
+                    "instanceId": claude_id,
+                    "model": "claude-sonnet-4-6",
+                }),
+                false,
+            )
+            .expect_err("configured option override must reject the persisted launch");
+        assert_eq!(
+            error.0,
+            format!(
+                "Cannot continue thread '{thread_id}' from provider instance '{claude_id}' \
+                 (claudeAgent) with '{claude_id}' (claudeAgent) because their native session \
+                 storage is incompatible. Start a new thread or restore the original provider home."
+            )
+        );
+        assert_eq!(fixture.runtime_row(&conn, &thread_id), runtime_before);
+        assert_eq!(
+            fixture.model_selection(&conn, &thread_id),
+            selection_before
+        );
+        assert_eq!(fixture.event_count(&conn, &thread_id), events_before);
     }
 }

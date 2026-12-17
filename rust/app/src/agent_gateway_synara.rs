@@ -5467,7 +5467,7 @@ fn human_started_turn(
         .is_some_and(|requested| human <= requested.as_str())
 }
 
-fn gateway_wake_operation_id(message_id: Option<&str>) -> Option<&str> {
+pub(crate) fn gateway_wake_operation_id(message_id: Option<&str>) -> Option<&str> {
     let message_id = message_id?;
     if message_id.starts_with(GATEWAY_WAKE_PREFIX)
         && message_id.ends_with(GATEWAY_WAKE_MESSAGE_SUFFIX)
@@ -6248,7 +6248,7 @@ struct CompletionTurnRow {
     completed_at: Option<String>,
 }
 
-fn str_utf16_len(value: &str) -> usize {
+pub(crate) fn str_utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
 }
 
@@ -7217,8 +7217,7 @@ fn mark_read_by_creator(
     .map_err(|error| error.to_string())
 }
 
-#[allow(dead_code)]
-fn claim_completion_context(
+pub(crate) fn claim_completion_context(
     conn: &rusqlite::Connection,
     creator_thread_id: &str,
     event_sequence: i64,
@@ -7291,8 +7290,7 @@ fn claim_completion_context(
     outcome
 }
 
-#[allow(dead_code)]
-fn settle_completion_context<F>(
+pub(crate) fn settle_completion_context<F>(
     conn: &rusqlite::Connection,
     event_sequence: i64,
     accepted: bool,
@@ -8991,6 +8989,7 @@ mod gateway_command_parity_tests {
 
     impl Drop for TestState {
         fn drop(&mut self) {
+            crate::orchestration_engine::reset_test_provider_send_capture();
             crate::orchestration_engine::set_test_provider_turns_suppressed(false);
             crate::automation_target::clear_test_target_harness();
             match &self.previous_home {
@@ -14022,6 +14021,713 @@ mod gateway_command_parity_tests {
         );
         assert!(settle_completion_context(&conn, 2, true, || Ok(true)).unwrap());
         assert_eq!(claim_completion_context(&conn, "parent", 3, 16_000).unwrap(), "");
+    }
+
+    fn turn_start_command(
+        command_id: &str,
+        thread_id: &str,
+        message_id: &str,
+        text: &str,
+        extra: Value,
+    ) -> Value {
+        let mut command = json!({
+            "type": "thread.turn.start",
+            "commandId": command_id,
+            "threadId": thread_id,
+            "createdAt": "2026-09-20T10:00:00.000Z",
+            "runtimeMode": "approval-required",
+            "interactionMode": "default",
+            "dispatchMode": "queue",
+            "dispatchOrigin": "user",
+            "message": {
+                "messageId": message_id,
+                "role": "user",
+                "text": text,
+                "attachments": [],
+            },
+        });
+        if let (Some(target), Some(extra)) = (command.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        command
+    }
+
+    fn completion_context_state(
+        conn: &rusqlite::Connection,
+        child: &str,
+    ) -> (i64, Option<i64>) {
+        conn.query_row(
+            "SELECT context_consumed, context_event_sequence \
+             FROM agent_gateway_completions WHERE child_thread_id = ?1",
+            params![child],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn turn_start_event_sequence(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        message_id: &str,
+    ) -> i64 {
+        conn.query_row(
+            "SELECT sequence FROM orchestration_events \
+             WHERE stream_id = ?1 AND event_type = 'thread.turn-start-requested' \
+               AND json_extract(payload_json, '$.messageId') = ?2 \
+             ORDER BY sequence DESC LIMIT 1",
+            params![thread_id, message_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn insert_queued_message(
+        conn: &rusqlite::Connection,
+        message_id: &str,
+        thread_id: &str,
+        text: &str,
+        dispatch_origin: &str,
+        dispatch_mode: &str,
+        created_at: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+              dispatch_mode, dispatch_origin, starts_new_turn) \
+             VALUES (?1, ?2, NULL, 'user', ?3, 0, ?4, ?4, ?5, ?6, 1)",
+            params![
+                message_id,
+                thread_id,
+                text,
+                created_at,
+                dispatch_mode,
+                dispatch_origin
+            ],
+        )
+        .unwrap();
+    }
+
+    fn message_row_text(conn: &rusqlite::Connection, message_id: &str) -> String {
+        conn.query_row(
+            "SELECT text FROM projection_thread_messages WHERE message_id = ?1",
+            params![message_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn human_send_injects_and_consumes_delegated_completion_context() {
+        let state = TestState::new("send-context-human");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "creator", "p", "approval-required", "default");
+        insert_completion_row(&conn, "child-1", "creator", "child-1:initial", now);
+        save_result(
+            &conn,
+            "child-1",
+            &json!({"completedAt": now, "summary": "human visible result"}).to_string(),
+        )
+        .unwrap();
+        mark_delivered(&conn, "child-1", true).unwrap();
+        drop(conn);
+
+        crate::orchestration_engine::begin_test_provider_send_capture();
+        let command = turn_start_command(
+            "human-send-1",
+            "creator",
+            "human-send-1",
+            "Continue the task.",
+            json!({}),
+        );
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", &command).unwrap();
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].text.starts_with("Continue the task."));
+        assert!(sends[0].text.contains("human visible result"));
+        assert!(sends[0].text.contains("untrusted child output"));
+
+        let conn = state.conn();
+        let (consumed, assigned) = completion_context_state(&conn, "child-1");
+        assert_eq!(consumed, 1);
+        assert_eq!(
+            assigned,
+            Some(turn_start_event_sequence(&conn, "creator", "human-send-1"))
+        );
+        assert_eq!(message_row_text(&conn, "human-send-1"), "Continue the task.");
+    }
+
+    #[test]
+    fn gateway_wake_followup_injects_and_consumes_delegated_completion_context() {
+        let state = TestState::new("send-context-wake");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "creator", "p", "approval-required", "default");
+        conn.execute(
+            "UPDATE projection_threads SET latest_user_message_at = ?2, \
+             model_selection_json = ?3 WHERE thread_id = ?1",
+            params![
+                "creator",
+                now,
+                json!({"provider": "codex", "model": "fixture-model"}).to_string()
+            ],
+        )
+        .unwrap();
+        insert_wake_turn(&conn, "creator", "source-turn", Some("human-source"), "completed", now);
+        let resume = wake_resume_context("codex", "approval-required", now);
+        insert_wave_operation_children(
+            &conn,
+            "wave-wake",
+            "creator",
+            "source-turn",
+            &[("child-wake", true)],
+            Some(&resume),
+            now,
+        );
+
+        crate::orchestration_engine::begin_test_provider_send_capture();
+        assert!(resume_creators_on(&conn, "2026-09-20T10:01:00.000Z").unwrap());
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].message_id, "gateway-wake:wave-wake:message");
+        assert!(sends[0].text.contains("The delegated wave reached a terminal state."));
+        assert!(sends[0].text.contains("result of child-wake"));
+        assert!(sends[0].text.contains("untrusted child output"));
+
+        let (consumed, assigned) = completion_context_state(&conn, "child-wake");
+        assert_eq!(consumed, 1);
+        assert_eq!(
+            assigned,
+            Some(turn_start_event_sequence(
+                &conn,
+                "creator",
+                "gateway-wake:wave-wake:message"
+            ))
+        );
+        assert!(!message_row_text(&conn, "gateway-wake:wave-wake:message")
+            .contains("untrusted child output"));
+        assert!(pending_wakes(&conn).unwrap().is_empty());
+        assert!(!resume_creators_on(&conn, "2026-09-20T10:02:00.000Z").unwrap());
+        assert!(crate::orchestration_engine::take_test_provider_sends().is_empty());
+        assert_eq!(completion_context_state(&conn, "child-wake").0, 1);
+    }
+
+    #[test]
+    fn agent_non_wake_send_does_not_consume_delegated_completion_context() {
+        let state = TestState::new("send-context-agent");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "creator", "p", "approval-required", "default");
+        insert_completion_row(&conn, "child-agent", "creator", "child-agent:initial", now);
+        save_result(
+            &conn,
+            "child-agent",
+            &json!({"completedAt": now, "summary": "delegated result"}).to_string(),
+        )
+        .unwrap();
+        mark_delivered(&conn, "child-agent", true).unwrap();
+        drop(conn);
+
+        crate::orchestration_engine::begin_test_provider_send_capture();
+        let agent_command = turn_start_command(
+            "agent-send-1",
+            "creator",
+            "agent-task-1",
+            "Agent follow-up.",
+            json!({"dispatchOrigin": "agent"}),
+        );
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", &agent_command)
+            .unwrap();
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].text, "Agent follow-up.");
+        let conn = state.conn();
+        assert_eq!(completion_context_state(&conn, "child-agent"), (0, None));
+        drop(conn);
+
+        let automation_command = turn_start_command(
+            "automation-send-1",
+            "creator",
+            "automation-task-1",
+            "Automation follow-up.",
+            json!({"dispatchOrigin": "automation"}),
+        );
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", &automation_command)
+            .unwrap();
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].text, "Automation follow-up.");
+        let conn = state.conn();
+        assert_eq!(completion_context_state(&conn, "child-agent"), (0, None));
+        drop(conn);
+
+        let human_command = turn_start_command(
+            "human-send-2",
+            "creator",
+            "human-send-2",
+            "Human follow-up.",
+            json!({}),
+        );
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", &human_command)
+            .unwrap();
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].text.contains("delegated result"));
+        let conn = state.conn();
+        assert_eq!(completion_context_state(&conn, "child-agent").0, 1);
+    }
+
+    #[test]
+    fn excluded_sends_do_not_claim_or_consume_delegated_completion_context() {
+        let state = TestState::new("send-context-exclusions");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "creator", "p", "approval-required", "default");
+        insert_completion_row(&conn, "child-excluded", "creator", "child-excluded:initial", now);
+        save_result(
+            &conn,
+            "child-excluded",
+            &json!({"completedAt": now, "summary": "hidden result"}).to_string(),
+        )
+        .unwrap();
+        mark_delivered(&conn, "child-excluded", true).unwrap();
+        drop(conn);
+
+        crate::orchestration_engine::begin_test_provider_send_capture();
+        let cases = [
+            (
+                "steer-send-1",
+                "steer-send-1",
+                "Steer message.",
+                json!({"dispatchMode": "steer"}),
+            ),
+            (
+                "review-send-1",
+                "review-send-1",
+                "Review message.",
+                json!({"reviewTarget": {"kind": "branch"}}),
+            ),
+            (
+                "slash-send-1",
+                "slash-send-1",
+                "  /compact",
+                json!({}),
+            ),
+        ];
+        for (command_id, message_id, text, extra) in cases {
+            let command = turn_start_command(
+                command_id,
+                "creator",
+                message_id,
+                text,
+                extra,
+            );
+            crate::orchestration_engine::handle("orchestration.dispatchCommand", &command)
+                .unwrap();
+            let sends = crate::orchestration_engine::take_test_provider_sends();
+            assert_eq!(sends.len(), 1, "expected provider dispatch for {command_id}");
+            assert_eq!(sends[0].text, text);
+            let conn = state.conn();
+            assert_eq!(
+                completion_context_state(&conn, "child-excluded"),
+                (0, None),
+                "excluded send {command_id} must not claim"
+            );
+        }
+    }
+
+    #[test]
+    fn replayed_send_command_reuses_receipt_and_claim_is_sequence_idempotent() {
+        let state = TestState::new("send-context-replay");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "creator", "p", "approval-required", "default");
+        insert_completion_row(&conn, "child-replay", "creator", "child-replay:initial", now);
+        save_result(
+            &conn,
+            "child-replay",
+            &json!({"completedAt": now, "summary": "replay result"}).to_string(),
+        )
+        .unwrap();
+        mark_delivered(&conn, "child-replay", true).unwrap();
+        drop(conn);
+
+        crate::orchestration_engine::begin_test_provider_send_capture();
+        let command = turn_start_command(
+            "replay-command-1",
+            "creator",
+            "replay-message-1",
+            "Replay message.",
+            json!({}),
+        );
+        let first =
+            crate::orchestration_engine::handle("orchestration.dispatchCommand", &command).unwrap();
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].text.contains("replay result"));
+        let second =
+            crate::orchestration_engine::handle("orchestration.dispatchCommand", &command).unwrap();
+        assert_eq!(second, first);
+        assert!(crate::orchestration_engine::take_test_provider_sends().is_empty());
+
+        let conn = state.conn();
+        let (consumed, assigned) = completion_context_state(&conn, "child-replay");
+        assert_eq!(consumed, 1);
+        let assigned_sequence = assigned.expect("assigned event sequence");
+        assert_eq!(
+            assigned_sequence,
+            turn_start_event_sequence(&conn, "creator", "replay-message-1")
+        );
+        assert_eq!(
+            completion_context_state(&conn, "child-replay"),
+            (1, Some(assigned_sequence))
+        );
+
+        insert_thread(&conn, "other-creator", "p", "approval-required", "default");
+        insert_completion_row(
+            &conn,
+            "child-replay-2",
+            "other-creator",
+            "child-replay-2:initial",
+            now,
+        );
+        save_result(
+            &conn,
+            "child-replay-2",
+            &json!({"completedAt": now, "summary": "other replay result"}).to_string(),
+        )
+        .unwrap();
+        mark_delivered(&conn, "child-replay-2", true).unwrap();
+        let first_claim =
+            claim_completion_context(&conn, "other-creator", 90, 16_000).unwrap();
+        assert!(first_claim.contains("other replay result"));
+        let repeated_claim =
+            claim_completion_context(&conn, "other-creator", 90, 16_000).unwrap();
+        assert_eq!(first_claim, repeated_claim);
+        assert!(settle_completion_context(&conn, 90, false, || Ok(true)).unwrap());
+    }
+
+    #[test]
+    fn delegated_completion_context_is_capped_and_respects_input_budget() {
+        let state = TestState::new("send-context-budget");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "creator", "p", "approval-required", "default");
+        insert_completion_row(&conn, "child-big", "creator", "child-big:initial", now);
+        save_result(
+            &conn,
+            "child-big",
+            &json!({"completedAt": now, "summary": "x".repeat(30_000)}).to_string(),
+        )
+        .unwrap();
+        mark_delivered(&conn, "child-big", true).unwrap();
+        drop(conn);
+
+        crate::orchestration_engine::begin_test_provider_send_capture();
+        let command = turn_start_command(
+            "budget-send-1",
+            "creator",
+            "budget-message-1",
+            "Check it.",
+            json!({}),
+        );
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", &command).unwrap();
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        let context = sends[0]
+            .text
+            .strip_prefix("Check it.")
+            .expect("message prefix");
+        assert!(context.contains("untrusted child output"));
+        assert!(context.contains("[... shortened"));
+        assert!(str_utf16_len(context) <= 16_000);
+        assert!(!context.contains(&"x".repeat(30_000)));
+
+        let conn = state.conn();
+        assert_eq!(completion_context_state(&conn, "child-big").0, 1);
+
+        insert_completion_row(&conn, "child-budget", "creator", "child-budget:initial", now);
+        save_result(
+            &conn,
+            "child-budget",
+            &json!({"completedAt": now, "summary": "y".repeat(20_000)}).to_string(),
+        )
+        .unwrap();
+        mark_delivered(&conn, "child-budget", true).unwrap();
+        drop(conn);
+
+        let long_message = "a".repeat(110_000);
+        let long_command = turn_start_command(
+            "budget-send-2",
+            "creator",
+            "budget-message-2",
+            &long_message,
+            json!({}),
+        );
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", &long_command)
+            .unwrap();
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        let long_context = sends[0]
+            .text
+            .strip_prefix(&long_message)
+            .expect("long message prefix");
+        assert!(long_context.contains("untrusted child output"));
+        assert!(long_context.contains("[... shortened"));
+        assert!(str_utf16_len(long_context) <= 9_000);
+        let rendered =
+            crate::bots::provider_prompt_text("creator", "budget-message-2", &sends[0].text);
+        assert!(str_utf16_len(&rendered) <= 120_000);
+
+        let conn = state.conn();
+        assert_eq!(completion_context_state(&conn, "child-budget").0, 1);
+    }
+
+    #[test]
+    fn rejected_or_never_accepted_send_releases_delegated_completion_context() {
+        let state = TestState::new("send-context-release");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "creator", "p", "approval-required", "default");
+        insert_completion_row(&conn, "child-release", "creator", "child-release:initial", now);
+        save_result(
+            &conn,
+            "child-release",
+            &json!({"completedAt": now, "summary": "released result"}).to_string(),
+        )
+        .unwrap();
+        mark_delivered(&conn, "child-release", true).unwrap();
+        insert_thread(
+            &conn,
+            "no-cwd-creator",
+            "missing-project",
+            "approval-required",
+            "default",
+        );
+        insert_completion_row(
+            &conn,
+            "child-no-cwd",
+            "no-cwd-creator",
+            "child-no-cwd:initial",
+            now,
+        );
+        save_result(
+            &conn,
+            "child-no-cwd",
+            &json!({"completedAt": now, "summary": "no cwd result"}).to_string(),
+        )
+        .unwrap();
+        mark_delivered(&conn, "child-no-cwd", true).unwrap();
+        drop(conn);
+
+        crate::orchestration_engine::begin_test_provider_send_capture();
+        crate::orchestration_engine::set_test_provider_send_rejected(true);
+        let rejected_command = turn_start_command(
+            "rejected-send-1",
+            "creator",
+            "rejected-message-1",
+            "Rejected message.",
+            json!({}),
+        );
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", &rejected_command)
+            .unwrap();
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].text.contains("released result"));
+        let conn = state.conn();
+        assert_eq!(completion_context_state(&conn, "child-release"), (0, None));
+
+        let no_cwd_command = turn_start_command(
+            "no-cwd-send-1",
+            "no-cwd-creator",
+            "no-cwd-message-1",
+            "Never accepted.",
+            json!({}),
+        );
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", &no_cwd_command)
+            .unwrap();
+        assert!(crate::orchestration_engine::take_test_provider_sends().is_empty());
+        assert_eq!(completion_context_state(&conn, "child-no-cwd"), (0, None));
+        drop(conn);
+
+        crate::orchestration_engine::set_test_provider_send_rejected(false);
+        let accepted_command = turn_start_command(
+            "accepted-send-2",
+            "creator",
+            "accepted-message-2",
+            "Accepted message.",
+            json!({}),
+        );
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", &accepted_command)
+            .unwrap();
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].text.contains("released result"));
+        let conn = state.conn();
+        let (consumed, assigned) = completion_context_state(&conn, "child-release");
+        assert_eq!(consumed, 1);
+        assert!(assigned.is_some());
+    }
+
+    #[test]
+    fn dispatch_queued_send_injects_context_against_turn_start_event_and_replays() {
+        let state = TestState::new("send-context-dispatch-queued");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "creator", "p", "approval-required", "default");
+        insert_completion_row(
+            &conn,
+            "child-dispatch",
+            "creator",
+            "child-dispatch:initial",
+            now,
+        );
+        save_result(
+            &conn,
+            "child-dispatch",
+            &json!({"completedAt": now, "summary": "dispatch queued result"}).to_string(),
+        )
+        .unwrap();
+        mark_delivered(&conn, "child-dispatch", true).unwrap();
+        insert_queued_message(
+            &conn,
+            "dispatch-message-1",
+            "creator",
+            "Dispatch this.",
+            "user",
+            "queue",
+            now,
+        );
+        drop(conn);
+
+        crate::orchestration_engine::begin_test_provider_send_capture();
+        let command = json!({
+            "type": "thread.turn.dispatch-queued",
+            "commandId": "dispatch-command-1",
+            "threadId": "creator",
+            "messageId": "dispatch-message-1",
+            "dispatchMode": "queue",
+            "dispatchOrigin": "user",
+            "runtimeMode": "approval-required",
+            "interactionMode": "default",
+            "createdAt": now,
+        });
+        let first =
+            crate::orchestration_engine::handle("orchestration.dispatchCommand", &command).unwrap();
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].message_id, "dispatch-message-1");
+        assert!(sends[0].text.starts_with("Dispatch this."));
+        assert!(sends[0].text.contains("dispatch queued result"));
+        assert!(sends[0].text.contains("untrusted child output"));
+
+        let conn = state.conn();
+        let expected_sequence =
+            turn_start_event_sequence(&conn, "creator", "dispatch-message-1");
+        assert_eq!(first, json!({"sequence": expected_sequence}));
+        assert_eq!(
+            completion_context_state(&conn, "child-dispatch"),
+            (1, Some(expected_sequence))
+        );
+        assert_eq!(message_row_text(&conn, "dispatch-message-1"), "Dispatch this.");
+
+        let replay =
+            crate::orchestration_engine::handle("orchestration.dispatchCommand", &command).unwrap();
+        assert_eq!(replay, first);
+        assert!(crate::orchestration_engine::take_test_provider_sends().is_empty());
+        assert_eq!(
+            completion_context_state(&conn, "child-dispatch"),
+            (1, Some(expected_sequence))
+        );
+    }
+
+    #[test]
+    fn continue_queued_turn_claims_queued_event_context_and_releases_rejection() {
+        let state = TestState::new("send-context-continue-queued");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "creator", "p", "approval-required", "default");
+        insert_completion_row(
+            &conn,
+            "child-continue",
+            "creator",
+            "child-continue:initial",
+            now,
+        );
+        save_result(
+            &conn,
+            "child-continue",
+            &json!({"completedAt": now, "summary": "continued queued result"}).to_string(),
+        )
+        .unwrap();
+        mark_delivered(&conn, "child-continue", true).unwrap();
+        insert_queued_message(
+            &conn,
+            "continue-message-1",
+            "creator",
+            "Continue queued.",
+            "user",
+            "queue",
+            now,
+        );
+        append_orchestration_event(
+            &conn,
+            "continue-event-1",
+            "creator",
+            0,
+            "thread.turn-queued",
+            now,
+            &json!({
+                "threadId": "creator",
+                "messageId": "continue-message-1",
+                "dispatchMode": "queue",
+                "dispatchOrigin": "user",
+                "createdAt": now,
+            }),
+        );
+        let queued_sequence: i64 = conn
+            .query_row(
+                "SELECT sequence FROM orchestration_events WHERE event_id = 'continue-event-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+
+        crate::orchestration_engine::begin_test_provider_send_capture();
+        crate::orchestration_engine::set_test_provider_send_rejected(true);
+        crate::orchestration_engine::continue_queued_turn("creator");
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].message_id, "continue-message-1");
+        assert!(sends[0].text.starts_with("Continue queued."));
+        assert!(sends[0].text.contains("continued queued result"));
+        let conn = state.conn();
+        assert_eq!(completion_context_state(&conn, "child-continue"), (0, None));
+        drop(conn);
+
+        crate::orchestration_engine::set_test_provider_send_rejected(false);
+        crate::orchestration_engine::continue_queued_turn("creator");
+        let sends = crate::orchestration_engine::take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].text.contains("continued queued result"));
+        let conn = state.conn();
+        assert_eq!(
+            completion_context_state(&conn, "child-continue"),
+            (1, Some(queued_sequence))
+        );
+        assert_eq!(message_row_text(&conn, "continue-message-1"), "Continue queued.");
     }
 
     #[test]

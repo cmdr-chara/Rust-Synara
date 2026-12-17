@@ -152,6 +152,30 @@ fn current_claude_launch(
     ))
 }
 
+fn claude_launch_for_options(
+    instance: &crate::provider_instances::ResolvedInstance,
+    binding_instance_id: String,
+    options: Option<Value>,
+) -> CurrentClaudeLaunch {
+    let base_env: Vec<(String, String)> = std::env::vars().collect();
+    let home_dir = crate::server_lifecycle::canonical_workspace_roots()
+        .0
+        .to_string_lossy()
+        .into_owned();
+    let identity = Some(crate::usage_limit_binding::claude_continuation_identity(
+        crate::usage_limit_binding::current_platform(),
+        &base_env,
+        &home_dir,
+        options.as_ref(),
+    ));
+    CurrentClaudeLaunch {
+        binding_instance_id,
+        instance_id: instance.instance_id.clone(),
+        identity,
+        options,
+    }
+}
+
 /// The launch snapshot upstream compares when an ordinary Claude thread resumes
 /// a persisted native cursor. `binding_instance_id` is the account recorded on
 /// the binding, while the instance supplies the currently resolved launch.
@@ -159,24 +183,8 @@ fn claude_launch_for_instance(
     instance: &crate::provider_instances::ResolvedInstance,
     binding_instance_id: String,
 ) -> CurrentClaudeLaunch {
-    let base_env: Vec<(String, String)> = std::env::vars().collect();
-    let home_dir = crate::server_lifecycle::canonical_workspace_roots()
-        .0
-        .to_string_lossy()
-        .into_owned();
-    let identity = crate::usage_limit_binding::claude_continuation_identity_for_instance(
-        crate::usage_limit_binding::current_platform(),
-        &base_env,
-        &home_dir,
-        instance,
-    );
     let options = crate::usage_limit_binding::claude_provider_start_options(instance);
-    CurrentClaudeLaunch {
-        binding_instance_id,
-        instance_id: instance.instance_id.clone(),
-        identity,
-        options,
-    }
+    claude_launch_for_options(instance, binding_instance_id, options)
 }
 
 /// Upstream `persistedContinuationMatchesLaunch` / `persistedLaunchMatchesExactly`
@@ -188,6 +196,7 @@ pub(crate) fn persisted_claude_binding_compatible(
     payload: Option<&Value>,
     runtime_provider_name: Option<&str>,
     stored_instance_id: Option<&str>,
+    persisted_binding_matches_request: bool,
     instance: &crate::provider_instances::ResolvedInstance,
 ) -> bool {
     if instance.driver != "claudeAgent" {
@@ -198,7 +207,11 @@ pub(crate) fn persisted_claude_binding_compatible(
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| instance.instance_id.clone());
-    let launch = claude_launch_for_instance(instance, binding_instance_id);
+    let persisted_options = persisted_binding_matches_request
+        .then(|| persisted_provider_options(payload))
+        .flatten();
+    let options = resolved_provider_options_for_target(instance, persisted_options);
+    let launch = claude_launch_for_options(instance, binding_instance_id, options);
     claude_cursor_compatible(payload, runtime_provider_name, Some(&launch))
 }
 
@@ -394,6 +407,68 @@ fn target_provider_start_options(
     }
 }
 
+fn persisted_provider_options(payload: Option<&Value>) -> Option<&Value> {
+    payload
+        .and_then(|value| value.get("providerOptions"))
+        .filter(|value| value.is_object())
+}
+
+/// Upstream `mergeProviderStartOptions` with instance precedence: the
+/// configured instance options overlay persisted/caller options provider by
+/// provider, so overlapping keys take the instance value while extra persisted
+/// keys survive.
+fn merge_provider_start_options(
+    base: Option<&Value>,
+    overlay: Option<&Value>,
+) -> Option<Value> {
+    match (base, overlay) {
+        (None, None) => None,
+        (Some(base), None) => Some(base.clone()),
+        (None, Some(overlay)) => Some(overlay.clone()),
+        (Some(base), Some(overlay)) => {
+            let base_obj = base.as_object();
+            let overlay_obj = overlay.as_object();
+            let mut merged = Map::new();
+            for provider in crate::provider_instances::BUILT_IN_PROVIDER_KINDS {
+                let base_options = base_obj
+                    .and_then(|map| map.get(*provider))
+                    .and_then(Value::as_object);
+                let overlay_options = overlay_obj
+                    .and_then(|map| map.get(*provider))
+                    .and_then(Value::as_object);
+                if base_options.is_none() && overlay_options.is_none() {
+                    continue;
+                }
+                let mut options = Map::new();
+                if let Some(base_options) = base_options {
+                    for (key, value) in base_options {
+                        options.insert(key.clone(), value.clone());
+                    }
+                }
+                if let Some(overlay_options) = overlay_options {
+                    for (key, value) in overlay_options {
+                        options.insert(key.clone(), value.clone());
+                    }
+                }
+                merged.insert((*provider).to_string(), Value::Object(options));
+            }
+            Some(Value::Object(merged))
+        }
+    }
+}
+
+pub(crate) fn resolved_provider_options_for_target(
+    target: &crate::provider_instances::ResolvedInstance,
+    persisted_options: Option<&Value>,
+) -> Option<Value> {
+    let configured = target_provider_start_options(target);
+    if target.driver == "pi" {
+        configured
+    } else {
+        merge_provider_start_options(persisted_options, configured.as_ref())
+    }
+}
+
 fn continuation_owning_provider_options(
     provider: &str,
     options: Option<&Value>,
@@ -407,16 +482,12 @@ fn continuation_owning_provider_options(
 fn provider_start_options_equal_for_target(
     provider: &str,
     payload: Option<&Value>,
-    target: &crate::provider_instances::ResolvedInstance,
+    target_options: Option<&Value>,
 ) -> bool {
-    let persisted_options = payload
-        .and_then(|value| value.get("providerOptions"))
-        .filter(|value| value.is_object());
+    let persisted_options = persisted_provider_options(payload);
     let persisted_redacted =
         persisted_options.map(crate::orchestration_engine::sanitize_provider_options);
-    let target_options = target_provider_start_options(target);
     let target_redacted = target_options
-        .as_ref()
         .map(crate::orchestration_engine::sanitize_provider_options);
     if continuation_owning_provider_options(provider, persisted_redacted.as_ref())
         != continuation_owning_provider_options(provider, target_redacted.as_ref())
@@ -429,7 +500,7 @@ fn provider_start_options_equal_for_target(
         .filter(|value| !value.is_empty());
     let target_fingerprint = crate::usage_limit_binding::credentials_fingerprint_for_provider(
         provider,
-        target_options.as_ref(),
+        target_options,
     );
     persisted_fingerprint == target_fingerprint.as_deref()
 }
@@ -438,28 +509,77 @@ fn persisted_launch_matches_target_exactly(
     binding_provider: &str,
     binding_instance_id: &str,
     payload: Option<&Value>,
-    target: &crate::provider_instances::ResolvedInstance,
+    target_provider: &str,
+    target_instance_id: &str,
+    target_options: Option<&Value>,
 ) -> bool {
-    binding_provider == target.driver
-        && binding_instance_id == target.instance_id
-        && provider_start_options_equal_for_target(binding_provider, payload, target)
+    binding_provider == target_provider
+        && binding_instance_id == target_instance_id
+        && provider_start_options_equal_for_target(binding_provider, payload, target_options)
+}
+
+fn codex_target_instance_from_options(
+    target: &crate::provider_instances::ResolvedInstance,
+    options: Option<&Value>,
+) -> crate::provider_instances::ResolvedInstance {
+    let codex = options
+        .and_then(|value| value.get("codex"))
+        .and_then(Value::as_object);
+    let mut config = Map::new();
+    for key in ["homePath", "shadowHomePath", "accountId"] {
+        if let Some(value) = codex
+            .and_then(|map| map.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            config.insert(key.to_string(), json!(value));
+        }
+    }
+    let mut environment = Vec::new();
+    let mut has_environment = false;
+    if let Some(raw_environment) = codex.and_then(|map| map.get("environment")) {
+        has_environment = true;
+        if let Some(map) = raw_environment.as_object() {
+            for (key, value) in map {
+                if let Some(value) = value.as_str() {
+                    environment.push((key.clone(), value.to_string()));
+                }
+            }
+        }
+    }
+    crate::provider_instances::ResolvedInstance {
+        instance_id: target.instance_id.clone(),
+        driver: "codex".to_string(),
+        display_name: target.display_name.clone(),
+        enabled: target.enabled,
+        is_default: target.is_default,
+        config: Value::Object(config),
+        environment,
+        has_environment,
+    }
 }
 
 fn current_continuation_identity_for_target(
     target: &crate::provider_instances::ResolvedInstance,
+    target_options: Option<&Value>,
     platform: &str,
     base_env: &[(String, String)],
     home_dir: &str,
 ) -> Option<String> {
     match target.driver.as_str() {
-        "claudeAgent" => {
-            crate::usage_limit_binding::claude_continuation_identity_for_instance(
-                platform, base_env, home_dir, target,
+        "claudeAgent" => Some(crate::usage_limit_binding::claude_continuation_identity(
+            platform,
+            base_env,
+            home_dir,
+            target_options,
+        )),
+        "codex" => {
+            let instance = codex_target_instance_from_options(target, target_options);
+            crate::usage_limit_binding::codex_continuation_identity_for_instance(
+                platform, base_env, home_dir, &instance,
             )
         }
-        "codex" => crate::usage_limit_binding::codex_continuation_identity_for_instance(
-            platform, base_env, home_dir, target,
-        ),
         _ => None,
     }
 }
@@ -470,39 +590,38 @@ fn persisted_continuation_matches_target(
     binding_provider: &str,
     binding_instance_id: &str,
     payload: Option<&Value>,
-    target: &crate::provider_instances::ResolvedInstance,
-    platform: &str,
-    base_env: &[(String, String)],
-    home_dir: &str,
+    target_provider: &str,
+    target_instance_id: &str,
+    target_options: Option<&Value>,
+    current_identity: Option<&str>,
 ) -> bool {
-    if binding_provider != target.driver {
+    if binding_provider != target_provider {
         return false;
     }
     let persisted_identity = payload
         .and_then(|value| value.get("continuationIdentity"))
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty());
-    let current_identity =
-        current_continuation_identity_for_target(target, platform, base_env, home_dir);
     if let Some(persisted_identity) = persisted_identity {
-        if current_identity.as_deref() == Some(persisted_identity) {
-            return target.driver != "claudeAgent"
+        if current_identity == Some(persisted_identity) {
+            return target_provider != "claudeAgent"
                 || persisted_launch_matches_target_exactly(
                     binding_provider,
                     binding_instance_id,
                     payload,
-                    target,
+                    target_provider,
+                    target_instance_id,
+                    target_options,
                 );
         }
-        return target.driver == "codex"
+        return target_provider == "codex"
             && crate::usage_limit_binding::codex_shared_continuation_identity_is_safe_migration(
                 persisted_identity,
-                current_identity.as_deref(),
+                current_identity,
             );
     }
-    if target.driver == "codex"
+    if target_provider == "codex"
         && current_identity
-            .as_deref()
             .and_then(crate::usage_limit_binding::parse_codex_shared_continuation_identity)
             .is_some()
     {
@@ -512,7 +631,9 @@ fn persisted_continuation_matches_target(
         binding_provider,
         binding_instance_id,
         payload,
-        target,
+        target_provider,
+        target_instance_id,
+        target_options,
     )
 }
 
@@ -573,18 +694,24 @@ pub(crate) fn protected_continuation_conflict(
     {
         return None;
     }
-    let previous_instance_id = stored_instance_id
+    let stored_instance_id = stored_instance_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
+        .map(str::to_string);
+    let persisted_request_instance_id = stored_instance_id
+        .clone()
+        .or_else(|| owned_payload_string(payload.as_ref(), "providerInstanceId"))
+        .unwrap_or_else(|| binding_provider.clone());
+    let previous_instance_id = stored_instance_id
         .or_else(|| provider_instance_id_from_payload(payload.as_ref()))
         .unwrap_or_else(|| binding_provider.clone());
+    let requested_instance_id = next_instance_id;
 
     let settings = crate::server_settings::current();
     let resolved_target = crate::provider_instances::resolve_instance(
         &settings,
-        Some(next_instance_id.as_str()),
+        Some(requested_instance_id.as_str()),
         Some(next_provider.as_str()),
     );
     let target_provider = resolved_target
@@ -594,12 +721,21 @@ pub(crate) fn protected_continuation_conflict(
     let next_instance_id = resolved_target
         .as_ref()
         .map(|instance| instance.instance_id.clone())
-        .unwrap_or(next_instance_id);
+        .unwrap_or_else(|| requested_instance_id.clone());
     if !uses_protected_native_continuation(&binding_provider)
         && !uses_protected_native_continuation(&target_provider)
     {
         return None;
     }
+
+    let persisted_binding_matches_request = binding_provider == next_provider
+        && persisted_request_instance_id == requested_instance_id;
+    let persisted_options = persisted_binding_matches_request
+        .then(|| persisted_provider_options(payload.as_ref()))
+        .flatten();
+    let target_options = resolved_target
+        .as_ref()
+        .and_then(|target| resolved_provider_options_for_target(target, persisted_options));
 
     let has_available_resume_cursor = persisted_resume_cursor_present(cursor_json.as_deref());
     let base_env: Vec<(String, String)> = std::env::vars().collect();
@@ -608,12 +744,26 @@ pub(crate) fn protected_continuation_conflict(
         .to_string_lossy()
         .into_owned();
     let platform = crate::usage_limit_binding::current_platform();
+    let current_identity = resolved_target.as_ref().and_then(|target| {
+        if binding_provider != target.driver {
+            return None;
+        }
+        current_continuation_identity_for_target(
+            target,
+            target_options.as_ref(),
+            platform,
+            &base_env,
+            &home_dir,
+        )
+    });
     let exact_launch_match = resolved_target.as_ref().is_some_and(|target| {
         persisted_launch_matches_target_exactly(
             &binding_provider,
             &previous_instance_id,
             payload.as_ref(),
-            target,
+            &target.driver,
+            &target.instance_id,
+            target_options.as_ref(),
         )
     });
     let continuation_compatible = resolved_target.as_ref().is_some_and(|target| {
@@ -621,10 +771,10 @@ pub(crate) fn protected_continuation_conflict(
             &binding_provider,
             &previous_instance_id,
             payload.as_ref(),
-            target,
-            platform,
-            &base_env,
-            &home_dir,
+            &target.driver,
+            &target.instance_id,
+            target_options.as_ref(),
+            current_identity.as_deref(),
         )
     });
     let incompatible = if has_available_resume_cursor {
