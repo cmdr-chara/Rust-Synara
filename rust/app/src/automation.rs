@@ -905,13 +905,57 @@ fn same_completion_policy(left: &Value, right: &Value) -> bool {
         && left.get("confidenceThreshold") == right.get("confidenceThreshold")
 }
 
+const AUTOMATION_DEFINITION_UPDATE_MAX_ATTEMPTS: usize = 3;
+
 fn update(payload: &Value) -> Result<Value, WsErr> {
     let conn = open_state_rw().map_err(|_| err("Failed to update automation."))?;
     let now = crate::todo::iso_now_ms();
     update_on(&conn, payload, &now)
 }
 
+fn next_definition_updated_at(previous_updated_at: &str, candidate: &str) -> String {
+    let previous = parse_iso_ms_opt(previous_updated_at);
+    let candidate_ms = parse_iso_ms_opt(candidate);
+    match (previous, candidate_ms) {
+        (Some(previous_ms), Some(candidate_ms)) if candidate_ms <= previous_ms => {
+            crate::todo::iso_from_ms(previous_ms + 1)
+        }
+        _ => candidate.to_string(),
+    }
+}
+
 fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsErr> {
+    update_on_with_before_save(conn, payload, now, &|_, _| Ok(()))
+}
+
+fn update_on_with_before_save(
+    conn: &Connection,
+    payload: &Value,
+    now: &str,
+    before_save: &dyn Fn(&Connection, usize) -> Result<(), WsErr>,
+) -> Result<Value, WsErr> {
+    if payload.get("proposalState").is_some() {
+        return Err(err(
+            "Automation proposal state can only change through proposal resolution.",
+        ));
+    }
+    for attempt in 1..=AUTOMATION_DEFINITION_UPDATE_MAX_ATTEMPTS {
+        match update_attempt_on(conn, payload, now, attempt, before_save)? {
+            Some(updated) => return Ok(updated),
+            None if attempt < AUTOMATION_DEFINITION_UPDATE_MAX_ATTEMPTS => continue,
+            None => return Err(err("The automation changed while saving. Try again.")),
+        }
+    }
+    unreachable!()
+}
+
+fn update_attempt_on(
+    conn: &Connection,
+    payload: &Value,
+    now: &str,
+    attempt: usize,
+    before_save: &dyn Fn(&Connection, usize) -> Result<(), WsErr>,
+) -> Result<Option<Value>, WsErr> {
     let id = payload["id"]
         .as_str()
         .or_else(|| payload["automationId"].as_str())
@@ -922,6 +966,11 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
             "Pending automation proposals must be accepted or dismissed first.",
         ));
     }
+    let expected_updated_at = existing
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let now = now.to_string();
     let schedule_provided = payload
         .get("schedule")
@@ -1009,6 +1058,21 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
         .and_then(Value::as_str)
         .unwrap_or("");
     validate_dedicated_provider_update(conn, &existing, updated_mode, updated_provider)?;
+    before_save(conn, attempt)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| err(e.to_string()))?;
+    let next_updated_at = next_definition_updated_at(&expected_updated_at, &now);
+    let changed = tx
+        .execute(
+            "UPDATE automation_definitions SET updated_at = ?2 \
+             WHERE automation_id = ?1 AND updated_at = ?3",
+            rusqlite::params![id, next_updated_at, expected_updated_at],
+        )
+        .map_err(|e| err(e.to_string()))?;
+    if changed != 1 {
+        return Ok(None);
+    }
     // apply provided fields only
     let sets: Vec<(&str, Value)> = [
         ("name", payload.get("name").cloned()),
@@ -1034,13 +1098,13 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
         } else {
             v.to_string()
         };
-        conn.execute(&sql, rusqlite::params![id, bound])
+        tx.execute(&sql, rusqlite::params![id, bound])
             .map_err(|e| err(e.to_string()))?;
     }
     let next_run_at: Option<String> = if matches!(schedule_type, "manual" | "project-event") {
         None
     } else if schedule_provided {
-        let schedule_install_salt = get_or_create_install_salt(conn, &now)?;
+        let schedule_install_salt = get_or_create_install_salt(&tx, &now)?;
         match crate::automation_schedule::compute_next_run_at(
             &schedule,
             &now,
@@ -1052,7 +1116,7 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
     } else if existing_next_run_at.is_some() {
         existing_next_run_at.clone()
     } else {
-        let schedule_install_salt = get_or_create_install_salt(conn, &now)?;
+        let schedule_install_salt = get_or_create_install_salt(&tx, &now)?;
         crate::automation_schedule::compute_next_run_at(
             &schedule,
             &now,
@@ -1062,7 +1126,7 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
         .flatten()
     };
     if schedule_provided {
-        conn.execute(
+        tx.execute(
             "UPDATE automation_definitions SET schedule_json = ?2, next_run_at = ?3 \
              WHERE automation_id = ?1",
             rusqlite::params![id, schedule.to_string(), next_run_at],
@@ -1071,7 +1135,7 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
     } else if matches!(schedule_type, "manual" | "project-event")
         || existing_next_run_at.is_none()
     {
-        conn.execute(
+        tx.execute(
             "UPDATE automation_definitions SET next_run_at = ?2 \
              WHERE automation_id = ?1",
             rusqlite::params![id, next_run_at],
@@ -1089,7 +1153,7 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
                 + 1;
-            conn.execute(
+            tx.execute(
                 "UPDATE automation_definitions \
                  SET completion_policy_json = ?2, completion_policy_version = ?3, \
                      completion_policy_updated_at = ?4 \
@@ -1103,7 +1167,7 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
         .get("notificationPolicy")
         .filter(|v| !v.is_null())
     {
-        conn.execute(
+        tx.execute(
             "UPDATE automation_definitions SET notification_policy = ?2 \
              WHERE automation_id = ?1",
             rusqlite::params![id, notification_policy.as_str().unwrap_or("all")],
@@ -1111,7 +1175,7 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
         .map_err(|e| err(e.to_string()))?;
     }
     if let Some(risks) = payload.get("acknowledgedRisks").filter(|v| !v.is_null()) {
-        conn.execute(
+        tx.execute(
             "UPDATE automation_definitions SET acknowledged_risks_json = ?2 \
              WHERE automation_id = ?1",
             rusqlite::params![id, risks.to_string()],
@@ -1119,7 +1183,7 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
         .map_err(|e| err(e.to_string()))?;
     }
     if let Some(misfire_policy) = payload.get("misfirePolicy").filter(|v| !v.is_null()) {
-        conn.execute(
+        tx.execute(
             "UPDATE automation_definitions SET misfire_policy = ?2 \
              WHERE automation_id = ?1",
             rusqlite::params![
@@ -1131,7 +1195,7 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
     }
     if let Some(en) = payload.get("enabled") {
         let on = en.as_bool().unwrap_or(false);
-        conn.execute(
+        tx.execute(
             "UPDATE automation_definitions SET enabled = ?2, \
              disabled_reason = CASE WHEN ?2 = 1 THEN NULL ELSE disabled_reason END, \
              disabled_at = CASE WHEN ?2 = 1 THEN NULL ELSE disabled_at END \
@@ -1151,14 +1215,14 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
     ] {
         if let Some(v) = payload.get(key) {
             if v.is_null() {
-                let _ = conn.execute(
+                let _ = tx.execute(
                     &format!(
                         "UPDATE automation_definitions SET {col} = NULL WHERE automation_id = ?1"
                     ),
                     [id],
                 );
             } else if let Some(n) = v.as_i64() {
-                conn.execute(
+                tx.execute(
                     &format!(
                         "UPDATE automation_definitions SET {col} = ?2 WHERE automation_id = ?1"
                     ),
@@ -1168,12 +1232,8 @@ fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsE
             }
         }
     }
-    conn.execute(
-        "UPDATE automation_definitions SET updated_at = ?2 WHERE automation_id = ?1",
-        rusqlite::params![id, now],
-    )
-    .map_err(|e| err(e.to_string()))?;
-    load_definition(&conn, id)
+    tx.commit().map_err(|e| err(e.to_string()))?;
+    Ok(Some(load_definition(conn, id)?))
 }
 
 fn resolve_proposal(payload: &Value) -> Result<Value, WsErr> {
@@ -2620,5 +2680,121 @@ mod tests {
         .unwrap();
         assert_eq!(manual["schedule"], json!({"type": "manual"}));
         assert_eq!(manual["nextRunAt"], Value::Null);
+    }
+
+    #[test]
+    fn update_retries_after_concurrent_write_and_merges_latest_state() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-conflict", "standalone", None);
+        let attempts = std::cell::Cell::new(0usize);
+        let updated = update_on_with_before_save(
+            &conn,
+            &json!({
+                "id": "auto-conflict",
+                "name": "Updated after conflict",
+                "acknowledgedRisks": ["local-checkout"]
+            }),
+            now,
+            &|conn, attempt| {
+                attempts.set(attempt);
+                if attempt == 1 {
+                    conn.execute(
+                        "UPDATE automation_definitions \
+                         SET iteration_count = 1, updated_at = '2026-06-16T10:01:00.000Z' \
+                         WHERE automation_id = 'auto-conflict'",
+                        [],
+                    )
+                    .map_err(|e| err(e.to_string()))?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(updated["name"], json!("Updated after conflict"));
+        assert_eq!(updated["iterationCount"], json!(1));
+        assert_eq!(updated["updatedAt"], json!("2026-06-16T10:01:00.001Z"));
+    }
+
+    #[test]
+    fn update_fails_after_three_concurrent_write_conflicts() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-conflict", "standalone", None);
+        let attempts = std::cell::Cell::new(0usize);
+        let error = update_on_with_before_save(
+            &conn,
+            &json!({
+                "id": "auto-conflict",
+                "name": "Never persisted",
+                "acknowledgedRisks": ["local-checkout"]
+            }),
+            now,
+            &|conn, attempt| {
+                attempts.set(attempt);
+                conn.execute(
+                    "UPDATE automation_definitions \
+                     SET iteration_count = ?2, updated_at = ?3 WHERE automation_id = ?1",
+                    rusqlite::params![
+                        "auto-conflict",
+                        attempt as i64,
+                        format!("2026-06-16T10:00:0{attempt}.000Z"),
+                    ],
+                )
+                .map_err(|e| err(e.to_string()))?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(error.0, "The automation changed while saving. Try again.");
+        let reloaded = load_definition(&conn, "auto-conflict").unwrap();
+        assert_eq!(reloaded["name"], json!("Test automation"));
+        assert_eq!(reloaded["iterationCount"], json!(3));
+    }
+
+    #[test]
+    fn update_rejects_proposal_state_mutation() {
+        let conn = test_conn();
+        insert_definition(&conn, "auto-proposal", "standalone", None);
+        let error = update_on(
+            &conn,
+            &json!({
+                "id": "auto-proposal",
+                "name": "Bypass",
+                "proposalState": "dismissed"
+            }),
+            "2026-06-16T10:00:00.000Z",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.0,
+            "Automation proposal state can only change through proposal resolution."
+        );
+    }
+
+    #[test]
+    fn update_advances_updated_at_past_previous_value() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-monotonic", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions SET updated_at = ?1 \
+             WHERE automation_id = 'auto-monotonic'",
+            params![now],
+        )
+        .unwrap();
+        let updated = update_on(
+            &conn,
+            &json!({
+                "id": "auto-monotonic",
+                "name": "Later",
+                "acknowledgedRisks": ["local-checkout"]
+            }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(updated["updatedAt"], json!("2026-06-16T10:00:00.001Z"));
     }
 }
