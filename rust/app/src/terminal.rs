@@ -33,8 +33,9 @@ const ACK_MAX: u64 = 8_388_608;
 const OUTPUT_ACK_HIGH_WATERMARK: u64 = 100_000;
 const OUTPUT_ACK_LOW_WATERMARK: u64 = 5_000;
 const OUTPUT_ACK_RESUME_TIMEOUT: Duration = Duration::from_secs(10);
-const OUTPUT_BATCH_MAX_BYTES: usize = 262_144;
-const OUTPUT_BATCH_MAX_LATENCY: Duration = Duration::from_millis(50);
+const OUTPUT_BATCH_MAX_BYTES: usize = 131_072;
+const OUTPUT_BATCH_MAX_LATENCY: Duration = Duration::from_millis(16);
+const OUTPUT_BUFFER_HIGH_WATERMARK: usize = 1_048_576;
 const TERMINAL_ENV_BLOCKLIST: &[&str] = &[
     "PORT",
     "ELECTRON_RENDERER_PORT",
@@ -2026,6 +2027,7 @@ fn process_output_batch(session: &Arc<Session>, batch: &mut OutputBatch, emit_ev
             "sequence": sequence,
         }));
     }
+    session.output_batch.1.notify_all();
 }
 
 fn queue_output_bytes(session: &Session, bytes: &[u8]) {
@@ -2103,6 +2105,19 @@ fn query_tail(tail: &[u8], bytes: &[u8]) -> Vec<u8> {
     combined.extend_from_slice(bytes);
     let start = combined.len().saturating_sub(3);
     combined[start..].to_vec()
+}
+
+fn wait_for_output_buffer_capacity(session: &Session) {
+    let (lock, cvar) = &session.output_batch;
+    let mut batch = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while batch.pending.len() >= OUTPUT_BUFFER_HIGH_WATERMARK
+        && !session.retired.load(Ordering::Relaxed)
+    {
+        let (next, _) = cvar
+            .wait_timeout(batch, Duration::from_millis(50))
+            .unwrap_or_else(|e| e.into_inner());
+        batch = next;
+    }
 }
 
 fn wait_for_output_ack(session: &Session) {
@@ -2281,6 +2296,7 @@ fn spawn(
         let mut cpr_tail = Vec::new();
         loop {
             wait_for_output_ack(&drain);
+            wait_for_output_buffer_capacity(&drain);
             if drain.retired.load(Ordering::Relaxed) {
                 break;
             }
