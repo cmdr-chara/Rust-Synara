@@ -52,6 +52,7 @@ const OP_READ_METADATA: &str = "CheckpointStore.readCheckpointMetadata";
 const OP_INTEGRATED_TIPS: &str = "CheckpointStore.resolveIntegratedHistoryTips";
 const OP_MERGE_BASE: &str = "CheckpointStore.resolveIntegratedMergeBase";
 const OP_AUTHORED_TARGET: &str = "CheckpointStore.resolveAuthoredDiffTarget";
+const OP_DELETE_REFS: &str = "CheckpointStore.deleteCheckpointRefs";
 #[cfg(test)]
 const OP_TEST: &str = "CheckpointStore.test";
 
@@ -136,6 +137,113 @@ pub(crate) fn turn_start_ref_in_managed_family(
 ) -> Option<String> {
     let prefix = managed_family_prefix_for_thread(reference, thread_id)?;
     Some(format!("{prefix}/turn-start/{}", encoded_token(turn_id)))
+}
+
+pub(crate) fn ref_for_message_start(thread_id: &str, message_id: &str) -> String {
+    format!(
+        "{REFS_PREFIX}/{}/message-start/{}",
+        thread_token(thread_id),
+        encoded_token(message_id)
+    )
+}
+
+pub(crate) fn is_managed_checkpoint_ref_for_thread(value: &str, thread_id: &str) -> bool {
+    managed_family_prefix_for_thread(value, thread_id).is_some()
+}
+
+fn non_empty_ref(value: Option<&str>) -> Option<&str> {
+    value.filter(|text| !text.trim().is_empty())
+}
+
+/// Upstream `checkpointRefsForThreadPurge`: collect every managed checkpoint
+/// ref the thread owns — persisted turn refs, turn-start refs for each turn,
+/// and message-start refs for each message — ignoring foreign or malformed refs.
+pub(crate) fn checkpoint_refs_for_thread_purge(
+    thread_id: &str,
+    turn_rows: &[(Option<String>, Option<String>)],
+    message_rows: &[Option<String>],
+) -> Vec<String> {
+    let mut refs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add_ref = |candidate: Option<&str>| {
+        let Some(raw) = non_empty_ref(candidate) else {
+            return;
+        };
+        if is_managed_checkpoint_ref_for_thread(raw, thread_id) && seen.insert(raw.to_string()) {
+            refs.push(raw.to_string());
+        }
+    };
+    for (turn_id, checkpoint_ref) in turn_rows {
+        add_ref(checkpoint_ref.as_deref());
+        if let Some(turn_id) = non_empty_ref(turn_id.as_deref()) {
+            add_ref(Some(&ref_for_turn_start(thread_id, turn_id)));
+        }
+    }
+    for message_id in message_rows {
+        if let Some(message_id) = non_empty_ref(message_id.as_deref()) {
+            add_ref(Some(&ref_for_message_start(thread_id, message_id)));
+        }
+    }
+    refs
+}
+
+/// Upstream `CheckpointStore.deleteCheckpointRefs`: delete each selected ref
+/// plus every turn-live capture under the thread prefix, tolerating already
+/// missing refs but failing when git reports an actual deletion error.
+pub(crate) fn delete_checkpoint_refs_for_thread_purge(
+    cwd: &Path,
+    thread_id: &str,
+    checkpoint_refs: &[String],
+) -> Result<(), WsErr> {
+    let mut refs: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for reference in checkpoint_refs {
+        if seen.insert(reference.clone()) {
+            refs.push(reference.clone());
+        }
+    }
+    let prefix = format!("{REFS_PREFIX}/{}/turn-live/", thread_token(thread_id));
+    let listing = git(
+        cwd,
+        OP_DELETE_REFS,
+        &["for-each-ref", "--format=%(refname)", &prefix],
+        None,
+    )?;
+    if !listing.status.success() {
+        return Err(err(format!(
+            "git for-each-ref failed: {}",
+            String::from_utf8_lossy(&listing.stderr).trim()
+        )));
+    }
+    for line in String::from_utf8_lossy(&listing.stdout).lines() {
+        let reference = line.trim();
+        if reference.starts_with(&prefix) && seen.insert(reference.to_string()) {
+            refs.push(reference.to_string());
+        }
+    }
+    let mut failures = Vec::new();
+    for reference in &refs {
+        let out = git(cwd, OP_DELETE_REFS, &["update-ref", "-d", reference], None)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                format!("exit code {}", out.status.code().unwrap_or(-1))
+            } else {
+                stderr
+            };
+            failures.push(format!("{reference} ({detail})"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(err(format!(
+            "Failed to delete {} of {} checkpoint ref(s): {}",
+            failures.len(),
+            refs.len(),
+            failures.join("; ")
+        )))
+    }
 }
 
 fn git(cwd: &Path, operation: &str, args: &[&str], env_index: Option<&Path>) -> Result<std::process::Output, WsErr> {
@@ -2348,6 +2456,60 @@ mod tests {
         assert!(staged.is_empty(), "index should match HEAD, got {staged:?}");
         let unstaged = git_stdout(&dir, OP_TEST, &["diff", "--name-only"]).unwrap();
         assert_eq!(unstaged, "a.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_ref_selection_and_deletion_preserve_foreign_refs() {
+        let dir = temp_repo();
+        let thread = "thread-purge";
+        let other = "thread-other";
+        let turn_ref = ref_for_turn(thread, 1);
+        let turn_start_ref = ref_for_turn_start(thread, "turn-1");
+        let message_ref = ref_for_message_start(thread, "message-1");
+        let live_ref = ref_for_turn_live(thread, "turn-1", "rev-1");
+        let other_ref = ref_for_turn(other, 1);
+        for reference in [
+            &turn_ref,
+            &turn_start_ref,
+            &message_ref,
+            &live_ref,
+            &other_ref,
+        ] {
+            capture(&dir, reference).unwrap().expect("captured");
+        }
+        let foreign_persisted = ref_for_turn(other, 2);
+        let turn_rows = vec![
+            (Some("turn-1".to_string()), Some(turn_ref.clone())),
+            (None, Some(foreign_persisted.clone())),
+            (Some("turn-2".to_string()), None),
+        ];
+        let message_rows = vec![Some("message-1".to_string()), None];
+        let refs = checkpoint_refs_for_thread_purge(thread, &turn_rows, &message_rows);
+        assert!(refs.contains(&turn_ref));
+        assert!(refs.contains(&turn_start_ref));
+        assert!(refs.contains(&ref_for_turn_start(thread, "turn-2")));
+        assert!(refs.contains(&message_ref));
+        assert!(!refs.contains(&foreign_persisted));
+        assert!(
+            !refs.contains(&live_ref),
+            "turn-live captures are enumerated at deletion time, not from projection rows"
+        );
+
+        delete_checkpoint_refs_for_thread_purge(&dir, thread, &refs).unwrap();
+        assert!(ref_commit(&dir, &turn_ref).is_none());
+        assert!(ref_commit(&dir, &turn_start_ref).is_none());
+        assert!(ref_commit(&dir, &message_ref).is_none());
+        assert!(
+            ref_commit(&dir, &live_ref).is_none(),
+            "interrupted/unpublished turn-live refs are cleaned up"
+        );
+        assert!(
+            ref_commit(&dir, &other_ref).is_some(),
+            "another thread's refs survive"
+        );
+        // Missing refs are tolerated on replay.
+        delete_checkpoint_refs_for_thread_purge(&dir, thread, &refs).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

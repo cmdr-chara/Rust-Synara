@@ -4,7 +4,7 @@
 //! module owns the SQL and the row shaping.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -1985,6 +1985,472 @@ pub(crate) fn snapshot_thread_profile_stats(
     Ok(true)
 }
 
+// ── thread purge fence + atomic cleanup ─────────────────────────────────────
+
+const PROVIDER_COMMAND_REACTOR_CONSUMER: &str = "provider-command-reactor.v1";
+
+const PROVIDER_INTENT_EVENT_TYPES: &[&str] = &[
+    "thread.created",
+    "thread.deleted",
+    "thread.archived",
+    "thread.unarchived",
+    "thread.meta-updated",
+    "thread.session-set",
+    "thread.runtime-mode-set",
+    "thread.interaction-mode-set",
+    "thread.turn-queued",
+    "thread.turn-start-requested",
+    "thread.claude-cache-response-requested",
+    "thread.goal-continuation-requested",
+    "thread.turn-interrupt-requested",
+    "thread.task-stop-requested",
+    "thread.task-background-requested",
+    "thread.approval-response-requested",
+    "thread.user-input-response-requested",
+    "thread.conversation-rollback-requested",
+    "thread.message-edit-resend-requested",
+    "thread.session-stop-requested",
+];
+
+fn is_provider_intent_event_type(event_type: &str) -> bool {
+    PROVIDER_INTENT_EVENT_TYPES.contains(&event_type)
+}
+
+/// Upstream `hasThreadPurgeFence`: hard deletion is refused while unresolved
+/// provider delivery evidence or a queued/promoting send can still replay.
+pub(crate) fn has_thread_purge_fence(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<bool, WsErr> {
+    let durable: i64 = conn
+        .query_row(
+            "SELECT CASE WHEN
+               EXISTS (
+                 SELECT 1 FROM orchestration_event_deliveries
+                 WHERE consumer_name = ?2
+                   AND thread_id = ?1
+                   AND state IN ('inflight', 'retry', 'dead', 'uncertain')
+               )
+               OR EXISTS (
+                 SELECT 1 FROM queued_turn_promotions
+                 WHERE thread_id = ?1
+                   AND state IN ('queued', 'promoting')
+               )
+             THEN 1 ELSE 0 END",
+            rusqlite::params![thread_id, PROVIDER_COMMAND_REACTOR_CONSUMER],
+            |row| row.get(0),
+        )
+        .map_err(archive_error("purge fence"))?;
+    if durable == 1 {
+        return Ok(true);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.event_type FROM orchestration_events e
+             WHERE e.sequence > COALESCE((
+               SELECT last_acked_sequence FROM orchestration_consumer_state
+               WHERE consumer_name = ?2
+             ), 0)
+               AND e.aggregate_kind = 'thread'
+               AND (
+                 e.stream_id = ?1
+                 OR (CASE WHEN json_valid(e.payload_json)
+                          THEN json_extract(e.payload_json, '$.threadId') END) = ?1
+               )",
+        )
+        .map_err(archive_error("purge fence events"))?;
+    let mut rows = stmt
+        .query(rusqlite::params![thread_id, PROVIDER_COMMAND_REACTOR_CONSUMER])
+        .map_err(archive_error("purge fence events"))?;
+    while let Some(row) = rows.next().map_err(archive_error("purge fence events"))? {
+        let event_type: String = row.get(0).map_err(archive_error("purge fence events"))?;
+        if is_provider_intent_event_type(&event_type) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Upstream `redactCreationPlanForPurgedCaller`: keep only recovery-safe
+/// worktree ownership evidence for a live gateway operation whose caller is
+/// purged, dropping the caller's workspace path for local environments.
+fn redact_creation_plan_for_purged_caller(
+    plan_json: &str,
+    operation_id: &str,
+) -> Result<String, WsErr> {
+    let parsed: Value = serde_json::from_str(plan_json)
+        .map_err(|e| err(format!("gateway creation plan JSON: {e}")))?;
+    let Value::Array(entries) = parsed else {
+        return Err(err("Stored gateway creation plan is not an array."));
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(record) = entry.as_object() else {
+            return Err(err(format!(
+                "Stored gateway creation plan entry {index} is invalid."
+            )));
+        };
+        let Some(ids) = record.get("ids").and_then(Value::as_object) else {
+            return Err(err(format!(
+                "Stored gateway creation plan entry {index} has no deterministic ids."
+            )));
+        };
+        let ids_valid = ids.get("threadId").and_then(Value::as_str).is_some()
+            && ids.get("compensateCommandId").and_then(Value::as_str).is_some();
+        if !ids_valid {
+            return Err(err(format!(
+                "Stored gateway creation plan entry {index} has no deterministic ids."
+            )));
+        }
+        let incomplete = || {
+            err(format!(
+                "Stored gateway creation plan entry {index} is incomplete."
+            ))
+        };
+        let workspace_root = record
+            .get("workspaceRoot")
+            .and_then(Value::as_str)
+            .ok_or_else(&incomplete)?;
+        let environment = record
+            .get("environment")
+            .and_then(Value::as_str)
+            .filter(|value| *value == "local" || *value == "worktree")
+            .ok_or_else(&incomplete)?;
+        if let Some(value) = record.get("worktreeRef") {
+            if !value.is_null() && !value.is_string() {
+                return Err(incomplete());
+            }
+        }
+        let new_branch = match record.get("newBranch") {
+            Some(value @ (Value::String(_) | Value::Null)) => value.clone(),
+            _ => return Err(incomplete()),
+        };
+        let planned_path = match record.get("plannedWorktreePath") {
+            Some(value @ (Value::String(_) | Value::Null)) => value.clone(),
+            _ => return Err(incomplete()),
+        };
+        let ownership_preflight =
+            record.get("ownershipPreflightPassed") == Some(&Value::Bool(true));
+        let worktree_ownership = match record.get("worktreeOwnership").and_then(Value::as_object) {
+            Some(ownership) => {
+                let valid = ownership.get("operationId").and_then(Value::as_str)
+                    == Some(operation_id)
+                    && ownership.get("path").and_then(Value::as_str).is_some()
+                    && ownership.get("path") == Some(&planned_path)
+                    && ownership.get("branch") == Some(&new_branch)
+                    && matches!(
+                        ownership.get("branch"),
+                        Some(Value::String(_)) | Some(Value::Null)
+                    )
+                    && ownership.get("token").and_then(Value::as_str).is_some()
+                    && ownership.get("gitDir").and_then(Value::as_str).is_some()
+                    && ownership.get("head").and_then(Value::as_str).is_some()
+                    && matches!(
+                        ownership.get("stateHash"),
+                        None | Some(Value::String(_))
+                    )
+                    && ownership.get("recordedAt").and_then(Value::as_str).is_some();
+                if valid {
+                    let mut obj = serde_json::Map::new();
+                    for key in ["operationId", "path", "branch", "token", "gitDir", "head"] {
+                        obj.insert(key.to_string(), ownership[key].clone());
+                    }
+                    if let Some(state_hash) = ownership.get("stateHash").filter(|v| v.is_string())
+                    {
+                        obj.insert("stateHash".into(), state_hash.clone());
+                    }
+                    obj.insert("recordedAt".into(), ownership["recordedAt"].clone());
+                    Value::Object(obj)
+                } else {
+                    Value::Null
+                }
+            }
+            None => Value::Null,
+        };
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "workspaceRoot".into(),
+            Value::String(if environment == "worktree" {
+                workspace_root.to_string()
+            } else {
+                String::new()
+            }),
+        );
+        obj.insert(
+            "environment".into(),
+            Value::String(environment.to_string()),
+        );
+        if let Some(worktree_ref) = record
+            .get("worktreeRef")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            obj.insert("worktreeRef".into(), Value::String(worktree_ref.to_string()));
+        }
+        obj.insert("newBranch".into(), new_branch);
+        obj.insert("plannedWorktreePath".into(), planned_path);
+        obj.insert(
+            "ownershipPreflightPassed".into(),
+            Value::Bool(ownership_preflight),
+        );
+        obj.insert("worktreeOwnership".into(), worktree_ownership);
+        let mut deterministic_ids = serde_json::Map::new();
+        deterministic_ids.insert("threadId".to_string(), ids["threadId"].clone());
+        deterministic_ids.insert(
+            "compensateCommandId".to_string(),
+            ids["compensateCommandId"].clone(),
+        );
+        obj.insert("ids".into(), Value::Object(deterministic_ids));
+        out.push(Value::Object(obj));
+    }
+    Ok(Value::Array(out).to_string())
+}
+
+/// Archive background-origin token deltas into `usage_analytics_deleted_tokens`
+/// before the thread's live activities disappear. Mirrors upstream's
+/// thread-scoped `tokenDeltaCtes` insert.
+fn archive_usage_analytics_for_thread(
+    conn: &Connection,
+    thread_id: &str,
+    project_id: Option<&str>,
+) -> Result<(), WsErr> {
+    conn.execute(
+        "DELETE FROM usage_analytics_deleted_tokens WHERE thread_id = ?1",
+        [thread_id],
+    )
+    .map_err(archive_error("analytics clear"))?;
+    let has_background_message: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM projection_thread_messages
+             WHERE thread_id = ?1 AND dispatch_origin IN ('automation', 'agent'))",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .map_err(archive_error("analytics origin check"))?;
+    if has_background_message == 0 {
+        return Ok(());
+    }
+
+    let turn_sel = turn_selections(conn);
+    let selections = thread_model_selections(conn);
+    let mut grouped: BTreeMap<(String, String, String, String), f64> = BTreeMap::new();
+    let mut add_row = |created_at: Option<String>,
+                       origin: &str,
+                       provider: Option<String>,
+                       model: Option<String>,
+                       tokens: f64| {
+        if !matches!(origin, "automation" | "agent") || tokens <= 0.0 {
+            return;
+        }
+        let Some(created_at) = created_at.filter(|value| !value.is_empty()) else {
+            return;
+        };
+        let provider = provider
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        let model = model
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        *grouped
+            .entry((created_at, origin.to_string(), provider, model))
+            .or_insert(0.0) += tokens;
+    };
+    for (_, fallback, rows) in token_activity_rows(conn, &turn_sel, &selections, Some(thread_id)) {
+        for delta in token_deltas(&rows, &fallback) {
+            add_row(
+                s(&delta.created_at).map(str::to_string),
+                &delta.origin,
+                delta.provider,
+                delta.model,
+                delta.tokens,
+            );
+        }
+    }
+    let lineage = thread_lineage(conn);
+    let session_instances = thread_session_instances(conn);
+    let claude = claude_completion_accounting(conn, &turn_sel, &selections, &lineage);
+    for row in claude.completed_rows.iter().filter(|row| row.thread == thread_id) {
+        if row.provider != "claudeAgent" || !row.turn_id_present {
+            continue;
+        }
+        let key = format!("{}\u{0}{}", row.thread, row.turn);
+        if !claude
+            .claude_token_winner
+            .get(&key)
+            .is_some_and(|(_, winner)| winner == &row.activity_id)
+        {
+            continue;
+        }
+        for token_row in claude_token_rows_for(
+            row,
+            &key,
+            &claude.accounting.resumed_first_turns,
+            &claude.accounting.cache_reads,
+            &claude.legacy_usage,
+            &session_instances,
+        ) {
+            add_row(
+                s(&token_row.created_at).map(str::to_string),
+                token_row.dispatch_origin.as_deref().unwrap_or("user"),
+                Some(token_row.provider),
+                Some(token_row.model),
+                token_row.tokens,
+            );
+        }
+    }
+    for ((created_at, origin, provider, model), tokens) in grouped {
+        conn.execute(
+            "INSERT INTO usage_analytics_deleted_tokens \
+             (thread_id, project_id, created_at, dispatch_origin, provider, model, tokens) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![thread_id, project_id, created_at, origin, provider, model, tokens],
+        )
+        .map_err(archive_error("analytics insert"))?;
+    }
+    Ok(())
+}
+
+/// Snapshot stats and atomically remove every row a thread owns, mirroring
+/// upstream `snapshotAndPurgeThread`. Returns `false` when the thread row is
+/// already gone or a purge fence defers it; callers run this inside a
+/// transaction so any failure rolls back every write.
+pub(crate) fn purge_thread_with_stats_snapshot(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<bool, WsErr> {
+    let thread: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT project_id, deleted_at FROM projection_threads WHERE thread_id = ?1",
+            [thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(archive_error("thread lookup"))?;
+    let Some((project_id, deleted_at)) = thread else {
+        return Ok(false);
+    };
+    if has_thread_purge_fence(conn, thread_id)? {
+        return Ok(false);
+    }
+    let deleted_at = deleted_at.unwrap_or_else(crate::todo::iso_now_ms);
+    if !snapshot_thread_profile_stats(conn, thread_id)? {
+        return Ok(false);
+    }
+    archive_usage_analytics_for_thread(conn, thread_id, project_id.as_deref())?;
+
+    conn.execute(
+        "DELETE FROM orchestration_event_deliveries \
+         WHERE consumer_name = ?2 AND thread_id = ?1 AND state = 'succeeded'",
+        rusqlite::params![thread_id, PROVIDER_COMMAND_REACTOR_CONSUMER],
+    )
+    .map_err(archive_error("deliveries"))?;
+    conn.execute(
+        "DELETE FROM queued_turn_promotions \
+         WHERE thread_id = ?1 AND state IN ('promoted', 'cancelled')",
+        [thread_id],
+    )
+    .map_err(archive_error("queued promotions"))?;
+    conn.execute(
+        "UPDATE external_mcp_tasks SET status = 'failed', updated_at = ?2 \
+         WHERE thread_id = ?1 AND status IN ('planned', 'created')",
+        rusqlite::params![thread_id, deleted_at],
+    )
+    .map_err(archive_error("external mcp tasks"))?;
+    conn.execute(
+        "DELETE FROM agent_gateway_operations \
+         WHERE caller_thread_id = ?1 AND status IN ('reserved', 'completed', 'failed')",
+        [thread_id],
+    )
+    .map_err(archive_error("gateway operations"))?;
+    let live_gateway_operations: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT operation_id, plan_json FROM agent_gateway_operations \
+                 WHERE caller_thread_id = ?1 AND status IN ('dispatching', 'compensating')",
+            )
+            .map_err(archive_error("gateway operations"))?;
+        let rows = stmt
+            .query_map([thread_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(archive_error("gateway operations"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(archive_error("gateway operations"))?
+    };
+    for (operation_id, plan_json) in live_gateway_operations {
+        let redacted = redact_creation_plan_for_purged_caller(&plan_json, &operation_id)?;
+        conn.execute(
+            "UPDATE agent_gateway_operations \
+             SET plan_json = ?2, \
+                 caller_thread_id = 'purged-thread:' || operation_id, \
+                 caller_turn_id = 'purged-turn:' || operation_id, \
+                 request_id = operation_id, \
+                 fingerprint = operation_id, \
+                 result_json = NULL, \
+                 error_json = NULL, \
+                 resume_context_json = NULL, \
+                 caller_purged_at = ?3, \
+                 updated_at = ?3 \
+             WHERE operation_id = ?1 AND status IN ('dispatching', 'compensating')",
+            rusqlite::params![operation_id, redacted, deleted_at],
+        )
+        .map_err(archive_error("gateway operation redact"))?;
+    }
+    conn.execute(
+        "DELETE FROM orchestration_events \
+         WHERE aggregate_kind = 'thread' \
+           AND (stream_id = ?1 \
+             OR (CASE WHEN json_valid(payload_json) \
+                      THEN json_extract(payload_json, '$.threadId') END) = ?1)",
+        [thread_id],
+    )
+    .map_err(archive_error("events"))?;
+    for table in [
+        "checkpoint_diff_blobs",
+        "provider_session_runtime",
+        "project_import_history",
+        "projection_pending_interactions",
+        "projection_thread_activities",
+        "profile_stats_claude_legacy_usage",
+        "projection_thread_messages",
+        "message_text_segments",
+        "message_text_chunks",
+        "projection_thread_proposed_plans",
+        "projection_thread_sessions",
+        "projection_turns",
+        "provider_runtime_events",
+        "provider_runtime_open_turns",
+    ] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE thread_id = ?1"),
+            [thread_id],
+        )
+        .map_err(archive_error("row delete"))?;
+    }
+    conn.execute(
+        "UPDATE automation_runs \
+         SET status = 'interrupted', \
+             error = 'Automation run was interrupted because its thread was deleted.', \
+             result_json = ?2, \
+             finished_at = COALESCE(finished_at, ?3), \
+             updated_at = ?3, \
+             lease_expires_at = NULL, \
+             claimed_by = NULL \
+         WHERE thread_id = ?1 \
+           AND status NOT IN ('succeeded', 'failed', 'cancelled', 'interrupted', 'skipped')",
+        rusqlite::params![
+            thread_id,
+            r#"{"outcome":"needs-attention","summary":"Automation run was interrupted because its thread was deleted.","severity":"warning","unread":true,"archivedAt":null}"#,
+            deleted_at
+        ],
+    )
+    .map_err(archive_error("automation runs"))?;
+    conn.execute(
+        "DELETE FROM projection_threads WHERE thread_id = ?1",
+        [thread_id],
+    )
+    .map_err(archive_error("thread delete"))?;
+    Ok(true)
+}
+
 // ── stats.getProfileStats ───────────────────────────────────────────────────
 
 fn get_profile_stats(payload: &Value) -> Result<Value, WsErr> {
@@ -3588,6 +4054,55 @@ mod usage_analytics_tests {
                 thread_id,
                 project_id,
                 json!({"provider": "codex", "model": "gpt-5"}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    fn ack_provider_events(conn: &rusqlite::Connection, sequence: i64) {
+        conn.execute(
+            "INSERT INTO orchestration_consumer_state \
+             (consumer_name, last_acked_sequence, created_at, updated_at) \
+             VALUES ('provider-command-reactor.v1', ?1, \
+                     '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z') \
+             ON CONFLICT(consumer_name) DO UPDATE SET last_acked_sequence = excluded.last_acked_sequence",
+            params![sequence],
+        )
+        .unwrap();
+    }
+
+    fn ack_all_provider_events(conn: &rusqlite::Connection) {
+        let max: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        ack_provider_events(conn, max);
+    }
+
+    fn mark_thread_deleted_manual(conn: &rusqlite::Connection, thread_id: &str) {
+        conn.execute(
+            "UPDATE projection_threads SET deleted_at = '2020-01-01T00:00:00.000Z' \
+             WHERE thread_id = ?1",
+            [thread_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              command_id, actor_kind, payload_json, metadata_json) \
+             VALUES (?1, 'thread', ?2, 1000, 'thread.deleted', '2020-01-01T00:00:00.000Z', \
+                     'manual-delete:test', 'user', ?3, '{}')",
+            params![
+                format!("delete-{thread_id}"),
+                thread_id,
+                json!({
+                    "threadId": thread_id,
+                    "deletedAt": "2020-01-01T00:00:00.000Z",
+                })
+                .to_string(),
             ],
         )
         .unwrap();
@@ -7590,6 +8105,7 @@ mod usage_analytics_tests {
             get_profile_stats(&json!({"utcOffsetMinutes": 330})).expect("profile stats IST");
         let token_before_ist = get_profile_token_stats(&json!({"utcOffsetMinutes": 330}))
             .expect("profile token stats IST");
+        ack_all_provider_events(&conn);
 
         assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 1);
 
@@ -7657,6 +8173,827 @@ mod usage_analytics_tests {
         // Replaying the sweep after the projection row is gone is a no-op.
         assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 0);
         assert_eq!(profile_token_stats(), token_before);
+    }
+
+    #[test]
+    fn purge_defers_for_unresolved_deliveries_and_queued_promotions() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-purge-fence-durable");
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        insert_project_row(&conn, "project-1", "project", "Project", "/repo/project");
+
+        insert_thread_in_project(&conn, "thread-delivery", "project-1");
+        insert_user_message(&conn, "delivery-m1", "thread-delivery", "2026-06-13T09:05:00.000Z");
+        mark_thread_deleted_manual(&conn, "thread-delivery");
+        ack_all_provider_events(&conn);
+        conn.execute(
+            "INSERT INTO orchestration_event_deliveries \
+             (consumer_name, event_sequence, thread_id, state, updated_at) \
+             VALUES ('provider-command-reactor.v1', 9001, 'thread-delivery', 'dead', \
+                     '2020-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        // Existing tombstones must stay untouched while the purge is deferred.
+        conn.execute(
+            "INSERT INTO profile_stats_deleted_threads (thread_id, project_id, deleted_at) \
+             VALUES ('thread-delivery', 'project-1', '2019-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO profile_stats_deleted_tokens \
+             (thread_id, created_at, provider, tokens) \
+             VALUES ('thread-delivery', '2019-01-01T00:00:00.000Z', 'codex', 777)",
+            [],
+        )
+        .unwrap();
+
+        for state in ["inflight", "retry", "dead", "uncertain"] {
+            conn.execute(
+                "UPDATE orchestration_event_deliveries SET state = ?1 \
+                 WHERE consumer_name = 'provider-command-reactor.v1' AND event_sequence = 9001",
+                [state],
+            )
+            .unwrap();
+            assert_eq!(
+                crate::orchestration_engine::purge_deleted_threads(),
+                0,
+                "delivery state {state} must fence the purge"
+            );
+            let thread_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 'thread-delivery'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(thread_count, 1);
+            let sentinel: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM profile_stats_deleted_tokens \
+                     WHERE thread_id = 'thread-delivery' AND tokens = 777",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(sentinel, 1, "deferred purge must not clear tombstones");
+        }
+        conn.execute(
+            "UPDATE orchestration_event_deliveries SET state = 'succeeded' \
+             WHERE consumer_name = 'provider-command-reactor.v1' AND event_sequence = 9001",
+            [],
+        )
+        .unwrap();
+        assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 1);
+        let delivery_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_event_deliveries WHERE thread_id = 'thread-delivery'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(delivery_rows, 0, "settled deliveries are removed with the thread");
+        let sentinel_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM profile_stats_deleted_tokens \
+                 WHERE thread_id = 'thread-delivery' AND tokens = 777",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sentinel_after, 0, "committed purge refreshes the snapshot");
+
+        insert_thread_in_project(&conn, "thread-queued", "project-1");
+        insert_user_message(&conn, "queued-m1", "thread-queued", "2026-06-13T09:05:00.000Z");
+        mark_thread_deleted_manual(&conn, "thread-queued");
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              command_id, actor_kind, payload_json, metadata_json) \
+             VALUES ('queued-event', 'thread', 'thread-queued', 2001, 'thread.turn-queued', \
+                     '2026-01-01T00:00:00.000Z', 'cmd-queued', 'user', \
+                     '{\"threadId\":\"thread-queued\"}', '{}')",
+            [],
+        )
+        .unwrap();
+        let queued_seq: i64 = conn
+            .query_row(
+                "SELECT sequence FROM orchestration_events WHERE event_id = 'queued-event'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        ack_all_provider_events(&conn);
+        for state in ["queued", "promoting"] {
+            conn.execute(
+                "INSERT OR REPLACE INTO queued_turn_promotions \
+                 (queued_event_sequence, thread_id, message_id, dispatch_mode, state, \
+                  created_at, updated_at) \
+                 VALUES (?2, 'thread-queued', 'queued-m1', 'queue', ?1, \
+                         '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')",
+                params![state, queued_seq],
+            )
+            .unwrap();
+            assert_eq!(
+                crate::orchestration_engine::purge_deleted_threads(),
+                0,
+                "queued promotion state {state} must fence the purge"
+            );
+            let thread_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 'thread-queued'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(thread_count, 1);
+        }
+        conn.execute(
+            "UPDATE queued_turn_promotions SET state = 'promoted' \
+             WHERE queued_event_sequence = ?1",
+            [queued_seq],
+        )
+        .unwrap();
+        assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 1);
+        let promotion_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM queued_turn_promotions WHERE thread_id = 'thread-queued'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(promotion_rows, 0);
+    }
+
+    #[test]
+    fn purge_defers_only_for_unconsumed_provider_intent_events() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-purge-fence-events");
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        insert_project_row(&conn, "project-1", "project", "Project", "/repo/project");
+
+        insert_thread_in_project(&conn, "thread-intent", "project-1");
+        insert_user_message(&conn, "intent-m1", "thread-intent", "2026-06-13T09:05:00.000Z");
+        mark_thread_deleted_manual(&conn, "thread-intent");
+        ack_all_provider_events(&conn);
+        // Payload threadId matches even when stream_id differs.
+        insert_turn_start_payload(
+            &conn,
+            2001,
+            "other-stream",
+            json!({"threadId": "thread-intent", "turnId": "turn-late"}),
+        );
+        assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 0);
+        let thread_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 'thread-intent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(thread_count, 1);
+        ack_all_provider_events(&conn);
+        assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 1);
+
+        // A non-provider-intent event left unconsumed does not fence the purge.
+        insert_thread_in_project(&conn, "thread-nonintent", "project-1");
+        insert_user_message(&conn, "nonintent-m1", "thread-nonintent", "2026-06-13T09:05:00.000Z");
+        mark_thread_deleted_manual(&conn, "thread-nonintent");
+        ack_all_provider_events(&conn);
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              command_id, actor_kind, payload_json, metadata_json) \
+             VALUES ('nonintent-event', 'thread', 'thread-nonintent', 2002, \
+                     'thread.activity-appended', '2026-01-01T00:00:00.000Z', 'cmd-ni', 'system', \
+                     '{\"threadId\":\"thread-nonintent\"}', '{}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 1);
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 'thread-nonintent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn purge_removes_all_thread_rows_and_preserves_archives_and_other_threads() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-purge-atomic-cleanup");
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        insert_project_row(&conn, "project-1", "project", "Project", "/repo/project");
+        insert_thread_in_project(&conn, "thread-purge", "project-1");
+        insert_thread_in_project(&conn, "thread-keep", "project-1");
+        insert_user_message(&conn, "keep-m1", "thread-keep", "2026-06-13T09:05:00.000Z");
+        insert_user_message(&conn, "purge-m1", "thread-purge", "2026-06-13T09:05:00.000Z");
+        insert_user_message(&conn, "purge-m-auto", "thread-purge", "2026-06-13T09:04:00.000Z");
+        conn.execute(
+            "UPDATE projection_thread_messages SET dispatch_origin = 'automation' \
+             WHERE message_id = 'purge-m-auto'",
+            [],
+        )
+        .unwrap();
+        insert_turn_start_payload(
+            &conn,
+            1,
+            "thread-purge",
+            json!({
+                "threadId": "thread-purge",
+                "turnId": "turn-1",
+                "dispatchOrigin": "automation",
+                "modelSelection": {"provider": "codex", "instanceId": "codex", "model": "gpt-5"},
+            }),
+        );
+        conn.execute(
+            "INSERT INTO projection_thread_activities \
+             (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
+             VALUES ('a-bg', 'thread-purge', 'turn-1', 'info', 'context-window.updated', 'tokens', ?1, \
+                     '2026-06-13T09:06:00.000Z', 1)",
+            [json!({"provider": "codex", "totalProcessedTokens": 100}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, state, requested_at, started_at, \
+              completed_at, checkpoint_turn_count, checkpoint_ref, checkpoint_status, \
+              checkpoint_files_json) \
+             VALUES ('thread-purge', 'turn-1', 'purge-m-auto', 'completed', \
+                     '2026-06-13T09:05:00.000Z', '2026-06-13T09:05:01.000Z', \
+                     '2026-06-13T09:06:01.000Z', 1, \
+                     'refs/synara/checkpoints/otherthread/turn/1', 'ready', '[]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions (thread_id, status, updated_at) \
+             VALUES ('thread-purge', 'stopped', '2026-06-13T09:07:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_pending_interactions \
+             (interaction_kind, request_id, thread_id, status, created_at) \
+             VALUES ('approval', 'req-1', 'thread-purge', 'pending', '2026-06-13T09:05:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO provider_session_runtime \
+             (thread_id, provider_name, adapter_key, status, last_seen_at) \
+             VALUES ('thread-purge', 'codex', 'codex', 'stopped', '2026-06-13T09:07:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_import_history (thread_id, revision, state_json) \
+             VALUES ('thread-purge', 1, '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_text_segments \
+             (thread_id, message_id, sequence, started_at, ended_at, text) \
+             VALUES ('thread-purge', 'purge-m1', 1, '2026-06-13T09:05:00.000Z', \
+                     '2026-06-13T09:05:01.000Z', 'hello')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_text_chunks \
+             (thread_id, message_id, event_sequence, text_json, updated_at) \
+             VALUES ('thread-purge', 'purge-m1', 1, '{}', '2026-06-13T09:05:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_proposed_plans \
+             (plan_id, thread_id, plan_markdown, created_at, updated_at) \
+             VALUES ('plan-1', 'thread-purge', 'plan', '2026-06-13T09:05:00.000Z', \
+                     '2026-06-13T09:05:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO checkpoint_diff_blobs \
+             (thread_id, from_turn_count, to_turn_count, diff, created_at) \
+             VALUES ('thread-purge', 0, 1, 'diff', '2026-06-13T09:06:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO profile_stats_claude_legacy_usage (thread_id, turn_id, tokens) \
+             VALUES ('thread-purge', 'legacy', 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO provider_runtime_events \
+             (event_id, thread_id, event_type, event_json, persisted_at) \
+             VALUES ('pre-1', 'thread-purge', 'raw', '{}', '2026-06-13T09:05:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO provider_runtime_open_turns \
+             (thread_id, turn_id, first_sequence, updated_at) \
+             VALUES ('thread-purge', 'turn-1', 1, '2026-06-13T09:05:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO external_mcp_integrations \
+             (integration_id, name, audience, client_kind, capabilities_json, created_at, \
+              expires_at, rate_limit_per_minute, concurrency_limit) \
+             VALUES ('integ-1', 'Test integration', 'synara.external-mcp', 'other', '{}', \
+                     '2026-06-13T09:05:00.000Z', '2027-06-13T09:05:00.000Z', 60, 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO external_mcp_operations \
+             (operation_id, integration_id, request_id, fingerprint, requested_count, plan_json, \
+              status, created_at, updated_at) \
+             VALUES ('mcp-op-1', 'integ-1', 'mcp-req-1', 'mcp-fp-1', 1, '[]', 'completed', \
+                     '2026-06-13T09:05:00.000Z', '2026-06-13T09:05:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO external_mcp_tasks \
+             (integration_id, operation_id, request_id, thread_id, project_id, status, \
+              created_at, updated_at) \
+             VALUES ('integ-1', 'mcp-op-1', 'mcp-req-1', 'thread-purge', 'project-1', 'planned', \
+                     '2026-06-13T09:05:00.000Z', '2026-06-13T09:05:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO automation_definitions \
+             (automation_id, project_id, name, prompt, schedule_json, enabled, \
+              model_selection_json, runtime_mode, interaction_mode, worktree_mode, mode, \
+              stop_on_error, minimum_interval_seconds, retry_policy_json, misfire_policy, \
+              acknowledged_risks_json, iteration_count, created_at, updated_at) \
+             VALUES ('auto-1', 'project-1', 'Automation', 'prompt', '{}', 1, '{}', \
+                     'full-access', 'default', 'auto', 'heartbeat', 0, 60, '{}', 'run-once', \
+                     '[]', 0, '2026-06-13T09:00:00.000Z', '2026-06-13T09:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        for (op_id, turn_id, status, plan) in [
+            ("op-reserved", "turn-res", "reserved", "[]"),
+            ("op-completed", "turn-comp", "completed", "[]"),
+            ("op-failed", "turn-fail", "failed", "[]"),
+        ] {
+            conn.execute(
+                "INSERT INTO agent_gateway_operations \
+                 (operation_id, caller_thread_id, caller_turn_id, operation_kind, request_id, \
+                  fingerprint, requested_count, plan_json, status, created_at, updated_at) \
+                 VALUES (?1, 'thread-purge', ?2, 'create_threads', ?1, ?1, 1, ?3, ?4, \
+                         '2026-06-13T09:05:00.000Z', '2026-06-13T09:05:00.000Z')",
+                params![op_id, turn_id, plan, status],
+            )
+            .unwrap();
+        }
+        let live_plan = json!([
+            {
+                "workspaceRoot": "/secret/local",
+                "environment": "local",
+                "worktreeRef": null,
+                "newBranch": null,
+                "plannedWorktreePath": null,
+                "ownershipPreflightPassed": true,
+                "ids": {"threadId": "child-1", "compensateCommandId": "comp-1"}
+            },
+            {
+                "workspaceRoot": "/repo",
+                "environment": "worktree",
+                "worktreeRef": "origin/main",
+                "newBranch": "synara/x",
+                "plannedWorktreePath": "/wt/x",
+                "ownershipPreflightPassed": true,
+                "worktreeOwnership": {
+                    "operationId": "op-live",
+                    "path": "/wt/x",
+                    "branch": "synara/x",
+                    "token": "tok",
+                    "gitDir": "/repo/.git/worktrees/x",
+                    "head": "abc123",
+                    "recordedAt": "2026-06-13T09:05:00.000Z"
+                },
+                "ids": {"threadId": "child-2", "compensateCommandId": "comp-2"}
+            }
+        ])
+        .to_string();
+        conn.execute(
+            "INSERT INTO agent_gateway_operations \
+             (operation_id, caller_thread_id, caller_turn_id, operation_kind, request_id, \
+              fingerprint, requested_count, plan_json, status, created_at, updated_at) \
+             VALUES ('op-live', 'thread-purge', 'turn-live', 'create_threads', 'op-live', \
+                     'op-live', 2, ?1, 'dispatching', '2026-06-13T09:05:00.000Z', \
+                     '2026-06-13T09:05:00.000Z')",
+            [live_plan],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO automation_runs \
+             (run_id, automation_id, project_id, thread_id, trigger_type, status, scheduled_for, \
+              claimed_by, lease_expires_at, permission_snapshot_json, created_at, updated_at) \
+             VALUES ('run-1', 'auto-1', 'project-1', 'thread-purge', 'scheduled', 'running', \
+                     '2026-06-13T09:00:00.000Z', 'worker-1', '2027-01-01T00:00:00.000Z', '{}', \
+                     '2026-06-13T09:00:00.000Z', '2026-06-13T09:00:00.000Z'), \
+                    ('run-done', 'auto-1', 'project-1', 'thread-purge', 'scheduled', 'succeeded', \
+                     '2026-06-13T08:00:00.000Z', NULL, NULL, '{}', \
+                     '2026-06-13T08:00:00.000Z', '2026-06-13T08:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_event_deliveries \
+             (consumer_name, event_sequence, thread_id, state, updated_at) \
+             VALUES ('provider-command-reactor.v1', 9100, 'thread-purge', 'succeeded', \
+                     '2020-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              command_id, actor_kind, payload_json, metadata_json) \
+             VALUES ('promoted-event', 'thread', 'thread-purge', 1002, 'thread.turn-queued', \
+                     '2026-01-01T00:00:00.000Z', 'cmd-promoted', 'user', \
+                     '{\"threadId\":\"thread-purge\"}', '{}')",
+            [],
+        )
+        .unwrap();
+        let promoted_seq: i64 = conn
+            .query_row(
+                "SELECT sequence FROM orchestration_events WHERE event_id = 'promoted-event'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO queued_turn_promotions \
+             (queued_event_sequence, thread_id, message_id, dispatch_mode, state, \
+              created_at, updated_at) \
+             VALUES (?1, 'thread-purge', 'purge-m1', 'queue', 'promoted', \
+                     '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')",
+            [promoted_seq],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage_analytics_deleted_tokens \
+             (thread_id, project_id, created_at, dispatch_origin, provider, model, tokens) \
+             VALUES ('thread-purge', 'project-1', '2020-01-01T00:00:00.000Z', 'automation', \
+                     'stale', 'stale', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              command_id, actor_kind, payload_json, metadata_json) \
+             VALUES ('related-event', 'thread', 'other-stream', 1001, 'thread.meta-updated', \
+                     '2026-01-01T00:00:00.000Z', 'cmd-rel', 'user', \
+                     '{\"threadId\":\"thread-purge\"}', '{}')",
+            [],
+        )
+        .unwrap();
+        mark_thread_deleted_manual(&conn, "thread-purge");
+        ack_all_provider_events(&conn);
+
+        assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 1);
+
+        let count = |table: &str| -> i64 {
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE thread_id = 'thread-purge'"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        for table in [
+            "projection_thread_messages",
+            "projection_thread_activities",
+            "projection_turns",
+            "projection_thread_sessions",
+            "projection_pending_interactions",
+            "provider_session_runtime",
+            "project_import_history",
+            "message_text_segments",
+            "message_text_chunks",
+            "projection_thread_proposed_plans",
+            "checkpoint_diff_blobs",
+            "profile_stats_claude_legacy_usage",
+            "provider_runtime_events",
+            "provider_runtime_open_turns",
+            "orchestration_event_deliveries",
+            "queued_turn_promotions",
+        ] {
+            assert_eq!(count(table), 0, "{table} rows must be purged");
+        }
+        let thread_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 'thread-purge'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(thread_rows, 0);
+        let events_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_events WHERE aggregate_kind = 'thread' \
+                 AND (stream_id = 'thread-purge' OR \
+                      (CASE WHEN json_valid(payload_json) \
+                            THEN json_extract(payload_json, '$.threadId') END) = 'thread-purge')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(events_left, 0);
+
+        let mcp_status: String = conn
+            .query_row(
+                "SELECT status FROM external_mcp_tasks WHERE thread_id = 'thread-purge'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mcp_status, "failed");
+
+        let gateway_ops: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_gateway_operations \
+                 WHERE caller_thread_id = 'thread-purge'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gateway_ops, 0);
+        let (live_caller, live_turn, live_req, live_fp, purged_at, plan_json): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT caller_thread_id, caller_turn_id, request_id, fingerprint, \
+                        caller_purged_at, plan_json \
+                 FROM agent_gateway_operations WHERE operation_id = 'op-live'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(live_caller, "purged-thread:op-live");
+        assert_eq!(live_turn, "purged-turn:op-live");
+        assert_eq!(live_req, "op-live");
+        assert_eq!(live_fp, "op-live");
+        assert_eq!(purged_at.as_deref(), Some("2020-01-01T00:00:00.000Z"));
+        let plan: Value = serde_json::from_str(&plan_json).unwrap();
+        assert_eq!(plan[0]["workspaceRoot"], json!(""));
+        assert_eq!(plan[0]["environment"], json!("local"));
+        assert_eq!(plan[0]["ids"]["threadId"], json!("child-1"));
+        assert_eq!(plan[1]["workspaceRoot"], json!("/repo"));
+        assert_eq!(plan[1]["worktreeRef"], json!("origin/main"));
+        assert_eq!(plan[1]["worktreeOwnership"]["path"], json!("/wt/x"));
+        assert_eq!(plan[1]["worktreeOwnership"]["head"], json!("abc123"));
+
+        let (run_status, run_error, run_result, run_claimed, run_lease, run_finished, run_updated): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT status, error, result_json, claimed_by, lease_expires_at, finished_at, \
+                        updated_at FROM automation_runs WHERE run_id = 'run-1'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(run_status, "interrupted");
+        assert_eq!(
+            run_error.as_deref(),
+            Some("Automation run was interrupted because its thread was deleted.")
+        );
+        let result: Value = serde_json::from_str(run_result.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            result,
+            json!({
+                "outcome": "needs-attention",
+                "summary": "Automation run was interrupted because its thread was deleted.",
+                "severity": "warning",
+                "unread": true,
+                "archivedAt": null,
+            })
+        );
+        assert_eq!(run_claimed, None);
+        assert_eq!(run_lease, None);
+        assert_eq!(run_finished.as_deref(), Some("2020-01-01T00:00:00.000Z"));
+        assert_eq!(run_updated, "2020-01-01T00:00:00.000Z");
+        let done_status: String = conn
+            .query_row("SELECT status FROM automation_runs WHERE run_id = 'run-done'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(done_status, "succeeded");
+
+        let analytics: Vec<(String, String, String, i64)> = conn
+            .prepare(
+                "SELECT dispatch_origin, provider, model, tokens FROM usage_analytics_deleted_tokens \
+                 WHERE thread_id = 'thread-purge' ORDER BY created_at",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            analytics,
+            vec![("automation".to_string(), "codex".to_string(), "gpt-5".to_string(), 100)]
+        );
+
+        let tombstones: (i64, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_threads WHERE thread_id = 'thread-purge'), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_prompts WHERE thread_id = 'thread-purge'), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_turns WHERE thread_id = 'thread-purge'), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_skills WHERE thread_id = 'thread-purge'), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_tokens WHERE thread_id = 'thread-purge')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(tombstones, (1, 1, 1, 0, 0), "archived profile stats are preserved");
+
+        let keep_threads: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 'thread-keep'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let keep_messages: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 'thread-keep'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((keep_threads, keep_messages), (1, 1));
+
+        // Replay is a no-op and leaves analytics/tombstones intact.
+        assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 0);
+        let analytics_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_analytics_deleted_tokens WHERE thread_id = 'thread-purge'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(analytics_count, 1);
+        let tombstone_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM profile_stats_deleted_threads WHERE thread_id = 'thread-purge'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tombstone_after, 1);
+    }
+
+    #[test]
+    fn purge_failure_rolls_back_every_write_and_can_replay() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-purge-rollback");
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        insert_project_row(&conn, "project-1", "project", "Project", "/repo/project");
+        insert_thread_in_project(&conn, "thread-fail", "project-1");
+        insert_user_message(&conn, "fail-m1", "thread-fail", "2026-06-13T09:05:00.000Z");
+        mark_thread_deleted_manual(&conn, "thread-fail");
+        ack_all_provider_events(&conn);
+        conn.execute(
+            "INSERT INTO orchestration_event_deliveries \
+             (consumer_name, event_sequence, thread_id, state, updated_at) \
+             VALUES ('provider-command-reactor.v1', 9200, 'thread-fail', 'succeeded', \
+                     '2020-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_gateway_operations \
+             (operation_id, caller_thread_id, caller_turn_id, operation_kind, request_id, \
+              fingerprint, requested_count, plan_json, status, created_at, updated_at) \
+             VALUES ('op-bad', 'thread-fail', 'turn-fail', 'create_threads', 'op-bad', \
+                     'op-bad', 1, 'not-json', 'dispatching', '2020-01-01T00:00:00.000Z', \
+                     '2020-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 0);
+
+        let thread_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 'thread-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let message_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 'thread-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let delivery_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_event_deliveries WHERE thread_id = 'thread-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let event_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_events WHERE stream_id = 'thread-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tombstone_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM profile_stats_deleted_threads WHERE thread_id = 'thread-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (op_caller, op_plan): (String, String) = conn
+            .query_row(
+                "SELECT caller_thread_id, plan_json FROM agent_gateway_operations \
+                 WHERE operation_id = 'op-bad'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(thread_count, 1, "failed purge must not delete the thread");
+        assert_eq!(message_count, 1, "failed purge must not delete messages");
+        assert_eq!(delivery_count, 1, "failed purge must not delete deliveries");
+        assert_eq!(event_count, 1, "failed purge must not delete events");
+        assert_eq!(tombstone_count, 0, "failed purge must roll back the snapshot");
+        assert_eq!(op_caller, "thread-fail");
+        assert_eq!(op_plan, "not-json");
+
+        conn.execute(
+            "UPDATE agent_gateway_operations SET plan_json = '[]' WHERE operation_id = 'op-bad'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 1);
+        let thread_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 'thread-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(thread_after, 0);
+        let tombstone_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM profile_stats_deleted_threads WHERE thread_id = 'thread-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tombstone_after, 1);
     }
 }
 

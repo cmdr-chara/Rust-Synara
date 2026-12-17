@@ -6652,6 +6652,148 @@ pub fn persist_runtime_event(
     let _ = runtime_event_sender().try_send(item);
 }
 
+struct ThreadCheckpointCleanup {
+    cwd: Option<PathBuf>,
+    checkpoint_refs: Vec<String>,
+}
+
+fn resolve_project_cwd_for_checkpoint_cleanup(
+    project_kind: Option<&str>,
+    workspace_root: Option<&str>,
+    worktree_path: Option<&str>,
+) -> Option<String> {
+    if project_kind == Some("chat") && worktree_path.unwrap_or("").is_empty() {
+        return None;
+    }
+    workspace_root.map(str::to_string)
+}
+
+fn resolve_thread_workspace_cwd_for_cleanup(
+    project_kind: Option<&str>,
+    workspace_root: Option<&str>,
+    env_mode: Option<&str>,
+    worktree_path: Option<&str>,
+    working_directory: Option<&str>,
+) -> Option<String> {
+    let project_cwd =
+        resolve_project_cwd_for_checkpoint_cleanup(project_kind, workspace_root, worktree_path);
+    let worktree = worktree_path.filter(|value| !value.is_empty());
+    let working = working_directory.filter(|value| !value.is_empty());
+    let mode = if worktree.is_some() {
+        "worktree"
+    } else {
+        match env_mode {
+            Some("local") | Some("worktree") => env_mode.unwrap_or("local"),
+            _ => "local",
+        }
+    };
+    if mode == "worktree" {
+        if let (Some(worktree), Some(working)) = (worktree, working) {
+            let has_parent = working
+                .replace('\\', "/")
+                .split('/')
+                .any(|part| part == "..");
+            if !has_parent && root_within(working, worktree) {
+                return Some(working.to_string());
+            }
+        }
+        return worktree_path.map(str::to_string);
+    }
+    working_directory
+        .map(str::to_string)
+        .or(project_cwd)
+}
+
+fn load_thread_checkpoint_cleanup(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<Option<ThreadCheckpointCleanup>, WsErr> {
+    let thread: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = conn
+        .query_row(
+            "SELECT t.env_mode, t.worktree_path, t.working_directory, p.kind, p.workspace_root \
+             FROM projection_threads t \
+             LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+             WHERE t.thread_id = ?1",
+            [thread_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| err(format!("checkpoint cleanup thread lookup: {e}")))?;
+    let Some((env_mode, worktree_path, working_directory, project_kind, workspace_root)) = thread
+    else {
+        return Ok(None);
+    };
+
+    let turn_rows: Vec<(Option<String>, Option<String>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT turn_id, checkpoint_ref FROM projection_turns \
+                 WHERE thread_id = ?1 AND (turn_id IS NOT NULL OR checkpoint_ref IS NOT NULL) \
+                 ORDER BY row_id ASC",
+            )
+            .map_err(|e| err(format!("checkpoint cleanup turns: {e}")))?;
+        let rows = stmt
+            .query_map([thread_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| err(format!("checkpoint cleanup turns: {e}")))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| err(format!("checkpoint cleanup turns: {e}")))?
+    };
+    let message_rows: Vec<Option<String>> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_id FROM projection_thread_messages \
+                 WHERE thread_id = ?1 AND message_id IS NOT NULL ORDER BY message_id ASC",
+            )
+            .map_err(|e| err(format!("checkpoint cleanup messages: {e}")))?;
+        let rows = stmt
+            .query_map([thread_id], |row| row.get::<_, Option<String>>(0))
+            .map_err(|e| err(format!("checkpoint cleanup messages: {e}")))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| err(format!("checkpoint cleanup messages: {e}")))?
+    };
+
+    let cwd = resolve_thread_workspace_cwd_for_cleanup(
+        project_kind.as_deref(),
+        workspace_root.as_deref(),
+        env_mode.as_deref(),
+        worktree_path.as_deref(),
+        working_directory.as_deref(),
+    );
+    let has_persisted_checkpoint_ref = turn_rows.iter().any(|(_, reference)| {
+        reference.as_deref().is_some_and(|raw| {
+            !raw.trim().is_empty()
+                && crate::checkpointing::is_managed_checkpoint_ref_for_thread(raw, thread_id)
+        })
+    });
+    let checkpoint_refs = if cwd.is_some() || has_persisted_checkpoint_ref {
+        crate::checkpointing::checkpoint_refs_for_thread_purge(
+            thread_id,
+            &turn_rows,
+            &message_rows,
+        )
+    } else {
+        Vec::new()
+    };
+    Ok(Some(ThreadCheckpointCleanup {
+        cwd: cwd.map(PathBuf::from),
+        checkpoint_refs,
+    }))
+}
+
 /// Hard-delete counterpart of upstream's deletion purge: soft-deleted threads
 /// past a one-hour grace are physically removed with their dependent rows,
 /// after their profile-stat aggregates are snapshotted into the
@@ -6702,56 +6844,56 @@ pub fn purge_deleted_threads() -> usize {
         if busy {
             continue;
         }
+        // Checkpoint ownership is loaded before the transaction; ref deletion
+        // happens only after the DB purge commits.
+        let cleanup = match load_thread_checkpoint_cleanup(&conn, &thread_id) {
+            Ok(Some(cleanup)) => cleanup,
+            Ok(None) => continue,
+            Err(_) => continue,
+        };
         let Ok(tx) = conn.unchecked_transaction() else {
             continue;
         };
-        // Snapshot and hard delete in one transaction so a failed or
+        // Snapshot and hard delete in one transaction so a failed, fenced or
         // interrupted purge can be replayed without losing or duplicating data.
-        match crate::stats::snapshot_thread_profile_stats(&tx, &thread_id) {
+        match crate::stats::purge_thread_with_stats_snapshot(&tx, &thread_id) {
             Ok(true) => {}
             _ => {
                 let _ = tx.rollback();
                 continue;
             }
         }
-        let mut failed = false;
-        for table in [
-            "projection_thread_messages",
-            "projection_thread_activities",
-            "projection_turns",
-            "projection_thread_sessions",
-            "projection_pending_interactions",
-            "provider_runtime_events",
-            "provider_session_runtime",
-        ] {
-            if tx
-                .execute(
-                    &format!("DELETE FROM {table} WHERE thread_id = ?1"),
-                    [&thread_id],
-                )
-                .is_err()
-            {
-                failed = true;
-                break;
+        if tx.commit().is_err() {
+            continue;
+        }
+        if !cleanup.checkpoint_refs.is_empty() {
+            match cleanup.cwd {
+                None => eprintln!(
+                    "profile stats archive skipped checkpoint ref cleanup because workspace is unavailable for thread {thread_id} ({} ref(s))",
+                    cleanup.checkpoint_refs.len()
+                ),
+                Some(cwd) => {
+                    if !crate::checkpointing::is_git_repo(&cwd) {
+                        eprintln!(
+                            "profile stats archive skipped checkpoint ref cleanup because workspace is not a git repository for thread {thread_id}: {}",
+                            cwd.display()
+                        );
+                    } else if let Err(error) =
+                        crate::checkpointing::delete_checkpoint_refs_for_thread_purge(
+                            &cwd,
+                            &thread_id,
+                            &cleanup.checkpoint_refs,
+                        )
+                    {
+                        eprintln!(
+                            "profile stats archive could not delete checkpoint refs after purge for thread {thread_id}: {}",
+                            error.0
+                        );
+                    }
+                }
             }
         }
-        if failed {
-            let _ = tx.rollback();
-            continue;
-        }
-        let removed = tx
-            .execute(
-                "DELETE FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NOT NULL",
-                [&thread_id],
-            )
-            .unwrap_or(0);
-        if removed == 0 {
-            let _ = tx.rollback();
-            continue;
-        }
-        if tx.commit().is_ok() {
-            purged += 1;
-        }
+        purged += 1;
     }
     purged
 }
