@@ -284,7 +284,7 @@ fn spawn_codex_app_server_io(
     } else {
         Some(std::path::PathBuf::from(cwd))
     };
-    let mut command = codex_process_command(instance_id, working_cwd.as_deref());
+    let mut command = codex_process_command(instance_id, working_cwd.as_deref())?;
     let child_command = command.arg("app-server");
     if let Some(cwd) = working_cwd.as_deref() {
         child_command.current_dir(cwd);
@@ -731,13 +731,82 @@ fn codex_binary_for_instance(instance_id: Option<&str>) -> String {
         .unwrap_or_else(codex_binary)
 }
 
-fn codex_process_command(instance_id: Option<&str>, cwd: Option<&std::path::Path>) -> Command {
+fn codex_process_home_dir() -> String {
+    for key in ["HOME", "USERPROFILE"] {
+        if let Ok(value) = std::env::var(key)
+            && !value.trim().is_empty()
+        {
+            return value;
+        }
+    }
+    String::new()
+}
+
+fn codex_process_command(
+    instance_id: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> Result<Command, WsErr> {
+    let settings = crate::server_settings::current();
+    if let Some(instance) =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some("codex"))
+    {
+        let config_has_explicit_home = ["homePath", "shadowHomePath", "profileDir"]
+            .iter()
+            .any(|key| {
+                instance
+                    .config
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty())
+            });
+        if config_has_explicit_home {
+            let environment =
+                crate::provider_instances::instance_child_environment("codex", instance_id);
+            let options = crate::usage_limit_binding::codex_provider_start_options(&instance);
+            let home_dir = codex_process_home_dir();
+            let platform = crate::usage_limit_binding::current_platform();
+            let continuation =
+                crate::usage_limit_binding::codex_continuation_input_from_options(
+                    platform,
+                    &environment,
+                    &home_dir,
+                    options.as_ref(),
+                    None,
+                );
+            let request = crate::usage_limit_binding::CodexOverlayRequest {
+                platform,
+                env: &continuation.env,
+                home_dir: &home_dir,
+                home_path: continuation.home_path.as_deref(),
+                shadow_home_path: continuation.shadow_home_path.as_deref(),
+                account_id: continuation.account_id.as_deref(),
+                append_config_toml: None,
+                codex_import_home: None,
+                expected_shared_continuation_generation: None,
+                allow_legacy_shared_continuation_migration: false,
+                explicit_codex_home: continuation.explicit_codex_home,
+                explicit_codex_sqlite_home: continuation.explicit_codex_sqlite_home,
+            };
+            let effective =
+                crate::usage_limit_binding::build_codex_process_env_with_overlay(&request, false)
+                    .map_err(|error| {
+                        err(format!(
+                            "could not prepare Codex account home overlay: {error}"
+                        ))
+                    })?;
+            return Ok(crate::acp_runner::provider_process_command_in_environment(
+                &codex_binary_for_instance(instance_id),
+                &effective,
+                cwd,
+            ));
+        }
+    }
     let environment = crate::provider_instances::instance_child_environment("codex", instance_id);
-    crate::acp_runner::provider_process_command_in_environment(
+    Ok(crate::acp_runner::provider_process_command_in_environment(
         &codex_binary_for_instance(instance_id),
         &environment,
         cwd,
-    )
+    ))
 }
 
 /// Runtime mode -> turn/thread overrides, mirroring upstream's mapping for
@@ -3179,7 +3248,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         instance_id,
     );
 
-    let mut command = codex_process_command(instance_id, Some(std::path::Path::new(&cwd)));
+    let mut command = codex_process_command(instance_id, Some(std::path::Path::new(&cwd)))?;
     command
         .arg("app-server")
         .current_dir(&cwd)
@@ -3560,7 +3629,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             let mut command = codex_process_command(
                 model_selection.get("instanceId").and_then(Value::as_str),
                 Some(std::path::Path::new(&cwd)),
-            );
+            )?;
             command
                 .arg("app-server")
                 .current_dir(&cwd)
