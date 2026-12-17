@@ -836,6 +836,107 @@ fn semantic_target(args: &Value) -> Option<Value> {
     semantic.then(|| Value::Object(target))
 }
 
+/// Upstream `resolveTarget`'s ref branch. A ref is a stable handle the thread's
+/// element listing minted; it resolves to the identity recorded then — full
+/// label, role, window and duplicate ordinal — so an action never retargets a
+/// same-numbered position in a newer tree. Label, role, window and ordinal
+/// claims beside the ref are checked against the recorded identity; a mismatch
+/// is refused rather than guessed.
+fn resolve_element_ref_target(
+    reference: i64,
+    claim: &Value,
+    thread: Option<&str>,
+) -> Result<Value, String> {
+    if reference < 0 {
+        return Err("Argument \"ref\" must be a non-negative integer.".into());
+    }
+    let reference = reference as u64;
+    let scope_key = element_scope_key(thread);
+    let entry = {
+        let state = computer_element_state()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(table) = state.tables.get(&scope_key) else {
+            return Err(
+                "No elements listing exists yet in this thread; ref targets need a computer_get_state first."
+                    .into(),
+            );
+        };
+        table.entries.get(&reference).cloned()
+    };
+    let Some(entry) = entry else {
+        return Err(format!(
+            "ref {reference} does not match any element this thread has observed. Observe again with computer_get_state."
+        ));
+    };
+    if let Some(claimed_label) = claim.get("label").and_then(Value::as_str) {
+        // Long labels reach the model truncated at the ellipsis, so a claim
+        // only has to match what the listing actually showed.
+        let normalized_claim = normalize_label_spaces(claimed_label);
+        let prefix = normalized_claim
+            .strip_suffix('…')
+            .unwrap_or(normalized_claim.as_str());
+        if !normalize_label_spaces(&entry.label).starts_with(prefix) {
+            return Err(format!(
+                "ref {reference} is the {} {:?}, not {:?}. Observe again with computer_get_state.",
+                entry.role, entry.label, claimed_label
+            ));
+        }
+    }
+    if let Some(claimed_role) = claim.get("role").and_then(Value::as_str)
+        && claimed_role != entry.role
+    {
+        return Err(format!(
+            "ref {reference} is a {}, not {:?}. Observe again with computer_get_state.",
+            entry.role, claimed_role
+        ));
+    }
+    if let Some(claimed_window) = claim.get("windowId").and_then(Value::as_str)
+        && claimed_window != entry.window_id
+    {
+        return Err(format!(
+            "ref {reference} is in window {:?}, not {:?}. Observe again with computer_get_state.",
+            entry.window_id, claimed_window
+        ));
+    }
+    if let Some(claimed_ordinal) = claim.get("refOrdinal").and_then(Value::as_i64)
+        && (claimed_ordinal < 0 || claimed_ordinal as usize != entry.ordinal)
+    {
+        return Err(format!(
+            "ref {reference} is duplicate {} of its label, not {}. Observe again with computer_get_state.",
+            entry.ordinal + 1,
+            claimed_ordinal + 1
+        ));
+    }
+    Ok(json!({
+        "label": entry.label,
+        "role": entry.role,
+        "windowId": entry.window_id,
+        "refOrdinal": entry.ordinal,
+    }))
+}
+
+/// Upstream `readTarget`/`resolveTarget`: the semantic target an action names,
+/// with a numeric ref exchanged for the identity the thread's listing minted.
+/// A ref and x/y disagree about how the target is named, so mixing them is
+/// refused instead of silently preferring one.
+fn semantic_action_target(args: &Value, thread: Option<&str>) -> Result<Option<Value>, String> {
+    let Some(target) = semantic_target(args) else {
+        return Ok(None);
+    };
+    let Some(reference) = target.get("ref").and_then(Value::as_i64) else {
+        return Ok(Some(target));
+    };
+    if args.get("x").and_then(Value::as_f64).is_some()
+        || args.get("y").and_then(Value::as_f64).is_some()
+    {
+        return Err(
+            "A ref target takes no x/y; it names an element from the elements listing.".into(),
+        );
+    }
+    resolve_element_ref_target(reference, &target, thread).map(Some)
+}
+
 /// WS surface for remote agent delegation, upstream `agentGateway.call`:
 /// a paired client invokes a gateway tool through the socket instead of
 /// standing up its own MCP connection. The caller context pins the thread so
@@ -2880,7 +2981,7 @@ async fn call_simple_tool(name: &str, args: &Value, thread: Option<&str>) -> Res
         "computer_click" => {
             let button = string_arg(args, "button").unwrap_or("left");
             let count = number_opt(args, "count").unwrap_or(1.0) as i64;
-            if let Some(mut target) = semantic_target(args) {
+            if let Some(mut target) = semantic_action_target(args, thread)? {
                 if button != "left" || count != 1 {
                     return Err("Semantic computer_click currently supports one left press; use coordinates for other clicks.".into());
                 }
@@ -2911,7 +3012,7 @@ async fn call_simple_tool(name: &str, args: &Value, thread: Option<&str>) -> Res
                     thread,
                 ),
                 "semantic" => {
-                    let Some(mut target) = semantic_target(args) else {
+                    let Some(mut target) = semantic_action_target(args, thread)? else {
                         return Err("typing_mode semantic requires an exact ref, node_path, role or label target.".into());
                     };
                     target["value"] = json!(text);
@@ -2948,7 +3049,7 @@ async fn call_simple_tool(name: &str, args: &Value, thread: Option<&str>) -> Res
             )
         }
         "computer_set_value" => {
-            let Some(mut target) = semantic_target(args) else {
+            let Some(mut target) = semantic_action_target(args, thread)? else {
                 return Err(
                     "computer_set_value requires an exact ref, node_path, role or label target."
                         .into(),
@@ -2958,14 +3059,14 @@ async fn call_simple_tool(name: &str, args: &Value, thread: Option<&str>) -> Res
             native_call_scoped("computer.setValue", &target, thread)
         }
         "computer_perform_action" => {
-            let Some(mut target) = semantic_target(args) else {
+            let Some(mut target) = semantic_action_target(args, thread)? else {
                 return Err("computer_perform_action requires an exact ref, node_path, role or label target.".into());
             };
             target["action"] = json!(string_arg(args, "action").ok_or("action is required")?);
             native_call_scoped("computer.performAction", &target, thread)
         }
         "computer_select_text" => {
-            let Some(mut target) = semantic_target(args) else {
+            let Some(mut target) = semantic_action_target(args, thread)? else {
                 return Err(
                     "computer_select_text requires an exact ref, node_path, role or label target."
                         .into(),
@@ -6904,6 +7005,162 @@ mod computer_tool_guidance_tests {
         let evicted = sync_element_refs(scope, make_listing(8));
         assert_eq!(evicted.items[0]["ref"], json!(8 * 60));
         assert_eq!(evicted.items[59]["ref"], json!(8 * 60 + 59));
+    }
+
+    fn ref_resolution_tree() -> Value {
+        json!({
+            "windowId": "w1",
+            "root": {
+                "role": "AXWindow",
+                "windowId": "w1",
+                "onScreen": true,
+                "children": [
+                    {"role": "AXButton", "label": "Save", "windowId": "w1", "onScreen": true, "children": []},
+                    {"role": "AXButton", "label": "Save", "windowId": "w1", "onScreen": true, "children": []},
+                    {"role": "AXTextField", "label": "Search", "windowId": "w1", "onScreen": true, "children": []}
+                ]
+            }
+        })
+    }
+
+    async fn mint_ref_resolution_table(thread: &str) {
+        set_native_test_response("computer.getState", Ok(ref_resolution_tree()));
+        computer_batch(
+            &json!({"steps": [{"type": "get_state", "window_id": "w1"}]}),
+            Some(thread),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ref_target_resolves_recorded_identity_and_duplicate_ordinal() {
+        let _guard = NativeMockGuard::new();
+        let thread = "thread-ref-resolve-identity";
+        mint_ref_resolution_table(thread).await;
+
+        // Ref 2 is the third listed control: full identity, window and ordinal
+        // come from the listing, not from the caller's position in a new tree.
+        let resolved = semantic_action_target(&json!({"ref": 2, "window_id": "w1"}), Some(thread))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved["label"], json!("Search"));
+        assert_eq!(resolved["role"], json!("AXTextField"));
+        assert_eq!(resolved["windowId"], json!("w1"));
+        assert_eq!(resolved["refOrdinal"], json!(0));
+        assert!(resolved.get("ref").is_none());
+
+        // Duplicate labels keep distinct ordinals; ref 1 is the second "Save".
+        let duplicate = semantic_action_target(&json!({"ref": 1}), Some(thread))
+            .unwrap()
+            .unwrap();
+        assert_eq!(duplicate["label"], json!("Save"));
+        assert_eq!(duplicate["refOrdinal"], json!(1));
+
+        // A claim that disagrees with the recorded duplicate slot is refused.
+        let ordinal_error =
+            semantic_action_target(&json!({"ref": 1, "ref_ordinal": 0}), Some(thread)).unwrap_err();
+        assert!(
+            ordinal_error.contains("ref 1 is duplicate 2 of its label, not 1"),
+            "unexpected error: {ordinal_error}"
+        );
+        let label_error =
+            semantic_action_target(&json!({"ref": 2, "label": "Save"}), Some(thread)).unwrap_err();
+        assert!(
+            label_error.contains("not \"Save\""),
+            "unexpected error: {label_error}"
+        );
+        let role_error =
+            semantic_action_target(&json!({"ref": 2, "role": "AXButton"}), Some(thread))
+                .unwrap_err();
+        assert!(
+            role_error.contains("ref 2 is a AXTextField"),
+            "unexpected error: {role_error}"
+        );
+
+        // Refs are not accepted from the wrong window.
+        let window_error =
+            semantic_action_target(&json!({"ref": 2, "window_id": "w2"}), Some(thread))
+                .unwrap_err();
+        assert!(
+            window_error.contains("ref 2 is in window \"w1\", not \"w2\""),
+            "unexpected error: {window_error}"
+        );
+
+        // The action path resolves the same ref and dispatches its identity.
+        set_native_test_response(
+            "computer.performAction",
+            Ok(json!({"computerId": "desktop", "windowId": "w1"})),
+        );
+        let clicked = call_simple_tool(
+            "computer_click",
+            &json!({"ref": 2, "window_id": "w1"}),
+            Some(thread),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clicked["windowId"], json!("w1"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ref_target_refuses_stale_foreign_and_evicted_handles() {
+        let _guard = NativeMockGuard::new();
+        let thread = "thread-ref-resolve-stale";
+        mint_ref_resolution_table(thread).await;
+
+        // A stale number that was never observed fails loudly.
+        let stale = semantic_action_target(&json!({"ref": 99}), Some(thread)).unwrap_err();
+        assert!(
+            stale.contains("ref 99 does not match any element this thread has observed"),
+            "unexpected error: {stale}"
+        );
+
+        // Another thread has no listing and cannot borrow this one's ref.
+        let foreign =
+            semantic_action_target(&json!({"ref": 0}), Some("thread-ref-resolve-foreign"))
+                .unwrap_err();
+        assert!(
+            foreign.contains("No elements listing exists yet in this thread"),
+            "unexpected error: {foreign}"
+        );
+
+        // Bounded eviction clears the table without recycling numbers, so a
+        // handle a model still holds fails instead of retargeting a new control.
+        let listing = |generation: usize| {
+            let mut items = Vec::new();
+            let mut ref_index = Vec::new();
+            for index in 0..ELEMENT_DIGEST_MAX_LENGTH {
+                let label = format!("Evicted-{generation}-{index}");
+                items.push(json!({
+                    "ref": index,
+                    "role": "AXButton",
+                    "label": label,
+                    "windowId": "w1"
+                }));
+                ref_index.push(ActionableElementRef {
+                    label,
+                    role: "AXButton".to_string(),
+                    window_id: "w1".to_string(),
+                    ordinal: 0,
+                });
+            }
+            ActionableElements {
+                items,
+                ref_index,
+                complete: true,
+                source_incomplete: false,
+                omitted: 0,
+            }
+        };
+        let scope = element_scope_key(Some(thread));
+        for generation in 0..(MAX_ELEMENT_REFS / ELEMENT_DIGEST_MAX_LENGTH + 1) {
+            sync_element_refs(&scope, listing(generation));
+        }
+        let evicted = semantic_action_target(&json!({"ref": 0}), Some(thread)).unwrap_err();
+        assert!(
+            evicted.contains("does not match any element this thread has observed"),
+            "unexpected error: {evicted}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
