@@ -62,11 +62,19 @@ fn sanitize_run_for_stream(run: &Value) -> Value {
     sanitized
 }
 
-fn publish_run_upserted(run: &Value) {
+pub(crate) fn publish_run_upserted(run: &Value) {
     publish_event(json!({
         "type": "run-upserted",
         "run": sanitize_run_for_stream(run),
     }));
+}
+
+/// Reload a durably written run and publish its sanitized stream shape. Used
+/// by executor-owned transitions after their write or transaction commits.
+pub(crate) fn publish_run_upserted_for_id(conn: &Connection, run_id: &str) {
+    if let Ok(run) = load_run(conn, run_id) {
+        publish_run_upserted(&run);
+    }
 }
 
 fn publish_definition_upserted(definition: &Value) {

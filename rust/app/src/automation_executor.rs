@@ -389,12 +389,16 @@ fn set_run_deferred(
     deferred_until: &str,
     now: &str,
 ) -> Result<(), WsErr> {
-    conn.execute(
-        "UPDATE automation_runs SET deferred_until = ?2, updated_at = ?3 \
-         WHERE run_id = ?1 AND status = 'pending'",
-        params![run_id, deferred_until, now],
-    )
-    .map_err(|e| err(format!("Failed to defer automation run. {e}")))?;
+    let changed = conn
+        .execute(
+            "UPDATE automation_runs SET deferred_until = ?2, updated_at = ?3 \
+             WHERE run_id = ?1 AND status = 'pending'",
+            params![run_id, deferred_until, now],
+        )
+        .map_err(|e| err(format!("Failed to defer automation run. {e}")))?;
+    if changed > 0 {
+        crate::automation::publish_run_upserted_for_id(conn, run_id);
+    }
     Ok(())
 }
 
@@ -435,6 +439,7 @@ fn mark_run_skipped(
             params![run_id, skipped_result(reason, now).to_string(), now],
         )
         .map_err(|e| err(format!("Failed to skip automation run. {e}")))?;
+        crate::automation::publish_run_upserted_for_id(conn, run_id);
     }
     Ok(())
 }
@@ -849,6 +854,9 @@ fn claim_scheduled_run_on(
     .map_err(|e| err(format!("automation schedule advance: {e}")))?;
     tx.commit()
         .map_err(|e| err(format!("automation tx commit: {e}")))?;
+    if inserted {
+        crate::automation::publish_run_upserted_for_id(conn, &run_id);
+    }
     Ok(inserted.then_some(run_id))
 }
 
@@ -926,15 +934,16 @@ fn record_skipped_occurrence_on(
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| err(format!("automation tx: {e}")))?;
-    tx.execute(
-        "INSERT OR IGNORE INTO automation_runs
-         (run_id, automation_id, project_id, thread_id, turn_id, trigger_type, status,
-          scheduled_for, deferred_until, claimed_by, claimed_at, lease_expires_at,
-          started_at, finished_at, thread_create_command_id, turn_start_command_id,
-          message_id, error, result_json, permission_snapshot_json, created_at, updated_at)
-         VALUES (?1, ?2, ?3, NULL, NULL, 'scheduled', 'skipped', ?4, NULL, NULL, NULL, NULL,
-                 NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
-        params![
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO automation_runs
+             (run_id, automation_id, project_id, thread_id, turn_id, trigger_type, status,
+              scheduled_for, deferred_until, claimed_by, claimed_at, lease_expires_at,
+              started_at, finished_at, thread_create_command_id, turn_start_command_id,
+              message_id, error, result_json, permission_snapshot_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, NULL, NULL, 'scheduled', 'skipped', ?4, NULL, NULL, NULL, NULL,
+                     NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+            params![
             run_id,
             automation.id,
             automation.project_id,
@@ -980,6 +989,9 @@ fn record_skipped_occurrence_on(
     }
     tx.commit()
         .map_err(|e| err(format!("automation tx commit: {e}")))?;
+    if inserted > 0 {
+        crate::automation::publish_run_upserted_for_id(conn, &run_id);
+    }
     Ok(())
 }
 
@@ -1177,6 +1189,9 @@ fn fire_occurrence_on(
     }
     tx.commit()
         .map_err(|e| err(format!("automation tx commit: {e}")))?;
+    if inserted {
+        crate::automation::publish_run_upserted_for_id(conn, &run_id);
+    }
 
     // Dispatch outside the transaction: thread/turn creation is engine work.
     if inserted && eligibility_reason.is_none() {
@@ -1236,28 +1251,29 @@ fn mark_run_started(
     turn_start_command_id: &str,
     now: &str,
 ) -> Result<(), WsErr> {
-    conn.execute(
-        "UPDATE automation_runs \
-         SET status = 'running', \
-             thread_id = ?2, \
-             message_id = ?3, \
-             thread_create_command_id = ?4, \
-             turn_start_command_id = ?5, \
-             deferred_until = NULL, \
-             started_at = ?6, \
-             updated_at = ?6 \
-         WHERE run_id = ?1 \
-           AND status IN ('pending', 'claimed', 'waiting-for-approval')",
-        params![
-            run_id,
-            thread_id,
-            message_id,
-            thread_create_command_id,
-            turn_start_command_id,
-            now
-        ],
-    )
-    .map_err(|e| err(format!("Failed to update automation run. {e}")))?;
+    let changed = conn
+        .execute(
+            "UPDATE automation_runs \
+             SET status = 'running', \
+                 thread_id = ?2, \
+                 message_id = ?3, \
+                 thread_create_command_id = ?4, \
+                 turn_start_command_id = ?5, \
+                 deferred_until = NULL, \
+                 started_at = ?6, \
+                 updated_at = ?6 \
+             WHERE run_id = ?1 \
+               AND status IN ('pending', 'claimed', 'waiting-for-approval')",
+            params![
+                run_id,
+                thread_id,
+                message_id,
+                thread_create_command_id,
+                turn_start_command_id,
+                now
+            ],
+        )
+        .map_err(|e| err(format!("Failed to update automation run. {e}")))?;
     let status: Option<String> = conn
         .query_row(
             "SELECT status FROM automation_runs WHERE run_id = ?1",
@@ -1267,7 +1283,12 @@ fn mark_run_started(
         .optional()
         .map_err(|e| err(format!("Failed to load automation run. {e}")))?;
     match status.as_deref() {
-        Some("running") => Ok(()),
+        Some("running") => {
+            if changed > 0 {
+                crate::automation::publish_run_upserted_for_id(conn, run_id);
+            }
+            Ok(())
+        }
         Some(_) => Err(err("Automation run was cancelled before dispatch started.")),
         None => Err(err("Automation run no longer exists.")),
     }
@@ -1437,6 +1458,7 @@ fn mark_run_dispatch_failed(
             }
         }
     }
+    crate::automation::publish_run_upserted_for_id(conn, run_id);
     Ok(())
 }
 
@@ -1630,6 +1652,10 @@ fn dispatch_run_inner(
 fn reconcile_pass() -> Result<(), WsErr> {
     let now = iso_now();
     let conn = open_state_rw()?;
+    reconcile_active_on(&conn, &now)
+}
+
+fn reconcile_active_on(conn: &rusqlite::Connection, now: &str) -> Result<(), WsErr> {
     // Adopt turns that have appeared since dispatch: the turn's
     // pending_message_id is the run's derived message id.
     // Message ids are derived as {run_id}-message at dispatch time; manual
@@ -1674,12 +1700,17 @@ fn reconcile_pass() -> Result<(), WsErr> {
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            if age_ms > 90_000 {
-                let _ = conn.execute(
-                    "UPDATE automation_runs SET status = 'interrupted', finished_at = ?2, updated_at = ?2,
-                     error = 'Automation run was interrupted during recovery.' WHERE run_id = ?1",
-                    params![run_id, now],
-                );
+            if age_ms > 90_000
+                && conn
+                    .execute(
+                        "UPDATE automation_runs SET status = 'interrupted', finished_at = ?2, updated_at = ?2,
+                         error = 'Automation run was interrupted during recovery.' WHERE run_id = ?1",
+                        params![run_id, now],
+                    )
+                    .unwrap_or(0)
+                    > 0
+            {
+                crate::automation::publish_run_upserted_for_id(conn, &run_id);
             }
             continue;
         };
@@ -1699,11 +1730,16 @@ fn reconcile_pass() -> Result<(), WsErr> {
             _ => None,
         };
         if let Some(status) = terminal {
-            let _ = conn.execute(
-                "UPDATE automation_runs SET status = ?2, finished_at = ?3, updated_at = ?3 WHERE run_id = ?1",
-                params![run_id, status, now],
-            );
-            settle_run(&conn, &run_id, status, &now);
+            let changed = conn
+                .execute(
+                    "UPDATE automation_runs SET status = ?2, finished_at = ?3, updated_at = ?3 WHERE run_id = ?1",
+                    params![run_id, status, now],
+                )
+                .unwrap_or(0);
+            if changed > 0 {
+                crate::automation::publish_run_upserted_for_id(conn, &run_id);
+                settle_run(conn, &run_id, status, now);
+            }
         }
     }
     Ok(())
@@ -2439,11 +2475,15 @@ fn record_completion_evaluation(
         }
     }
     base.insert("completionEvaluation".into(), evaluation.clone());
-    conn.execute(
-        "UPDATE automation_runs SET result_json = ?2, updated_at = ?3 WHERE run_id = ?1",
-        params![run_id, Value::Object(base).to_string(), now],
-    )
-    .map_err(|e| err(format!("Failed to update automation run result. {e}")))?;
+    let changed = conn
+        .execute(
+            "UPDATE automation_runs SET result_json = ?2, updated_at = ?3 WHERE run_id = ?1",
+            params![run_id, Value::Object(base).to_string(), now],
+        )
+        .map_err(|e| err(format!("Failed to update automation run result. {e}")))?;
+    if changed > 0 {
+        crate::automation::publish_run_upserted_for_id(conn, run_id);
+    }
     Ok(())
 }
 
@@ -5769,5 +5809,635 @@ mod tests {
         .await;
         loop_handle.abort();
         outcome.expect("scheduler loop non-overlap watch timed out");
+    }
+
+    fn drain_subscription(receiver: &mut broadcast::Receiver<Value>) -> Vec<Value> {
+        let mut events = Vec::new();
+        loop {
+            match receiver.try_recv() {
+                Ok(event) => events.push(event),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        events
+    }
+
+    fn run_upserted_for(events: &[Value], run_id: &str) -> Vec<Value> {
+        events
+            .iter()
+            .filter(|event| {
+                event["type"] == json!("run-upserted") && event["run"]["id"] == json!(run_id)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn set_run_snapshot_provider_options(
+        conn: &rusqlite::Connection,
+        run_id: &str,
+        now: &str,
+    ) {
+        let snapshot = json!({
+            "provider": "codex",
+            "modelSelection": {
+                "provider": "codex",
+                "instanceId": "codex",
+                "model": "gpt-5-codex"
+            },
+            "runtimeMode": "approval-required",
+            "interactionMode": "default",
+            "worktreeMode": "local",
+            "allowedCapabilities": ["send-turn"],
+            "createdAt": now,
+            "providerOptions": {"codex": {"apiKey": "do-not-stream"}}
+        });
+        conn.execute(
+            "UPDATE automation_runs SET permission_snapshot_json = ?2 WHERE run_id = ?1",
+            params![run_id, snapshot.to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn deferred_retry_publishes_sanitized_run_upserted_for_defer_and_skip() {
+        let conn = test_conn();
+        let scheduled_for = "2026-06-16T10:00:00.000Z";
+        let now = "2026-06-16T10:02:00.000Z";
+        insert_definition(&conn, "auto-defer-publish", "heartbeat", Some("defer-publish-target"));
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id) VALUES ('defer-publish-target')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, started_at, completed_at) \
+             VALUES ('defer-publish-target', 'turn-defer-publish', 'running', ?1, ?1, NULL)",
+            params![scheduled_for],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-defer-publish",
+            "auto-defer-publish",
+            "pending",
+            scheduled_for,
+            Some("2026-06-16T10:01:59.000Z"),
+            scheduled_for,
+        );
+        set_run_snapshot_provider_options(&conn, "run-defer-publish", scheduled_for);
+
+        let mut receiver = crate::automation::subscribe_events();
+        assert!(prepare_deferred_retry(&conn, "run-defer-publish", now)
+            .unwrap()
+            .is_none());
+        let events = drain_subscription(&mut receiver);
+        let upserts = run_upserted_for(&events, "run-defer-publish");
+        assert_eq!(upserts.len(), 1);
+        let event = &upserts[0];
+        assert_eq!(event["run"]["automationId"], json!("auto-defer-publish"));
+        assert_eq!(event["run"]["projectId"], json!("project-1"));
+        assert_eq!(event["run"]["status"], json!("pending"));
+        assert_eq!(
+            event["run"]["deferredUntil"],
+            json!("2026-06-16T10:02:15.000Z")
+        );
+        assert!(
+            event["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+        assert_eq!(
+            event["run"]["permissionSnapshot"]["provider"],
+            json!("codex")
+        );
+        assert!(should_wake_scheduler(event));
+
+        let expired = "2026-06-16T10:10:00.000Z";
+        assert!(prepare_deferred_retry(&conn, "run-defer-publish", expired)
+            .unwrap()
+            .is_none());
+        let events = drain_subscription(&mut receiver);
+        let upserts = run_upserted_for(&events, "run-defer-publish");
+        assert_eq!(upserts.len(), 1);
+        let event = &upserts[0];
+        assert_eq!(event["run"]["status"], json!("skipped"));
+        assert_eq!(event["run"]["deferredUntil"], Value::Null);
+        assert_eq!(event["run"]["result"]["outcome"], json!("no-findings"));
+        assert!(
+            event["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+        assert!(!should_wake_scheduler(event));
+    }
+
+    #[test]
+    fn deferred_retry_provider_disabled_publishes_deferred_run_and_paused_definitions_do_not() {
+        let conn = test_conn();
+        let scheduled_for = "2026-06-16T10:00:00.000Z";
+        let now = "2026-06-16T10:02:00.000Z";
+        insert_definition(&conn, "auto-provider-defer-pub", "heartbeat", Some("provider-defer-target"));
+        insert_deferred_run(
+            &conn,
+            "run-provider-defer-pub",
+            "auto-provider-defer-pub",
+            "pending",
+            scheduled_for,
+            Some("2026-06-16T10:01:59.000Z"),
+            scheduled_for,
+        );
+        let settings = provider_disabled_settings();
+        let mut receiver = crate::automation::subscribe_events();
+        assert!(
+            prepare_deferred_retry_with_settings(&conn, "run-provider-defer-pub", now, &settings)
+                .unwrap()
+                .is_none()
+        );
+        let events = drain_subscription(&mut receiver);
+        let upserts = run_upserted_for(&events, "run-provider-defer-pub");
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(
+            upserts[0]["run"]["deferredUntil"],
+            json!(retry_after_now(now))
+        );
+        assert_eq!(upserts[0]["run"]["status"], json!("pending"));
+        assert!(should_wake_scheduler(&upserts[0]));
+
+        insert_definition(&conn, "auto-paused-defer-pub", "heartbeat", Some("paused-defer-target"));
+        conn.execute(
+            "UPDATE automation_definitions SET enabled = 0, disabled_reason = 'user' \
+             WHERE automation_id = 'auto-paused-defer-pub'",
+            [],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-paused-defer-pub",
+            "auto-paused-defer-pub",
+            "pending",
+            scheduled_for,
+            Some("2026-06-16T10:01:59.000Z"),
+            scheduled_for,
+        );
+        assert!(prepare_deferred_retry(&conn, "run-paused-defer-pub", now)
+            .unwrap()
+            .is_none());
+        let events = drain_subscription(&mut receiver);
+        assert!(run_upserted_for(&events, "run-paused-defer-pub").is_empty());
+    }
+
+    #[test]
+    fn completion_evaluation_write_publishes_wake_relevant_run_upserted() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-eval-pub", "standalone", None);
+        set_completion_policy(&conn, "auto-eval-pub");
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id) VALUES ('eval-pub-thread')",
+            [],
+        )
+        .unwrap();
+        insert_completed_run_for_completion(
+            &conn,
+            "run-eval-pub",
+            "auto-eval-pub",
+            Some("eval-pub-thread"),
+            now,
+        );
+        set_run_snapshot_provider_options(&conn, "run-eval-pub", now);
+        let settings = json!({
+            "providers": {"codex": {"enabled": true}},
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5-codex"}
+        });
+        let mut receiver = crate::automation::subscribe_events();
+        let processed = process_pending_completion_evaluations_with(
+            &conn,
+            now,
+            &settings,
+            &mut |_input, _prompt, _schema| {
+                CompletionEvaluationAttempt::Evaluated(
+                    json!({"stopMatched": true, "confidence": 0.9, "reason": "goal met"}),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(processed, 1);
+
+        let events = drain_subscription(&mut receiver);
+        let upserts = run_upserted_for(&events, "run-eval-pub");
+        assert_eq!(upserts.len(), 1);
+        let event = &upserts[0];
+        assert_eq!(event["run"]["automationId"], json!("auto-eval-pub"));
+        assert_eq!(event["run"]["projectId"], json!("project-1"));
+        assert_eq!(event["run"]["status"], json!("succeeded"));
+        assert_eq!(
+            event["run"]["result"]["completionEvaluation"]["stopMatched"],
+            json!(true)
+        );
+        assert!(
+            event["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+        assert!(should_wake_scheduler(event));
+        assert_eq!(
+            event["run"]["result"],
+            run_result(&conn, "run-eval-pub").unwrap()
+        );
+
+        let deferred_events = drain_subscription(&mut receiver);
+        assert!(run_upserted_for(&deferred_events, "run-eval-pub").is_empty());
+    }
+
+    #[test]
+    fn completion_evaluation_defer_and_missing_run_publish_no_event() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-eval-defer-pub", "heartbeat", Some("eval-defer-thread"));
+        set_completion_policy(&conn, "auto-eval-defer-pub");
+        conn.execute(
+            "UPDATE automation_definitions SET model_selection_json = \
+             '{\"provider\":\"antigravity\",\"model\":\"Gemini 3.5 Flash\"}' \
+             WHERE automation_id = 'auto-eval-defer-pub'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id) VALUES ('eval-defer-thread')",
+            [],
+        )
+        .unwrap();
+        insert_completed_run_for_completion(
+            &conn,
+            "run-eval-defer-pub",
+            "auto-eval-defer-pub",
+            Some("eval-defer-thread"),
+            now,
+        );
+        let mut receiver = crate::automation::subscribe_events();
+        let processed = process_pending_completion_evaluations_with(
+            &conn,
+            now,
+            &provider_disabled_settings(),
+            &mut |_input, _prompt, _schema| {
+                panic!("provider-disabled completion evaluation must not call textgen")
+            },
+        )
+        .unwrap();
+        assert_eq!(processed, 0);
+        let events = drain_subscription(&mut receiver);
+        assert!(run_upserted_for(&events, "run-eval-defer-pub").is_empty());
+        assert_eq!(run_result(&conn, "run-eval-defer-pub"), None);
+
+        record_completion_evaluation(
+            &conn,
+            "run-eval-missing-pub",
+            &json!({"stopMatched": false, "confidence": 0.0, "reason": "none"}),
+            false,
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+        let events = drain_subscription(&mut receiver);
+        assert!(run_upserted_for(&events, "run-eval-missing-pub").is_empty());
+    }
+
+    #[test]
+    fn dispatch_start_and_failure_publish_only_after_durable_writes() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-dispatch-pub", "standalone", None);
+        insert_deferred_run(
+            &conn,
+            "run-dispatch-start-pub",
+            "auto-dispatch-pub",
+            "pending",
+            now,
+            Some("2026-06-16T10:00:10.000Z"),
+            now,
+        );
+        set_run_snapshot_provider_options(&conn, "run-dispatch-start-pub", now);
+        let mut receiver = crate::automation::subscribe_events();
+        mark_run_started(
+            &conn,
+            "run-dispatch-start-pub",
+            "run-dispatch-start-pub-thread",
+            "run-dispatch-start-pub-message",
+            Some("run-dispatch-start-pub-thread-create"),
+            "run-dispatch-start-pub-turn",
+            now,
+        )
+        .unwrap();
+        let events = drain_subscription(&mut receiver);
+        let upserts = run_upserted_for(&events, "run-dispatch-start-pub");
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0]["run"]["status"], json!("running"));
+        assert_eq!(upserts[0]["run"]["startedAt"], json!(now));
+        assert_eq!(upserts[0]["run"]["deferredUntil"], Value::Null);
+        assert!(
+            upserts[0]["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+        assert!(!should_wake_scheduler(&upserts[0]));
+
+        insert_deferred_run(
+            &conn,
+            "run-dispatch-cancelled-pub",
+            "auto-dispatch-pub",
+            "cancelled",
+            now,
+            None,
+            now,
+        );
+        assert!(
+            mark_run_started(
+                &conn,
+                "run-dispatch-cancelled-pub",
+                "run-dispatch-cancelled-pub-thread",
+                "run-dispatch-cancelled-pub-message",
+                Some("run-dispatch-cancelled-pub-thread-create"),
+                "run-dispatch-cancelled-pub-turn",
+                now,
+            )
+            .is_err()
+        );
+        let events = drain_subscription(&mut receiver);
+        assert!(run_upserted_for(&events, "run-dispatch-cancelled-pub").is_empty());
+
+        insert_definition(&conn, "auto-dispatch-fail-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions SET stop_after_consecutive_failures = 1 \
+             WHERE automation_id = 'auto-dispatch-fail-pub'",
+            [],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-dispatch-fail-pub",
+            "auto-dispatch-fail-pub",
+            "pending",
+            now,
+            None,
+            now,
+        );
+        set_run_snapshot_provider_options(&conn, "run-dispatch-fail-pub", now);
+        mark_run_dispatch_failed(&conn, "run-dispatch-fail-pub", "boom", now).unwrap();
+        let events = drain_subscription(&mut receiver);
+        let upserts = run_upserted_for(&events, "run-dispatch-fail-pub");
+        assert_eq!(upserts.len(), 1);
+        let event = &upserts[0];
+        assert_eq!(event["run"]["status"], json!("failed"));
+        assert_eq!(
+            event["run"]["result"]["summary"],
+            json!("boom\n\nAutomation was stopped after 1 consecutive failed runs.")
+        );
+        assert!(
+            event["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+        assert_eq!(
+            event["run"]["result"],
+            run_result(&conn, "run-dispatch-fail-pub").unwrap()
+        );
+        assert!(!should_wake_scheduler(event));
+
+        insert_deferred_run(
+            &conn,
+            "run-dispatch-terminal-pub",
+            "auto-dispatch-fail-pub",
+            "succeeded",
+            now,
+            None,
+            now,
+        );
+        mark_run_dispatch_failed(&conn, "run-dispatch-terminal-pub", "late", now).unwrap();
+        let events = drain_subscription(&mut receiver);
+        assert!(run_upserted_for(&events, "run-dispatch-terminal-pub").is_empty());
+    }
+
+    #[test]
+    fn scheduled_occurrence_publishes_only_after_commit_and_not_on_rollback() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-fire-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"interval\",\"everySeconds\":300}', next_run_at = ?1 \
+             WHERE automation_id = 'auto-fire-pub'",
+            params![now],
+        )
+        .unwrap();
+        let automation = load_automation_any(&conn, "auto-fire-pub").unwrap();
+        let settings = provider_enabled_settings();
+        let mut receiver = crate::automation::subscribe_events();
+        let job = fire_occurrence_on(&conn, &automation, now, &settings, "install-salt")
+            .unwrap()
+            .expect("due occurrence dispatches");
+        let events = drain_subscription(&mut receiver);
+        let upserts = run_upserted_for(&events, &job.run_id);
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0]["run"]["automationId"], json!("auto-fire-pub"));
+        assert_eq!(upserts[0]["run"]["projectId"], json!("project-1"));
+        assert_eq!(upserts[0]["run"]["status"], json!("pending"));
+        assert_eq!(upserts[0]["run"]["scheduledFor"], json!(now));
+        assert!(!should_wake_scheduler(&upserts[0]));
+        let stored_status: String = conn
+            .query_row(
+                "SELECT status FROM automation_runs WHERE run_id = ?1",
+                params![job.run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_status, "pending");
+
+        insert_definition(&conn, "auto-fire-skip-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"interval\",\"everySeconds\":300}', \
+                 misfire_policy = 'skip', next_run_at = '2026-06-16T10:05:00.000Z' \
+             WHERE automation_id = 'auto-fire-skip-pub'",
+            [],
+        )
+        .unwrap();
+        let automation = load_automation_any(&conn, "auto-fire-skip-pub").unwrap();
+        let missed_now = "2026-06-16T10:11:00.000Z";
+        assert!(fire_occurrence_on(&conn, &automation, missed_now, &settings, "install-salt")
+            .unwrap()
+            .is_none());
+        let run_id: String = conn
+            .query_row(
+                "SELECT run_id FROM automation_runs WHERE automation_id = 'auto-fire-skip-pub'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let events = drain_subscription(&mut receiver);
+        let upserts = run_upserted_for(&events, &run_id);
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0]["run"]["status"], json!("skipped"));
+        assert_eq!(
+            upserts[0]["run"]["result"]["outcome"],
+            json!("no-findings")
+        );
+        assert!(!should_wake_scheduler(&upserts[0]));
+
+        insert_definition(&conn, "auto-fire-once-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"once\",\"runAt\":\"2026-06-16T10:00:15.000Z\"}', \
+                 next_run_at = '2026-06-16T10:00:15.000Z' \
+             WHERE automation_id = 'auto-fire-once-pub'",
+            [],
+        )
+        .unwrap();
+        let automation = load_automation_any(&conn, "auto-fire-once-pub").unwrap();
+        assert!(
+            fire_occurrence_on(
+                &conn,
+                &automation,
+                "2026-06-16T10:00:15.000Z",
+                &provider_disabled_settings(),
+                "install-salt",
+            )
+            .unwrap()
+            .is_none()
+        );
+        let run_id: String = conn
+            .query_row(
+                "SELECT run_id FROM automation_runs WHERE automation_id = 'auto-fire-once-pub'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let events = drain_subscription(&mut receiver);
+        let upserts = run_upserted_for(&events, &run_id);
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0]["run"]["status"], json!("pending"));
+        assert_eq!(
+            upserts[0]["run"]["deferredUntil"],
+            json!(retry_after_now("2026-06-16T10:00:15.000Z"))
+        );
+        assert!(should_wake_scheduler(&upserts[0]));
+
+        insert_definition(&conn, "auto-fire-rollback-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"interval\",\"everySeconds\":300}', \
+                 max_iterations = 0, next_run_at = ?1 \
+             WHERE automation_id = 'auto-fire-rollback-pub'",
+            params![now],
+        )
+        .unwrap();
+        let automation = load_automation_any(&conn, "auto-fire-rollback-pub").unwrap();
+        assert!(
+            fire_occurrence_on(
+                &conn,
+                &automation,
+                now,
+                &provider_disabled_settings(),
+                "install-salt",
+            )
+            .unwrap()
+            .is_none()
+        );
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automation_runs WHERE automation_id = 'auto-fire-rollback-pub'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        let events = drain_subscription(&mut receiver);
+        assert!(
+            !events.iter().any(|event| {
+                event["type"] == json!("run-upserted")
+                    && event["run"]["automationId"] == json!("auto-fire-rollback-pub")
+            }),
+            "rolled-back claim must not publish a run-upserted event"
+        );
+    }
+
+    #[test]
+    fn reconcile_transition_publishes_after_status_write_and_terminal_runs_stay_quiet() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-reconcile-pub", "standalone", None);
+        insert_deferred_run(
+            &conn,
+            "run-reconcile-pub",
+            "auto-reconcile-pub",
+            "running",
+            now,
+            None,
+            now,
+        );
+        conn.execute(
+            "UPDATE automation_runs SET turn_id = 'turn-reconcile-pub', thread_id = 'thread-reconcile-pub' \
+             WHERE run_id = 'run-reconcile-pub'",
+            [],
+        )
+        .unwrap();
+        set_run_snapshot_provider_options(&conn, "run-reconcile-pub", now);
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, started_at, completed_at) \
+             VALUES ('thread-reconcile-pub', 'turn-reconcile-pub', 'completed', ?1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+
+        let mut receiver = crate::automation::subscribe_events();
+        reconcile_active_on(&conn, now).unwrap();
+        let events = drain_subscription(&mut receiver);
+        let upserts = run_upserted_for(&events, "run-reconcile-pub");
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0]["run"]["automationId"], json!("auto-reconcile-pub"));
+        assert_eq!(upserts[0]["run"]["status"], json!("succeeded"));
+        assert_eq!(upserts[0]["run"]["finishedAt"], json!(now));
+        assert!(
+            upserts[0]["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+        assert!(!should_wake_scheduler(&upserts[0]));
+
+        reconcile_active_on(&conn, now).unwrap();
+        let events = drain_subscription(&mut receiver);
+        assert!(run_upserted_for(&events, "run-reconcile-pub").is_empty());
+
+        insert_definition(&conn, "auto-reconcile-orphan-pub", "standalone", None);
+        insert_deferred_run(
+            &conn,
+            "run-reconcile-orphan-pub",
+            "auto-reconcile-orphan-pub",
+            "pending",
+            now,
+            None,
+            now,
+        );
+        conn.execute(
+            "UPDATE automation_runs SET created_at = '2000-01-01T00:00:00.000Z', \
+                                        updated_at = '2000-01-01T00:00:00.000Z' \
+             WHERE run_id = 'run-reconcile-orphan-pub'",
+            [],
+        )
+        .unwrap();
+        reconcile_active_on(&conn, now).unwrap();
+        let events = drain_subscription(&mut receiver);
+        let upserts = run_upserted_for(&events, "run-reconcile-orphan-pub");
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0]["run"]["status"], json!("interrupted"));
+        assert_eq!(
+            upserts[0]["run"]["error"],
+            json!("Automation run was interrupted during recovery.")
+        );
+        assert_eq!(upserts[0]["run"]["finishedAt"], json!(now));
     }
 }
