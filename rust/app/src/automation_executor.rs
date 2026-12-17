@@ -1,6 +1,7 @@
 //! Automation execution engine, lean slice of upstream AutomationService:
-//! a 60s scheduler pass that fires due occurrences and a reconcile pass that
-//! settles run rows from turn state. Crash-safety comes from the storage
+//! a scheduler loop that fires due occurrences and settles run rows from turn
+//! state, computing its next wait from the earliest scheduled or deferred due
+//! time and waking early for automation stream events. Crash-safety comes from the storage
 //! primitives upstream designed: occurrence dedupe via INSERT OR IGNORE on
 //! (automation_id, scheduled_for), and the schedule advance is transactional
 //! with run creation, so a crash can never duplicate or silently skip an
@@ -10,9 +11,11 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::automation::{
     AutomationDefinitionData, DEF_LOAD_COLS, HEARTBEAT_DEFER_RETRY_MS,
@@ -112,23 +115,172 @@ pub fn start() {
             enqueue_pending_completion_evaluations_pass(&settings_queue);
         }
     });
+    let interval_ms = scheduler_interval_ms();
+    let events = crate::automation::subscribe_events();
+    // Capacity one collapses duplicate wakeups: one pending wakeup is enough.
+    let (wake_tx, wake_rx) = mpsc::channel::<()>(1);
+    tokio::spawn(forward_wakeups(events, wake_tx));
+    let pass_queue = Arc::clone(&completion_queue);
     tokio::spawn(async move {
-        // First pass shortly after boot so due occurrences do not wait a full
-        // interval; afterwards the upstream 60s cadence. The interval is a
-        // test-only knob so the parity gate can exercise the full fire ->
-        // reconcile cycle in seconds rather than minutes.
-        let interval_ms: u64 = std::env::var("SYNARA_AUTOMATION_TICK_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(60_000);
-        tokio::time::sleep(std::time::Duration::from_millis(interval_ms.min(5_000))).await;
-        loop {
-            if let Err(e) = tick(&completion_queue) {
-                eprintln!("automation scheduler tick failed: {}", e.0);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
-        }
+        // Upstream runs a pass immediately, then waits up to the scheduler
+        // interval for the earliest scheduled or deferred due time; an
+        // automation event can wake the sleep early. The interval is a
+        // test-only knob so the parity gate can exercise the full
+        // fire -> reconcile cycle in seconds rather than minutes.
+        run_scheduler_loop(
+            wake_rx,
+            move || {
+                if let Err(e) = tick(&pass_queue) {
+                    eprintln!("automation scheduler tick failed: {}", e.0);
+                }
+            },
+            move || {
+                let next_run_at = earliest_next_run_at();
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                Duration::from_millis(scheduler_delay_ms(
+                    interval_ms,
+                    next_run_at.as_deref(),
+                    now_ms,
+                ))
+            },
+        )
+        .await;
     });
+}
+
+const SCHEDULER_DEFAULT_INTERVAL_MS: u64 = 60_000;
+const SCHEDULER_MIN_DELAY_MS: i64 = 1_000;
+
+async fn forward_wakeups(mut events: broadcast::Receiver<Value>, wake_tx: mpsc::Sender<()>) {
+    loop {
+        match events.recv().await {
+            Ok(event) => {
+                if should_wake_scheduler(&event) {
+                    let _ = wake_tx.try_send(());
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                // Upstream's event stream is unbounded; a bounded broadcast
+                // can drop wake events, so treat lag as a conservative wake.
+                let _ = wake_tx.try_send(());
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+fn scheduler_interval_ms() -> u64 {
+    std::env::var("SYNARA_AUTOMATION_TICK_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(SCHEDULER_DEFAULT_INTERVAL_MS)
+        .max(1)
+}
+
+/// Upstream `shouldWakeScheduler`: definition changes can make an earlier
+/// occurrence due, and run upserts carrying a deferred retry or a recorded
+/// completion evaluation unblock deferred and completion-gated work.
+fn should_wake_scheduler(event: &Value) -> bool {
+    match event.get("type").and_then(Value::as_str) {
+        Some("definition-upserted") | Some("definition-deleted") => true,
+        Some("run-upserted") => {
+            let Some(run) = event.get("run") else {
+                return false;
+            };
+            let deferred = run
+                .get("deferredUntil")
+                .is_some_and(|value| !value.is_null());
+            let completion_evaluation = run
+                .get("result")
+                .and_then(|result| result.get("completionEvaluation"))
+                .is_some();
+            deferred || completion_evaluation
+        }
+        _ => false,
+    }
+}
+
+/// Upstream `nextDelayMs`: cap the delay at the scheduler interval, floor it
+/// at one second, and fall back to the interval when the earliest due time is
+/// absent or unparseable.
+fn scheduler_delay_ms(interval_ms: u64, next_run_at: Option<&str>, now_ms: i64) -> u64 {
+    let interval_ms = interval_ms.max(1);
+    let Some(next_run_ms) = next_run_at.and_then(parse_iso_ms_opt) else {
+        return interval_ms;
+    };
+    let due_in_ms = next_run_ms
+        .saturating_sub(now_ms)
+        .max(SCHEDULER_MIN_DELAY_MS) as u64;
+    due_in_ms.min(interval_ms)
+}
+
+/// Upstream `getEarliestNextRunAt`: the earliest enabled definition's
+/// `next_run_at` (heartbeats with a pending deferred run are owned by the
+/// deferred scan) combined with pending deferred runs on enabled definitions.
+/// Hubs are enabled in all builds upstream, so the repository's
+/// `excludeProjectManaged` filter is always off and does not apply here.
+fn earliest_next_run_at_on(conn: &rusqlite::Connection) -> Result<Option<String>, WsErr> {
+    conn.query_row(
+        "SELECT candidates.next_run_at FROM ( \
+           SELECT definitions.next_run_at AS next_run_at \
+           FROM automation_definitions definitions \
+           WHERE definitions.enabled = 1 \
+             AND definitions.archived_at IS NULL \
+             AND definitions.next_run_at IS NOT NULL \
+             AND NOT ( \
+               definitions.mode = 'heartbeat' \
+               AND EXISTS ( \
+                 SELECT 1 FROM automation_runs deferred_runs \
+                 WHERE deferred_runs.automation_id = definitions.automation_id \
+                   AND deferred_runs.status = 'pending' \
+                   AND deferred_runs.deferred_until IS NOT NULL \
+               ) \
+             ) \
+           UNION ALL \
+           SELECT runs.deferred_until AS next_run_at \
+           FROM automation_runs runs \
+           INNER JOIN automation_definitions definitions \
+             ON definitions.automation_id = runs.automation_id \
+           WHERE runs.status = 'pending' \
+             AND runs.deferred_until IS NOT NULL \
+             AND definitions.enabled = 1 \
+             AND definitions.archived_at IS NULL \
+         ) candidates \
+         ORDER BY candidates.next_run_at ASC \
+         LIMIT 1",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| err(format!("automation next run scan: {e}")))
+}
+
+fn earliest_next_run_at() -> Option<String> {
+    let conn = open_state_rw().ok()?;
+    earliest_next_run_at_on(&conn).ok().flatten()
+}
+
+async fn sleep_or_wake(delay: Duration, wake_rx: &mut mpsc::Receiver<()>) {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {}
+        received = wake_rx.recv() => {
+            if received.is_none() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
+async fn run_scheduler_loop<F, G>(mut wake_rx: mpsc::Receiver<()>, mut run_pass: F, mut next_delay: G)
+where
+    F: FnMut(),
+    G: FnMut() -> Duration,
+{
+    loop {
+        run_pass();
+        let delay = next_delay();
+        sleep_or_wake(delay, &mut wake_rx).await;
+    }
 }
 
 /// Upstream scheduler pass: reconcile active runs first, then run the
@@ -5253,5 +5405,369 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn scheduler_wake_filter_matches_upstream_event_shapes() {
+        assert!(should_wake_scheduler(&json!({
+            "type": "definition-upserted",
+            "definition": {"id": "auto-1"}
+        })));
+        assert!(should_wake_scheduler(&json!({
+            "type": "definition-deleted",
+            "automationId": "auto-1"
+        })));
+        assert!(should_wake_scheduler(&json!({
+            "type": "run-upserted",
+            "run": {"deferredUntil": "2026-06-16T10:00:15.000Z"}
+        })));
+        assert!(should_wake_scheduler(&json!({
+            "type": "run-upserted",
+            "run": {
+                "deferredUntil": null,
+                "result": {"completionEvaluation": {"stopMatched": false}}
+            }
+        })));
+        assert!(should_wake_scheduler(&json!({
+            "type": "run-upserted",
+            "run": {"result": {"completionEvaluation": null}}
+        })));
+        assert!(!should_wake_scheduler(&json!({
+            "type": "run-upserted",
+            "run": {"deferredUntil": null}
+        })));
+        assert!(!should_wake_scheduler(&json!({
+            "type": "run-upserted",
+            "run": {"result": {"outcome": "no-findings"}}
+        })));
+        assert!(!should_wake_scheduler(&json!({
+            "type": "run-upserted",
+            "run": {"result": null}
+        })));
+        assert!(!should_wake_scheduler(&json!({"type": "run-upserted"})));
+        assert!(!should_wake_scheduler(&json!({
+            "type": "snapshot",
+            "definitions": []
+        })));
+        assert!(!should_wake_scheduler(&Value::Null));
+        assert!(!should_wake_scheduler(&json!({"type": 7})));
+    }
+
+    #[test]
+    fn scheduler_delay_matches_upstream_next_delay_semantics() {
+        let now_ms = parse_iso_ms_opt("2026-06-16T10:00:00.000Z").unwrap();
+        assert_eq!(scheduler_delay_ms(60_000, None, now_ms), 60_000);
+        assert_eq!(
+            scheduler_delay_ms(60_000, Some("not-a-date"), now_ms),
+            60_000
+        );
+        assert_eq!(
+            scheduler_delay_ms(60_000, Some("2026-06-16T10:00:45.000Z"), now_ms),
+            45_000
+        );
+        assert_eq!(
+            scheduler_delay_ms(60_000, Some("2026-06-16T10:05:00.000Z"), now_ms),
+            60_000
+        );
+        assert_eq!(
+            scheduler_delay_ms(60_000, Some("2026-06-16T09:59:00.000Z"), now_ms),
+            1_000
+        );
+        assert_eq!(
+            scheduler_delay_ms(60_000, Some("2026-06-16T10:00:00.000Z"), now_ms),
+            1_000
+        );
+        assert_eq!(
+            scheduler_delay_ms(60_000, Some("2026-06-16T10:00:00.500Z"), now_ms),
+            1_000
+        );
+        // A test interval below the one-second floor still caps the delay.
+        assert_eq!(
+            scheduler_delay_ms(200, Some("2026-06-16T10:00:05.000Z"), now_ms),
+            200
+        );
+        assert_eq!(
+            scheduler_delay_ms(200, Some("2026-06-16T09:00:00.000Z"), now_ms),
+            200
+        );
+        assert_eq!(scheduler_delay_ms(0, None, now_ms), 1);
+    }
+
+    #[test]
+    fn earliest_next_run_at_matches_upstream_repository_selection() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-enabled", "standalone", None);
+        set_definition_due(&conn, "auto-enabled", "2026-06-16T10:30:00.000Z");
+        insert_definition(&conn, "auto-disabled", "standalone", None);
+        set_definition_due(&conn, "auto-disabled", "2026-06-16T10:05:00.000Z");
+        conn.execute(
+            "UPDATE automation_definitions SET enabled = 0 WHERE automation_id = 'auto-disabled'",
+            [],
+        )
+        .unwrap();
+        insert_definition(&conn, "auto-archived", "standalone", None);
+        set_definition_due(&conn, "auto-archived", "2026-06-16T10:06:00.000Z");
+        conn.execute(
+            "UPDATE automation_definitions SET archived_at = ?1 \
+             WHERE automation_id = 'auto-archived'",
+            params![now],
+        )
+        .unwrap();
+        assert_eq!(
+            earliest_next_run_at_on(&conn).unwrap().as_deref(),
+            Some("2026-06-16T10:30:00.000Z")
+        );
+
+        // A heartbeat with a pending deferred run is owned by the deferred
+        // scan; its retry later than the enabled definition does not win.
+        insert_definition(&conn, "auto-heartbeat", "heartbeat", Some("hb-thread"));
+        set_definition_due(&conn, "auto-heartbeat", "2026-06-16T10:10:00.000Z");
+        insert_deferred_run(
+            &conn,
+            "run-hb-deferred",
+            "auto-heartbeat",
+            "pending",
+            "2026-06-16T10:10:00.000Z",
+            Some("2026-06-16T10:45:00.000Z"),
+            now,
+        );
+        assert_eq!(
+            earliest_next_run_at_on(&conn).unwrap().as_deref(),
+            Some("2026-06-16T10:30:00.000Z")
+        );
+
+        // A pending deferred run contributes its retry time even when its own
+        // definition still has a later next_run_at.
+        insert_deferred_run(
+            &conn,
+            "run-enabled-deferred",
+            "auto-enabled",
+            "pending",
+            now,
+            Some("2026-06-16T10:20:00.000Z"),
+            now,
+        );
+        assert_eq!(
+            earliest_next_run_at_on(&conn).unwrap().as_deref(),
+            Some("2026-06-16T10:20:00.000Z")
+        );
+
+        insert_deferred_run(
+            &conn,
+            "run-finished-deferred",
+            "auto-enabled",
+            "succeeded",
+            now,
+            Some("2026-06-16T10:02:00.000Z"),
+            now,
+        );
+        insert_deferred_run(
+            &conn,
+            "run-pending-no-defer",
+            "auto-enabled",
+            "pending",
+            now,
+            None,
+            now,
+        );
+        assert_eq!(
+            earliest_next_run_at_on(&conn).unwrap().as_deref(),
+            Some("2026-06-16T10:20:00.000Z")
+        );
+
+        // Once the heartbeat's deferred run is no longer pending, its earlier
+        // definition time enters the candidates.
+        conn.execute(
+            "UPDATE automation_runs SET status = 'succeeded' WHERE run_id = 'run-hb-deferred'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            earliest_next_run_at_on(&conn).unwrap().as_deref(),
+            Some("2026-06-16T10:10:00.000Z")
+        );
+
+        conn.execute(
+            "UPDATE automation_definitions SET enabled = 0 WHERE automation_id = 'auto-heartbeat'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            earliest_next_run_at_on(&conn).unwrap().as_deref(),
+            Some("2026-06-16T10:20:00.000Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_loop_wakes_long_sleep_and_collapses_duplicate_wakeups() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (wake_tx, wake_rx) = mpsc::channel::<()>(1);
+        let (pass_tx, mut pass_rx) = mpsc::unbounded_channel::<()>();
+        let passes = Arc::new(AtomicUsize::new(0));
+        let passes_for_loop = Arc::clone(&passes);
+        let loop_handle = tokio::spawn(run_scheduler_loop(
+            wake_rx,
+            move || {
+                passes_for_loop.fetch_add(1, Ordering::SeqCst);
+                let _ = pass_tx.send(());
+            },
+            || Duration::from_secs(3_600),
+        ));
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            pass_rx.recv().await.expect("first pass");
+            assert_eq!(passes.load(Ordering::SeqCst), 1);
+
+            // Duplicate wakeups while sleeping collapse into one pending wake.
+            assert!(wake_tx.try_send(()).is_ok());
+            assert!(matches!(
+                wake_tx.try_send(()),
+                Err(mpsc::error::TrySendError::Full(()))
+            ));
+            pass_rx.recv().await.expect("woken pass");
+            assert_eq!(passes.load(Ordering::SeqCst), 2);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                passes.load(Ordering::SeqCst),
+                2,
+                "duplicate wakeups must collapse to one wake"
+            );
+
+            wake_tx.try_send(()).unwrap();
+            pass_rx.recv().await.expect("second woken pass");
+            assert_eq!(passes.load(Ordering::SeqCst), 3);
+        })
+        .await;
+        loop_handle.abort();
+        outcome.expect("scheduler loop wake race timed out");
+    }
+
+    #[tokio::test]
+    async fn scheduler_loop_wakes_on_upsert_and_delete_events() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (event_tx, event_rx) = broadcast::channel::<Value>(16);
+        let (wake_tx, wake_rx) = mpsc::channel::<()>(1);
+        let forwarder = tokio::spawn(forward_wakeups(event_rx, wake_tx));
+        let (pass_tx, mut pass_rx) = mpsc::unbounded_channel::<()>();
+        let passes = Arc::new(AtomicUsize::new(0));
+        let passes_for_loop = Arc::clone(&passes);
+        let loop_handle = tokio::spawn(run_scheduler_loop(
+            wake_rx,
+            move || {
+                passes_for_loop.fetch_add(1, Ordering::SeqCst);
+                let _ = pass_tx.send(());
+            },
+            || Duration::from_secs(3_600),
+        ));
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            pass_rx.recv().await.expect("first pass");
+            assert_eq!(passes.load(Ordering::SeqCst), 1);
+
+            event_tx
+                .send(json!({"type": "snapshot", "definitions": []}))
+                .unwrap();
+            event_tx
+                .send(json!({
+                    "type": "run-upserted",
+                    "run": {"deferredUntil": null}
+                }))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                passes.load(Ordering::SeqCst),
+                1,
+                "unrelated automation events must not wake the scheduler"
+            );
+
+            event_tx
+                .send(json!({
+                    "type": "definition-upserted",
+                    "definition": {"id": "auto-1"}
+                }))
+                .unwrap();
+            pass_rx.recv().await.expect("definition-upserted wake");
+            assert_eq!(passes.load(Ordering::SeqCst), 2);
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            event_tx
+                .send(json!({
+                    "type": "definition-deleted",
+                    "automationId": "auto-1"
+                }))
+                .unwrap();
+            pass_rx.recv().await.expect("definition-deleted wake");
+            assert_eq!(passes.load(Ordering::SeqCst), 3);
+        })
+        .await;
+        loop_handle.abort();
+        forwarder.abort();
+        outcome.expect("scheduler event wake timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scheduler_loop_never_overlaps_passes() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let (wake_tx, wake_rx) = mpsc::channel::<()>(1);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let passes = Arc::new(AtomicUsize::new(0));
+        let active_for_loop = Arc::clone(&active);
+        let max_active_for_loop = Arc::clone(&max_active);
+        let passes_for_loop = Arc::clone(&passes);
+        let block_first = Arc::new(AtomicBool::new(true));
+        let block_first_for_loop = Arc::clone(&block_first);
+        let loop_handle = tokio::spawn(run_scheduler_loop(
+            wake_rx,
+            move || {
+                let now_active = active_for_loop.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active_for_loop.fetch_max(now_active, Ordering::SeqCst);
+                passes_for_loop.fetch_add(1, Ordering::SeqCst);
+                let _ = entered_tx.send(());
+                if block_first_for_loop.swap(false, Ordering::SeqCst) {
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                }
+                active_for_loop.fetch_sub(1, Ordering::SeqCst);
+            },
+            || Duration::from_secs(3_600),
+        ));
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("first pass started");
+            // Wakeups queued during an active pass collapse into one pending wake.
+            assert!(wake_tx.try_send(()).is_ok());
+            assert!(matches!(
+                wake_tx.try_send(()),
+                Err(mpsc::error::TrySendError::Full(()))
+            ));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(passes.load(Ordering::SeqCst), 1);
+            assert_eq!(active.load(Ordering::SeqCst), 1);
+
+            release_tx.send(()).unwrap();
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("queued wake runs one follow-up pass");
+            assert_eq!(passes.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                max_active.load(Ordering::SeqCst),
+                1,
+                "scheduler passes must never overlap"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                passes.load(Ordering::SeqCst),
+                2,
+                "queued duplicate wakeups must collapse to one follow-up pass"
+            );
+        })
+        .await;
+        loop_handle.abort();
+        outcome.expect("scheduler loop non-overlap watch timed out");
     }
 }
