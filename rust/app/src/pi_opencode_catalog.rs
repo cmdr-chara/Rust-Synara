@@ -1360,14 +1360,76 @@ impl Drop for PiAuthLockGuard {
     }
 }
 
+fn js_json_provider_lookup(root: &Value, provider: &str) -> Option<Value> {
+    match root {
+        Value::Object(map) => map.get(provider).cloned(),
+        Value::Array(items) => {
+            if provider == "length" {
+                Some(json!(items.len()))
+            } else {
+                js_json_index(provider).and_then(|index| items.get(index).cloned())
+            }
+        }
+        Value::String(text) => {
+            if provider == "length" {
+                Some(json!(text.encode_utf16().count()))
+            } else {
+                js_json_index(provider).and_then(|index| {
+                    text.encode_utf16()
+                        .nth(index)
+                        .map(|unit| Value::String(String::from_utf16_lossy(&[unit])))
+                })
+            }
+        }
+        Value::Number(_) | Value::Bool(_) | Value::Null => None,
+    }
+}
+
+fn js_json_index(key: &str) -> Option<usize> {
+    if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if key.len() > 1 && key.starts_with('0') {
+        return None;
+    }
+    key.parse::<usize>().ok()
+}
+
+fn js_json_spread(root: &Value) -> serde_json::Map<String, Value> {
+    match root {
+        Value::Object(map) => map.clone(),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (index.to_string(), item.clone()))
+            .collect(),
+        Value::String(text) => text
+            .encode_utf16()
+            .enumerate()
+            .map(|(index, unit)| {
+                (
+                    index.to_string(),
+                    Value::String(String::from_utf16_lossy(&[unit])),
+                )
+            })
+            .collect(),
+        Value::Number(_) | Value::Bool(_) | Value::Null => serde_json::Map::new(),
+    }
+}
+
 /// Match Pi 1.4.0 `AuthStorage.modify`: serialized read-modify-write of one
 /// provider entry from disk (never the cached snapshot). The cross-process
 /// auth.json.lock directory is held across the read/modify/write and released
 /// on every exit path; release failures are ignored like the async
 /// `withLockAsync` finally block. Returning `None` from `modify` leaves the
-/// file untouched and resolves with the current entry. A successful write
-/// preserves all other providers/root fields and invalidates the cached
-/// revision so the next `readLatestData` reloads from disk.
+/// file untouched, refreshes the cached data and revision from disk, and
+/// resolves with the current entry. A successful write preserves all other
+/// providers/root fields and invalidates the cached revision so the next
+/// `readLatestData` reloads from disk. Like upstream, only a `null` root
+/// rejects before the modifier; arrays and primitives are accepted and merge
+/// through JavaScript object-spread semantics. Upstream's `AbortSignal`
+/// option is not representable here, so there is no cancellation point
+/// between lock acquisition, the modifier, and the write.
 fn modify_auth_credential_with_lock_options<F>(
     path: &std::path::Path,
     provider: &str,
@@ -1387,16 +1449,17 @@ where
         lock.ensure_not_compromised()?;
         let content = read_auth_file_content(path)?;
         let parsed = parse_auth_file_content(&content)?;
-        let Value::Object(mut current_data) = parsed else {
+        if parsed.is_null() {
             return Err(());
-        };
-        let current_credential = current_data.get(provider).cloned();
+        }
+        let current_credential = js_json_provider_lookup(&parsed, provider);
         let modify_result = modify(current_credential.as_ref())?;
         lock.ensure_not_compromised()?;
         match modify_result {
             Some(next_value) => {
-                current_data.insert(provider.to_string(), next_value.clone());
-                let merged = Value::Object(current_data);
+                let mut merged_data = js_json_spread(&parsed);
+                merged_data.insert(provider.to_string(), next_value.clone());
+                let merged = Value::Object(merged_data);
                 let serialized = serde_json::to_string_pretty(&merged).map_err(|_| ())?;
                 lock.ensure_not_compromised()?;
                 write_credential_atomic(path, &serialized).map_err(|_| ())?;
@@ -1406,8 +1469,8 @@ where
             }
             None => {
                 let loaded_revision = auth_file_revision(path);
-                update_auth_snapshot(path, Value::Object(current_data), loaded_revision);
                 lock.ensure_not_compromised()?;
+                update_auth_snapshot(path, parsed, loaded_revision);
                 Ok(current_credential)
             }
         }
@@ -6701,6 +6764,397 @@ mod tests {
             "compromised release must leave the newer holder's lock in place"
         );
         remove_lock_dir_with_retry(&lock_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modify_noop_refreshes_read_state_and_write_invalidates_revision() {
+        let dir = temp_auth_dir("pi-auth-modify-cache");
+        let auth_path = dir.join("auth.json");
+        std::fs::write(
+            &auth_path,
+            json!({
+                "opencode": {"type": "api_key", "key": "seed"},
+                "other": {"type": "api_key", "key": "keep"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            stored_auth_credential(&dir, "opencode").unwrap()["key"],
+            "seed"
+        );
+
+        // Another writer replaces the file. A no-op modify reads disk under
+        // the lock and refreshes cached data and revision without writing.
+        let disk_before = json!({
+            "opencode": {"type": "api_key", "key": "disk-fresh"},
+            "other": {"type": "api_key", "key": "keep"}
+        });
+        std::fs::write(&auth_path, disk_before.to_string()).unwrap();
+        let disk_revision = auth_file_revision(&auth_path);
+        let result = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "opencode",
+            |current| {
+                assert_eq!(current.unwrap()["key"], "disk-fresh");
+                Ok(None)
+            },
+            auth_lock_test_options(100),
+        )
+        .expect("no-op modify")
+        .expect("current credential");
+        assert_eq!(result["key"], "disk-fresh");
+        assert_eq!(
+            std::fs::read_to_string(&auth_path).unwrap(),
+            disk_before.to_string()
+        );
+        {
+            let snapshots = AUTH_FILE_SNAPSHOTS.lock().unwrap();
+            let entry = snapshots.get(&auth_path).expect("snapshot");
+            assert_eq!(entry.data["opencode"]["key"], "disk-fresh");
+            assert_eq!(entry.data["other"]["key"], "keep");
+            assert_eq!(entry.revision, disk_revision);
+        }
+
+        // A write invalidates the cached revision and persists other providers.
+        let written = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "opencode",
+            |current| {
+                assert_eq!(current.unwrap()["key"], "disk-fresh");
+                Ok(Some(json!({"type": "api_key", "key": "written"})))
+            },
+            auth_lock_test_options(100),
+        )
+        .expect("write modify")
+        .expect("new credential");
+        assert_eq!(written["key"], "written");
+        assert!(!pi_auth_lock_path(&auth_path).exists());
+        {
+            let snapshots = AUTH_FILE_SNAPSHOTS.lock().unwrap();
+            let entry = snapshots.get(&auth_path).expect("snapshot");
+            assert_eq!(entry.data["opencode"]["key"], "written");
+            assert_eq!(entry.data["other"]["key"], "keep");
+            assert!(
+                entry.revision.is_none(),
+                "write must invalidate the cached revision"
+            );
+        }
+        assert_eq!(
+            stored_auth_credential(&dir, "opencode").unwrap()["key"],
+            "written"
+        );
+        {
+            let snapshots = AUTH_FILE_SNAPSHOTS.lock().unwrap();
+            let entry = snapshots.get(&auth_path).expect("snapshot");
+            assert_eq!(entry.revision, auth_file_revision(&auth_path));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_reload_waits_for_modify_lock_and_shares_written_snapshot() {
+        let dir = temp_auth_dir("pi-auth-modify-overlap");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+        std::fs::write(
+            &auth_path,
+            json!({
+                "opencode": {"type": "api_key", "key": "seed"},
+                "other": {"type": "api_key", "key": "keep"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            stored_auth_credential(&dir, "opencode").unwrap()["key"],
+            "seed"
+        );
+
+        // A file revision change is pending while the modifier acquires the
+        // cross-process lock.
+        std::fs::write(
+            &auth_path,
+            json!({
+                "opencode": {"type": "api_key", "key": "pending"},
+                "other": {"type": "api_key", "key": "keep"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let modify_dir = dir.clone();
+        let modifier = std::thread::spawn(move || {
+            modify_auth_credential_with_lock_options(
+                &modify_dir.join("auth.json"),
+                "opencode",
+                |current| {
+                    assert_eq!(current.unwrap()["key"], "pending");
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(Some(json!({"type": "api_key", "key": "written"})))
+                },
+                auth_lock_test_options(5_000),
+            )
+        });
+        entered_rx.recv().unwrap();
+
+        // A reader sees the pending revision, starts the single-flight reload,
+        // and waits for the modifier's cross-process lock.
+        let reader_dir = dir.clone();
+        let reader = std::thread::spawn(move || stored_auth_credential(&reader_dir, "opencode"));
+        wait_for_inflight_auth_reload(&auth_path);
+
+        // A second reader joins the in-flight reload with a tight lock budget.
+        let waiter_dir = dir.clone();
+        let waiter = std::thread::spawn(move || {
+            read_stored_auth_with_options(&waiter_dir, "opencode", auth_lock_test_options(12))
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!modifier.is_finished(), "modifier still holds the lock");
+        assert!(!reader.is_finished(), "reload waits for the lock holder");
+        assert!(
+            !waiter.is_finished(),
+            "joined reload waits without acquiring the lock itself"
+        );
+        release_tx.send(()).unwrap();
+
+        let modifier_result = modifier.join().unwrap().expect("modifier result");
+        assert_eq!(modifier_result.unwrap()["key"], "written");
+        assert_eq!(reader.join().unwrap().expect("reader")["key"], "written");
+        let waiter_result = waiter.join().unwrap();
+        assert!(
+            matches!(
+                waiter_result,
+                StoredAuthRead::Credential(ref value) if value["key"] == "written"
+            ),
+            "joined reader shares the post-modify under-lock snapshot"
+        );
+        assert!(!lock_path.exists());
+
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert_eq!(persisted["opencode"]["key"], "written");
+        assert_eq!(persisted["other"]["key"], "keep");
+        {
+            let snapshots = AUTH_FILE_SNAPSHOTS.lock().unwrap();
+            let entry = snapshots.get(&auth_path).expect("snapshot");
+            assert_eq!(entry.data["opencode"]["key"], "written");
+            assert_eq!(entry.data["other"]["key"], "keep");
+            assert_eq!(entry.revision, auth_file_revision(&auth_path));
+            assert!(entry.reload.is_none(), "reload flight must settle");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modify_failures_preserve_read_state_and_file() {
+        let dir = temp_auth_dir("pi-auth-modify-failures");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+        let seeded = json!({"opencode": {"type": "api_key", "key": "seed"}});
+        std::fs::write(&auth_path, seeded.to_string()).unwrap();
+        assert_eq!(
+            stored_auth_credential(&dir, "opencode").unwrap()["key"],
+            "seed"
+        );
+        let (initial_data, initial_revision) = {
+            let snapshots = AUTH_FILE_SNAPSHOTS.lock().unwrap();
+            let entry = snapshots.get(&auth_path).expect("snapshot");
+            (entry.data.clone(), entry.revision.clone())
+        };
+
+        // Malformed JSON rejects before invoking the modifier and preserves
+        // both the file and the last valid snapshot.
+        let malformed = r#"{"opencode":"#;
+        std::fs::write(&auth_path, malformed).unwrap();
+        let mut callback_called = false;
+        let result = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "opencode",
+            |_| {
+                callback_called = true;
+                Ok(Some(json!({"type": "api_key", "key": "never"})))
+            },
+            auth_lock_test_options(100),
+        );
+        assert!(result.is_err());
+        assert!(!callback_called);
+        assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), malformed);
+        assert!(!lock_path.exists());
+
+        // A `null` root throws upstream property lookup before the modifier runs.
+        callback_called = false;
+        std::fs::write(&auth_path, "null").unwrap();
+        let result = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "opencode",
+            |_| {
+                callback_called = true;
+                Ok(Some(json!({"type": "api_key", "key": "never"})))
+            },
+            auth_lock_test_options(100),
+        );
+        assert!(result.is_err());
+        assert!(!callback_called);
+        assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), "null");
+        assert!(!lock_path.exists());
+
+        // A modifier failure leaves the file untouched and does not refresh
+        // the cached snapshot with the rejected read.
+        std::fs::write(&auth_path, seeded.to_string()).unwrap();
+        let result = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "opencode",
+            |current| {
+                assert_eq!(current.unwrap()["key"], "seed");
+                Err(())
+            },
+            auth_lock_test_options(100),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&auth_path).unwrap(),
+            seeded.to_string()
+        );
+        assert!(!lock_path.exists());
+
+        // A read failure (auth.json replaced by a directory) rejects before
+        // the modifier and preserves the cached snapshot.
+        std::fs::remove_file(&auth_path).unwrap();
+        std::fs::create_dir(&auth_path).unwrap();
+        callback_called = false;
+        let result = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "opencode",
+            |_| {
+                callback_called = true;
+                Ok(Some(json!({"type": "api_key", "key": "never"})))
+            },
+            auth_lock_test_options(100),
+        );
+        assert!(result.is_err());
+        assert!(!callback_called);
+        assert!(!lock_path.exists());
+        {
+            let snapshots = AUTH_FILE_SNAPSHOTS.lock().unwrap();
+            let entry = snapshots.get(&auth_path).expect("snapshot");
+            assert_eq!(entry.data, initial_data);
+            assert_eq!(entry.revision, initial_revision);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modify_handles_array_and_primitive_roots_like_pi_1_4_0() {
+        let dir = temp_auth_dir("pi-auth-modify-roots");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+        let element = json!({"type": "api_key", "key": "element"});
+
+        // JSON arrays expose numeric indices and `length`; ordinary provider
+        // ids read as undefined, and writes spread the array into an object.
+        std::fs::write(&auth_path, json!([element]).to_string()).unwrap();
+        let result = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "0",
+            |current| {
+                assert_eq!(current.unwrap()["key"], "element");
+                Ok(None)
+            },
+            auth_lock_test_options(100),
+        )
+        .expect("array index no-op")
+        .expect("array element");
+        assert_eq!(result["key"], "element");
+        {
+            let snapshots = AUTH_FILE_SNAPSHOTS.lock().unwrap();
+            let entry = snapshots.get(&auth_path).expect("array snapshot");
+            assert_eq!(entry.data[0]["key"], "element");
+            assert_eq!(entry.revision, auth_file_revision(&auth_path));
+        }
+        let result = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "length",
+            |current| {
+                assert_eq!(current, Some(&json!(1)));
+                Ok(None)
+            },
+            auth_lock_test_options(100),
+        )
+        .expect("array length no-op");
+        assert_eq!(result, Some(json!(1)));
+        let written = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "opencode",
+            |current| {
+                assert!(current.is_none());
+                Ok(Some(json!({"type": "api_key", "key": "from-array"})))
+            },
+            auth_lock_test_options(100),
+        )
+        .expect("array write")
+        .expect("array credential");
+        assert_eq!(written["key"], "from-array");
+        let merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert_eq!(merged["0"]["key"], "element");
+        assert_eq!(merged["opencode"]["key"], "from-array");
+        assert!(merged.get("length").is_none());
+
+        // Primitive JSON roots have no provider properties but spread into
+        // object properties when a credential is written.
+        std::fs::write(&auth_path, "\"ab\"").unwrap();
+        let result = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "length",
+            |current| {
+                assert_eq!(current, Some(&json!(2)));
+                Ok(None)
+            },
+            auth_lock_test_options(100),
+        )
+        .expect("string length no-op");
+        assert_eq!(result, Some(json!(2)));
+        let written = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "opencode",
+            |current| {
+                assert!(current.is_none());
+                Ok(Some(json!({"type": "api_key", "key": "from-string"})))
+            },
+            auth_lock_test_options(100),
+        )
+        .expect("string write")
+        .expect("string credential");
+        assert_eq!(written["key"], "from-string");
+        let merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert_eq!(merged["0"], "a");
+        assert_eq!(merged["1"], "b");
+        assert_eq!(merged["opencode"]["key"], "from-string");
+        assert!(merged.get("length").is_none());
+
+        std::fs::write(&auth_path, "5").unwrap();
+        let written = modify_auth_credential_with_lock_options(
+            &auth_path,
+            "opencode",
+            |current| {
+                assert!(current.is_none());
+                Ok(Some(json!({"type": "api_key", "key": "from-number"})))
+            },
+            auth_lock_test_options(100),
+        )
+        .expect("number write")
+        .expect("number credential");
+        assert_eq!(written["key"], "from-number");
+        let merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert_eq!(merged["opencode"]["key"], "from-number");
+        assert_eq!(merged.as_object().unwrap().len(), 1);
+        assert!(!lock_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
