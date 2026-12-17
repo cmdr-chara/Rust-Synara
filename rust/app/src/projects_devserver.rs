@@ -9,30 +9,30 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Child;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 use crate::todo::WsErr;
+
+const DEV_SERVER_THREAD_PREFIX: &str = "dev-server:";
+const DEV_SERVER_TERMINAL_ID: &str = "default";
+const DEV_SERVER_TERMINAL_COLS: u16 = 120;
+const DEV_SERVER_TERMINAL_ROWS: u16 = 30;
 
 fn err(msg: impl Into<String>) -> WsErr {
     WsErr(msg.into(), Some("FILE_IO"))
 }
 
 struct DevServer {
-    generation: u64,
     command: String,
     cwd: String,
-    child: Mutex<Option<Child>>,
     pid: u32,
     started_at: String,
 }
 
 static SERVERS: LazyLock<Mutex<HashMap<String, DevServer>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static EVENTS: LazyLock<broadcast::Sender<Value>> = LazyLock::new(|| broadcast::channel(64).0);
 
 pub fn subscribe() -> broadcast::Receiver<Value> {
@@ -41,6 +41,67 @@ pub fn subscribe() -> broadcast::Receiver<Value> {
 
 fn broadcast(event: Value) {
     let _ = EVENTS.send(event);
+}
+
+fn dev_server_thread_id(project_id: &str) -> String {
+    format!("{DEV_SERVER_THREAD_PREFIX}{project_id}")
+}
+
+fn parse_dev_server_project_id(thread_id: &str) -> Option<&str> {
+    thread_id
+        .strip_prefix(DEV_SERVER_THREAD_PREFIX)
+        .filter(|raw| !raw.is_empty())
+}
+
+fn close_dev_server_terminal(project_id: &str) {
+    let _ = crate::terminal::handle(
+        "terminal.close",
+        &json!({
+            "threadId": dev_server_thread_id(project_id),
+            "terminalId": DEV_SERVER_TERMINAL_ID,
+            "deleteHistory": true,
+        }),
+    );
+}
+
+fn handle_terminal_event(event: &Value) {
+    match event.get("type").and_then(Value::as_str) {
+        Some("exited") | Some("error") => {}
+        _ => return,
+    }
+    let Some(thread_id) = event.get("threadId").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(project_id) = parse_dev_server_project_id(thread_id) else {
+        return;
+    };
+    let removed = {
+        let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+        servers.remove(project_id).is_some()
+    };
+    if removed {
+        broadcast(json!({
+            "type": "removed",
+            "projectId": project_id,
+            "reason": "exited",
+        }));
+    }
+}
+
+fn ensure_terminal_reaper() {
+    static START: Once = Once::new();
+    START.call_once(|| {
+        let mut rx = crate::terminal::subscribe();
+        std::thread::spawn(move || {
+            loop {
+                match rx.blocking_recv() {
+                    Ok(event) => handle_terminal_event(&event),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+    });
 }
 
 fn server_json(project_id: &str, s: &DevServer) -> Value {
@@ -66,73 +127,14 @@ pub fn current_snapshot() -> Value {
     snapshot_event()
 }
 
-/// Desktop updater safety: any manager entry represents a child process whose
-/// lifetime is owned by this backend. The watcher reaps exited entries, so a
-/// nonempty map is active work even before the startup probe flips to running.
+/// Desktop updater safety: any manager entry represents a terminal shell whose
+/// lifetime is owned by this backend. The terminal event reaper removes exited
+/// entries, so a nonempty map is active work.
 pub fn has_active_dev_servers() -> bool {
     SERVERS
         .lock()
         .map(|servers| !servers.is_empty())
         .unwrap_or(true)
-}
-
-fn teardown_server(server: DevServer) {
-    if let Some(mut child) = server
-        .child
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        crate::process_command::terminate_process_tree_id(server.pid);
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
-/// Monitor a spawned child: on exit, drop the server and broadcast removal.
-/// Guarded by generation so a deliberate replacement or stop cannot be
-/// mistaken for a crash by an older watcher.
-fn watch_child(project_id: String, generation: u64) {
-    tokio::spawn(async move {
-        loop {
-            let exited = {
-                let servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-                match servers.get(&project_id) {
-                    Some(s) if s.generation == generation => {
-                        let mut slot = s.child.lock().unwrap_or_else(|e| e.into_inner());
-                        match slot.as_mut() {
-                            Some(child) => match child.try_wait() {
-                                Ok(Some(_)) => true,
-                                Ok(None) => false,
-                                Err(_) => true,
-                            },
-                            None => true,
-                        }
-                    }
-                    _ => return,
-                }
-            };
-            if exited {
-                let removed = {
-                    let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-                    if servers.get(&project_id).map(|s| s.generation) == Some(generation) {
-                        servers.remove(&project_id)
-                    } else {
-                        None
-                    }
-                };
-                if removed.is_some() {
-                    broadcast(json!({
-                        "type": "removed",
-                        "projectId": project_id,
-                        "reason": "exited",
-                    }));
-                }
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    });
 }
 
 pub fn run_dev_server(payload: &Value) -> Result<Value, WsErr> {
@@ -173,61 +175,80 @@ pub fn run_dev_server(payload: &Value) -> Result<Value, WsErr> {
 
     // One server per project: a run request always replaces the existing
     // managed process with a fresh shell instead of returning the old one.
-    let previous = {
-        let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-        servers.remove(&project_id)
+    ensure_terminal_reaper();
+    let thread_id = dev_server_thread_id(&project_id);
+    let existing = {
+        let servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+        servers.contains_key(&project_id)
     };
-    if let Some(previous) = previous {
-        teardown_server(previous);
+    if existing {
+        // A deliberate close emits no exit event, so the reaper stays quiet
+        // during the swap. A missing/closed session is ignored upstream so the
+        // following open still lands in a fresh shell.
+        close_dev_server_terminal(&project_id);
     }
 
-    let child = crate::process_command::spawn_shell_child(&command, &cwd, &env)
-        .map_err(|e| err(format!("cannot spawn dev server: {e}")))?;
-    let pid = child.id();
-    let started_at = iso_now();
+    let mut open_payload = json!({
+        "threadId": thread_id.as_str(),
+        "terminalId": DEV_SERVER_TERMINAL_ID,
+        "cwd": cwd_raw,
+        "cols": DEV_SERVER_TERMINAL_COLS,
+        "rows": DEV_SERVER_TERMINAL_ROWS,
+        "streamOutput": false,
+    });
+    if !env.is_empty() {
+        let env_object: serde_json::Map<String, Value> = env
+            .into_iter()
+            .map(|(key, value)| (key, Value::String(value)))
+            .collect();
+        open_payload["env"] = Value::Object(env_object);
+    }
+    let snapshot = crate::terminal::handle("terminal.open", &open_payload)?
+        .ok_or_else(|| err("terminal open returned no snapshot"))?;
+
+    crate::terminal::handle(
+        "terminal.write",
+        &json!({
+            "threadId": thread_id.as_str(),
+            "terminalId": DEV_SERVER_TERMINAL_ID,
+            "data": format!("{command}\r"),
+        }),
+    )?;
+
+    let pid = snapshot.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
     let server = DevServer {
-        generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
         command,
         cwd: cwd_raw.to_string(),
-        child: Mutex::new(Some(child)),
         pid,
-        started_at,
+        started_at: iso_now(),
     };
-    let generation = server.generation;
-    let (out, raced) = {
+    let out = server_json(&project_id, &server);
+    {
         let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-        let raced = servers.insert(project_id.clone(), server);
-        let out = server_json(&project_id, servers.get(&project_id).unwrap());
-        (out, raced)
-    };
-    if let Some(raced) = raced {
-        teardown_server(raced);
+        servers.insert(project_id.clone(), server);
     }
     broadcast(json!({"type": "upserted", "server": out}));
-    watch_child(project_id, generation);
     Ok(json!({ "server": out }))
 }
 
-/// Remove a tracked dev server, publish a `stopped` removal, then tear the child
-/// tree down. Registry removal happens before teardown so the child watcher
-/// cannot mistake the deliberate stop for an unexpected exit.
+/// Remove a tracked dev server, publish a `stopped` removal, then close the
+/// synthetic terminal. Registry removal happens before close so the terminal
+/// event reaper cannot mistake the deliberate stop for an unexpected exit.
 fn stop_by_project_id(project_id: &str) -> bool {
     let removed = {
         let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-        servers.remove(project_id)
+        servers.remove(project_id).is_some()
     };
-    match removed {
-        Some(server) => {
-            broadcast(json!({
-                "type": "removed",
-                "projectId": project_id,
-                "reason": "stopped",
-            }));
-            teardown_server(server);
-            true
-        }
-        None => false,
+    if !removed {
+        return false;
     }
+    broadcast(json!({
+        "type": "removed",
+        "projectId": project_id,
+        "reason": "stopped",
+    }));
+    close_dev_server_terminal(project_id);
+    true
 }
 
 pub fn stop_dev_server(payload: &Value) -> Result<Value, WsErr> {
@@ -383,12 +404,12 @@ pub fn list_dev_servers() -> Result<Value, WsErr> {
 
 /// Stop every managed dev server on backend shutdown.
 pub fn shutdown_all() {
-    let removed: Vec<DevServer> = {
+    let project_ids: Vec<String> = {
         let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-        servers.drain().map(|(_, server)| server).collect()
+        servers.drain().map(|(project_id, _)| project_id).collect()
     };
-    for server in removed {
-        teardown_server(server);
+    for project_id in project_ids {
+        close_dev_server_terminal(&project_id);
     }
 }
 
@@ -502,6 +523,50 @@ mod tests {
     const LONG_RUNNING: &str = "ping -n 30 127.0.0.1";
     #[cfg(not(windows))]
     const LONG_RUNNING: &str = "sleep 30";
+    #[cfg(windows)]
+    const EXIT_AFTER_DELAY: &str = "Start-Sleep -Milliseconds 500; exit";
+    #[cfg(not(windows))]
+    const EXIT_AFTER_DELAY: &str = "sleep 1; exit";
+    #[cfg(windows)]
+    const ECHO_MARKER: &str = "Write-Output ('devserver-' + (40 + 2))";
+    #[cfg(not(windows))]
+    const ECHO_MARKER: &str = "echo devserver-$((40 + 2))";
+    const MARKER_OUTPUT: &str = "devserver-42";
+
+    fn unique_project_id(prefix: &str) -> String {
+        format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        )
+    }
+
+    fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if condition() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn project_listed(project_id: &str) -> bool {
+        list_dev_servers()
+            .ok()
+            .and_then(|value| value["servers"].as_array().cloned())
+            .is_some_and(|servers| {
+                servers
+                    .iter()
+                    .any(|server| server["projectId"].as_str() == Some(project_id))
+            })
+    }
 
     fn drain_events(rx: &mut broadcast::Receiver<Value>, project_id: &str) -> Vec<Value> {
         let mut events = Vec::new();
@@ -581,6 +646,256 @@ mod tests {
 
         let again = stop_dev_server(&json!({"projectId": project_id})).expect("stop again");
         assert_eq!(again["stopped"], false);
+    }
+
+    #[test]
+    fn run_uses_synthetic_headless_terminal_and_writes_the_command() {
+        let project_id = unique_project_id("devserver-pty");
+        let thread_id = dev_server_thread_id(&project_id);
+        let mut terminal_events = crate::terminal::subscribe();
+        let payload = json!({
+            "projectId": project_id,
+            "command": ECHO_MARKER,
+            "cwd": std::env::temp_dir().to_string_lossy(),
+        });
+
+        let started = run_dev_server(&payload).expect("run");
+        let pid = started["server"]["pid"].as_u64().expect("pid") as u32;
+        assert!(pid > 0);
+        assert_eq!(started["server"]["projectId"], project_id.as_str());
+        assert_eq!(started["server"]["command"], ECHO_MARKER);
+        assert_eq!(started["server"]["status"], "running");
+        assert!(
+            !started["server"]["startedAt"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
+
+        let mut probe = None;
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                probe = crate::terminal::test_session_probe(&thread_id, "default");
+                probe
+                    .as_ref()
+                    .and_then(|value| value["history"].as_str())
+                    .is_some_and(|history| history.contains(MARKER_OUTPUT))
+            }),
+            "dev server command did not execute in the synthetic PTY terminal"
+        );
+        let probe = probe.expect("terminal probe");
+        assert_eq!(probe["threadId"], thread_id.as_str());
+        assert_eq!(probe["terminalId"], "default");
+        assert_eq!(probe["cols"], 120);
+        assert_eq!(probe["rows"], 30);
+        assert_eq!(probe["streamOutput"], false);
+        assert_eq!(probe["pid"].as_u64(), Some(pid as u64));
+
+        let mut saw_started = false;
+        while let Ok(event) = terminal_events.try_recv() {
+            if event["threadId"].as_str() == Some(thread_id.as_str()) {
+                match event["type"].as_str() {
+                    Some("started") => saw_started = true,
+                    Some("output") => {
+                        panic!("headless dev server terminal must not stream output events")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_started, "expected synthetic terminal started event");
+
+        let stopped = stop_dev_server(&json!({"projectId": project_id})).expect("stop");
+        assert_eq!(stopped["stopped"], true);
+        assert!(
+            crate::terminal::test_session_probe(&thread_id, "default").is_none(),
+            "stop must close the synthetic terminal"
+        );
+    }
+
+    #[test]
+    fn run_replaces_pty_and_ignores_missing_terminal_on_close() {
+        let project_id = unique_project_id("devserver-replace-pty");
+        let thread_id = dev_server_thread_id(&project_id);
+        let payload = json!({
+            "projectId": project_id,
+            "command": LONG_RUNNING,
+            "cwd": std::env::temp_dir().to_string_lossy(),
+        });
+
+        let first = run_dev_server(&payload).expect("first run");
+        let first_pid = first["server"]["pid"].as_u64().expect("pid") as u32;
+        assert!(wait_until(Duration::from_secs(5), || {
+            crate::terminal::test_session_probe(&thread_id, "default")
+                .is_some_and(|probe| probe["pid"].as_u64() == Some(first_pid as u64))
+        }));
+
+        let second = run_dev_server(&payload).expect("second run");
+        let second_pid = second["server"]["pid"].as_u64().expect("pid") as u32;
+        assert_ne!(first_pid, second_pid, "replacement must open a new PTY");
+        assert!(wait_until(Duration::from_secs(5), || {
+            crate::terminal::test_session_probe(&thread_id, "default")
+                .is_some_and(|probe| probe["pid"].as_u64() == Some(second_pid as u64))
+        }));
+
+        // Simulate a missing session at replacement: close failure is ignored
+        // and the following open still creates a fresh shell.
+        crate::terminal::handle(
+            "terminal.close",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "deleteHistory": true,
+            }),
+        )
+        .expect("close tracked terminal");
+        assert!(crate::terminal::test_session_probe(&thread_id, "default").is_none());
+
+        let third = run_dev_server(&payload).expect("third run");
+        let third_pid = third["server"]["pid"].as_u64().expect("pid") as u32;
+        assert_ne!(second_pid, third_pid);
+        assert!(wait_until(Duration::from_secs(5), || {
+            crate::terminal::test_session_probe(&thread_id, "default")
+                .is_some_and(|probe| probe["pid"].as_u64() == Some(third_pid as u64))
+        }));
+
+        let stopped = stop_dev_server(&json!({"projectId": project_id})).expect("stop");
+        assert_eq!(stopped["stopped"], true);
+        assert!(crate::terminal::test_session_probe(&thread_id, "default").is_none());
+    }
+
+    #[test]
+    fn stop_removes_registry_before_closing_and_only_reports_stopped() {
+        let project_id = unique_project_id("devserver-stop-order");
+        let thread_id = dev_server_thread_id(&project_id);
+        let payload = json!({
+            "projectId": project_id,
+            "command": LONG_RUNNING,
+            "cwd": std::env::temp_dir().to_string_lossy(),
+        });
+        let mut dev_events = subscribe();
+        let mut terminal_events = crate::terminal::subscribe();
+
+        run_dev_server(&payload).expect("run");
+        let stopped = stop_dev_server(&json!({"projectId": project_id})).expect("stop");
+        assert_eq!(stopped["stopped"], true);
+
+        let events = drain_events(&mut dev_events, &project_id);
+        let removals: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["type"].as_str() == Some("removed"))
+            .collect();
+        assert_eq!(removals.len(), 1);
+        assert_eq!(removals[0]["reason"], "stopped");
+        assert!(
+            removals
+                .iter()
+                .all(|event| event["reason"].as_str() == Some("stopped")),
+            "deliberate stop must not be reported as exited"
+        );
+        assert!(!project_listed(&project_id));
+        assert!(crate::terminal::test_session_probe(&thread_id, "default").is_none());
+
+        // A late exit event arriving after registry removal is ignored.
+        handle_terminal_event(&json!({
+            "type": "exited",
+            "threadId": thread_id.as_str(),
+            "terminalId": "default",
+        }));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(drain_events(&mut dev_events, &project_id).is_empty());
+        while let Ok(event) = terminal_events.try_recv() {
+            if event["threadId"].as_str() == Some(thread_id.as_str()) {
+                assert!(
+                    !matches!(event["type"].as_str(), Some("exited") | Some("error")),
+                    "deliberate close must not emit a terminal exit event"
+                );
+            }
+        }
+        assert_eq!(
+            stop_dev_server(&json!({"projectId": project_id})).expect("stop again")["stopped"],
+            false
+        );
+    }
+
+    #[test]
+    fn terminal_exit_event_reaps_tracked_entry() {
+        let project_id = unique_project_id("devserver-reap-exit");
+        let thread_id = dev_server_thread_id(&project_id);
+        let mut dev_events = subscribe();
+        let payload = json!({
+            "projectId": project_id,
+            "command": EXIT_AFTER_DELAY,
+            "cwd": std::env::temp_dir().to_string_lossy(),
+        });
+
+        run_dev_server(&payload).expect("run");
+        assert!(
+            wait_until(Duration::from_secs(10), || !project_listed(&project_id)),
+            "terminal exited event must reap the tracked dev server"
+        );
+        let events = drain_events(&mut dev_events, &project_id);
+        assert!(events.iter().any(|event| {
+            event["type"].as_str() == Some("removed")
+                && event["reason"].as_str() == Some("exited")
+                && event["projectId"].as_str() == Some(project_id.as_str())
+        }));
+        assert_eq!(
+            stop_dev_server(&json!({"projectId": project_id})).expect("stop after reap")["stopped"],
+            false
+        );
+        let probe = crate::terminal::test_session_probe(&thread_id, "default")
+            .expect("exited terminal session remains until closed");
+        assert_eq!(probe["status"], "exited");
+        close_dev_server_terminal(&project_id);
+        assert!(crate::terminal::test_session_probe(&thread_id, "default").is_none());
+    }
+
+    #[test]
+    fn terminal_error_event_reaps_only_synthetic_project_ids() {
+        assert_eq!(
+            parse_dev_server_project_id("dev-server:project-1"),
+            Some("project-1")
+        );
+        assert_eq!(parse_dev_server_project_id("dev-server:"), None);
+        assert_eq!(parse_dev_server_project_id("thread:project-1"), None);
+
+        let project_id = unique_project_id("devserver-reap-error");
+        let thread_id = dev_server_thread_id(&project_id);
+        let payload = json!({
+            "projectId": project_id,
+            "command": LONG_RUNNING,
+            "cwd": std::env::temp_dir().to_string_lossy(),
+        });
+        run_dev_server(&payload).expect("run");
+        let mut dev_events = subscribe();
+
+        handle_terminal_event(&json!({
+            "type": "exited",
+            "threadId": format!("thread:{project_id}"),
+            "terminalId": "default",
+        }));
+        assert!(project_listed(&project_id));
+
+        handle_terminal_event(&json!({
+            "type": "error",
+            "threadId": thread_id.as_str(),
+            "terminalId": "default",
+            "message": "terminal failed",
+        }));
+        let events = drain_events(&mut dev_events, &project_id);
+        assert!(events.iter().any(|event| {
+            event["type"].as_str() == Some("removed")
+                && event["reason"].as_str() == Some("exited")
+                && event["projectId"].as_str() == Some(project_id.as_str())
+        }));
+        assert!(!project_listed(&project_id));
+        assert_eq!(
+            stop_dev_server(&json!({"projectId": project_id})).expect("stop after reap")["stopped"],
+            false
+        );
+        close_dev_server_terminal(&project_id);
+        assert!(crate::terminal::test_session_probe(&thread_id, "default").is_none());
     }
 
     #[test]

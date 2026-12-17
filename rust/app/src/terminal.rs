@@ -219,6 +219,33 @@ pub fn subscribe() -> broadcast::Receiver<Value> {
     STORE.events.subscribe()
 }
 
+#[cfg(test)]
+pub(crate) fn test_session_probe(thread_id: &str, terminal_id: &str) -> Option<Value> {
+    let key = format!("{thread_id}:{terminal_id}");
+    let session = STORE
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()?;
+    let mut snapshot = session.snapshot();
+    if let Some(object) = snapshot.as_object_mut() {
+        object.insert(
+            "cols".into(),
+            json!(*session.cols.lock().unwrap_or_else(|e| e.into_inner())),
+        );
+        object.insert(
+            "rows".into(),
+            json!(*session.rows.lock().unwrap_or_else(|e| e.into_inner())),
+        );
+        object.insert(
+            "streamOutput".into(),
+            json!(session.stream_output.load(Ordering::Relaxed)),
+        );
+    }
+    Some(snapshot)
+}
+
 fn string_field<'a>(payload: &'a Value, key: &str) -> Result<&'a str, WsErr> {
     payload
         .get(key)
