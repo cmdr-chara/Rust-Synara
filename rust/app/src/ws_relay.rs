@@ -15,7 +15,7 @@ use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::state::AppState;
@@ -2574,7 +2574,31 @@ async fn intercept_todo(
             .map(Some)
             .map_err(error_json)
     } else if tag.starts_with("terminal.") {
-        crate::terminal::handle(tag, &payload).map_err(error_json)
+        let terminal_id = payload
+            .get("terminalId")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        if tag == "terminal.open" || tag == "terminal.restart" {
+            crate::terminal::reset_terminal_title_buffer(
+                payload.get("threadId").and_then(Value::as_str).unwrap_or(""),
+                Some(terminal_id),
+            );
+        } else if tag == "terminal.close" {
+            crate::terminal::reset_terminal_title_buffer(
+                payload.get("threadId").and_then(Value::as_str).unwrap_or(""),
+                payload.get("terminalId").and_then(Value::as_str),
+            );
+        }
+        let result = crate::terminal::handle(tag, &payload).map_err(error_json);
+        if result.is_ok() && tag == "terminal.write" {
+            if let (Some(thread_id), Some(data)) = (
+                payload.get("threadId").and_then(Value::as_str),
+                payload.get("data").and_then(Value::as_str),
+            ) {
+                crate::terminal::maybe_auto_rename_terminal_thread(thread_id, terminal_id, data);
+            }
+        }
+        result
     } else if tag == "server.upsertKeybinding" {
         crate::server_keybindings::upsert_keybinding(&payload)
             .map(Some)

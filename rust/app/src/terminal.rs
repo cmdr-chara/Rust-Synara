@@ -1020,6 +1020,388 @@ fn derive_process_cli_kind(command: &str) -> Option<&'static str> {
     None
 }
 
+const MAX_TERMINAL_INPUT_BUFFER_UTF16: usize = 512;
+const MAX_TERMINAL_TITLE_UTF16: usize = 48;
+const GENERIC_TERMINAL_THREAD_TITLE: &str = "New terminal";
+
+fn utf16_len(value: &str) -> usize {
+    value.chars().map(char::len_utf16).sum()
+}
+
+fn utf16_truncate(value: &str, max_units: usize) -> String {
+    if utf16_len(value) <= max_units {
+        return value.to_string();
+    }
+    let mut units = 0;
+    let mut end = 0;
+    for (index, ch) in value.char_indices() {
+        let width = ch.len_utf16();
+        if units + width > max_units {
+            break;
+        }
+        units += width;
+        end = index + ch.len_utf8();
+    }
+    value[..end].trim_end().to_string()
+}
+
+fn utf16_tail(value: &str, max_units: usize) -> String {
+    if utf16_len(value) <= max_units {
+        return value.to_string();
+    }
+    let mut start = value.len();
+    let mut units = 0;
+    for (index, ch) in value.char_indices().rev() {
+        let width = ch.len_utf16();
+        if units + width > max_units {
+            break;
+        }
+        units += width;
+        start = index;
+    }
+    value[start..].to_string()
+}
+
+fn normalize_terminal_command_token(token: &str) -> String {
+    let normalized_path = token.replace('\\', "/");
+    for segment in normalized_path.split('/').rev() {
+        if !segment.is_empty() {
+            return segment.to_lowercase();
+        }
+    }
+    normalized_path.to_lowercase()
+}
+
+fn strip_terminal_script_extension(token: &str) -> String {
+    let lower = token.to_lowercase();
+    for suffix in [
+        ".cjs", ".cts", ".js", ".jsx", ".mjs", ".mts", ".py", ".ts", ".tsx",
+    ] {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    lower
+}
+
+fn terminal_cli_kind_from_normalized_token(token: &str) -> Option<&'static str> {
+    let normalized = strip_terminal_script_extension(token.trim());
+    if normalized.is_empty() {
+        return None;
+    }
+    if matches!(normalized.as_str(), "codex" | "codex-cli") || normalized == "@openai/codex" {
+        return Some("codex");
+    }
+    if matches!(normalized.as_str(), "claude" | "claude-code" | "claude_code")
+        || normalized == "@anthropic-ai/claude-code"
+    {
+        return Some("claude");
+    }
+    if matches!(normalized.as_str(), "agy" | "antigravity" | "antigravity-cli") {
+        return Some("antigravity");
+    }
+    None
+}
+
+fn terminal_cli_kind_from_tokens(tokens: &[String]) -> Option<&'static str> {
+    tokens.iter().find_map(|token| {
+        terminal_cli_kind_from_normalized_token(&normalize_terminal_command_token(token))
+    })
+}
+
+fn is_terminal_env_assignment(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first == '_' || first.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mut saw_equals = false;
+    for ch in chars {
+        if ch == '=' {
+            saw_equals = true;
+            break;
+        }
+        if !(ch == '_' || ch.is_ascii_alphanumeric()) {
+            return false;
+        }
+    }
+    saw_equals
+}
+
+fn tokenize_terminal_shell_command(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape_next = false;
+    for ch in command.trim().chars() {
+        if escape_next {
+            current.push(ch);
+            escape_next = false;
+            continue;
+        }
+        if ch == '\\' {
+            escape_next = quote != Some('\'');
+            if !escape_next {
+                current.push(ch);
+            }
+            continue;
+        }
+        if let Some(active_quote) = quote {
+            if ch == active_quote {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn strip_terminal_shell_prefixes(tokens: &[String]) -> Vec<String> {
+    let mut start = 0;
+    while tokens
+        .get(start)
+        .is_some_and(|token| is_terminal_env_assignment(token))
+    {
+        start += 1;
+    }
+    while tokens.get(start).is_some_and(|token| {
+        matches!(
+            normalize_terminal_command_token(token).as_str(),
+            "builtin" | "command" | "env" | "noglob" | "nocorrect" | "sudo"
+        )
+    }) {
+        start += 1;
+        while tokens
+            .get(start)
+            .is_some_and(|token| is_terminal_env_assignment(token))
+        {
+            start += 1;
+        }
+    }
+    tokens.get(start..).unwrap_or(&[]).to_vec()
+}
+
+fn unwrap_terminal_executor_command(tokens: Vec<String>) -> Vec<String> {
+    let first = normalize_terminal_command_token(tokens.first().map(String::as_str).unwrap_or(""));
+    let second = normalize_terminal_command_token(tokens.get(1).map(String::as_str).unwrap_or(""));
+    if matches!(first.as_str(), "npx" | "bunx") && tokens.get(1).is_some() {
+        return tokens[1..].to_vec();
+    }
+    if first == "pnpm" && second == "dlx" && tokens.get(2).is_some() {
+        return tokens[2..].to_vec();
+    }
+    if first == "npm" && second == "exec" && tokens.get(2).is_some() {
+        return tokens[2..].to_vec();
+    }
+    tokens
+}
+
+fn derive_terminal_package_manager_title(tokens: &[String]) -> Option<String> {
+    let normalized: Vec<String> = tokens
+        .iter()
+        .map(|token| normalize_terminal_command_token(token))
+        .collect();
+    let first = normalized.first()?;
+    if !matches!(first.as_str(), "bun" | "npm" | "pnpm" | "yarn") {
+        return None;
+    }
+    let second = normalized.get(1);
+    if second.is_some_and(|value| matches!(value.as_str(), "create" | "dlx" | "exec" | "run"))
+        && let Some(third) = normalized.get(2)
+    {
+        return Some(format!("{} {} {}", first, second.unwrap(), third));
+    }
+    if let Some(second) = second {
+        return Some(format!("{first} {second}"));
+    }
+    Some(first.clone())
+}
+
+fn derive_terminal_command_identity(command: &str) -> Option<(Option<&'static str>, String)> {
+    let stripped = command.trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    let base_tokens = strip_terminal_shell_prefixes(&tokenize_terminal_shell_command(stripped));
+    if base_tokens.is_empty() {
+        return None;
+    }
+    let tokens = unwrap_terminal_executor_command(base_tokens);
+    let normalized: Vec<String> = tokens
+        .iter()
+        .map(|token| normalize_terminal_command_token(token))
+        .collect();
+    let first = normalized.first()?.as_str();
+    if first.is_empty()
+        || matches!(
+            first,
+            "." | "alias" | "cd" | "clear" | "exit" | "export" | "history" | "la" | "ll"
+                | "logout" | "ls" | "pwd" | "reset" | "source" | "unalias" | "unset"
+        )
+    {
+        return None;
+    }
+    let second = normalized.get(1).map(String::as_str);
+    let cli_kind = terminal_cli_kind_from_tokens(&tokens);
+    if cli_kind == Some("codex") {
+        return Some((cli_kind, "Codex CLI".to_string()));
+    }
+    if cli_kind == Some("claude") || (first == "claude" && second == Some("code")) {
+        return Some((Some("claude"), "Claude Code".to_string()));
+    }
+    if cli_kind == Some("antigravity") {
+        return Some((cli_kind, "Antigravity CLI".to_string()));
+    }
+    if first == "git" {
+        let title = second
+            .map(|second| format!("git {second}"))
+            .unwrap_or_else(|| "git".to_string());
+        return Some((None, utf16_truncate(&title, MAX_TERMINAL_TITLE_UTF16)));
+    }
+    if let Some(title) = derive_terminal_package_manager_title(&tokens) {
+        return Some((None, utf16_truncate(&title, MAX_TERMINAL_TITLE_UTF16)));
+    }
+    let generic_title = normalized
+        .iter()
+        .take(2)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string();
+    (!generic_title.is_empty())
+        .then(|| (None, utf16_truncate(&generic_title, MAX_TERMINAL_TITLE_UTF16)))
+}
+
+fn consume_terminal_title_input(buffer: &str, data: &str) -> (String, Option<String>) {
+    if data.contains('\u{1b}') {
+        return (buffer.to_string(), None);
+    }
+    let mut next_buffer = buffer.to_string();
+    let mut next_title = None;
+    for ch in data.chars() {
+        if ch == '\r' || ch == '\n' {
+            next_title = derive_terminal_command_identity(&next_buffer).map(|(_, title)| title);
+            next_buffer.clear();
+            continue;
+        }
+        if ch == '\u{8}' || ch == '\u{7f}' {
+            next_buffer.pop();
+            continue;
+        }
+        if ch == '\t' {
+            next_buffer.push(' ');
+            continue;
+        }
+        if ch == '\u{3}' || ch == '\u{4}' || ch == '\u{15}' {
+            next_buffer.clear();
+            continue;
+        }
+        if ch >= ' ' {
+            next_buffer.push(ch);
+        }
+    }
+    (utf16_tail(&next_buffer, MAX_TERMINAL_INPUT_BUFFER_UTF16), next_title)
+}
+
+fn terminal_title_buffer_key(thread_id: &str, terminal_id: &str) -> String {
+    format!("{thread_id}\0{terminal_id}")
+}
+
+static TERMINAL_TITLE_INPUT_BUFFERS: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn reset_terminal_title_buffer(thread_id: &str, terminal_id: Option<&str>) {
+    let mut buffers = TERMINAL_TITLE_INPUT_BUFFERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(terminal_id) = terminal_id.filter(|value| !value.is_empty()) {
+        buffers.remove(&terminal_title_buffer_key(thread_id, terminal_id));
+        return;
+    }
+    let prefix = format!("{thread_id}\0");
+    buffers.retain(|key, _| !key.starts_with(&prefix));
+}
+
+fn consume_terminal_title_write(
+    thread_id: &str,
+    terminal_id: &str,
+    current_title: Option<&str>,
+    data: &str,
+) -> Option<String> {
+    let key = terminal_title_buffer_key(thread_id, terminal_id);
+    let mut buffers = TERMINAL_TITLE_INPUT_BUFFERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (next_buffer, title) = consume_terminal_title_input(buffers.get(&key).map_or("", String::as_str), data);
+    if next_buffer.is_empty() {
+        buffers.remove(&key);
+    } else {
+        buffers.insert(key, next_buffer);
+    }
+    if title.is_none() || current_title.unwrap_or("").trim() != GENERIC_TERMINAL_THREAD_TITLE {
+        return None;
+    }
+    title
+}
+
+/// Best-effort upstream terminal-first auto-rename. Terminal writes must never
+/// fail because thread metadata is unavailable or the orchestration store is busy.
+pub(crate) fn maybe_auto_rename_terminal_thread(thread_id: &str, terminal_id: &str, data: &str) {
+    let Ok(conn) = crate::orchestration_engine::open_state_rw_pub() else {
+        return;
+    };
+    let current_title: Option<String> = conn
+        .query_row(
+            "SELECT title FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
+            rusqlite::params![thread_id],
+            |row| row.get(0),
+        )
+        .ok();
+    let Some(current_title) = current_title else {
+        return;
+    };
+    let Some(next_title) = consume_terminal_title_write(
+        thread_id,
+        terminal_id,
+        Some(current_title.as_str()),
+        data,
+    ) else {
+        return;
+    };
+    let command = json!({
+        "type": "thread.meta.update",
+        "commandId": format!("server:terminal-title-rename:{}", crate::os_random::uuid_v4()),
+        "threadId": thread_id,
+        "title": next_title,
+    });
+    let Some(command) = command.as_object() else {
+        return;
+    };
+    let _ = crate::orchestration_engine::handle(
+        "orchestration.dispatchCommand",
+        &Value::Object(command.clone()),
+    );
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 struct SubprocessActivity {
     cli_kind: Option<&'static str>,
@@ -3294,6 +3676,114 @@ mod tests {
         *session.status.lock().unwrap_or_else(|e| e.into_inner()) = "exited";
         let snapshot = session.snapshot();
         assert!(snapshot.get("replayPreamble").is_none());
+    }
+
+    #[test]
+    fn terminal_command_titles_match_upstream_rules() {
+        assert_eq!(
+            derive_terminal_command_identity("codex --model gpt-5.4").map(|(_, title)| title),
+            Some("Codex CLI".to_string())
+        );
+        assert_eq!(
+            derive_terminal_command_identity("claude code").map(|(_, title)| title),
+            Some("Claude Code".to_string())
+        );
+        assert_eq!(
+            derive_terminal_command_identity("git push origin main").map(|(_, title)| title),
+            Some("git push".to_string())
+        );
+        assert_eq!(
+            derive_terminal_command_identity("npm run dev -- --token secret")
+                .map(|(_, title)| title),
+            Some("npm run dev".to_string())
+        );
+        assert!(derive_terminal_command_identity("   ").is_none());
+        assert!(derive_terminal_command_identity("cd /repo/project").is_none());
+    }
+
+    #[test]
+    fn terminal_title_input_buffers_until_enter_and_handles_editing() {
+        let (buffer, title) = consume_terminal_title_input("", "git pu");
+        assert_eq!(buffer, "git pu");
+        assert_eq!(title, None);
+        let (buffer, title) = consume_terminal_title_input(&buffer, "sh origin main\r");
+        assert_eq!(buffer, "");
+        assert_eq!(title, Some("git push".to_string()));
+
+        let (buffer, title) = consume_terminal_title_input("", "git ps\u{7f}u");
+        assert_eq!(buffer, "git pu");
+        assert_eq!(title, None);
+        let (_, title) = consume_terminal_title_input(&buffer, "sh\r");
+        assert_eq!(title, Some("git push".to_string()));
+
+        let (unchanged, title) = consume_terminal_title_input("git status", "\u{1b}[C");
+        assert_eq!(unchanged, "git status");
+        assert_eq!(title, None);
+    }
+
+    #[test]
+    fn terminal_title_tracker_only_renames_generic_threads() {
+        let thread_id = unique_thread_id("terminal-title-tracker");
+        reset_terminal_title_buffer(&thread_id, None);
+        assert_eq!(
+            consume_terminal_title_write(
+                &thread_id,
+                "default",
+                Some(GENERIC_TERMINAL_THREAD_TITLE),
+                "codex --model gpt-5.4\r",
+            ),
+            Some("Codex CLI".to_string())
+        );
+        assert_eq!(
+            consume_terminal_title_write(
+                &thread_id,
+                "default",
+                Some("Manual rename"),
+                "git push origin main\r",
+            ),
+            None
+        );
+        reset_terminal_title_buffer(&thread_id, None);
+    }
+
+    #[test]
+    fn terminal_write_auto_renames_generic_thread_once() {
+        let thread_id = unique_thread_id("terminal-title-rename");
+        reset_terminal_title_buffer(&thread_id, None);
+        let conn = crate::orchestration_engine::open_state_rw_pub().expect("open state");
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, created_at, updated_at) \
+             VALUES (?1, 'terminal-title-project', 'New terminal', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            rusqlite::params![thread_id],
+        )
+        .expect("insert generic terminal thread");
+        drop(conn);
+
+        maybe_auto_rename_terminal_thread(&thread_id, "default", "git push origin main\r");
+
+        let conn = crate::orchestration_engine::open_state_rw_pub().expect("reopen state");
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM projection_threads WHERE thread_id = ?1",
+                rusqlite::params![thread_id],
+                |row| row.get(0),
+            )
+            .expect("read renamed title");
+        assert_eq!(title, "git push");
+        let _ = conn.execute(
+            "DELETE FROM projection_threads WHERE thread_id = ?1",
+            rusqlite::params![thread_id],
+        );
+        let _ = conn.execute(
+            "DELETE FROM orchestration_events WHERE stream_id = ?1",
+            rusqlite::params![thread_id],
+        );
+        let _ = conn.execute(
+            "DELETE FROM orchestration_command_receipts WHERE aggregate_id = ?1",
+            rusqlite::params![thread_id],
+        );
+        reset_terminal_title_buffer(&thread_id, None);
     }
 
     #[test]
