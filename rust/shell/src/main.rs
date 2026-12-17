@@ -23730,11 +23730,111 @@ mod terminal_search_tests {
 fn terminal_workspace_overlay(s: &ShellState, k: &Kit) -> El {
     let (thread_id, terminal_id) = s.workspace_terminal_key();
     let output = s.terminal_output_for(&thread_id, &terminal_id);
+    let workspace = selected_terminal_workspace(s);
+    let dark = s.ui_dark_theme();
+    let strip_fill = crate::theme::c(if dark { "#111111" } else { "#f5f5f5" });
+    let mut strip = row().key("workspace-terminal-strip")
+        .w_full()
+        .h(34.0)
+        .items_center()
+        .px(6.0)
+        .gap(4.0)
+        .fill(strip_fill);
+    for id in workspace.terminal_ids.iter() {
+        let active = id == &workspace.active_terminal_id;
+        let label = workspace
+            .terminal_labels_by_id
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| "Terminal".to_string());
+        let select_id = id.clone();
+        let close_id = id.clone();
+        let close_thread = thread_id.clone();
+        let tab_key = format!("workspace-terminal-tab-{id}");
+        let close_key = format!("workspace-terminal-tab-close-{id}");
+        let text_color = if active { k.c.text_base } else { k.c.text_muted };
+        let mut tab = row().key(tab_key)
+            .items_center()
+            .gap(2.0)
+            .pl(10.0)
+            .pr(4.0)
+            .py(4.0)
+            .radius(7.0);
+        if active {
+            tab = tab.fill(k.c.layer_02);
+        }
+        tab = tab
+            .child(
+                el().key(format!("workspace-terminal-tab-label-{id}"))
+                    .role("button")
+                    .label(label.clone())
+                    .child(
+                        text(label).font(type_::MONO_CAPTION).color(text_color),
+                    )
+                    .on_press(move |_s: &mut ShellState| {
+                        crate::commands::send(crate::commands::ShellCommand::WorkspaceSelectTerminal(
+                            select_id.clone(),
+                        ));
+                    }),
+            )
+            .child(
+                el().key(close_key)
+                    .role("button")
+                    .label("Close terminal")
+                    .px(3.0)
+                    .py(1.0)
+                    .center()
+                    .radius(5.0)
+                    .child(
+                        text("\u{00d7}".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted),
+                    )
+                    .on_press(move |s: &mut ShellState| {
+                        request_close_terminal_tab(s, close_thread.clone(), close_id.clone());
+                    }),
+            );
+        strip = strip.child(tab);
+    }
+    strip = strip.child(
+        el().key("workspace-terminal-add")
+            .role("button")
+            .label("New terminal")
+            .px(6.0)
+            .py(3.0)
+            .center()
+            .radius(6.0)
+            .child(
+                text("+".to_string()).font(type_::LABEL).color(k.c.text_muted),
+            )
+            .on_press(move |_s: &mut ShellState| {
+                crate::commands::send(crate::commands::ShellCommand::WorkspaceNewTerminal);
+            }),
+    );
     col().key("terminal-workspace-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(crate::theme::c("#0d0d0d"))
-        .child(dock_terminal(output, k, s, "workspace", &thread_id, &terminal_id))
+        .child(strip)
+        .child(
+            el().key("workspace-terminal-strip-sep").w_full().h(1.0).fill(crate::theme::c(if dark { "#232323" } else { "#e2e2e2" })),
+        )
+        .child(
+            el().key("workspace-terminal-body").grow(1.0).min_h(0.0).child(
+                dock_terminal(output, k, s, "workspace", &thread_id, &terminal_id),
+            ),
+        )
         .into()
+}
+
+fn request_close_terminal_tab(s: &mut ShellState, thread_id: String, terminal_id: String) {
+    // upstream closeTerminal: running tabs confirm first, then dispose through the backend.
+    if should_prompt_for_terminal_close(s, &thread_id, &terminal_id) {
+        s.terminal_close_confirm = Some((thread_id, terminal_id));
+        return;
+    }
+    crate::commands::send(crate::commands::ShellCommand::TerminalCloseTarget(
+        true,
+        thread_id,
+        terminal_id,
+    ));
 }
 
 fn dock_pane_label(kind: &str) -> &'static str {

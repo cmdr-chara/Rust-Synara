@@ -28,6 +28,8 @@ pub enum ShellCommand {
     NewTerminalThread(String),
     TerminalOpen(bool),
     TerminalOpenFor(bool, String),
+    WorkspaceNewTerminal,
+    WorkspaceSelectTerminal(String),
     TerminalClose(bool),
     TerminalCloseTarget(bool, String, String),
     CaptureWindow,
@@ -1839,6 +1841,10 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::TerminalOpen(workspace) => terminal_open(&client, &handle, workspace, None),
                 ShellCommand::TerminalOpenFor(workspace, thread_id) => {
                     terminal_open(&client, &handle, workspace, Some(thread_id));
+                }
+                ShellCommand::WorkspaceNewTerminal => workspace_new_terminal(&client, &handle),
+                ShellCommand::WorkspaceSelectTerminal(terminal_id) => {
+                    workspace_select_terminal(&client, &handle, &terminal_id);
                 }
                 ShellCommand::TerminalClose(workspace) => terminal_close(&client, &handle, workspace, None),
                 ShellCommand::TerminalCloseTarget(workspace, thread_id, terminal_id) => terminal_close(
@@ -5568,6 +5574,75 @@ fn terminal_workspace_cwd_for(s: &ShellState, thread_id: Option<&str>) -> Option
         .or_else(|| Some(std::env::temp_dir().to_string_lossy().into_owned()))
 }
 
+
+fn workspace_new_terminal(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    // upstream randomTerminalId: a fresh workspace tab becomes active immediately and
+    // opens its own session; labels number by position at creation time.
+    let new_id = format!("terminal-{}", uuid::Uuid::new_v4());
+    let created = {
+        let (tx, rx) = channel();
+        let id_for_state = new_id.clone();
+        handle.update(move |s, _tx| {
+            let thread_id = s.terminal_thread_key();
+            if thread_id.is_empty() {
+                let _ = tx.send(false);
+                return;
+            }
+            let workspace = s.terminal_workspace_mut(&thread_id);
+            if !workspace.terminal_open {
+                let _ = tx.send(false);
+                return;
+            }
+            let label = format!("Terminal {}", workspace.terminal_ids.len() + 1);
+            if !workspace.terminal_ids.iter().any(|id| id == &id_for_state) {
+                workspace.terminal_ids.push(id_for_state.clone());
+            }
+            workspace
+                .terminal_labels_by_id
+                .insert(id_for_state.clone(), label);
+            workspace.active_terminal_id = id_for_state.clone();
+            crate::persist_terminal_workspaces(s);
+            let _ = tx.send(true);
+        });
+        rx.recv().ok().unwrap_or(false)
+    };
+    if created {
+        terminal_open(client, handle, true, None);
+    }
+}
+
+fn workspace_select_terminal(client: &Arc<Client>, handle: &AppHandle<ShellState>, terminal_id: &str) {
+    // upstream setActiveTerminal: switching tabs reuses the live session; a restored tab
+    // whose session was never opened attaches on first activation.
+    let needs_open = {
+        let (tx, rx) = channel();
+        let tid = terminal_id.to_string();
+        handle.update(move |s, _tx| {
+            let thread_id = s.terminal_thread_key();
+            let known = {
+                let workspace = s.terminal_workspace_mut(&thread_id);
+                if !workspace.terminal_ids.iter().any(|id| id == &tid) {
+                    false
+                } else {
+                    workspace.active_terminal_id = tid.clone();
+                    true
+                }
+            };
+            if !known {
+                let _ = tx.send(false);
+                return;
+            }
+            crate::persist_terminal_workspaces(s);
+            let key = ShellState::terminal_storage_key(&thread_id, &tid);
+            let running = s.terminal_running.contains(&key);
+            let _ = tx.send(!running);
+        });
+        rx.recv().ok().unwrap_or(false)
+    };
+    if needs_open {
+        terminal_open(client, handle, true, None);
+    }
+}
 
 fn terminal_open(
     client: &Arc<Client>,
