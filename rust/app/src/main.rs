@@ -413,19 +413,21 @@ async fn main() {
         )
         .route(
             "/api/attachments/upload",
-            axum::routing::post(attachments_http::upload).layer(
-                axum::extract::DefaultBodyLimit::max(
+            axum::routing::post(attachments_http::upload)
+                .options(attachments_http::preflight)
+                .layer(axum::extract::DefaultBodyLimit::max(
                     attachments_http::MAX_ATTACHMENT_UPLOAD_BYTES,
-                ),
-            ),
+                )),
         )
         .route(
             "/api/attachments/cancel",
-            axum::routing::post(attachments_http::cancel),
+            axum::routing::post(attachments_http::cancel)
+                .options(attachments_http::preflight),
         )
         .route(
             "/api/attachments/thumbnail",
-            axum::routing::post(attachments_http::thumbnail),
+            axum::routing::post(attachments_http::thumbnail)
+                .options(attachments_http::preflight),
         )
         .route(
             "/attachments/{id}",

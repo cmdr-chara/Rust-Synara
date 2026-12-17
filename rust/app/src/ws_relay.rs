@@ -3240,6 +3240,7 @@ mod admission_tests {
             method: "browser-session-cookie".to_string(),
             subject: "user-1".to_string(),
             access_origin: access_origin.map(str::to_string),
+            credential_source: crate::auth_http::CredentialSource::Cookie,
         }
     }
 

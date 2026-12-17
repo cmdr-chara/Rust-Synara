@@ -54,7 +54,6 @@ const DESKTOP_APP_CORS_ORIGINS: &[&str] = &[
     "synara://app",
     "synara-canary://app",
     "synara-cua://app",
-    "synara-beta://app",
     "synara-remote://app",
 ];
 
@@ -161,7 +160,7 @@ fn url_hostname(url: &str) -> Option<String> {
 /// `normalizeCorsOrigin`: multi-valued Origin headers never normalize; empty
 /// and `null` become `None`; desktop app origins pass through after stripping
 /// trailing slashes; everything else reduces to `new URL(value).origin`.
-fn normalize_cors_origin(raw: Option<&str>) -> Option<String> {
+pub(crate) fn normalize_cors_origin(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() || trimmed == "null" {
         return None;
@@ -198,7 +197,7 @@ fn is_trusted_request_origin_host(request_origin: &str, cfg: &Config) -> bool {
 }
 
 /// `isTrustedAppOrigin`.
-fn is_trusted_app_origin(origin: Option<&str>, request_origin: &str, cfg: &Config) -> bool {
+pub(crate) fn is_trusted_app_origin(origin: Option<&str>, request_origin: &str, cfg: &Config) -> bool {
     let Some(origin) = origin else {
         return true;
     };
@@ -229,6 +228,21 @@ pub(crate) fn should_reject_untrusted_request_origin(
         None => true,
         Some(ref o) => !is_trusted_app_origin(Some(o.as_str()), request_origin, cfg),
     }
+}
+
+/// `shouldRejectAuthMutationOrigin`: absent Origin is rejected for cookie
+/// sessions and allowed for explicit bearer credentials; a present origin is
+/// validated by the shared untrusted-origin rule.
+pub(crate) fn should_reject_auth_mutation_origin(
+    raw_origin: Option<&str>,
+    request_origin: &str,
+    cfg: &Config,
+    credential_source: crate::auth_http::CredentialSource,
+) -> bool {
+    if raw_origin.is_none() {
+        return credential_source != crate::auth_http::CredentialSource::Bearer;
+    }
+    should_reject_untrusted_request_origin(raw_origin, request_origin, cfg)
 }
 
 /// `negotiateWsCompatibility`: Ok = `WsBootstrapNegotiateResult`-shaped JSON,
@@ -506,4 +520,80 @@ fn percent_decode(s: &str) -> String {
 
 pub fn router() -> Router<AppState> {
     Router::new().route(WS_NEGOTIATE_HTTP_PATH, get(negotiate_route))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth_http::CredentialSource;
+
+    fn config() -> Config {
+        Config {
+            host: None,
+            public_url: None,
+            dev_url: None,
+        }
+    }
+
+    #[test]
+    fn auth_mutation_origin_requires_origin_for_cookie_and_validates_present_origins() {
+        let config = config();
+        let request_origin = "http://127.0.0.1:58090";
+        assert!(should_reject_auth_mutation_origin(
+            None,
+            request_origin,
+            &config,
+            CredentialSource::Cookie
+        ));
+        assert!(!should_reject_auth_mutation_origin(
+            None,
+            request_origin,
+            &config,
+            CredentialSource::Bearer
+        ));
+        assert!(!should_reject_auth_mutation_origin(
+            Some("http://127.0.0.1:58090"),
+            request_origin,
+            &config,
+            CredentialSource::Cookie
+        ));
+        for raw_origin in ["null", "not a url", "https://example.test"] {
+            assert!(should_reject_auth_mutation_origin(
+                Some(raw_origin),
+                request_origin,
+                &config,
+                CredentialSource::Bearer
+            ));
+        }
+    }
+
+    #[test]
+    fn trusted_origins_match_upstream_desktop_flavors() {
+        let config = config();
+        for raw_origin in [
+            "synara://app",
+            "synara-canary://app",
+            "synara-cua://app",
+            "synara-remote://app",
+        ] {
+            assert!(!should_reject_untrusted_request_origin(
+                Some(raw_origin),
+                "http://127.0.0.1:58090",
+                &config
+            ));
+        }
+        for raw_origin in [
+            "synara-beta://app",
+            "synara://evil.test",
+            "synara-remote://app.evil.test",
+            "synara-remote://app:8080",
+            "synara-remote://user@app",
+        ] {
+            assert!(should_reject_untrusted_request_origin(
+                Some(raw_origin),
+                "http://127.0.0.1:58090",
+                &config
+            ));
+        }
+    }
 }

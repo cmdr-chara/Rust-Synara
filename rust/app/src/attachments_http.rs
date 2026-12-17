@@ -1844,8 +1844,26 @@ fn cancel_reserved(
     let _ = tx.commit();
 }
 
+pub async fn preflight(headers: axum::http::HeaderMap) -> Response {
+    match crate::http_security::trusted_mutation_cors_headers(&headers) {
+        Some(cors) => {
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            crate::http_security::apply_mutation_cors_headers(&mut response, Some(&cors));
+            response
+        }
+        None => crate::http_security::mutation_origin_required_response(),
+    }
+}
+
 pub async fn cancel(headers: axum::http::HeaderMap, body: Bytes) -> Response {
-    if let Err(response) = crate::http_security::authorize_http_request(&headers) {
+    let cors = crate::http_security::trusted_mutation_cors_headers(&headers);
+    let mut response = cancel_inner(headers, body).await;
+    crate::http_security::apply_mutation_cors_headers(&mut response, cors.as_ref());
+    response
+}
+
+async fn cancel_inner(headers: axum::http::HeaderMap, body: Bytes) -> Response {
+    if let Err(response) = crate::http_security::authorize_http_mutation_request(&headers) {
         return response;
     }
     let payload: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
@@ -1990,7 +2008,18 @@ pub async fn upload(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
-    if let Err(response) = crate::http_security::authorize_http_request(&headers) {
+    let cors = crate::http_security::trusted_mutation_cors_headers(&headers);
+    let mut response = upload_inner(headers, query, body).await;
+    crate::http_security::apply_mutation_cors_headers(&mut response, cors.as_ref());
+    response
+}
+
+async fn upload_inner(
+    headers: axum::http::HeaderMap,
+    query: Option<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = crate::http_security::authorize_http_mutation_request(&headers) {
         return response;
     }
     let query = query.unwrap_or_default();
@@ -2180,7 +2209,18 @@ pub async fn thumbnail(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
-    if let Err(response) = crate::http_security::authorize_http_request(&headers) {
+    let cors = crate::http_security::trusted_mutation_cors_headers(&headers);
+    let mut response = thumbnail_inner(headers, query, body).await;
+    crate::http_security::apply_mutation_cors_headers(&mut response, cors.as_ref());
+    response
+}
+
+async fn thumbnail_inner(
+    headers: axum::http::HeaderMap,
+    query: Option<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = crate::http_security::authorize_http_mutation_request(&headers) {
         return response;
     }
     let query = query.unwrap_or_default();
@@ -2334,6 +2374,47 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preflight_reflects_trusted_mutation_cors_only() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:8080".parse().unwrap());
+        headers.insert(header::ORIGIN, "synara-canary://app".parse().unwrap());
+        let response = preflight(headers).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("synara-canary://app")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-credentials")
+                .and_then(|value| value.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-methods")
+                .and_then(|value| value.to_str().ok()),
+            Some("POST, OPTIONS")
+        );
+
+        let mut untrusted = axum::http::HeaderMap::new();
+        untrusted.insert(header::HOST, "127.0.0.1:8080".parse().unwrap());
+        untrusted.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        let response = preflight(untrusted).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"], "Trusted request origin required.");
+    }
 
     #[test]
     fn upload_metadata_validation_matches_upstream() {

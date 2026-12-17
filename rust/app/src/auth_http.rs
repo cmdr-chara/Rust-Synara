@@ -54,13 +54,22 @@ pub fn session_cookie_name() -> String {
     }
 }
 
-fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CredentialSource {
+    Bearer,
+    Cookie,
+}
+
+fn extract_session_token(headers: &HeaderMap) -> Option<(String, CredentialSource)> {
     if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
         if let Some(token) = auth.strip_prefix("Bearer ") {
-            return Some(token.trim().to_string());
+            let token = token.trim();
+            if !token.is_empty() {
+                return Some((token.to_string(), CredentialSource::Bearer));
+            }
         }
     }
     let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
@@ -69,11 +78,19 @@ fn extract_session_token(headers: &HeaderMap) -> Option<String> {
         let part = part.trim();
         if let Some((name, value)) = part.split_once('=') {
             if name == cookie_name || name == "synara_session" {
-                return Some(value.to_string());
+                return Some((value.to_string(), CredentialSource::Cookie));
             }
         }
     }
     None
+}
+
+/// Credential provenance for an HTTP request, matching upstream
+/// `bearerToken ? "bearer" : "cookie"`.
+pub(crate) fn credential_source_for_request(headers: &HeaderMap) -> CredentialSource {
+    extract_session_token(headers)
+        .map(|(_, source)| source)
+        .unwrap_or(CredentialSource::Cookie)
 }
 
 pub(crate) struct AuthenticatedSession {
@@ -82,13 +99,14 @@ pub(crate) struct AuthenticatedSession {
     pub(crate) method: String,
     pub(crate) subject: String,
     pub(crate) access_origin: Option<String>,
+    pub(crate) credential_source: CredentialSource,
 }
 
 /// Validates the request session: token cryptographic validity plus the
 /// session row still active (not revoked, not expired) — mirroring upstream
 /// authenticateRequest.
 pub(crate) fn authenticate(headers: &HeaderMap) -> Option<AuthenticatedSession> {
-    let token = extract_session_token(headers)?;
+    let (token, credential_source) = extract_session_token(headers)?;
     let claims = auth_sessions::verify_token(&token)?;
     if claims.kind != "session" {
         return None;
@@ -105,6 +123,7 @@ pub(crate) fn authenticate(headers: &HeaderMap) -> Option<AuthenticatedSession> 
                 method: r.get(2)?,
                 subject: r.get(3)?,
                 access_origin: r.get(4)?,
+                credential_source,
             })
         },
     )
@@ -131,6 +150,7 @@ pub(crate) fn authenticate_websocket_ticket(token: &str) -> Option<Authenticated
                 method: r.get(2)?,
                 subject: r.get(3)?,
                 access_origin: r.get(4)?,
+                credential_source: CredentialSource::Cookie,
             })
         },
     )
@@ -139,6 +159,30 @@ pub(crate) fn authenticate_websocket_ticket(token: &str) -> Option<Authenticated
 
 fn json_response(status: StatusCode, body: Value) -> Response {
     (status, axum::Json(body)).into_response()
+}
+
+fn mutation_origin_rejection(
+    headers: &HeaderMap,
+    session: &AuthenticatedSession,
+) -> Option<Response> {
+    let cfg = crate::native_ws::config();
+    let request_origin = crate::native_ws::request_origin(headers);
+    let raw_origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    if crate::native_ws::should_reject_auth_mutation_origin(
+        raw_origin,
+        &request_origin,
+        cfg,
+        session.credential_source,
+    ) {
+        Some(json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "Trusted request origin required."}),
+        ))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn remote_authorization_unavailable_response() -> Response {
@@ -387,6 +431,9 @@ pub async fn ws_token(headers: HeaderMap) -> Response {
         Ok(session) => session,
         Err(response) => return response,
     };
+    if let Some(response) = mutation_origin_rejection(&headers, &session) {
+        return response;
+    }
     let session_expires_at_ms = open_state_rw()
         .ok()
         .and_then(|conn| {
@@ -441,6 +488,9 @@ pub async fn pairing_token(headers: HeaderMap, body: Bytes) -> Response {
         Ok(session) => session,
         Err(response) => return response,
     };
+    if let Some(response) = mutation_origin_rejection(&headers, &session) {
+        return response;
+    }
     if session.role != "owner" {
         return json_response(
             StatusCode::FORBIDDEN,
@@ -493,6 +543,9 @@ pub async fn logout(headers: HeaderMap) -> Response {
         Ok(None) => return json_response(StatusCode::OK, json!({ "revoked": false })),
         Err(response) => return response,
     };
+    if let Some(response) = mutation_origin_rejection(&headers, &session) {
+        return response;
+    }
     if let Ok(conn) = open_state_rw() {
         let _ = conn.execute(
             "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id = ?1",
@@ -561,6 +614,9 @@ pub async fn clients_revoke(headers: HeaderMap, body: Bytes) -> Response {
         Ok(session) => session,
         Err(response) => return response,
     };
+    if let Some(response) = mutation_origin_rejection(&headers, &session) {
+        return response;
+    }
     if session.role != "owner" {
         return json_response(
             StatusCode::FORBIDDEN,
@@ -704,6 +760,9 @@ pub async fn pairing_links_revoke(headers: HeaderMap, body: Bytes) -> Response {
         Ok(session) => session,
         Err(response) => return response,
     };
+    if let Some(response) = mutation_origin_rejection(&headers, &session) {
+        return response;
+    }
     if session.role != "owner" {
         return json_response(
             StatusCode::FORBIDDEN,
@@ -729,6 +788,9 @@ pub async fn clients_revoke_others(headers: HeaderMap) -> Response {
         Ok(session) => session,
         Err(response) => return response,
     };
+    if let Some(response) = mutation_origin_rejection(&headers, &session) {
+        return response;
+    }
     if let Ok(conn) = open_state_rw() {
         let stmt = conn.prepare(
             "SELECT session_id FROM auth_sessions WHERE session_id != ?1 AND revoked_at IS NULL",
@@ -795,6 +857,15 @@ mod tests {
         headers.insert(
             header::AUTHORIZATION,
             format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    fn cookie_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("{}={token}", session_cookie_name()).parse().unwrap(),
         );
         headers
     }
@@ -872,6 +943,11 @@ mod tests {
         );
         let local_session = authenticate(&cookie_headers).expect("local auth");
         assert_eq!(local_session.access_origin.as_deref(), Some("local"));
+        cookie_headers.insert(header::HOST, "127.0.0.1:8080".parse().unwrap());
+        cookie_headers.insert(
+            header::ORIGIN,
+            "http://127.0.0.1:8080".parse().unwrap(),
+        );
 
         let response = pairing_token(
             cookie_headers,
@@ -994,5 +1070,165 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
         }
         drop(release_guard);
+    }
+
+    #[tokio::test]
+    async fn http_session_credential_source_matches_bearer_and_cookie_precedence() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-credential-source");
+        let conn = open_state_rw().unwrap();
+        conn.execute(
+            "INSERT INTO auth_sessions (session_id, subject, role, method, client_user_agent, issued_at, expires_at, access_origin) VALUES (?1,'credential-user','owner','browser-session-cookie',NULL,'2026-01-01T00:00:00.000Z','2099-01-01T00:00:00.000Z','local')",
+            params!["credential-source-session"],
+        )
+        .unwrap();
+        drop(conn);
+        let token = auth_sessions::issue_session_token(
+            "credential-source-session",
+            "credential-user",
+            "owner",
+            "browser-session-cookie",
+        )
+        .expect("token");
+
+        let bearer = authenticate(&bearer_headers(&token)).expect("bearer auth");
+        assert_eq!(bearer.credential_source, CredentialSource::Bearer);
+        let cookie = authenticate(&cookie_headers(&token)).expect("cookie auth");
+        assert_eq!(cookie.credential_source, CredentialSource::Cookie);
+
+        let mut both = cookie_headers(&token);
+        both.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert_eq!(
+            authenticate(&both).expect("preferred bearer").credential_source,
+            CredentialSource::Bearer
+        );
+        let mut empty_bearer = cookie_headers(&token);
+        empty_bearer.insert(header::AUTHORIZATION, "Bearer ".parse().unwrap());
+        assert_eq!(
+            authenticate(&empty_bearer)
+                .expect("cookie fallback")
+                .credential_source,
+            CredentialSource::Cookie
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_mutations_require_trusted_origin_for_cookie_sessions_only() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-mutation-origin");
+        let conn = open_state_rw().unwrap();
+        conn.execute(
+            "INSERT INTO auth_sessions (session_id, subject, role, method, client_user_agent, issued_at, expires_at, access_origin) VALUES (?1,'origin-user','owner','browser-session-cookie',NULL,'2026-01-01T00:00:00.000Z','2099-01-01T00:00:00.000Z','local')",
+            params!["mutation-origin-session"],
+        )
+        .unwrap();
+        drop(conn);
+        let token = auth_sessions::issue_session_token(
+            "mutation-origin-session",
+            "origin-user",
+            "owner",
+            "browser-session-cookie",
+        )
+        .expect("token");
+        let body = Bytes::from(json!({"id": "missing"}).to_string());
+
+        for response in [
+            ws_token(cookie_headers(&token)).await,
+            pairing_token(cookie_headers(&token), body.clone()).await,
+            logout(cookie_headers(&token)).await,
+            clients_revoke(
+                cookie_headers(&token),
+                Bytes::from(json!({"sessionId": "other"}).to_string()),
+            )
+            .await,
+            pairing_links_revoke(cookie_headers(&token), body.clone()).await,
+            clients_revoke_others(cookie_headers(&token)).await,
+        ] {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let response_body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let parsed: Value = serde_json::from_slice(&response_body).unwrap();
+            assert_eq!(parsed["error"], "Trusted request origin required.");
+        }
+
+        let bearer_response = pairing_links_revoke(bearer_headers(&token), body.clone()).await;
+        assert_eq!(bearer_response.status(), StatusCode::OK);
+
+        let mut trusted_cookie = cookie_headers(&token);
+        trusted_cookie.insert(header::HOST, "127.0.0.1:8080".parse().unwrap());
+        trusted_cookie.insert(
+            header::ORIGIN,
+            "http://127.0.0.1:8080".parse().unwrap(),
+        );
+        let trusted_response = pairing_links_revoke(trusted_cookie, body.clone()).await;
+        assert_eq!(trusted_response.status(), StatusCode::OK);
+
+        for raw_origin in ["https://evil.example", "null", "not a url"] {
+            for credential in [CredentialSource::Cookie, CredentialSource::Bearer] {
+                let mut headers = match credential {
+                    CredentialSource::Cookie => cookie_headers(&token),
+                    CredentialSource::Bearer => bearer_headers(&token),
+                };
+                headers.insert(header::HOST, "127.0.0.1:8080".parse().unwrap());
+                headers.insert(header::ORIGIN, raw_origin.parse().unwrap());
+                let response = pairing_links_revoke(headers, body.clone()).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "{raw_origin} must reject {credential:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_mutation_remote_admission_precedes_origin_rejection() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-mutation-admission");
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        crate::remote_sessions::set_remote_billing_enforced(true);
+
+        let conn = open_state_rw().unwrap();
+        conn.execute(
+            "INSERT INTO auth_sessions (session_id, subject, role, method, client_user_agent, issued_at, expires_at, access_origin) VALUES (?1,'remote-user','owner','browser-session-cookie',NULL,'2026-01-01T00:00:00.000Z','2099-01-01T00:00:00.000Z','remote')",
+            params!["remote-mutation-session"],
+        )
+        .unwrap();
+        drop(conn);
+        let token = auth_sessions::issue_session_token(
+            "remote-mutation-session",
+            "remote-user",
+            "owner",
+            "browser-session-cookie",
+        )
+        .expect("token");
+        let body = Bytes::from(json!({"id": "missing"}).to_string());
+
+        let response = pairing_links_revoke(cookie_headers(&token), body).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let response_body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&response_body).unwrap();
+        assert_eq!(
+            parsed["error"],
+            crate::remote_sessions::REMOTE_AUTHORIZATION_UNAVAILABLE_MESSAGE
+        );
+
+        let mut identity_headers = cookie_headers(&token);
+        identity_headers.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        let identity = session_state(identity_headers).await;
+        assert_eq!(identity.status(), StatusCode::OK);
     }
 }

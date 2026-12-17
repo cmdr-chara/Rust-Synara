@@ -182,6 +182,17 @@ pub async fn handle_remote_resource(Path(host_id): Path<String>, request: Reques
         return bad(status, "Forbidden");
     }
     let method = request.method().clone();
+    if method != axum::http::Method::GET {
+        let credential_source = crate::auth_http::credential_source_for_request(&headers);
+        if crate::native_ws::should_reject_auth_mutation_origin(
+            raw_origin,
+            &request_origin,
+            cfg,
+            credential_source,
+        ) {
+            return bad(StatusCode::FORBIDDEN, "Forbidden");
+        }
+    }
     let body = match axum::body::to_bytes(request.into_body(), 32 * 1024 * 1024).await {
         Ok(body) => body,
         Err(_) => return bad(StatusCode::FORBIDDEN, "Remote resource unavailable"),
