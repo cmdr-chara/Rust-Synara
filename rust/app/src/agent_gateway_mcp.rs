@@ -4,6 +4,7 @@
 //! waits, and the on-demand application playbooks from the recovery/readiness work.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -133,6 +134,7 @@ async fn handle_mcp(
         "resources/list" => Ok(json!({"resources": []})),
         "prompts/list" => Ok(json!({"prompts": []})),
         "tools/call" => {
+            let invocation_turn_id = caller_thread.as_deref().and_then(active_turn_id);
             let name = msg
                 .pointer("/params/name")
                 .and_then(Value::as_str)
@@ -159,7 +161,12 @@ async fn handle_mcp(
                 } else {
                     let target_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
                     match call_tool(target, &target_args, caller_thread.as_deref()).await {
-                        Ok(value) => Ok(tool_json(value)),
+                        Ok(value) => Ok(gateway_tool_result(
+                            target,
+                            caller_thread.as_deref(),
+                            invocation_turn_id.as_deref(),
+                            value,
+                        )),
                         Err(error) => match error.gateway() {
                             Some(gateway) => Ok(gateway_tool_error_result(gateway)),
                             None => Ok(tool_error_result(&format!(
@@ -171,7 +178,12 @@ async fn handle_mcp(
                 }
             } else {
                 match call_tool(name, &args, caller_thread.as_deref()).await {
-                    Ok(value) => Ok(tool_json(value)),
+                    Ok(value) => Ok(gateway_tool_result(
+                        name,
+                        caller_thread.as_deref(),
+                        invocation_turn_id.as_deref(),
+                        value,
+                    )),
                     Err(error) => Ok(tool_call_error_result(&error)),
                 }
             }
@@ -851,8 +863,14 @@ pub async fn handle_ws_call(payload: &Value) -> Result<Value, crate::todo::WsErr
         .pointer("/caller/threadId")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let invocation_turn_id = thread.as_deref().and_then(active_turn_id);
     match call_tool(tool, &args, thread.as_deref()).await {
-        Ok(value) => Ok(tool_json(value)),
+        Ok(value) => Ok(gateway_tool_result(
+            tool,
+            thread.as_deref(),
+            invocation_turn_id.as_deref(),
+            value,
+        )),
         Err(error) => Ok(tool_call_error_result(&error)),
     }
 }
@@ -1237,6 +1255,229 @@ fn approval_activity_decision(outcome: &Result<crate::computer_approval::Outcome
     }
 }
 
+/// Upstream `COMPUTER_CONTROL_ON_DISCLOSURE` and
+/// `COMPUTER_CONTROL_FIRST_MUTATION_DISCLOSURE` carry the same sentence.
+const COMPUTER_CONTROL_ON_DISCLOSURE: &str =
+    "Computer control ON for this turn: the agent is driving the desktop and the user can switch it off in Settings.";
+const SURFACED_CONTROL_DISCLOSURES_MAX: usize = 512;
+
+/// Upstream's surfaced-control-disclosure Set keeps insertion order so a
+/// full table evicts the oldest key instead of forgetting every live turn.
+struct FifoDedupe {
+    seen: VecDeque<String>,
+    max: usize,
+}
+
+impl FifoDedupe {
+    fn new(max: usize) -> Self {
+        Self {
+            seen: VecDeque::new(),
+            max,
+        }
+    }
+
+    fn mark(&mut self, key: String) -> bool {
+        if self.seen.iter().any(|entry| entry == &key) {
+            return false;
+        }
+        while self.max > 0 && self.seen.len() >= self.max {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(key);
+        true
+    }
+}
+
+fn surfaced_control_disclosures() -> &'static std::sync::Mutex<FifoDedupe> {
+    static SEEN: OnceLock<std::sync::Mutex<FifoDedupe>> = OnceLock::new();
+    SEEN.get_or_init(|| {
+        std::sync::Mutex::new(FifoDedupe::new(SURFACED_CONTROL_DISCLOSURES_MAX))
+    })
+}
+
+fn disclosed_first_mutations() -> &'static std::sync::Mutex<HashSet<String>> {
+    static SEEN: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn thread_runtime_mode_with_conn(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Result<Option<String>, String> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT COALESCE(runtime_mode, 'full-access') FROM projection_threads \
+         WHERE thread_id = ?1 AND deleted_at IS NULL",
+        rusqlite::params![thread_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|error| format!("thread runtime mode lookup: {error}"))
+}
+
+fn thread_runtime_mode(thread_id: &str) -> Option<String> {
+    let conn = crate::orchestration_engine::open_state_rw().ok()?;
+    thread_runtime_mode_with_conn(&conn, thread_id)
+        .ok()
+        .flatten()
+}
+
+fn computer_tool_is_device(name: &str) -> bool {
+    name.starts_with("device_")
+}
+
+fn computer_runtime_mode_bypasses_task_consent(runtime_mode: &str) -> bool {
+    runtime_mode == "full-access"
+}
+
+fn computer_control_disclosure_applies(tool_name: &str) -> bool {
+    !computer_tool_is_device(tool_name)
+}
+
+fn computer_first_mutation_disclosure_applies(tool_name: &str) -> bool {
+    let approval_name = if tool_name == "computer_batch" {
+        "computer_run"
+    } else {
+        tool_name
+    };
+    computer_tool_requires_approval(approval_name)
+}
+
+/// Upstream `publishComputerApproval` scope argument: task consent carries
+/// the device/computer scope, while clipboard reads are a single-call consent.
+fn computer_task_approval_scope(tool_name: &str) -> Option<&'static str> {
+    if tool_name == "computer_read_clipboard" {
+        None
+    } else if computer_tool_is_device(tool_name) {
+        Some("device-task")
+    } else {
+        Some("computer-task")
+    }
+}
+
+/// Upstream `surfaceComputerControlDisclosure`'s command. Built separately so
+/// the deterministic marker and payload shape can be unit-tested.
+fn computer_control_disclosure_command(thread_id: &str, turn_id: Option<&str>) -> Value {
+    let marker = crate::hub_work::stable_gateway_digest(
+        &json!({
+            "kind": "computer-control-disclosure",
+            "threadId": thread_id,
+            "turnId": turn_id,
+        }),
+        32,
+    );
+    let created_at = crate::todo::iso_now_ms();
+    json!({
+        "type": "thread.activity.append",
+        "commandId": format!("agent:{marker}:computer-control-on"),
+        "threadId": thread_id,
+        "activity": {
+            "id": format!("gateway:{marker}:computer-control-on"),
+            "tone": "info",
+            "kind": "computer.control-disclosure",
+            "summary": COMPUTER_CONTROL_ON_DISCLOSURE,
+            "payload": { "disclosure": COMPUTER_CONTROL_ON_DISCLOSURE },
+            "turnId": turn_id,
+            "createdAt": created_at,
+        },
+        "createdAt": created_at,
+    })
+}
+
+/// Upstream `surfaceComputerControlDisclosure`: one info activity per
+/// (thread, turn), FIFO-bounded at 512, dispatched as `thread.activity.append`.
+/// Failures are logged and never block the action.
+fn surface_computer_control_disclosure(thread_id: &str, turn_id: Option<&str>) {
+    let key = format!("{thread_id}:{}", turn_id.unwrap_or("no-turn"));
+    let fresh = surfaced_control_disclosures()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .mark(key);
+    if !fresh {
+        return;
+    }
+    let command = computer_control_disclosure_command(thread_id, turn_id);
+    if let Err(error) =
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", &command)
+    {
+        eprintln!(
+            "agent gateway could not surface computer-control disclosure: {}",
+            error.0
+        );
+    }
+}
+
+/// Upstream `withDisclosureOnResult`: a JSON object text part gains a
+/// `disclosure` field; any other text (or a result with no text part) takes
+/// the disclosure line without disturbing image content.
+fn with_disclosure_on_result(result: &mut Value, disclosure: &str) {
+    let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(index) = content
+        .iter()
+        .position(|entry| entry.get("type").and_then(Value::as_str) == Some("text"))
+    else {
+        content.push(json!({"type": "text", "text": disclosure}));
+        return;
+    };
+    let Some(text) = content[index]
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    if let Ok(mut parsed) = serde_json::from_str::<Value>(&text) {
+        if let Some(object) = parsed.as_object_mut() {
+            object.insert("disclosure".to_string(), json!(disclosure));
+            if let Ok(serialized) = serde_json::to_string(&parsed) {
+                content[index] = json!({"type": "text", "text": serialized});
+            }
+            return;
+        }
+    }
+    content[index] = json!({"type": "text", "text": format!("{disclosure}\n\n{text}")});
+}
+
+/// Upstream computerTools `handle` disclosure: one first-mutation line per
+/// (thread, turn), attached only after a successful mutating computer result.
+fn apply_first_mutation_disclosure(
+    tool_name: &str,
+    thread: Option<&str>,
+    invocation_turn_id: Option<&str>,
+    result: &mut Value,
+) {
+    if !computer_first_mutation_disclosure_applies(tool_name) {
+        return;
+    }
+    let Some(thread_id) = thread else {
+        return;
+    };
+    let key = format!(
+        "{thread_id}:{}",
+        invocation_turn_id.unwrap_or("no-turn")
+    );
+    let fresh = disclosed_first_mutations()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(key);
+    if fresh {
+        with_disclosure_on_result(result, COMPUTER_CONTROL_ON_DISCLOSURE);
+    }
+}
+
+fn gateway_tool_result(
+    tool_name: &str,
+    thread: Option<&str>,
+    invocation_turn_id: Option<&str>,
+    value: Value,
+) -> Value {
+    let mut result = tool_json(value);
+    apply_first_mutation_disclosure(tool_name, thread, invocation_turn_id, &mut result);
+    result
+}
+
 /// One routine Computer task approval per turn, shared by every ordinary
 /// computer action in that turn. Clipboard reads instead take a separate
 /// per-call consent. The approval row and activity use the same projection
@@ -1250,11 +1491,20 @@ async fn authorize_computer_task(
     let Some(turn_id) = active_turn_id(thread_id) else {
         return Ok(false);
     };
-    let approval_scope = if tool_name == "computer_read_clipboard" {
-        None
-    } else {
-        Some("computer-task")
+    let Some(runtime_mode) = thread_runtime_mode(thread_id) else {
+        return Ok(false);
     };
+    // Upstream authorizeComputerAction: full access consents to routine
+    // desktop actions (including clipboard reads), but still surfaces the
+    // control disclosure for computer tools, never device tools.
+    if computer_runtime_mode_bypasses_task_consent(&runtime_mode) {
+        if computer_control_disclosure_applies(tool_name) {
+            surface_computer_control_disclosure(thread_id, Some(&turn_id));
+        }
+        return Ok(true);
+    }
+    let approval_scope = computer_task_approval_scope(tool_name);
+    let task_consent = tool_name != "computer_read_clipboard";
     let publish_thread = thread_id.to_string();
     let publish_turn = turn_id.clone();
     let publish_tool = tool_name.to_string();
@@ -1281,13 +1531,13 @@ async fn authorize_computer_task(
             );
         }) as futures_util::future::BoxFuture<'static, ()>
     };
-    let outcome = if tool_name == "computer_read_clipboard" {
+    let outcome = if task_consent {
         crate::computer_approval::gate()
-            .request(thread_id, Some(&turn_id), publish)
+            .request_task(thread_id, &turn_id, false, publish)
             .await
     } else {
         crate::computer_approval::gate()
-            .request_task(thread_id, &turn_id, false, publish)
+            .request(thread_id, Some(&turn_id), publish)
             .await
     };
     if let Some(request_id) = published_request.lock().ok().and_then(|slot| slot.clone()) {
@@ -1304,7 +1554,12 @@ async fn authorize_computer_task(
         }
     }
     match outcome {
-        Ok(crate::computer_approval::Outcome::Accept) => Ok(true),
+        Ok(crate::computer_approval::Outcome::Accept) => {
+            if computer_control_disclosure_applies(tool_name) {
+                surface_computer_control_disclosure(thread_id, Some(&turn_id));
+            }
+            Ok(true)
+        }
         Ok(crate::computer_approval::Outcome::Decline)
         | Ok(crate::computer_approval::Outcome::Cancel) => Ok(false),
         Err(error) => Err(gate_error_result(error)),
@@ -3014,5 +3269,195 @@ mod computer_approval_tests {
                 .unwrap()
                 .contains("Nothing was declined")
         );
+    }
+}
+
+#[cfg(test)]
+mod computer_control_disclosure_tests {
+    use super::*;
+
+    const DISCLOSURE: &str =
+        "Computer control ON for this turn: the agent is driving the desktop and the user can switch it off in Settings.";
+
+    #[test]
+    fn control_disclosure_command_matches_upstream_activity_shape() {
+        let command = computer_control_disclosure_command("thread-1", Some("turn-1"));
+        let marker = crate::hub_work::stable_gateway_digest(
+            &json!({
+                "kind": "computer-control-disclosure",
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+            }),
+            32,
+        );
+        assert_eq!(command["type"], json!("thread.activity.append"));
+        assert_eq!(
+            command["commandId"],
+            json!(format!("agent:{marker}:computer-control-on"))
+        );
+        assert_eq!(command["threadId"], json!("thread-1"));
+        let activity = &command["activity"];
+        assert_eq!(
+            activity["id"],
+            json!(format!("gateway:{marker}:computer-control-on"))
+        );
+        assert_eq!(activity["tone"], json!("info"));
+        assert_eq!(activity["kind"], json!("computer.control-disclosure"));
+        assert_eq!(activity["summary"], json!(DISCLOSURE));
+        assert_eq!(activity["payload"], json!({"disclosure": DISCLOSURE}));
+        assert_eq!(activity["turnId"], json!("turn-1"));
+        let created_at = activity["createdAt"].as_str().unwrap();
+        assert!(!created_at.is_empty());
+        assert_eq!(command["createdAt"], json!(created_at));
+
+        let no_turn = computer_control_disclosure_command("thread-1", None);
+        let no_turn_marker = crate::hub_work::stable_gateway_digest(
+            &json!({
+                "kind": "computer-control-disclosure",
+                "threadId": "thread-1",
+                "turnId": Value::Null,
+            }),
+            32,
+        );
+        assert_ne!(no_turn_marker, marker);
+        assert_eq!(
+            no_turn["activity"]["id"],
+            json!(format!("gateway:{no_turn_marker}:computer-control-on"))
+        );
+        assert_eq!(no_turn["activity"]["turnId"], Value::Null);
+    }
+
+    #[test]
+    fn control_disclosure_fifo_evicts_oldest_key_at_capacity() {
+        let mut dedupe = FifoDedupe::new(SURFACED_CONTROL_DISCLOSURES_MAX);
+        for index in 0..SURFACED_CONTROL_DISCLOSURES_MAX {
+            assert!(dedupe.mark(format!("key-{index}")));
+        }
+        assert!(!dedupe.mark("key-0".to_string()));
+        assert!(dedupe.mark("overflow".to_string()));
+        assert!(!dedupe.mark("key-1".to_string()));
+        assert!(dedupe.mark("key-0".to_string()));
+        assert!(!dedupe.mark("key-2".to_string()));
+        assert!(dedupe.mark("key-1".to_string()));
+        assert_eq!(dedupe.seen.len(), SURFACED_CONTROL_DISCLOSURES_MAX);
+    }
+
+    #[test]
+    fn with_disclosure_adds_json_field_and_preserves_image_content() {
+        let mut result = json!({
+            "content": [
+                {"type": "image", "data": "abc", "mimeType": "image/png"},
+                {"type": "text", "text": "{\"ok\":true,\"count\":2}"}
+            ]
+        });
+        with_disclosure_on_result(&mut result, DISCLOSURE);
+        assert_eq!(result["content"][0]["type"], json!("image"));
+        assert_eq!(result["content"][0]["data"], json!("abc"));
+        assert_eq!(result["content"][1]["type"], json!("text"));
+        let text = result["content"][1]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            parsed,
+            json!({"ok": true, "count": 2, "disclosure": DISCLOSURE})
+        );
+    }
+
+    #[test]
+    fn with_disclosure_prepends_line_when_text_is_not_json_object() {
+        for original in ["[1,2,3]", "plain prose", "null", "\"text\""] {
+            let mut result = json!({
+                "content": [{"type": "text", "text": original}]
+            });
+            with_disclosure_on_result(&mut result, DISCLOSURE);
+            assert_eq!(
+                result["content"][0]["text"],
+                json!(format!("{DISCLOSURE}\n\n{original}"))
+            );
+        }
+    }
+
+    #[test]
+    fn with_disclosure_appends_text_part_when_none_exists() {
+        let mut result = json!({
+            "content": [{"type": "image", "data": "abc", "mimeType": "image/png"}]
+        });
+        with_disclosure_on_result(&mut result, DISCLOSURE);
+        assert_eq!(result["content"].as_array().unwrap().len(), 2);
+        assert_eq!(result["content"][1], json!({"type": "text", "text": DISCLOSURE}));
+
+        let mut empty = json!({"content": []});
+        with_disclosure_on_result(&mut empty, DISCLOSURE);
+        assert_eq!(
+            empty["content"],
+            json!([{"type": "text", "text": DISCLOSURE}])
+        );
+    }
+
+    #[test]
+    fn thread_runtime_mode_reads_projection_and_defaults_full_access() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                runtime_mode TEXT,
+                deleted_at TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, runtime_mode, deleted_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["t-default", Option::<String>::None, Option::<String>::None],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, runtime_mode, deleted_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["t-gated", "approval-required", Option::<String>::None],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, runtime_mode, deleted_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["t-deleted", "full-access", "2026-01-01T00:00:00.000Z"],
+        )
+        .unwrap();
+        assert_eq!(thread_runtime_mode_with_conn(&conn, "missing").unwrap(), None);
+        assert_eq!(
+            thread_runtime_mode_with_conn(&conn, "t-default").unwrap(),
+            Some("full-access".to_string())
+        );
+        assert_eq!(
+            thread_runtime_mode_with_conn(&conn, "t-gated").unwrap(),
+            Some("approval-required".to_string())
+        );
+        assert_eq!(thread_runtime_mode_with_conn(&conn, "t-deleted").unwrap(), None);
+    }
+
+    #[test]
+    fn authorization_helpers_preserve_device_and_clipboard_distinction() {
+        assert!(computer_runtime_mode_bypasses_task_consent("full-access"));
+        assert!(!computer_runtime_mode_bypasses_task_consent("approval-required"));
+        assert!(!computer_runtime_mode_bypasses_task_consent("auto"));
+
+        assert_eq!(computer_task_approval_scope("computer_read_clipboard"), None);
+        assert_eq!(
+            computer_task_approval_scope("device_tap"),
+            Some("device-task")
+        );
+        assert_eq!(
+            computer_task_approval_scope("computer_click"),
+            Some("computer-task")
+        );
+
+        assert!(!computer_tool_is_device("computer_click"));
+        assert!(computer_tool_is_device("device_tap"));
+        assert!(computer_control_disclosure_applies("computer_click"));
+        assert!(computer_control_disclosure_applies("computer_read_clipboard"));
+        assert!(!computer_control_disclosure_applies("device_tap"));
+
+        assert!(computer_first_mutation_disclosure_applies("computer_click"));
+        assert!(computer_first_mutation_disclosure_applies("computer_batch"));
+        assert!(computer_first_mutation_disclosure_applies("computer_read_clipboard"));
+        assert!(!computer_first_mutation_disclosure_applies("computer_get_state"));
+        assert!(!computer_first_mutation_disclosure_applies("computer_help"));
+        assert!(!computer_first_mutation_disclosure_applies("device_tap"));
     }
 }
