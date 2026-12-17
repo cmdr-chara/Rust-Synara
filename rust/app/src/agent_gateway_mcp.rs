@@ -766,7 +766,7 @@ fn tool_definitions() -> Vec<Value> {
                         "items":{
                             "type":"object",
                             "properties":{
-                                "type":{"type":"string","enum":["get_state","click","type_text","press_key","scroll","wait"]},
+                                "type":{"type":"string","enum":["get_state","click","type_text","press_key","scroll","wait","launch_app"]},
                             },
                             "required":["type"],
                             "additionalProperties":true,
@@ -3008,6 +3008,13 @@ fn readiness_failure(value: &Value) -> Option<&'static str> {
     }
 }
 
+/// Upstream `verificationSatisfied`: a `require_satisfied` step only passes when
+/// the verification result is both stable and satisfied.
+fn verification_satisfied(value: &Value) -> bool {
+    value.get("status").and_then(Value::as_str) == Some("satisfied")
+        && value.get("stable").and_then(Value::as_bool) == Some(true)
+}
+
 async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, String> {
     let steps = args
         .get("steps")
@@ -3103,15 +3110,39 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
                 let barrier = (step_type == "wait")
                     .then(|| readiness_failure(&value))
                     .flatten();
-                results.push(json!({
+                let require_satisfied =
+                    step.get("require_satisfied").and_then(Value::as_bool) == Some(true);
+                let verification_failed = require_satisfied && !verification_satisfied(&value);
+                let launch_without_window = step_type == "launch_app"
+                    && value.get("windowStatus").and_then(Value::as_str)
+                        == Some("no_usable_window");
+                let mut result = json!({
                     "index": index,
                     "type": step_type,
-                    "ok": barrier.is_none(),
+                    "ok": barrier.is_none() && !verification_failed,
                     "result": value,
-                }));
+                });
+                if verification_failed {
+                    result["error"] = json!({"code": "verification_not_satisfied"});
+                }
+                results.push(result);
+                // A verification failure stops the batch without a launch
+                // reason: the step ran, the check did not pass.
+                if verification_failed {
+                    stopped = true;
+                    break;
+                }
                 if let Some(reason) = barrier {
                     stopped = true;
                     stopped_reason = Some(reason);
+                    break;
+                }
+                if launch_without_window {
+                    // Launch may have succeeded, but the next planned input has
+                    // no established target. Preserve its result; never call it
+                    // unexecuted. Later steps are omitted, in order, as upstream.
+                    stopped = true;
+                    stopped_reason = Some("no_usable_window");
                     break;
                 }
             }
@@ -5032,5 +5063,195 @@ mod computer_tool_guidance_tests {
         let parsed: Value =
             serde_json::from_str(second["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(parsed["toolGuidance"], json!(LAUNCH_NULL_GUIDANCE_TEXT));
+    }
+
+    #[test]
+    fn computer_run_schema_advertises_launch_app_step() {
+        let definitions = tool_definitions();
+        let run = definitions
+            .iter()
+            .find(|entry| entry["name"] == json!("computer_run"))
+            .expect("computer_run is advertised");
+        assert_eq!(
+            run["inputSchema"]["properties"]["steps"]["items"]["properties"]["type"]["enum"],
+            json!(["get_state", "click", "type_text", "press_key", "scroll", "wait", "launch_app"])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_launch_without_window_stops_later_steps() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response(
+            "computer.launchApp",
+            Ok(json!({
+                "computerId": "desktop",
+                "app": "Helium",
+                "focusChangedDuringLaunch": false,
+                "windowStatus": "no_usable_window",
+                "windowReason": "off_space",
+                "window": null
+            })),
+        );
+        set_native_test_response(
+            "computer.pressKey",
+            Ok(json!({"computerId": "desktop", "ok": true})),
+        );
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {
+                        "type": "launch_app",
+                        "app": "Helium",
+                        "hidden": true,
+                        "continue_on_error": true
+                    },
+                    {"type": "press_key", "key": "enter"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // The launch ran and keeps its result and guidance; the later input did
+        // not run, so it is absent from steps rather than reported as failed.
+        assert_eq!(batch["stopped"], json!(true));
+        assert_eq!(batch["stoppedReason"], json!("no_usable_window"));
+        assert_eq!(batch["completed"], json!(false));
+        let steps = batch["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["index"], json!(0));
+        assert_eq!(steps[0]["type"], json!("launch_app"));
+        assert_eq!(steps[0]["ok"], json!(true));
+        assert_eq!(steps[0]["result"]["windowStatus"], json!("no_usable_window"));
+        assert_eq!(
+            steps[0]["result"]["toolGuidance"],
+            json!(LAUNCH_NULL_GUIDANCE_TEXT)
+        );
+        assert!(steps[0].get("error").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_continue_on_error_still_runs_later_steps() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response("computer.pressKey", Err("key delivery failed".into()));
+        set_native_test_response(
+            "computer.launchApp",
+            Ok(json!({
+                "computerId": "desktop",
+                "app": "Helium",
+                "windowStatus": "ready",
+                "window": {"id": "cua:1:2"}
+            })),
+        );
+        let batch = computer_batch(
+            &json!({
+                "continue_on_error": true,
+                "steps": [
+                    {"type": "press_key", "key": "enter"},
+                    {"type": "launch_app", "app": "Helium"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(batch["stopped"], json!(false));
+        assert_eq!(batch["completed"], json!(true));
+        assert!(batch["stoppedReason"].is_null());
+        let steps = batch["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["ok"], json!(false));
+        assert_eq!(steps[0]["error"], json!("key delivery failed"));
+        assert_eq!(steps[1]["index"], json!(1));
+        assert_eq!(steps[1]["ok"], json!(true));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_verification_failure_stops_without_launch_reason() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response("computer.getState", Ok(json!({})));
+        set_native_test_response(
+            "computer.pressKey",
+            Ok(json!({"computerId": "desktop", "ok": true})),
+        );
+        let failed = computer_batch(
+            &json!({
+                "steps": [
+                    {
+                        "type": "verify_state",
+                        "window_id": "w1",
+                        "require_satisfied": true,
+                        "expect": [{
+                            "element": {
+                                "selector": {"label_contains": "missing"},
+                                "exists": true
+                            }
+                        }]
+                    },
+                    {"type": "press_key", "key": "enter"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Verification failure is its own stop: the step ran and is reported
+        // with an error code, but it is not a no-window launch reason.
+        assert_eq!(failed["stopped"], json!(true));
+        assert!(failed["stoppedReason"].is_null());
+        let steps = failed["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["index"], json!(0));
+        assert_eq!(steps[0]["type"], json!("verify_state"));
+        assert_eq!(steps[0]["ok"], json!(false));
+        assert_eq!(
+            steps[0]["error"],
+            json!({"code": "verification_not_satisfied"})
+        );
+        assert_eq!(steps[0]["result"]["status"], json!("unsatisfied"));
+
+        // A stable, satisfied verification lets the following step run.
+        set_native_test_response(
+            "computer.getState",
+            Ok(json!({
+                "root": {
+                    "role": "AXWindow",
+                    "children": [{"role": "AXStaticText", "label": "Ready"}]
+                }
+            })),
+        );
+        let satisfied = computer_batch(
+            &json!({
+                "steps": [
+                    {
+                        "type": "verify_state",
+                        "window_id": "w1",
+                        "require_satisfied": true,
+                        "expect": [{
+                            "element": {
+                                "selector": {"label_contains": "ready"},
+                                "exists": true
+                            }
+                        }]
+                    },
+                    {"type": "press_key", "key": "enter"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(satisfied["stopped"], json!(false));
+        assert_eq!(satisfied["completed"], json!(true));
+        let steps = satisfied["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["ok"], json!(true));
+        assert_eq!(steps[0]["result"]["status"], json!("satisfied"));
+        assert!(steps[0].get("error").is_none());
+        assert_eq!(steps[1]["index"], json!(1));
     }
 }
