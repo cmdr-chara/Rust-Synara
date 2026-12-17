@@ -3,7 +3,7 @@
 //! `provider_session_runtime`; runners prefer their live projected provider
 //! thread id and use this only when no live session has been recorded yet.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 fn cursor_string(cursor: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| {
@@ -297,104 +297,6 @@ fn provider_instance_id_from_payload(payload: Option<&Value>) -> Option<String> 
         })
 }
 
-fn provider_environment_option_from_instance(
-    instance: &crate::provider_instances::ResolvedInstance,
-) -> Option<Value> {
-    let profile_dir = instance
-        .config
-        .get("profileDir")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let mut map = Map::new();
-    for (key, value) in &instance.environment {
-        map.insert(key.clone(), json!(value));
-    }
-    for (key, value) in
-        crate::provider_instances::profile_directory_environment(&instance.driver, profile_dir)
-    {
-        map.insert(key, json!(value));
-    }
-    (instance.has_environment || !map.is_empty()).then_some(Value::Object(map))
-}
-
-fn normalized_binary_path_override_for_driver(
-    driver: &str,
-    value: Option<&str>,
-) -> Option<String> {
-    let trimmed = value?.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let default_binary = match driver {
-        "codex" => "codex",
-        "claudeAgent" => "claude",
-        _ => "",
-    };
-    (trimmed != default_binary).then(|| trimmed.to_string())
-}
-
-/// Upstream `providerStartOptionsFromInstance` for `codex`, reduced to the
-/// launch fields that own the native session store.
-fn codex_provider_start_options(
-    instance: &crate::provider_instances::ResolvedInstance,
-) -> Option<Value> {
-    if instance.driver != "codex" {
-        return None;
-    }
-    let config = &instance.config;
-    let config_string = |key: &str| {
-        config
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
-    let profile_dir = config_string("profileDir").unwrap_or_default();
-    let environment = provider_environment_option_from_instance(instance);
-    let binary_path = normalized_binary_path_override_for_driver(
-        "codex",
-        config.get("binaryPath").and_then(Value::as_str),
-    );
-    let home_path = config_string("homePath").or_else(|| {
-        (!profile_dir.is_empty()).then_some(profile_dir)
-    });
-    let shadow_home_path = config_string("shadowHomePath");
-    let account_id = config_string("accountId").or_else(|| {
-        if instance.is_default || shadow_home_path.is_some() {
-            None
-        } else {
-            Some(instance.instance_id.clone())
-        }
-    });
-    if binary_path.is_none()
-        && home_path.is_none()
-        && shadow_home_path.is_none()
-        && account_id.is_none()
-        && environment.is_none()
-    {
-        return None;
-    }
-    let mut codex = Map::new();
-    if let Some(environment) = environment {
-        codex.insert("environment".into(), environment);
-    }
-    if let Some(binary_path) = binary_path {
-        codex.insert("binaryPath".into(), Value::String(binary_path));
-    }
-    if let Some(home_path) = home_path {
-        codex.insert("homePath".into(), Value::String(home_path));
-    }
-    if let Some(shadow_home_path) = shadow_home_path {
-        codex.insert("shadowHomePath".into(), Value::String(shadow_home_path));
-    }
-    if let Some(account_id) = account_id {
-        codex.insert("accountId".into(), Value::String(account_id));
-    }
-    Some(json!({ "codex": Value::Object(codex) }))
-}
-
 fn target_provider_start_options(
     instance: &crate::provider_instances::ResolvedInstance,
 ) -> Option<Value> {
@@ -402,7 +304,7 @@ fn target_provider_start_options(
         "claudeAgent" => {
             crate::usage_limit_binding::claude_provider_start_options(instance)
         }
-        "codex" => codex_provider_start_options(instance),
+        "codex" => crate::usage_limit_binding::codex_provider_start_options(instance),
         _ => None,
     }
 }
@@ -518,48 +420,6 @@ fn persisted_launch_matches_target_exactly(
         && provider_start_options_equal_for_target(binding_provider, payload, target_options)
 }
 
-fn codex_target_instance_from_options(
-    target: &crate::provider_instances::ResolvedInstance,
-    options: Option<&Value>,
-) -> crate::provider_instances::ResolvedInstance {
-    let codex = options
-        .and_then(|value| value.get("codex"))
-        .and_then(Value::as_object);
-    let mut config = Map::new();
-    for key in ["homePath", "shadowHomePath", "accountId"] {
-        if let Some(value) = codex
-            .and_then(|map| map.get(key))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            config.insert(key.to_string(), json!(value));
-        }
-    }
-    let mut environment = Vec::new();
-    let mut has_environment = false;
-    if let Some(raw_environment) = codex.and_then(|map| map.get("environment")) {
-        has_environment = true;
-        if let Some(map) = raw_environment.as_object() {
-            for (key, value) in map {
-                if let Some(value) = value.as_str() {
-                    environment.push((key.clone(), value.to_string()));
-                }
-            }
-        }
-    }
-    crate::provider_instances::ResolvedInstance {
-        instance_id: target.instance_id.clone(),
-        driver: "codex".to_string(),
-        display_name: target.display_name.clone(),
-        enabled: target.enabled,
-        is_default: target.is_default,
-        config: Value::Object(config),
-        environment,
-        has_environment,
-    }
-}
-
 fn current_continuation_identity_for_target(
     target: &crate::provider_instances::ResolvedInstance,
     target_options: Option<&Value>,
@@ -574,12 +434,13 @@ fn current_continuation_identity_for_target(
             home_dir,
             target_options,
         )),
-        "codex" => {
-            let instance = codex_target_instance_from_options(target, target_options);
-            crate::usage_limit_binding::codex_continuation_identity_for_instance(
-                platform, base_env, home_dir, &instance,
-            )
-        }
+        "codex" => crate::usage_limit_binding::codex_continuation_identity(
+            platform,
+            base_env,
+            home_dir,
+            target_options,
+            None,
+        ),
         _ => None,
     }
 }

@@ -1324,7 +1324,7 @@ fn resolve_active_codex_home_write_path(
 ) -> String {
     let source = resolve_base_codex_home(platform, env, home_dir, home_path);
     let shadow = shadow_home_path
-        .filter(|value| !value.trim().is_empty())
+        .filter(|value| !value.is_empty())
         .map(|value| resolve_base_codex_home(platform, env, home_dir, Some(value)));
     let segment = codex_overlay_account_segment(
         account_id.unwrap_or("").trim(),
@@ -1377,16 +1377,298 @@ fn resolve_codex_continuation_environment(
     )
 }
 
-/// Upstream `providerContinuationIdentity` for Codex. A prepared shared source
-/// resolves to its verified generation even when the selected environment only
-/// carries an inherited parent overlay; the overlay fallback remains per-account
-/// until shared preparation succeeds. The Codex import path reads the prepared
-/// import store directly and refuses an unverified generation.
-fn codex_continuation_identity(input: &CodexSharedContinuationInput<'_>) -> Option<String> {
-    let platform = input.platform;
-    let env = resolve_codex_continuation_environment(input);
-    let source_home = resolve_base_codex_home(platform, &env, input.home_dir, input.home_path);
-    if let Some(import_home) = input.codex_import_home.filter(|value| !value.is_empty()) {
+/// Normalized Codex continuation input built from provider start options,
+/// mirroring the fields upstream passes from `codexContinuationInput` into
+/// overlay preparation and `providerContinuationIdentity`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodexContinuationPreparationInput {
+    pub env: Vec<(String, String)>,
+    pub explicit_provider_environment: Option<Vec<(String, String)>>,
+    pub explicit_codex_home: bool,
+    pub explicit_codex_sqlite_home: bool,
+    pub home_path: Option<String>,
+    pub shadow_home_path: Option<String>,
+    pub account_id: Option<String>,
+    pub codex_import_home: Option<String>,
+    pub expected_shared_continuation_generation: Option<String>,
+    pub allow_legacy_shared_continuation_migration: bool,
+}
+
+fn provider_environment_option_from_instance(
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<Value> {
+    let profile_dir = instance
+        .config
+        .get("profileDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let mut map = Map::new();
+    for (key, value) in &instance.environment {
+        map.insert(key.clone(), json!(value));
+    }
+    for (key, value) in
+        crate::provider_instances::profile_directory_environment(&instance.driver, profile_dir)
+    {
+        map.insert(key, json!(value));
+    }
+    (instance.has_environment || !map.is_empty()).then_some(Value::Object(map))
+}
+
+fn normalized_binary_path_override_for_driver(
+    driver: &str,
+    value: Option<&str>,
+) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let default_binary = match driver {
+        "codex" => "codex",
+        "claudeAgent" => "claude",
+        _ => "",
+    };
+    (trimmed != default_binary).then(|| trimmed.to_string())
+}
+
+/// Upstream `providerStartOptionsFromInstance` for `codex`.
+pub(crate) fn codex_provider_start_options(
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<Value> {
+    if instance.driver != "codex" {
+        return None;
+    }
+    let config = &instance.config;
+    let profile_dir = trim_config_string(config, "profileDir").unwrap_or_default();
+    let environment = provider_environment_option_from_instance(instance);
+    let binary_path = normalized_binary_path_override_for_driver(
+        "codex",
+        config.get("binaryPath").and_then(Value::as_str),
+    );
+    let home_path = trim_config_string(config, "homePath")
+        .or_else(|| (!profile_dir.is_empty()).then_some(profile_dir));
+    let shadow_home_path = trim_config_string(config, "shadowHomePath");
+    let account_id = trim_config_string(config, "accountId").or_else(|| {
+        if instance.is_default || shadow_home_path.is_some() {
+            None
+        } else {
+            Some(instance.instance_id.clone())
+        }
+    });
+    if binary_path.is_none()
+        && home_path.is_none()
+        && shadow_home_path.is_none()
+        && account_id.is_none()
+        && environment.is_none()
+    {
+        return None;
+    }
+    let mut codex = Map::new();
+    if let Some(environment) = environment {
+        codex.insert("environment".into(), environment);
+    }
+    if let Some(binary_path) = binary_path {
+        codex.insert("binaryPath".into(), Value::String(binary_path));
+    }
+    if let Some(home_path) = home_path {
+        codex.insert("homePath".into(), Value::String(home_path));
+    }
+    if let Some(shadow_home_path) = shadow_home_path {
+        codex.insert("shadowHomePath".into(), Value::String(shadow_home_path));
+    }
+    if let Some(account_id) = account_id {
+        codex.insert("accountId".into(), Value::String(account_id));
+    }
+    Some(json!({ "codex": Value::Object(codex) }))
+}
+
+fn codex_options_provider_environment(
+    options: Option<&Value>,
+) -> (Option<Vec<(String, String)>>, bool, bool) {
+    let Some(environment) = options
+        .and_then(|value| value.get("codex"))
+        .and_then(Value::as_object)
+        .and_then(|codex| codex.get("environment"))
+        .and_then(Value::as_object)
+    else {
+        return (None, false, false);
+    };
+    let explicit_codex_home = environment.contains_key("CODEX_HOME");
+    let explicit_codex_sqlite_home = environment.contains_key("CODEX_SQLITE_HOME");
+    let entries = environment
+        .iter()
+        .filter_map(|(key, value)| {
+            value
+                .as_str()
+                .map(|value| (key.clone(), value.to_string()))
+        })
+        .collect();
+    (
+        Some(entries),
+        explicit_codex_home,
+        explicit_codex_sqlite_home,
+    )
+}
+
+/// Normalize provider start options into upstream `codexContinuationInput`:
+/// the inherited import-home override is removed before the explicit provider
+/// environment is layered over the base environment, and only truthy option
+/// fields participate.
+pub(crate) fn codex_continuation_input_from_options(
+    platform: &str,
+    base_env: &[(String, String)],
+    home_dir: &str,
+    options: Option<&Value>,
+    codex_import_home: Option<&str>,
+) -> CodexContinuationPreparationInput {
+    let codex = options
+        .and_then(|value| value.get("codex"))
+        .and_then(Value::as_object);
+    let option_string = |key: &str| {
+        codex
+            .and_then(|map| map.get(key))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let home_path = option_string("homePath");
+    let shadow_home_path = option_string("shadowHomePath");
+    let account_id = option_string("accountId");
+    let (explicit_provider_environment, explicit_codex_home, explicit_codex_sqlite_home) =
+        codex_options_provider_environment(options);
+    let mut env = without_inherited_codex_import_home(platform, base_env.to_vec());
+    if let Some(entries) = &explicit_provider_environment {
+        for (key, value) in entries {
+            env_set(platform, &mut env, key, value.clone());
+        }
+    }
+    let env = resolve_codex_process_source_environment(
+        platform,
+        env,
+        home_dir,
+        home_path
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty()),
+        shadow_home_path
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty()),
+        account_id.as_deref(),
+        explicit_codex_home,
+        explicit_codex_sqlite_home,
+    );
+    CodexContinuationPreparationInput {
+        env,
+        explicit_provider_environment,
+        explicit_codex_home,
+        explicit_codex_sqlite_home,
+        home_path,
+        shadow_home_path,
+        account_id,
+        codex_import_home: codex_import_home
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        expected_shared_continuation_generation: None,
+        allow_legacy_shared_continuation_migration: false,
+    }
+}
+
+fn codex_continuation_source_identity(
+    platform: &str,
+    home_dir: &str,
+    input: &CodexContinuationPreparationInput,
+) -> String {
+    let source_home = resolve_base_codex_home(
+        platform,
+        &input.env,
+        home_dir,
+        input.home_path.as_deref(),
+    );
+    match input
+        .codex_import_home
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        Some(import_home) => serde_json::to_string(&json!([
+            resolve_codex_path_identity(platform, import_home),
+            resolve_codex_path_identity(platform, &source_home),
+        ]))
+        .unwrap_or_default(),
+        None => resolve_codex_path_identity(platform, &source_home),
+    }
+}
+
+/// Upstream `prepareProviderContinuationIdentity` input selection without
+/// performing overlay mutation: derive the normalized continuation input and
+/// the expected generation or legacy-migration requirement that upstream
+/// passes to prepared-source overlay preparation.
+pub(crate) fn codex_continuation_preparation_input(
+    platform: &str,
+    base_env: &[(String, String)],
+    home_dir: &str,
+    options: Option<&Value>,
+    persisted_identity: Option<&str>,
+    codex_import_home: Option<&str>,
+) -> Result<CodexContinuationPreparationInput, String> {
+    let mut input = codex_continuation_input_from_options(
+        platform,
+        base_env,
+        home_dir,
+        options,
+        codex_import_home,
+    );
+    let persisted = persisted_identity
+        .filter(|value| !value.is_empty())
+        .and_then(parse_codex_shared_continuation_identity);
+    let candidate_source_identity =
+        codex_continuation_source_identity(platform, home_dir, &input);
+    if input.codex_import_home.is_some()
+        && !matches!(
+            &persisted,
+            Some(ParsedCodexSharedContinuationIdentity::V2 {
+                private_import: true,
+                source_identity,
+                ..
+            }) if source_identity == &candidate_source_identity
+        )
+    {
+        return Err(
+            "Synara's Codex import storage changed. Restore it before resuming.".to_string(),
+        );
+    }
+    if let Some(persisted) = &persisted {
+        let source_matches = match persisted {
+            ParsedCodexSharedContinuationIdentity::V1 { source_identity }
+            | ParsedCodexSharedContinuationIdentity::V2 { source_identity, .. } => {
+                source_identity == &candidate_source_identity
+            }
+        };
+        if source_matches {
+            match persisted {
+                ParsedCodexSharedContinuationIdentity::V1 { .. } => {
+                    input.allow_legacy_shared_continuation_migration = true;
+                }
+                ParsedCodexSharedContinuationIdentity::V2 { generation, .. } => {
+                    input.expected_shared_continuation_generation = Some(generation.clone());
+                }
+            }
+        }
+    }
+    Ok(input)
+}
+
+fn codex_continuation_identity_resolved<'a>(
+    platform: &'a str,
+    home_dir: &'a str,
+    env: &'a [(String, String)],
+    home_path: Option<&'a str>,
+    shadow_home_path: Option<&'a str>,
+    account_id: Option<&'a str>,
+    explicit_codex_home: bool,
+    explicit_codex_sqlite_home: bool,
+    codex_import_home: Option<&'a str>,
+) -> Option<String> {
+    let source_home = resolve_base_codex_home(platform, env, home_dir, home_path);
+    if let Some(import_home) = codex_import_home.filter(|value| !value.is_empty()) {
         let generation =
             read_prepared_shared_codex_continuation_generation(platform, import_home)?;
         let storage = serde_json::to_string(&json!([
@@ -1398,13 +1680,13 @@ fn codex_continuation_identity(input: &CodexSharedContinuationInput<'_>) -> Opti
     }
     let resolved_input = CodexSharedContinuationInput {
         platform,
-        env: &env,
-        home_dir: input.home_dir,
-        home_path: input.home_path,
-        shadow_home_path: input.shadow_home_path,
-        account_id: input.account_id,
-        explicit_codex_home: input.explicit_codex_home,
-        explicit_codex_sqlite_home: input.explicit_codex_sqlite_home,
+        env,
+        home_dir,
+        home_path,
+        shadow_home_path,
+        account_id,
+        explicit_codex_home,
+        explicit_codex_sqlite_home,
         codex_import_home: None,
     };
     if let Some(generation) = read_codex_shared_continuation_generation(&resolved_input) {
@@ -1415,17 +1697,69 @@ fn codex_continuation_identity(input: &CodexSharedContinuationInput<'_>) -> Opti
     }
     let overlay_home = resolve_active_codex_home_write_path(
         platform,
-        &env,
-        input.home_dir,
-        input.home_path,
-        input.shadow_home_path,
-        input.account_id,
+        env,
+        home_dir,
+        home_path,
+        shadow_home_path,
+        account_id,
         None,
     );
     Some(format!(
         "codex:overlay-v1:{}",
         resolve_codex_path_identity(platform, &overlay_home)
     ))
+}
+
+/// Upstream `providerContinuationIdentity` for Codex. A prepared shared source
+/// resolves to its verified generation even when the selected environment only
+/// carries an inherited parent overlay; the overlay fallback remains per-account
+/// until shared preparation succeeds. The Codex import path reads the prepared
+/// import store directly and refuses an unverified generation.
+fn codex_continuation_identity_for_input(
+    input: &CodexSharedContinuationInput<'_>,
+) -> Option<String> {
+    let env = resolve_codex_continuation_environment(input);
+    codex_continuation_identity_resolved(
+        input.platform,
+        input.home_dir,
+        &env,
+        input.home_path,
+        input.shadow_home_path,
+        input.account_id,
+        input.explicit_codex_home,
+        input.explicit_codex_sqlite_home,
+        input.codex_import_home,
+    )
+}
+
+/// Upstream `providerContinuationIdentity("codex", options, codexImportHome)`.
+/// Identity, home/shadow/account selection, and environment normalization are
+/// driven only by the merged provider options and the ambient environment.
+pub(crate) fn codex_continuation_identity(
+    platform: &str,
+    base_env: &[(String, String)],
+    home_dir: &str,
+    options: Option<&Value>,
+    codex_import_home: Option<&str>,
+) -> Option<String> {
+    let input = codex_continuation_input_from_options(
+        platform,
+        base_env,
+        home_dir,
+        options,
+        codex_import_home,
+    );
+    codex_continuation_identity_resolved(
+        platform,
+        home_dir,
+        &input.env,
+        input.home_path.as_deref(),
+        input.shadow_home_path.as_deref(),
+        input.account_id.as_deref(),
+        input.explicit_codex_home,
+        input.explicit_codex_sqlite_home,
+        input.codex_import_home.as_deref(),
+    )
 }
 
 /// Resolve a Codex continuation identity from the current provider instance and
@@ -1440,50 +1774,8 @@ pub(crate) fn codex_continuation_identity_for_instance(
     if instance.driver != "codex" {
         return None;
     }
-    let config = &instance.config;
-    let home_path_raw = trim_config_string(config, "homePath")
-        .or_else(|| trim_config_string(config, "profileDir"));
-    let home_path = home_path_raw
-        .as_deref()
-        .map(|value| expand_account_home(value, home_dir));
-    let shadow_raw = trim_config_string(config, "shadowHomePath");
-    let shadow_home = shadow_raw
-        .as_deref()
-        .map(|value| expand_account_home(value, home_dir));
-    let account_id = trim_config_string(config, "accountId").or_else(|| {
-        if instance.is_default || shadow_raw.is_some() {
-            None
-        } else {
-            Some(instance.instance_id.clone())
-        }
-    });
-    let selected_env = expand_selected_environment(
-        platform,
-        crate::provider_instances::instance_start_environment(instance),
-        home_dir,
-    );
-    let explicit_codex_home = selected_env
-        .iter()
-        .any(|(key, _)| env_key_equal(platform, key, "CODEX_HOME"));
-    let explicit_codex_sqlite_home = selected_env
-        .iter()
-        .any(|(key, _)| env_key_equal(platform, key, "CODEX_SQLITE_HOME"));
-    let mut env = base_env.to_vec();
-    for (key, value) in &selected_env {
-        env_set(platform, &mut env, key, value.clone());
-    }
-    let input = CodexSharedContinuationInput {
-        platform,
-        env: &env,
-        home_dir,
-        home_path: home_path.as_deref(),
-        shadow_home_path: shadow_home.as_deref(),
-        account_id: account_id.as_deref(),
-        explicit_codex_home,
-        explicit_codex_sqlite_home,
-        codex_import_home: None,
-    };
-    codex_continuation_identity(&input)
+    let options = codex_provider_start_options(instance);
+    codex_continuation_identity(platform, base_env, home_dir, options.as_ref(), None)
 }
 
 /// Upstream `providerStartOptionsFromInstance` for `claudeAgent`, limited to
@@ -4940,7 +5232,7 @@ mod tests {
         let source_identity = resolve_codex_path_identity(host_platform(), &source_text);
         let expected_shared = format!("codex:shared-v2:{SHARED_GENERATION}:{source_identity}");
         assert_eq!(
-            codex_continuation_identity(&continuation_input(
+            codex_continuation_identity_for_input(&continuation_input(
                 &fixture,
                 &env,
                 Some(&source_text),
@@ -4961,7 +5253,7 @@ mod tests {
         ));
         inherited_env.push(("CODEX_SQLITE_HOME".to_string(), source_text.clone()));
         assert_eq!(
-            codex_continuation_identity(&continuation_input(
+            codex_continuation_identity_for_input(&continuation_input(
                 &fixture,
                 &inherited_env,
                 None,
@@ -4980,7 +5272,7 @@ mod tests {
         );
         let expected_overlay = format!("codex:overlay-v1:{overlay_identity}");
         assert_eq!(
-            codex_continuation_identity(&continuation_input(
+            codex_continuation_identity_for_input(&continuation_input(
                 &fixture,
                 &env,
                 Some(&source_text),
@@ -5020,7 +5312,7 @@ mod tests {
             resolve_codex_path_identity(host_platform(), &source_text)
         );
         assert_eq!(
-            codex_continuation_identity(&continuation_input(
+            codex_continuation_identity_for_input(&continuation_input(
                 &fixture,
                 &env,
                 Some(&source_text),
@@ -5048,7 +5340,7 @@ mod tests {
         ]))
         .unwrap();
         let expected = format!("codex:import-v1:{SHARED_GENERATION}:{storage}");
-        let identity = codex_continuation_identity(&continuation_input(
+        let identity = codex_continuation_identity_for_input(&continuation_input(
             &fixture,
             &env,
             Some(&source_text),
@@ -5072,7 +5364,7 @@ mod tests {
 
         fs::remove_file(import_home.join(CODEX_SHARED_CONTINUATION_MARKER_FILE)).unwrap();
         assert!(
-            codex_continuation_identity(&continuation_input(
+            codex_continuation_identity_for_input(&continuation_input(
                 &fixture,
                 &env,
                 Some(&source_text),
@@ -5367,6 +5659,419 @@ mod tests {
         let behavior_only = json!({"claudeAgent": {"enableArtifacts": true}});
         assert_eq!(
             claude_continuation_owning_options(Some(&behavior_only)),
+            None
+        );
+    }
+
+    #[test]
+    fn codex_continuation_options_normalize_home_environment_and_start_options() {
+        let fixture = Fixture::new("codex-options-equivalent");
+        let home = fixture.home.to_str().unwrap();
+        let runtime = fixture.root.join("runtime");
+        let runtime_text = runtime.to_string_lossy().into_owned();
+        let work_home = fixture.home.join(".codex-work");
+        let expected_overlay = runtime.join("codex-home-overlay");
+        let expected = format!(
+            "codex:overlay-v1:{}",
+            resolve_codex_path_identity(
+                host_platform(),
+                expected_overlay.to_string_lossy().as_ref()
+            )
+        );
+        let base_env = fixture.env();
+        let unix_options = json!({
+            "codex": {"homePath": "~/.codex-work", "environment": {"SYNARA_HOME": runtime_text}}
+        });
+        let windows_options = json!({
+            "codex": {"homePath": "~\\.codex-work", "environment": {"SYNARA_HOME": runtime_text}}
+        });
+        let absolute_options = json!({
+            "codex": {"homePath": work_home.to_string_lossy(), "environment": {"SYNARA_HOME": runtime_text}}
+        });
+        let empty_fields_options = json!({
+            "codex": {
+                "homePath": work_home.to_string_lossy(),
+                "shadowHomePath": "",
+                "accountId": "",
+                "environment": {"SYNARA_HOME": runtime_text}
+            }
+        });
+        for options in [
+            &unix_options,
+            &windows_options,
+            &absolute_options,
+            &empty_fields_options,
+        ] {
+            assert_eq!(
+                codex_continuation_identity(host_platform(), &base_env, home, Some(options), None)
+                    .as_deref(),
+                Some(expected.as_str())
+            );
+        }
+        let mut env_with_runtime = base_env.clone();
+        env_with_runtime.push(("SYNARA_HOME".to_string(), runtime_text.clone()));
+        let base_env_options = json!({"codex": {"homePath": "~/.codex-work"}});
+        assert_eq!(
+            codex_continuation_identity(
+                host_platform(),
+                &env_with_runtime,
+                home,
+                Some(&base_env_options),
+                None,
+            )
+            .as_deref(),
+            Some(expected.as_str())
+        );
+        let mut ambient_env = base_env.clone();
+        ambient_env.push((
+            "SYNARA_HOME".to_string(),
+            fixture
+                .root
+                .join("ambient-runtime")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        ambient_env.push((
+            "CODEX_HOME".to_string(),
+            fixture
+                .root
+                .join("ambient-codex")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        assert_eq!(
+            codex_continuation_identity(
+                host_platform(),
+                &ambient_env,
+                home,
+                Some(&absolute_options),
+                None,
+            )
+            .as_deref(),
+            Some(expected.as_str())
+        );
+
+        let instance_settings = json!({
+            "providers": {"codex": {"enabled": true}},
+            "providerInstances": {
+                "codex_work": {
+                    "driver": "codex",
+                    "enabled": true,
+                    "config": {
+                        "binaryPath": "codex",
+                        "profileDir": "~/profile",
+                        "homePath": "~/home",
+                        "shadowHomePath": "~/shadow",
+                        "accountId": "acct"
+                    },
+                    "environment": [{"name": "FOO", "value": "bar"}]
+                }
+            }
+        });
+        let work = crate::provider_instances::derive_instances(&instance_settings)
+            .into_iter()
+            .find(|candidate| candidate.instance_id == "codex_work")
+            .unwrap();
+        assert_eq!(
+            codex_provider_start_options(&work),
+            Some(json!({"codex": {
+                "environment": {"FOO": "bar"},
+                "homePath": "~/home",
+                "shadowHomePath": "~/shadow",
+                "accountId": "acct"
+            }}))
+        );
+        let profile_settings = json!({
+            "providers": {"codex": {"enabled": true}},
+            "providerInstances": {
+                "codex_profile": {
+                    "driver": "codex",
+                    "enabled": true,
+                    "config": {"binaryPath": "codex", "profileDir": "~/profile"}
+                }
+            }
+        });
+        let profile = crate::provider_instances::derive_instances(&profile_settings)
+            .into_iter()
+            .find(|candidate| candidate.instance_id == "codex_profile")
+            .unwrap();
+        assert_eq!(
+            codex_provider_start_options(&profile),
+            Some(json!({"codex": {
+                "environment": {},
+                "homePath": "~/profile",
+                "accountId": "codex_profile"
+            }}))
+        );
+    }
+
+    #[test]
+    fn codex_continuation_options_key_account_overlays_and_preparation_input() {
+        let fixture = Fixture::new("codex-options-shared");
+        let source = fixture.root.join("source-home");
+        fs::create_dir_all(&source).unwrap();
+        let marker = write_codex_shared_continuation_source(&source, SHARED_GENERATION);
+        write_codex_shared_continuation_marker(&source, &marker);
+        let runtime = fixture.root.join("runtime");
+        let runtime_text = runtime.to_string_lossy().into_owned();
+        let source_text = source.to_string_lossy().into_owned();
+        let shadow_personal = fixture.root.join("shadow-personal");
+        let shadow_work = fixture.root.join("shadow-work");
+        for shadow in [&shadow_personal, &shadow_work] {
+            fs::create_dir_all(shadow).unwrap();
+            fs::write(shadow.join("auth.json"), codex_auth_json("acct-shadow")).unwrap();
+        }
+        let personal_text = shadow_personal.to_string_lossy().into_owned();
+        let work_text = shadow_work.to_string_lossy().into_owned();
+        let options = |account: &str, shadow: &str| {
+            json!({"codex": {
+                "homePath": source_text,
+                "shadowHomePath": shadow,
+                "accountId": account,
+                "environment": {"SYNARA_HOME": runtime_text},
+            }})
+        };
+        let personal = options("personal", &personal_text);
+        let work = options("work", &work_text);
+        let base_env = fixture.env();
+        let home = fixture.home.to_str().unwrap();
+        let before_personal =
+            codex_continuation_identity(host_platform(), &base_env, home, Some(&personal), None)
+                .unwrap();
+        let before_work =
+            codex_continuation_identity(host_platform(), &base_env, home, Some(&work), None)
+                .unwrap();
+        assert_ne!(before_personal, before_work);
+        assert!(before_personal.starts_with("codex:overlay-v1:"));
+        assert!(before_work.starts_with("codex:overlay-v1:"));
+
+        let overlay_for = |account: &str, shadow: &str| {
+            let segment = codex_overlay_account_segment(account, &source_text, Some(shadow)).unwrap();
+            runtime
+                .join("codex-home-overlay")
+                .join("accounts")
+                .join(segment)
+        };
+        link_codex_shared_overlay(&source, &overlay_for("personal", &personal_text));
+        let personal_after =
+            codex_continuation_identity(host_platform(), &base_env, home, Some(&personal), None)
+                .unwrap();
+        let work_before_shared =
+            codex_continuation_identity(host_platform(), &base_env, home, Some(&work), None)
+                .unwrap();
+        assert_ne!(personal_after, work_before_shared);
+        let expected_shared = format!(
+            "codex:shared-v2:{SHARED_GENERATION}:{}",
+            resolve_codex_path_identity(host_platform(), &source_text)
+        );
+        assert_eq!(personal_after, expected_shared);
+        link_codex_shared_overlay(&source, &overlay_for("work", &work_text));
+        let work_after =
+            codex_continuation_identity(host_platform(), &base_env, home, Some(&work), None)
+                .unwrap();
+        assert_eq!(personal_after, work_after);
+
+        let mut env_with_runtime = base_env.clone();
+        env_with_runtime.push(("SYNARA_HOME".to_string(), runtime_text.clone()));
+        let personal_without_env = json!({"codex": {
+            "homePath": source_text,
+            "shadowHomePath": personal_text,
+            "accountId": "personal",
+        }});
+        assert_eq!(
+            codex_continuation_identity(
+                host_platform(),
+                &env_with_runtime,
+                home,
+                Some(&personal_without_env),
+                None,
+            )
+            .as_deref(),
+            Some(personal_after.as_str())
+        );
+
+        let preparation = codex_continuation_preparation_input(
+            host_platform(),
+            &base_env,
+            home,
+            Some(&personal),
+            Some(&expected_shared),
+            None,
+        )
+        .unwrap();
+        assert_eq!(preparation.home_path.as_deref(), Some(source_text.as_str()));
+        assert_eq!(
+            preparation.shadow_home_path.as_deref(),
+            Some(personal_text.as_str())
+        );
+        assert_eq!(preparation.account_id.as_deref(), Some("personal"));
+        assert_eq!(
+            preparation
+                .expected_shared_continuation_generation
+                .as_deref(),
+            Some(SHARED_GENERATION)
+        );
+        assert!(!preparation.allow_legacy_shared_continuation_migration);
+        assert_eq!(preparation.codex_import_home, None);
+        assert_eq!(
+            env_get(host_platform(), &preparation.env, "SYNARA_HOME"),
+            Some(runtime_text.as_str())
+        );
+        assert!(
+            preparation
+                .explicit_provider_environment
+                .as_ref()
+                .is_some_and(|environment| environment
+                    .contains(&("SYNARA_HOME".to_string(), runtime_text.clone())))
+        );
+        assert!(!preparation.explicit_codex_home);
+        assert!(!preparation.explicit_codex_sqlite_home);
+
+        let legacy_identity = format!(
+            "codex:shared-v1:{}",
+            resolve_codex_path_identity(host_platform(), &source_text)
+        );
+        let legacy_preparation = codex_continuation_preparation_input(
+            host_platform(),
+            &base_env,
+            home,
+            Some(&personal),
+            Some(&legacy_identity),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_preparation.expected_shared_continuation_generation,
+            None
+        );
+        assert!(legacy_preparation.allow_legacy_shared_continuation_migration);
+
+        let other_identity = format!(
+            "codex:shared-v2:{SHARED_GENERATION}:{}",
+            resolve_codex_path_identity(
+                host_platform(),
+                fixture.root.join("other-source").to_string_lossy().as_ref()
+            )
+        );
+        let other_preparation = codex_continuation_preparation_input(
+            host_platform(),
+            &base_env,
+            home,
+            Some(&personal),
+            Some(&other_identity),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            other_preparation.expected_shared_continuation_generation,
+            None
+        );
+        assert!(!other_preparation.allow_legacy_shared_continuation_migration);
+
+        let explicit_options = json!({"codex": {
+            "homePath": source_text,
+            "environment": {
+                "SYNARA_HOME": runtime_text,
+                "CODEX_HOME": source_text,
+                "CODEX_SQLITE_HOME": source_text
+            }
+        }});
+        let explicit_preparation = codex_continuation_preparation_input(
+            host_platform(),
+            &base_env,
+            home,
+            Some(&explicit_options),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(explicit_preparation.explicit_codex_home);
+        assert!(explicit_preparation.explicit_codex_sqlite_home);
+    }
+
+    #[test]
+    fn codex_continuation_options_use_import_home_and_reject_import_drift() {
+        let fixture = Fixture::new("codex-options-import");
+        let source = fixture.root.join("source-home");
+        let import_home = fixture.root.join("codex-imports");
+        for directory in [&source, &import_home] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        let source_marker = write_codex_shared_continuation_source(&source, SHARED_GENERATION);
+        write_codex_shared_continuation_marker(&source, &source_marker);
+        let import_marker = write_codex_shared_continuation_source(&import_home, SHARED_GENERATION);
+        write_codex_shared_continuation_marker(&import_home, &import_marker);
+        let source_text = source.to_string_lossy().into_owned();
+        let import_text = import_home.to_string_lossy().into_owned();
+        let options = json!({"codex": {"homePath": source_text}});
+        let storage = serde_json::to_string(&json!([
+            resolve_codex_path_identity(host_platform(), &import_text),
+            resolve_codex_path_identity(host_platform(), &source_text),
+        ]))
+        .unwrap();
+        let expected = format!("codex:import-v1:{SHARED_GENERATION}:{storage}");
+        let base_env = fixture.env();
+        let home = fixture.home.to_str().unwrap();
+        assert_eq!(
+            codex_continuation_identity(
+                host_platform(),
+                &base_env,
+                home,
+                Some(&options),
+                Some(&import_text),
+            )
+            .as_deref(),
+            Some(expected.as_str())
+        );
+
+        let preparation = codex_continuation_preparation_input(
+            host_platform(),
+            &base_env,
+            home,
+            Some(&options),
+            Some(&expected),
+            Some(&import_text),
+        )
+        .unwrap();
+        assert_eq!(
+            preparation.codex_import_home.as_deref(),
+            Some(import_text.as_str())
+        );
+        assert_eq!(
+            preparation
+                .expected_shared_continuation_generation
+                .as_deref(),
+            Some(SHARED_GENERATION)
+        );
+        assert!(!preparation.allow_legacy_shared_continuation_migration);
+
+        let normal_identity = format!(
+            "codex:shared-v2:{SHARED_GENERATION}:{}",
+            resolve_codex_path_identity(host_platform(), &source_text)
+        );
+        let error = codex_continuation_preparation_input(
+            host_platform(),
+            &base_env,
+            home,
+            Some(&options),
+            Some(&normal_identity),
+            Some(&import_text),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Synara's Codex import storage changed. Restore it before resuming."
+        );
+
+        fs::remove_file(import_home.join(CODEX_SHARED_CONTINUATION_MARKER_FILE)).unwrap();
+        assert_eq!(
+            codex_continuation_identity(
+                host_platform(),
+                &base_env,
+                home,
+                Some(&options),
+                Some(&import_text),
+            ),
             None
         );
     }

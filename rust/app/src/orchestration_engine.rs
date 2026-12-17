@@ -24933,4 +24933,195 @@ mod protected_continuation_tests {
         );
         assert_eq!(fixture.event_count(&conn, &thread_id), events_before);
     }
+
+    #[test]
+    fn ordinary_meta_update_rejects_configured_codex_option_override_over_persisted_launch() {
+        let fixture = Fixture::new("codex-configured-override", &[("codex_a", "codex")]);
+        let codex_id = fixture.instance("codex_a");
+        let thread_id = fixture.create_thread(
+            "codex-configured-override",
+            &json!({
+                "provider": "codex",
+                "instanceId": codex_id,
+                "model": "gpt-6.2-sol",
+            }),
+        );
+        fixture.seed_codex_binding(
+            &thread_id,
+            &codex_id,
+            "gpt-6.2-sol",
+            "codex-native-cursor-override",
+        );
+
+        let settings = crate::server_settings::current();
+        let instance = crate::provider_instances::resolve_instance(
+            &settings,
+            Some(&codex_id),
+            Some("codex"),
+        )
+        .expect("configured codex instance");
+        let persisted_options =
+            crate::usage_limit_binding::codex_provider_start_options(&instance)
+                .expect("persisted codex options");
+        let base_env: Vec<(String, String)> = std::env::vars().collect();
+        let home_dir = crate::server_lifecycle::canonical_workspace_roots()
+            .0
+            .to_string_lossy()
+            .into_owned();
+        let persisted_identity = crate::usage_limit_binding::codex_continuation_identity(
+            crate::usage_limit_binding::current_platform(),
+            &base_env,
+            &home_dir,
+            Some(&persisted_options),
+            None,
+        )
+        .expect("codex identity");
+        rewrite_runtime_payload(&fixture, &thread_id, &persisted_options, &persisted_identity);
+
+        let configured_home = fixture.home.join("configured-codex-home");
+        std::fs::create_dir_all(&configured_home).unwrap();
+        let shadow_home = fixture.home.join("codex-shadow-codex_a");
+        crate::server_settings::update_settings(&json!({
+            "providerInstances": {
+                codex_id.clone(): {
+                    "driver": "codex",
+                    "enabled": true,
+                    "config": {
+                        "homePath": configured_home.to_string_lossy(),
+                        "shadowHomePath": shadow_home.to_string_lossy(),
+                        "binaryPath": "codex",
+                    },
+                },
+            },
+        }))
+        .unwrap();
+
+        let conn = fixture.conn();
+        let runtime_before = fixture.runtime_row(&conn, &thread_id);
+        let selection_before = fixture.model_selection(&conn, &thread_id);
+        let events_before = fixture.event_count(&conn, &thread_id);
+        let error = fixture
+            .dispatch_meta_update(
+                &thread_id,
+                json!({
+                    "provider": "codex",
+                    "instanceId": codex_id,
+                    "model": "gpt-6.2-mini",
+                }),
+                false,
+            )
+            .expect_err("configured codex home override must reject the persisted launch");
+        assert_eq!(
+            error.0,
+            format!(
+                "Cannot continue thread '{thread_id}' from provider instance '{codex_id}' \
+                 (codex) with '{codex_id}' (codex) because their native session storage is \
+                 incompatible. Start a new thread or restore the original provider home."
+            )
+        );
+        assert_eq!(fixture.runtime_row(&conn, &thread_id), runtime_before);
+        assert_eq!(
+            fixture.model_selection(&conn, &thread_id),
+            selection_before
+        );
+        assert_eq!(fixture.event_count(&conn, &thread_id), events_before);
+    }
+
+    #[test]
+    fn ordinary_meta_update_rejects_configured_codex_environment_override() {
+        let fixture = Fixture::new("codex-configured-env", &[("codex_a", "codex")]);
+        let codex_id = fixture.instance("codex_a");
+        let thread_id = fixture.create_thread(
+            "codex-configured-env",
+            &json!({
+                "provider": "codex",
+                "instanceId": codex_id,
+                "model": "gpt-6.2-sol",
+            }),
+        );
+        fixture.seed_codex_binding(
+            &thread_id,
+            &codex_id,
+            "gpt-6.2-sol",
+            "codex-native-cursor-environment",
+        );
+
+        let settings = crate::server_settings::current();
+        let instance = crate::provider_instances::resolve_instance(
+            &settings,
+            Some(&codex_id),
+            Some("codex"),
+        )
+        .expect("configured codex instance");
+        let persisted_options =
+            crate::usage_limit_binding::codex_provider_start_options(&instance)
+                .expect("persisted codex options");
+        let base_env: Vec<(String, String)> = std::env::vars().collect();
+        let home_dir = crate::server_lifecycle::canonical_workspace_roots()
+            .0
+            .to_string_lossy()
+            .into_owned();
+        let persisted_identity = crate::usage_limit_binding::codex_continuation_identity(
+            crate::usage_limit_binding::current_platform(),
+            &base_env,
+            &home_dir,
+            Some(&persisted_options),
+            None,
+        )
+        .expect("codex identity");
+        rewrite_runtime_payload(&fixture, &thread_id, &persisted_options, &persisted_identity);
+
+        let configured_home = fixture.home.join("codex-home-codex_a");
+        let shadow_home = fixture.home.join("codex-shadow-codex_a");
+        let configured_runtime = fixture.home.join("configured-runtime");
+        std::fs::create_dir_all(&configured_runtime).unwrap();
+        crate::server_settings::update_settings(&json!({
+            "providerInstances": {
+                codex_id.clone(): {
+                    "driver": "codex",
+                    "enabled": true,
+                    "config": {
+                        "homePath": configured_home.to_string_lossy(),
+                        "shadowHomePath": shadow_home.to_string_lossy(),
+                        "binaryPath": "codex",
+                    },
+                    "environment": [{
+                        "name": "SYNARA_HOME",
+                        "value": configured_runtime.to_string_lossy(),
+                    }],
+                },
+            },
+        }))
+        .unwrap();
+
+        let conn = fixture.conn();
+        let runtime_before = fixture.runtime_row(&conn, &thread_id);
+        let selection_before = fixture.model_selection(&conn, &thread_id);
+        let events_before = fixture.event_count(&conn, &thread_id);
+        let error = fixture
+            .dispatch_meta_update(
+                &thread_id,
+                json!({
+                    "provider": "codex",
+                    "instanceId": codex_id,
+                    "model": "gpt-6.2-mini",
+                }),
+                false,
+            )
+            .expect_err("configured codex environment override must reject the persisted launch");
+        assert_eq!(
+            error.0,
+            format!(
+                "Cannot continue thread '{thread_id}' from provider instance '{codex_id}' \
+                 (codex) with '{codex_id}' (codex) because their native session storage is \
+                 incompatible. Start a new thread or restore the original provider home."
+            )
+        );
+        assert_eq!(fixture.runtime_row(&conn, &thread_id), runtime_before);
+        assert_eq!(
+            fixture.model_selection(&conn, &thread_id),
+            selection_before
+        );
+        assert_eq!(fixture.event_count(&conn, &thread_id), events_before);
+    }
 }
