@@ -120,16 +120,91 @@ fn trusted_local_legacy_token(token: Option<&str>, headers: &HeaderMap) -> bool 
     })
 }
 
+fn is_session_cookie_variant(name: &str) -> bool {
+    name == "synara_session"
+        || name
+            .strip_prefix("synara_session_")
+            .is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            })
+}
+
 fn has_session_cookie(cookie_header: &str) -> bool {
     cookie_header.split(';').any(|part| {
         let Some((name, value)) = part.trim().split_once('=') else {
             return false;
         };
-        !value.is_empty()
-            && (name == "synara_session"
-                || (name.strip_prefix("synara_session_").is_some_and(|suffix| {
-                    !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-                })))
+        is_session_cookie_variant(name.trim()) && !value.trim().is_empty()
+    })
+}
+
+fn headers_have_session_cookie(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(has_session_cookie)
+}
+
+/// Upstream `authenticateRpcWebSocketUpgrade` explicit-credential test:
+/// presence of `wsToken`, a truthy Authorization header, or any non-empty
+/// `synara_session` / `synara_session_<digits>` cookie suppresses implicit
+/// loopback trust.
+fn explicit_websocket_credential(headers: &HeaderMap, has_ws_token_param: bool) -> bool {
+    has_ws_token_param
+        || headers
+            .get_all(axum::http::header::AUTHORIZATION)
+            .iter()
+            .any(|value| !value.is_empty())
+        || headers_have_session_cookie(headers)
+}
+
+fn rpc_upgrade_route_is_local(
+    remote_billing_enforced: bool,
+    explicit_credential: bool,
+    trusted_local_legacy_token: bool,
+    implicit_loopback_local: bool,
+) -> bool {
+    // The local desktop retains its private-token authority even with a stale
+    // browser cookie once remote billing is enforced.
+    if remote_billing_enforced && trusted_local_legacy_token {
+        return true;
+    }
+    // An explicit client credential must retain its role on an otherwise
+    // accountless loopback server; never promote it to local trust.
+    if explicit_credential {
+        return false;
+    }
+    if !remote_billing_enforced && (implicit_loopback_local || trusted_local_legacy_token) {
+        return true;
+    }
+    false
+}
+
+fn decide_with_billing_policy(decide: impl Fn(bool) -> bool) -> bool {
+    if decide(true) == decide(false) {
+        return decide(crate::remote_sessions::remote_billing_enforced());
+    }
+    crate::remote_sessions::prepare_billing_policy();
+    decide(crate::remote_sessions::remote_billing_enforced())
+}
+
+fn rpc_upgrade_is_local(
+    headers: &HeaderMap,
+    legacy_token: Option<&str>,
+    has_ws_token_param: bool,
+) -> bool {
+    let explicit_credential = explicit_websocket_credential(headers, has_ws_token_param);
+    let trusted_legacy = trusted_local_legacy_token(legacy_token, headers);
+    let implicit_loopback_local =
+        !websocket_auth_required() && crate::http_security::request_host_is_loopback(headers);
+    decide_with_billing_policy(|remote_billing_enforced| {
+        rpc_upgrade_route_is_local(
+            remote_billing_enforced,
+            explicit_credential,
+            trusted_legacy,
+            implicit_loopback_local,
+        )
     })
 }
 
@@ -143,27 +218,15 @@ pub(crate) fn remote_owner_authorized(
 ) -> Result<(), axum::http::StatusCode> {
     let legacy_token = query_value(uri, "token");
     let ws_ticket = query_value(uri, "wsToken");
-    let explicit = ws_ticket.is_some()
-        || headers.get(axum::http::header::AUTHORIZATION).is_some()
-        || headers
-            .get(axum::http::header::COOKIE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(has_session_cookie);
-    if !explicit
-        && (!websocket_auth_required() && crate::http_security::request_host_is_loopback(headers)
-            || trusted_local_legacy_token(legacy_token.as_deref(), headers))
-    {
+    if rpc_upgrade_is_local(headers, legacy_token.as_deref(), ws_ticket.is_some()) {
         return Ok(());
     }
-    if trusted_local_legacy_token(legacy_token.as_deref(), headers) {
-        return Ok(());
-    }
-    let session = ws_ticket
-        .as_deref()
-        .and_then(crate::auth_http::authenticate_websocket_ticket)
-        .or_else(|| crate::auth_http::authenticate(headers));
-    let Some(session) = session else {
-        return Err(axum::http::StatusCode::UNAUTHORIZED);
+    let session = match crate::auth_http::authenticate_websocket_upgrade(
+        headers,
+        ws_ticket.as_deref(),
+    ) {
+        Ok(session) => session,
+        Err(_) => return Err(axum::http::StatusCode::UNAUTHORIZED),
     };
     if session.role != "owner" {
         return Err(axum::http::StatusCode::FORBIDDEN);
@@ -209,23 +272,9 @@ fn authenticate_rpc_websocket_upgrade(
     headers: &HeaderMap,
     uri: &Uri,
 ) -> Result<Option<crate::auth_http::AuthenticatedSession>, Response> {
-    let legacy_token = query_value(uri, "token");
-    if trusted_local_legacy_token(legacy_token.as_deref(), headers) {
-        return Ok(None);
-    }
     let ws_ticket = query_value(uri, "wsToken");
-    let explicit = ws_ticket.is_some()
-        || headers
-            .get(axum::http::header::AUTHORIZATION)
-            .is_some_and(|value| !value.is_empty())
-        || headers
-            .get(axum::http::header::COOKIE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(has_session_cookie);
-    if !explicit
-        && !websocket_auth_required()
-        && crate::http_security::request_host_is_loopback(headers)
-    {
+    let legacy_token = query_value(uri, "token");
+    if rpc_upgrade_is_local(headers, legacy_token.as_deref(), ws_ticket.is_some()) {
         return Ok(None);
     }
     match crate::auth_http::authenticate_websocket_upgrade(headers, ws_ticket.as_deref()) {
@@ -3025,8 +3074,59 @@ mod admission_tests {
         out
     }
 
+    const WS_AUTH_ENV_KEYS: &[&str] = &[
+        "SYNARA_AUTH_TOKEN",
+        "SYNARA_HOST",
+        "SYNARA_PUBLIC_URL",
+        "SYNARA_SSH_FORWARD_PORT",
+        "SYNARA_MODE",
+    ];
+
+    struct EnvGuard {
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn set(values: &[(&'static str, Option<&str>)]) -> Self {
+            let previous = WS_AUTH_ENV_KEYS
+                .iter()
+                .map(|key| (*key, std::env::var_os(key)))
+                .collect();
+            unsafe {
+                for key in WS_AUTH_ENV_KEYS {
+                    std::env::remove_var(key);
+                }
+                for (key, value) in values {
+                    if let Some(value) = value {
+                        std::env::set_var(key, value);
+                    }
+                }
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                for (key, value) in self.previous.drain(..) {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn loopback_feature_socket_without_credentials_is_local() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _remote = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        let _env = EnvGuard::set(&[]);
         let headers = headers(&[]);
         let uri: Uri = "/ws".parse().unwrap();
         assert!(
@@ -3311,9 +3411,227 @@ mod admission_tests {
         assert!(super::has_session_cookie(
             "other=1; synara_session_8580=abc"
         ));
+        assert!(super::has_session_cookie("synara_session_0=abc"));
+        assert!(super::has_session_cookie("synara_session = abc"));
+        assert!(super::has_session_cookie("synara_session= abc "));
         assert!(!super::has_session_cookie("x-synara_session=abc"));
         assert!(!super::has_session_cookie("synara_session_x=abc"));
+        assert!(!super::has_session_cookie("synara_session_=abc"));
+        assert!(!super::has_session_cookie("synara_session_123abc=abc"));
         assert!(!super::has_session_cookie("synara_session="));
+        assert!(!super::has_session_cookie("synara_session=   "));
+        assert!(!super::has_session_cookie("synara_session"));
+    }
+
+    #[test]
+    fn rpc_upgrade_route_precedence_matches_upstream() {
+        use super::rpc_upgrade_route_is_local as route;
+        // A trusted local legacy token wins over a stale browser cookie once
+        // remote billing is enforced.
+        assert!(route(true, true, true, false));
+        // Enforcement removes implicit loopback trust.
+        assert!(!route(true, false, false, true));
+        // Explicit credentials are never promoted to local trust.
+        assert!(!route(false, true, false, true));
+        // While unenforced, an explicit credential outranks the legacy token.
+        assert!(!route(false, true, true, true));
+        // Without an explicit credential, implicit loopback and the trusted
+        // loopback legacy token stay local.
+        assert!(route(false, false, false, true));
+        assert!(route(false, false, true, false));
+        assert!(!route(false, false, false, false));
+    }
+
+    #[test]
+    fn explicit_session_cookie_variants_suppress_loopback_local_trust() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _remote = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        let _env = EnvGuard::set(&[]);
+        let uri: Uri = "/ws".parse().unwrap();
+        let active_cookie = crate::auth_http::session_cookie_name();
+        for cookie_header in [
+            format!("{active_cookie}=stale"),
+            "other=1; synara_session_8580=stale".to_string(),
+            "synara_session_0=stale".to_string(),
+            "synara_session_12345=stale".to_string(),
+            "synara_session = stale".to_string(),
+        ] {
+            let request_headers = headers(&[("cookie", &cookie_header)]);
+            let Err(response) =
+                super::authenticate_rpc_websocket_upgrade(&request_headers, &uri)
+            else {
+                panic!("explicit cookie {cookie_header:?} must not be implicit-local");
+            };
+            assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        }
+        let mut multi_cookie = HeaderMap::new();
+        multi_cookie.append(
+            axum::http::header::COOKIE,
+            "other=1".parse().unwrap(),
+        );
+        multi_cookie.append(
+            axum::http::header::COOKIE,
+            "synara_session_8580=stale".parse().unwrap(),
+        );
+        assert!(super::authenticate_rpc_websocket_upgrade(&multi_cookie, &uri).is_err());
+
+        for cookie_header in [
+            "other=1",
+            "synara_session=",
+            "synara_session=   ",
+            "synara_session_x=stale",
+            "synara_session_=stale",
+            "synara_session_123abc=stale",
+            "x-synara_session=stale",
+            "synara_session",
+        ] {
+            let request_headers = headers(&[("cookie", cookie_header)]);
+            assert!(
+                matches!(
+                    super::authenticate_rpc_websocket_upgrade(&request_headers, &uri),
+                    Ok(None)
+                ),
+                "{cookie_header:?} must stay implicit-local"
+            );
+        }
+
+        // Presence of the wsToken parameter is explicit even when blank.
+        let blank_ws_token: Uri = "/ws?wsToken=".parse().unwrap();
+        let Err(response) = super::authenticate_rpc_websocket_upgrade(&HeaderMap::new(), &blank_ws_token)
+        else {
+            panic!("blank wsToken parameter must suppress implicit-local trust");
+        };
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+        let no_locals: Uri = "/ws".parse().unwrap();
+        assert!(matches!(
+            super::authenticate_rpc_websocket_upgrade(
+                &headers(&[("authorization", "")]),
+                &no_locals
+            ),
+            Ok(None)
+        ));
+        let Err(response) = super::authenticate_rpc_websocket_upgrade(
+            &headers(&[("authorization", "Bearer bogus")]),
+            &no_locals,
+        ) else {
+            panic!("explicit bearer must suppress implicit-local trust");
+        };
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn trusted_local_legacy_token_precedes_stale_cookie_under_billing_enforcement() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _remote = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        let _env = EnvGuard::set(&[
+            ("SYNARA_AUTH_TOKEN", Some("desktop-secret")),
+            ("SYNARA_HOST", Some("127.0.0.1")),
+        ]);
+        let stale_cookie = headers(&[("cookie", "synara_session=stale-browser-session")]);
+        let legacy_uri: Uri = "/ws?token=desktop-secret".parse().unwrap();
+
+        crate::remote_sessions::set_remote_billing_enforced(true);
+        assert!(
+            matches!(
+                super::authenticate_rpc_websocket_upgrade(&stale_cookie, &legacy_uri),
+                Ok(None)
+            ),
+            "trusted legacy token must retain local authority with a stale cookie"
+        );
+        assert!(
+            matches!(
+                super::remote_owner_authorized(&stale_cookie, &legacy_uri),
+                Ok(())
+            )
+        );
+
+        // Explicit credentials outrank the legacy token while unenforced.
+        crate::remote_sessions::set_remote_billing_enforced(false);
+        let Err(response) =
+            super::authenticate_rpc_websocket_upgrade(&stale_cookie, &legacy_uri)
+        else {
+            panic!("explicit stale cookie must authenticate while unenforced");
+        };
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+        // Without an explicit credential the loopback legacy token remains local.
+        assert!(matches!(
+            super::authenticate_rpc_websocket_upgrade(&HeaderMap::new(), &legacy_uri),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn trusted_local_legacy_token_requires_exact_loopback_private_config() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _remote = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        crate::remote_sessions::set_remote_billing_enforced(true);
+        let stale_cookie = headers(&[("cookie", "synara_session=stale-browser-session")]);
+        let cases: &[(&[(&str, Option<&str>)], &str)] = &[
+            (
+                &[("SYNARA_HOST", Some("127.0.0.1"))],
+                "/ws?token=desktop-secret",
+            ),
+            (
+                &[
+                    ("SYNARA_AUTH_TOKEN", Some("")),
+                    ("SYNARA_HOST", Some("127.0.0.1")),
+                ],
+                "/ws?token=",
+            ),
+            (
+                &[
+                    ("SYNARA_AUTH_TOKEN", Some("desktop-secret")),
+                    ("SYNARA_HOST", Some("127.0.0.1")),
+                ],
+                "/ws?token=different",
+            ),
+            (
+                &[
+                    ("SYNARA_AUTH_TOKEN", Some("desktop-secret")),
+                    ("SYNARA_HOST", Some("0.0.0.0")),
+                ],
+                "/ws?token=desktop-secret",
+            ),
+            (
+                &[
+                    ("SYNARA_AUTH_TOKEN", Some("desktop-secret")),
+                    ("SYNARA_HOST", Some("192.168.1.50")),
+                ],
+                "/ws?token=desktop-secret",
+            ),
+            (
+                &[
+                    ("SYNARA_AUTH_TOKEN", Some("desktop-secret")),
+                    ("SYNARA_HOST", Some("127.0.0.1")),
+                    (
+                        "SYNARA_PUBLIC_URL",
+                        Some("https://public.example.test"),
+                    ),
+                ],
+                "/ws?token=desktop-secret",
+            ),
+        ];
+        for (env_vars, uri) in cases {
+            let _env = EnvGuard::set(env_vars);
+            let uri: Uri = uri.parse().unwrap();
+            let Err(response) =
+                super::authenticate_rpc_websocket_upgrade(&stale_cookie, &uri)
+            else {
+                panic!("inexact legacy-token config must not stay local: {env_vars:?}");
+            };
+            assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        }
     }
 
     fn auth_session(
@@ -3324,9 +3642,9 @@ mod admission_tests {
             session_id: session_id.to_string(),
             role: "owner".to_string(),
             method: "browser-session-cookie".to_string(),
-            subject: "user-1".to_string(),
             access_origin: access_origin.map(str::to_string),
             credential_source: crate::auth_http::CredentialSource::Cookie,
+            expires_at: None,
         }
     }
 

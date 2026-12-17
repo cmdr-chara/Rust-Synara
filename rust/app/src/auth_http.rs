@@ -61,12 +61,66 @@ fn resolve_session_cookie_name(desktop_mode: bool, port: u16) -> String {
     }
 }
 
-pub fn session_cookie_name() -> String {
-    let desktop_mode = std::env::var("SYNARA_MODE")
+fn desktop_mode() -> bool {
+    std::env::var("SYNARA_MODE")
         .ok()
         .as_deref()
-        == Some("desktop");
-    resolve_session_cookie_name(desktop_mode, crate::mcp_connectors::server_port())
+        == Some("desktop")
+}
+
+fn is_wildcard_host(host: Option<&str>) -> bool {
+    matches!(host, Some("0.0.0.0") | Some("::") | Some("[::]"))
+}
+
+fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return true;
+    };
+    if host.is_empty() {
+        return true;
+    }
+    let normalized = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    matches!(normalized, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Upstream `ServerAuthPolicy.getDescriptor`: policy comes from runtime mode
+/// and bind reachability, and the bootstrap/session methods plus cookie name
+/// follow from it.
+fn resolve_auth_descriptor(desktop_mode: bool, host: Option<&str>, port: u16) -> Value {
+    let remote_reachable = is_wildcard_host(host) || !is_loopback_host(host);
+    let policy = match (desktop_mode, remote_reachable) {
+        (true, false) => "desktop-managed-local",
+        (_, true) => "remote-reachable",
+        (false, false) => "loopback-browser",
+    };
+    let bootstrap_methods = if policy == "desktop-managed-local" {
+        vec!["desktop-bootstrap"]
+    } else if desktop_mode && policy == "remote-reachable" {
+        vec!["desktop-bootstrap", "one-time-token"]
+    } else {
+        vec!["one-time-token"]
+    };
+    json!({
+        "policy": policy,
+        "bootstrapMethods": bootstrap_methods,
+        "sessionMethods": ["browser-session-cookie", "bearer-session-token"],
+        "sessionCookieName": resolve_session_cookie_name(desktop_mode, port),
+    })
+}
+
+fn auth_descriptor() -> Value {
+    resolve_auth_descriptor(
+        desktop_mode(),
+        std::env::var("SYNARA_HOST").ok().as_deref(),
+        crate::mcp_connectors::server_port(),
+    )
+}
+
+pub fn session_cookie_name() -> String {
+    resolve_session_cookie_name(desktop_mode(), crate::mcp_connectors::server_port())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,9 +177,9 @@ pub(crate) struct AuthenticatedSession {
     pub(crate) session_id: String,
     pub(crate) role: String,
     pub(crate) method: String,
-    pub(crate) subject: String,
     pub(crate) access_origin: Option<String>,
     pub(crate) credential_source: CredentialSource,
+    pub(crate) expires_at: Option<String>,
 }
 
 /// Validates the request session: token cryptographic validity plus the
@@ -137,19 +191,24 @@ pub(crate) fn authenticate(headers: &HeaderMap) -> Option<AuthenticatedSession> 
     if claims.kind != "session" {
         return None;
     }
+    let (Some(claim_role), Some(claim_method)) = (claims.role.clone(), claims.method.clone())
+    else {
+        return None;
+    };
     let conn = open_state_rw().ok()?;
     let now = now_iso();
+    let expires_at = iso_from_millis(claims.expires_at_ms);
     conn.query_row(
-        "SELECT session_id, role, method, subject, access_origin FROM auth_sessions WHERE session_id = ?1 AND revoked_at IS NULL AND expires_at > ?2",
+        "SELECT session_id, access_origin FROM auth_sessions WHERE session_id = ?1 AND revoked_at IS NULL AND expires_at > ?2",
         params![claims.session_id, now],
         |r| {
             Ok(AuthenticatedSession {
                 session_id: r.get(0)?,
-                role: r.get(1)?,
-                method: r.get(2)?,
-                subject: r.get(3)?,
-                access_origin: r.get(4)?,
+                role: claim_role.clone(),
+                method: claim_method.clone(),
+                access_origin: r.get(1)?,
                 credential_source,
+                expires_at: Some(expires_at),
             })
         },
     )
@@ -167,16 +226,21 @@ pub(crate) fn authenticate_websocket_ticket(token: &str) -> Option<Authenticated
     let conn = open_state_rw().ok()?;
     let now = now_iso();
     conn.query_row(
-        "SELECT session_id, role, method, subject, access_origin FROM auth_sessions WHERE session_id = ?1 AND revoked_at IS NULL AND expires_at > ?2",
+        "SELECT session_id, role, method, access_origin, expires_at FROM auth_sessions WHERE session_id = ?1 AND revoked_at IS NULL AND expires_at > ?2",
         params![claims.session_id, now],
         |r| {
+            let expires_at: String = r.get(4)?;
             Ok(AuthenticatedSession {
                 session_id: r.get(0)?,
                 role: r.get(1)?,
                 method: r.get(2)?,
-                subject: r.get(3)?,
-                access_origin: r.get(4)?,
+                access_origin: r.get(3)?,
                 credential_source: CredentialSource::Cookie,
+                expires_at: Some(
+                    iso_millis(&expires_at)
+                        .map(iso_from_millis)
+                        .unwrap_or(expires_at),
+                ),
             })
         },
     )
@@ -531,18 +595,31 @@ pub async fn bootstrap(headers: HeaderMap, body: Bytes) -> Response {
         .into_response()
 }
 
+/// Upstream `ServerAuth.getSessionState`: identity introspection returns the
+/// same descriptor for both branches, omits subject, includes the token's
+/// claim expiry, and never applies remote admission (a refused remote lease
+/// is still an authenticated identity, not a sign-out).
 pub async fn session_state(headers: HeaderMap) -> Response {
     match authenticate(&headers) {
-        Some(session) => json_response(
-            StatusCode::OK,
-            json!({
+        Some(session) => {
+            let mut body = json!({
                 "authenticated": true,
+                "auth": auth_descriptor(),
                 "role": session.role,
                 "sessionMethod": session.method,
-                "subject": session.subject,
+            });
+            if let Some(expires_at) = session.expires_at {
+                body["expiresAt"] = json!(expires_at);
+            }
+            json_response(StatusCode::OK, body)
+        }
+        None => json_response(
+            StatusCode::OK,
+            json!({
+                "authenticated": false,
+                "auth": auth_descriptor(),
             }),
         ),
-        None => json_response(StatusCode::OK, json!({ "authenticated": false })),
     }
 }
 
@@ -2707,5 +2784,191 @@ mod tests {
         };
         assert_eq!(session.session_id, "ws-transport-other");
         let _ = token;
+    }
+
+    #[test]
+    fn auth_descriptor_matches_upstream_policy_matrix() {
+        let expected_methods = json!(["browser-session-cookie", "bearer-session-token"]);
+        let cases = [
+            (
+                true,
+                Some("127.0.0.1"),
+                3773u16,
+                "desktop-managed-local",
+                json!(["desktop-bootstrap"]),
+                "synara_session_3773",
+            ),
+            (
+                true,
+                Some("0.0.0.0"),
+                3773,
+                "remote-reachable",
+                json!(["desktop-bootstrap", "one-time-token"]),
+                "synara_session_3773",
+            ),
+            (
+                false,
+                Some("localhost"),
+                3773,
+                "loopback-browser",
+                json!(["one-time-token"]),
+                "synara_session",
+            ),
+            (
+                false,
+                Some("192.168.1.50"),
+                3773,
+                "remote-reachable",
+                json!(["one-time-token"]),
+                "synara_session",
+            ),
+            (
+                false,
+                None,
+                3773,
+                "loopback-browser",
+                json!(["one-time-token"]),
+                "synara_session",
+            ),
+            (
+                true,
+                Some("[::1]"),
+                8580,
+                "desktop-managed-local",
+                json!(["desktop-bootstrap"]),
+                "synara_session_8580",
+            ),
+            (
+                true,
+                Some("::"),
+                8580,
+                "remote-reachable",
+                json!(["desktop-bootstrap", "one-time-token"]),
+                "synara_session_8580",
+            ),
+            (
+                false,
+                Some("[::]"),
+                8580,
+                "remote-reachable",
+                json!(["one-time-token"]),
+                "synara_session",
+            ),
+        ];
+        for (desktop, host, port, policy, bootstrap, cookie) in cases {
+            assert_eq!(
+                resolve_auth_descriptor(desktop, host, port),
+                json!({
+                    "policy": policy,
+                    "bootstrapMethods": bootstrap,
+                    "sessionMethods": expected_methods,
+                    "sessionCookieName": cookie,
+                }),
+                "desktop={desktop} host={host:?} port={port}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_state_matches_upstream_shape_descriptor_and_claim_expiry() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-session-state-shape");
+        let session_id = "session-state-shape";
+        {
+            let conn = open_state_rw().unwrap();
+            conn.execute(
+                "INSERT INTO auth_sessions (session_id, subject, role, method, client_user_agent, issued_at, expires_at, access_origin) VALUES (?1,'shape-user','owner','bearer-session-token',NULL,'2026-01-01T00:00:00.000Z','2099-01-01T00:00:00.000Z','local')",
+                params![session_id],
+            )
+            .unwrap();
+        }
+        // The response expiry tracks the token claim, not the later row bound.
+        let claim_expires_ms = 2_000_000_000_000u64;
+        let token = auth_sessions::issue_session_token_with_expiry(
+            session_id,
+            "shape-user",
+            "owner",
+            "bearer-session-token",
+            claim_expires_ms,
+        )
+        .expect("token");
+
+        let response = session_state(bearer_headers(&token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(
+            body,
+            json!({
+                "authenticated": true,
+                "auth": auth_descriptor(),
+                "role": "owner",
+                "sessionMethod": "bearer-session-token",
+                "expiresAt": iso_from_millis(claim_expires_ms),
+            })
+        );
+        assert_eq!(body.as_object().unwrap().len(), 5);
+        assert!(body.get("subject").is_none());
+        assert_ne!(body["expiresAt"], "2099-01-01T00:00:00.000Z");
+
+        for headers in [HeaderMap::new(), bearer_headers("not-a-valid-token")] {
+            let response = session_state(headers).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response_json(response).await;
+            assert_eq!(
+                body,
+                json!({
+                    "authenticated": false,
+                    "auth": auth_descriptor(),
+                })
+            );
+            assert_eq!(body.as_object().unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_state_keeps_remote_identity_while_admission_refuses() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-session-state-remote");
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        crate::remote_sessions::set_remote_billing_enforced(true);
+
+        let lease = issue_remote_lease("remote-user", 60_000, "Remote lease").expect("lease");
+        let denied = clients(bearer_headers(&lease.token)).await;
+        assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let claims: Value = serde_json::from_slice(
+            &auth_sessions::base64url_decode(lease.token.split_once('.').unwrap().0).unwrap(),
+        )
+        .unwrap();
+        let claim_expires_ms = claims["exp"].as_u64().unwrap();
+        let response = session_state(bearer_headers(&lease.token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(
+            body,
+            json!({
+                "authenticated": true,
+                "auth": auth_descriptor(),
+                "role": "client",
+                "sessionMethod": "bearer-session-token",
+                "expiresAt": iso_from_millis(claim_expires_ms),
+            })
+        );
+        assert!(body.get("subject").is_none());
+
+        let response = session_state(bearer_headers("not-a-valid-token")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await,
+            json!({
+                "authenticated": false,
+                "auth": auth_descriptor(),
+            })
+        );
     }
 }
