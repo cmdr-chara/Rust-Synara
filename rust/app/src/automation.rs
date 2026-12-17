@@ -1937,6 +1937,8 @@ pub(crate) fn provider_disabled_reason(definition: &AutomationDefinitionData) ->
 
 /// Upstream `restartExhaustedBoundedDefinition`: a manual run on an exhausted
 /// bounded loop restarts the loop, preserving failure-disabled definitions.
+/// The durable restart publishes its sanitized definition after the write and
+/// before the manual claim, matching upstream's `definition-upserted` ordering.
 pub(crate) fn restart_exhausted_bounded_definition(
     conn: &Connection,
     definition: &AutomationDefinitionData,
@@ -1989,22 +1991,26 @@ pub(crate) fn restart_exhausted_bounded_definition(
     } else {
         None
     };
-    conn.execute(
-        "UPDATE automation_definitions \
-         SET enabled = ?2, iteration_count = 0, \
-             consecutive_failure_count = CASE WHEN ?2 = 1 THEN 0 ELSE consecutive_failure_count END, \
-             disabled_reason = CASE WHEN ?2 = 1 THEN NULL ELSE disabled_reason END, \
-             disabled_at = CASE WHEN ?2 = 1 THEN NULL ELSE disabled_at END, \
-             next_run_at = ?3, updated_at = ?4 \
-         WHERE automation_id = ?1",
-        params![
-            definition.id,
-            if enabled { 1 } else { 0 },
-            next_run_at,
-            now
-        ],
-    )
-    .map_err(|e| err(format!("Failed to restart automation loop. {e}")))?;
+    let changed = conn
+        .execute(
+            "UPDATE automation_definitions \
+             SET enabled = ?2, iteration_count = 0, \
+                 consecutive_failure_count = CASE WHEN ?2 = 1 THEN 0 ELSE consecutive_failure_count END, \
+                 disabled_reason = CASE WHEN ?2 = 1 THEN NULL ELSE disabled_reason END, \
+                 disabled_at = CASE WHEN ?2 = 1 THEN NULL ELSE disabled_at END, \
+                 next_run_at = ?3, updated_at = ?4 \
+             WHERE automation_id = ?1",
+            params![
+                definition.id,
+                if enabled { 1 } else { 0 },
+                next_run_at,
+                now
+            ],
+        )
+        .map_err(|e| err(format!("Failed to restart automation loop. {e}")))?;
+    if changed > 0 {
+        publish_definition_upserted_for_id(conn, &definition.id);
+    }
     let mut restarted = definition.clone();
     restarted.enabled = enabled;
     restarted.iteration_count = 0;
@@ -2743,6 +2749,251 @@ mod tests {
     }
 
     #[test]
+    fn run_now_restart_publishes_sanitized_definition_before_claiming_run() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-restart-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"interval\",\"everySeconds\":3600}', \
+                 max_iterations = 1, iteration_count = 1, enabled = 0, \
+                 disabled_reason = 'max-iterations', disabled_at = '2026-06-16T09:30:00.000Z', \
+                 next_run_at = NULL, \
+                 provider_options_json = '{\"codex\":{\"apiKey\":\"restart-secret\"}}' \
+             WHERE automation_id = 'auto-restart-pub'",
+            [],
+        )
+        .unwrap();
+        let mut receiver = subscribe_events();
+
+        let result = run_now_on(&conn, "auto-restart-pub", now).unwrap();
+        assert_eq!(result["run"]["status"], json!("pending"));
+        assert_eq!(
+            result["run"]["permissionSnapshot"]["iterationNumber"],
+            json!(1)
+        );
+
+        let events = events_for_automation(&mut receiver, "auto-restart-pub");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], json!("definition-upserted"));
+        assert_eq!(events[0]["definition"]["id"], json!("auto-restart-pub"));
+        assert_eq!(events[0]["definition"]["enabled"], json!(true));
+        assert_eq!(events[0]["definition"]["iterationCount"], json!(0));
+        assert_eq!(events[0]["definition"]["disabledReason"], Value::Null);
+        assert_eq!(
+            events[0]["definition"]["nextRunAt"],
+            json!("2026-06-16T11:00:00.000Z")
+        );
+        assert!(
+            events[0]["definition"].get("providerOptions").is_none(),
+            "restart publication must strip provider options"
+        );
+        assert_eq!(events[1]["type"], json!("run-upserted"));
+        assert_eq!(
+            events[1]["run"]["permissionSnapshot"]["iterationNumber"],
+            json!(1)
+        );
+
+        let stored_provider_options: String = conn
+            .query_row(
+                "SELECT provider_options_json FROM automation_definitions \
+                 WHERE automation_id = 'auto-restart-pub'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored_provider_options.contains("restart-secret"));
+        let iteration_count: i64 = conn
+            .query_row(
+                "SELECT iteration_count FROM automation_definitions \
+                 WHERE automation_id = 'auto-restart-pub'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(iteration_count, 1);
+    }
+
+    #[test]
+    fn run_now_restart_preserves_disabled_state_when_policy_blocks_enable() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-restart-blocked", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"interval\",\"everySeconds\":15}', \
+                 acknowledged_risks_json = '[\"fast-interval\",\"local-checkout\"]', \
+                 max_iterations = 25, iteration_count = 25, enabled = 0, \
+                 disabled_reason = 'max-iterations', disabled_at = '2026-06-16T09:30:00.000Z', \
+                 next_run_at = NULL \
+             WHERE automation_id = 'auto-restart-blocked'",
+            [],
+        )
+        .unwrap();
+        let mut receiver = subscribe_events();
+
+        let result = run_now_on(&conn, "auto-restart-blocked", now).unwrap();
+        assert_eq!(result["run"]["status"], json!("pending"));
+
+        let events = events_for_automation(&mut receiver, "auto-restart-blocked");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], json!("definition-upserted"));
+        assert_eq!(events[0]["definition"]["enabled"], json!(false));
+        assert_eq!(events[0]["definition"]["iterationCount"], json!(0));
+        assert_eq!(
+            events[0]["definition"]["disabledReason"],
+            json!("max-iterations")
+        );
+        assert_eq!(
+            events[0]["definition"]["disabledAt"],
+            json!("2026-06-16T09:30:00.000Z")
+        );
+        assert_eq!(events[0]["definition"]["nextRunAt"], Value::Null);
+        assert_eq!(events[0]["definition"]["maxIterations"], json!(25));
+        assert_eq!(events[1]["type"], json!("run-upserted"));
+
+        let (enabled, iteration_count, disabled_reason, disabled_at, next_run_at): (
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT enabled, iteration_count, disabled_reason, disabled_at, next_run_at \
+                 FROM automation_definitions WHERE automation_id = 'auto-restart-blocked'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(enabled, 0);
+        assert_eq!(iteration_count, 1);
+        assert_eq!(disabled_reason.as_deref(), Some("max-iterations"));
+        assert_eq!(disabled_at.as_deref(), Some("2026-06-16T09:30:00.000Z"));
+        assert_eq!(next_run_at, None);
+    }
+
+    #[test]
+    fn run_now_below_iteration_cap_publishes_only_run_upserted() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-no-restart", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET max_iterations = 3, iteration_count = 0 \
+             WHERE automation_id = 'auto-no-restart'",
+            [],
+        )
+        .unwrap();
+        let mut receiver = subscribe_events();
+
+        let result = run_now_on(&conn, "auto-no-restart", now).unwrap();
+        let events = events_for_automation(&mut receiver, "auto-no-restart");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], json!("run-upserted"));
+        assert_eq!(
+            events[0]["run"]["id"],
+            json!(result["run"]["id"].as_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn run_now_coalesced_pending_run_publishes_no_new_event() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_thread(&conn, "coalesce-thread");
+        insert_definition(&conn, "auto-coalesce-pub", "heartbeat", Some("coalesce-thread"));
+        insert_active_run(
+            &conn,
+            "run-coalesce-active",
+            "auto-coalesce-pub",
+            Some("coalesce-thread"),
+            "running",
+            "manual",
+            now,
+        );
+        let mut receiver = subscribe_events();
+
+        let first = run_now_on(&conn, "auto-coalesce-pub", now).unwrap();
+        let first_events = events_for_automation(&mut receiver, "auto-coalesce-pub");
+        assert_eq!(first_events.len(), 1);
+        assert_eq!(first_events[0]["type"], json!("run-upserted"));
+
+        let second = run_now_on(&conn, "auto-coalesce-pub", now).unwrap();
+        assert_eq!(second["run"]["id"], first["run"]["id"]);
+        let second_events = events_for_automation(&mut receiver, "auto-coalesce-pub");
+        assert!(
+            second_events.is_empty(),
+            "coalescing onto an already pending run is a no-op and must not publish"
+        );
+    }
+
+    #[test]
+    fn run_now_restart_write_failure_publishes_no_event() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-restart-readonly", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET max_iterations = 1, iteration_count = 1, enabled = 0, \
+                 disabled_reason = 'max-iterations' \
+             WHERE automation_id = 'auto-restart-readonly'",
+            [],
+        )
+        .unwrap();
+        let mut receiver = subscribe_events();
+        conn.execute_batch("PRAGMA query_only = ON").unwrap();
+
+        let error = run_now_on(&conn, "auto-restart-readonly", now).unwrap_err();
+        assert!(error.0.starts_with("Failed to restart automation loop."));
+        let events = events_for_automation(&mut receiver, "auto-restart-readonly");
+        assert!(
+            events.is_empty(),
+            "failed restart write must not publish definition or run events"
+        );
+    }
+
+    #[test]
+    fn run_now_failure_disabled_exhausted_definition_rejects_without_events() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-failures-exhausted", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET max_iterations = 1, iteration_count = 1, enabled = 0, \
+                 disabled_reason = 'failures', disabled_at = '2026-06-16T09:30:00.000Z' \
+             WHERE automation_id = 'auto-failures-exhausted'",
+            [],
+        )
+        .unwrap();
+        let mut receiver = subscribe_events();
+
+        let error = run_now_on(&conn, "auto-failures-exhausted", now).unwrap_err();
+        assert_eq!(error.0, "Re-enable the automation before running it again.");
+        assert!(
+            events_for_automation(&mut receiver, "auto-failures-exhausted").is_empty(),
+            "rejected runNow must not publish events"
+        );
+        let iteration_count: i64 = conn
+            .query_row(
+                "SELECT iteration_count FROM automation_definitions \
+                 WHERE automation_id = 'auto-failures-exhausted'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(iteration_count, 1);
+    }
+
+    #[test]
     fn run_now_claim_rejection_rolls_back_the_run_insert() {
         let conn = test_conn();
         let now = "2026-06-16T10:00:00.000Z";
@@ -2968,6 +3219,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated["updatedAt"], json!("2026-06-16T10:00:00.001Z"));
+    }
+
+    fn events_for_automation(
+        receiver: &mut broadcast::Receiver<Value>,
+        automation_id: &str,
+    ) -> Vec<Value> {
+        drain_matching_events(receiver, |event| match event["type"].as_str() {
+            Some("run-upserted") => event["run"]["automationId"] == json!(automation_id),
+            Some("definition-upserted") => event["definition"]["id"] == json!(automation_id),
+            _ => false,
+        })
     }
 
     fn next_event_matching(
