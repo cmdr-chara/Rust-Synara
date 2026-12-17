@@ -5902,6 +5902,127 @@ pub(crate) fn discover_copilot_models(cwd: &str) -> Result<Value, WsErr> {
     }))
 }
 
+/// Upstream adapter listCommands poll (OMP/Devin/Droid): re-read available
+/// commands every 25ms for up to 500ms when the initial advertise is empty.
+const ACP_COMMAND_DISCOVERY_POLL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(500);
+const ACP_COMMAND_DISCOVERY_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(25);
+
+fn normalize_available_commands(commands: &[Value]) -> Vec<Value> {
+    commands
+        .iter()
+        .filter_map(|command| {
+            let name = command.get("name").and_then(Value::as_str)?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let mut out = json!({"name": name});
+            if let Some(description) = command.get("description").and_then(Value::as_str) {
+                if !description.trim().is_empty() {
+                    out["description"] = json!(description);
+                }
+            }
+            Some(out)
+        })
+        .collect()
+}
+
+fn available_commands_from_setup_result(setup_result: &Value) -> Vec<Value> {
+    setup_result
+        .get("availableCommands")
+        .and_then(Value::as_array)
+        .map(|commands| normalize_available_commands(commands))
+        .unwrap_or_default()
+}
+
+/// Extract the advertised commands from an ACP `available_commands_update`
+/// notification. Returns `None` for any other protocol message so callers can
+/// scan a mixed notification stream.
+fn available_commands_from_update_notification(message: &Value) -> Option<Vec<Value>> {
+    if message.get("method").and_then(Value::as_str) != Some("session/update") {
+        return None;
+    }
+    let update = message.get("params")?.get("update")?;
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("available_commands_update") {
+        return None;
+    }
+    let commands = update.get("availableCommands")?.as_array()?;
+    Some(normalize_available_commands(commands))
+}
+
+/// The narrowest protocol-level support needed to observe late command
+/// advertisements: `session/update` notifications arrive after `session/new`
+/// resolves, so a reader thread feeds parsed command updates to the polling
+/// loop until commands appear or the 500ms budget expires. Upstream reads a
+/// local runtime ref; this approximates the same ref updates from stdout.
+fn poll_available_commands_from_reader(
+    reader: BufReader<std::process::ChildStdout>,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+) -> Vec<Value> {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<Value>>();
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    if let Some(commands) = available_commands_from_update_notification(&message) {
+                        if tx.send(commands).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    await_available_commands(Vec::new(), Some(&rx), timeout, poll_interval)
+}
+
+/// Factored polling loop shared with tests. Initially advertised commands win
+/// immediately; otherwise wait for non-empty command updates at the poll
+/// cadence until the timeout elapses. Empty updates never end the wait.
+fn await_available_commands(
+    initial: Vec<Value>,
+    incoming: Option<&std::sync::mpsc::Receiver<Vec<Value>>>,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+) -> Vec<Value> {
+    if !initial.is_empty() {
+        return initial;
+    }
+    let Some(incoming) = incoming else {
+        return initial;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Vec::new();
+        }
+        let wait = if poll_interval.is_zero() {
+            remaining
+        } else {
+            poll_interval.min(remaining)
+        };
+        match incoming.recv_timeout(wait) {
+            Ok(commands) if !commands.is_empty() => return commands,
+            Ok(_) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Vec::new(),
+        }
+    }
+}
+
 /// Discover provider-native slash commands advertised by an ACP session.
 pub(crate) fn discover_acp_commands(
     provider: &str,
@@ -6002,26 +6123,31 @@ pub(crate) fn discover_acp_commands_with_overrides(
             Err(e) => return Err(e),
         };
         let _ = &auth_methods;
-        let commands = setup_result
-            .get("availableCommands")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|command| {
-                let name = command.get("name").and_then(Value::as_str)?.trim();
-                if name.is_empty() {
-                    return None;
+        let mut commands = available_commands_from_setup_result(&setup_result);
+        if commands.is_empty() {
+            // Notifications received while waiting for the session/new response
+            // are queued in `pending`; the last available_commands_update wins,
+            // matching upstream's shared availableCommands ref.
+            for message in std::mem::take(&mut rpc.pending) {
+                if let Some(updated) = available_commands_from_update_notification(&message) {
+                    commands = updated;
                 }
-                let mut out = json!({"name": name});
-                if let Some(description) = command.get("description").and_then(Value::as_str) {
-                    if !description.trim().is_empty() {
-                        out["description"] = json!(description);
-                    }
-                }
-                Some(out)
-            })
-            .collect::<Vec<_>>();
+            }
+        }
+        if commands.is_empty()
+            && matches!(provider, "omp" | "devin" | "droid")
+        {
+            let Rpc {
+                stdin: _stdin,
+                reader,
+                ..
+            } = rpc;
+            commands = poll_available_commands_from_reader(
+                reader,
+                ACP_COMMAND_DISCOVERY_POLL_TIMEOUT,
+                ACP_COMMAND_DISCOVERY_POLL_INTERVAL,
+            );
+        }
         Ok(commands)
     })();
     let _ = child.kill();
@@ -9094,6 +9220,110 @@ fn run_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn available_commands_from_update_notification_matches_omp_shape() {
+        assert_eq!(
+            available_commands_from_setup_result(&json!({
+                "availableCommands": [{"name": "help", "description": "Show help"}]
+            })),
+            vec![json!({"name": "help", "description": "Show help"})]
+        );
+        let message = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "session-1",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        {"name": " compact ", "description": "Compact context"},
+                        {"name": "no-description", "description": "   "},
+                        {"name": "   "}
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            available_commands_from_update_notification(&message),
+            Some(vec![
+                json!({"name": "compact", "description": "Compact context"}),
+                json!({"name": "no-description"}),
+            ])
+        );
+        assert!(available_commands_from_update_notification(&json!({
+            "method": "session/update",
+            "params": {"update": {"sessionUpdate": "agent_message_chunk"}}
+        }))
+        .is_none());
+    }
+
+    #[test]
+    fn acp_command_poll_returns_late_non_empty_commands() {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Value>>();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let _ = tx.send(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let _ = tx.send(vec![json!({"name": "late", "description": "Late command"})]);
+        });
+        let started = std::time::Instant::now();
+        let commands = await_available_commands(
+            Vec::new(),
+            Some(&rx),
+            ACP_COMMAND_DISCOVERY_POLL_TIMEOUT,
+            ACP_COMMAND_DISCOVERY_POLL_INTERVAL,
+        );
+        sender.join().unwrap();
+        assert_eq!(
+            commands,
+            vec![json!({"name": "late", "description": "Late command"})]
+        );
+        assert!(started.elapsed() < ACP_COMMAND_DISCOVERY_POLL_TIMEOUT);
+    }
+
+    #[test]
+    fn acp_command_poll_persistent_empty_returns_empty() {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Value>>();
+        let sender = std::thread::spawn(move || {
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                let _ = tx.send(Vec::new());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        });
+        let started = std::time::Instant::now();
+        let commands = await_available_commands(
+            Vec::new(),
+            Some(&rx),
+            std::time::Duration::from_millis(120),
+            ACP_COMMAND_DISCOVERY_POLL_INTERVAL,
+        );
+        sender.join().unwrap();
+        assert!(commands.is_empty());
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(100),
+            "an empty command list must keep polling until the timeout"
+        );
+    }
+
+    #[test]
+    fn acp_command_poll_uses_initial_commands_without_waiting() {
+        let (_tx, rx) = std::sync::mpsc::channel::<Vec<Value>>();
+        let initial = vec![json!({"name": "compact", "description": "Compact"})];
+        let started = std::time::Instant::now();
+        let commands = await_available_commands(
+            initial.clone(),
+            Some(&rx),
+            ACP_COMMAND_DISCOVERY_POLL_TIMEOUT,
+            ACP_COMMAND_DISCOVERY_POLL_INTERVAL,
+        );
+        assert_eq!(commands, initial);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "non-empty initial commands must not wait for the poll window"
+        );
+    }
 
     #[test]
     fn cursor_editor_resolution_prefers_named_sibling() {

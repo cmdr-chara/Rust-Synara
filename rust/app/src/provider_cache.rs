@@ -21,6 +21,10 @@ fn err(msg: impl Into<String>) -> WsErr {
 /// (results carrying an `error` key) are never cached so a retry can recover.
 const DISCOVERY_CACHE_TTL_MS: i64 = 5 * 60_000;
 
+/// Upstream `OMP_MODEL_DISCOVERY_TIMEOUT_MS`: `omp models --json` discovery is
+/// bounded so a hung CLI cannot hold the shared OMP discovery lock forever.
+const OMP_MODEL_DISCOVERY_TIMEOUT_MS: u64 = 30_000;
+
 /// Upstream `OMP_DISCOVERY_CACHE_MAX_ENTRIES`: OMP keeps at most this many
 /// entries per discovery cache (models and commands have separate maps).
 const OMP_DISCOVERY_CACHE_MAX_ENTRIES: usize = 16;
@@ -2073,33 +2077,59 @@ fn upsert_environment_value(
     }
 }
 
-fn omp_discovery_result(
+fn run_omp_model_list_command(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<CliCommandResult, WsErr> {
+    command
+        .args(["models", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    match run_command_with_timeout(command, timeout) {
+        Ok(Some(output)) => Ok(output),
+        Ok(None) => Err(err("Timed out while discovering Omp models via CLI.")),
+        Err(error) => Err(err(format!("failed to execute omp models --json: {error}"))),
+    }
+}
+
+fn omp_discovery_result_with_timeout(
     instance: &crate::provider_instances::ResolvedInstance,
     binary: &str,
     agent_dir: Option<&str>,
+    timeout: std::time::Duration,
 ) -> Result<Value, WsErr> {
     let environment = omp_discovery_execution_environment(instance, agent_dir)?;
-    let mut command =
+    let command =
         crate::acp_runner::provider_process_command_in_environment(binary, &environment, None);
-    let output = command
-        .args(["models", "--json"])
-        .output()
-        .map_err(|e| err(format!("failed to execute omp models --json: {e}")))?;
-    if !output.status.success() {
+    let output = run_omp_model_list_command(command, timeout)?;
+    if output.code != 0 {
         return Err(err(format!(
-            "omp models --json exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            "omp models --json exited with code {}: {}",
+            output.code,
+            output.stderr.trim()
         )));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let models = parse_omp_models_output(&stdout);
+    let models = parse_omp_models_output(&output.stdout);
     if models.is_empty() {
         return Err(err(
             "OMP model discovery returned no models. Run `omp` to authenticate so ~/.omp credentials exist.",
         ));
     }
     Ok(json!({"models": models, "source": "omp-cli", "cached": false}))
+}
+
+fn omp_discovery_result(
+    instance: &crate::provider_instances::ResolvedInstance,
+    binary: &str,
+    agent_dir: Option<&str>,
+) -> Result<Value, WsErr> {
+    omp_discovery_result_with_timeout(
+        instance,
+        binary,
+        agent_dir,
+        std::time::Duration::from_millis(OMP_MODEL_DISCOVERY_TIMEOUT_MS),
+    )
 }
 
 fn codex_discovery_result(payload: &Value) -> Result<Value, WsErr> {
@@ -10727,5 +10757,55 @@ v2.4.9"),
         let non_pairing = vec![json!({"model": "swe-2-1"}), json!({"model": "fusion-opus"})];
         assert!(devin_pairing_variants("swe-2-1", &non_pairing).is_empty());
         assert!(devin_pairing_variants("fusion", &non_pairing).is_empty());
+    }
+
+    #[cfg(windows)]
+    fn hanging_omp_command(marker: &std::path::Path) -> std::process::Command {
+        let script = marker.with_extension("cmd");
+        let body = format!(
+            "@echo off\r\nping -n 2 127.0.0.1 >nul\r\necho late>\"{}\"\r\n",
+            marker.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut command = std::process::Command::new("cmd");
+        command.arg("/C").arg(&script);
+        command
+    }
+
+    #[cfg(not(windows))]
+    fn hanging_omp_command(marker: &std::path::Path) -> std::process::Command {
+        use std::os::unix::fs::PermissionsExt;
+        let script = marker.with_extension("sh");
+        let body = format!("sleep 1\necho late > '{}'\n", marker.display());
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let mut command = std::process::Command::new("sh");
+        command.arg(&script);
+        command
+    }
+
+    #[test]
+    fn omp_model_discovery_timeout_returns_upstream_error_and_kills_child() {
+        let unique = crate::orchestration_engine::uuid_v4();
+        let dir = std::env::temp_dir().join(format!("rune-omp-timeout-{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("late-marker.txt");
+        let command = hanging_omp_command(&marker);
+        let started = std::time::Instant::now();
+        let error = run_omp_model_list_command(command, std::time::Duration::from_millis(150))
+            .expect_err("hanging omp models child must time out");
+        assert_eq!(error.0, "Timed out while discovering Omp models via CLI.");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "timeout must not block on the hanging child"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(
+            !marker.exists(),
+            "the timed-out omp discovery child must be killed before it writes the marker"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
