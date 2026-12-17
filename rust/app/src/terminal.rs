@@ -267,6 +267,7 @@ pub struct Session {
     startup_input: Mutex<StartupInputGate>,
     pid: u32,
     history: Mutex<String>,
+    pending_history_control_sequence: Mutex<String>,
     status: Mutex<&'static str>,
     exit: Mutex<(Option<i64>, Option<i64>)>,
     stream_output: AtomicBool,
@@ -315,6 +316,7 @@ impl Session {
             startup_input: Mutex::new(StartupInputGate::default()),
             pid: 0,
             history: Mutex::new(String::new()),
+            pending_history_control_sequence: Mutex::new(String::new()),
             status: Mutex::new("error"),
             exit: Mutex::new((None, None)),
             stream_output: AtomicBool::new(stream_output),
@@ -1197,14 +1199,369 @@ impl Default for OutputBatch {
     }
 }
 
-fn append_output_history(session: &Session, data: &str) {
-    let mut history = session.history.lock().unwrap_or_else(|e| e.into_inner());
-    history.push_str(data);
-    if history.len() > HISTORY_MAX {
-        let cut = history.len() - HISTORY_MAX;
-        let cut = history.ceil_char_boundary(cut);
-        history.drain(..cut);
+const HISTORY_LINE_MAX: usize = 5_000;
+const MAX_PENDING_CONTROL_SEQUENCE_LENGTH: usize = 65_536;
+const STRING_TERMINATOR: &str = "\u{1b}\\";
+const TERMINAL_HOOK_OSC_PREFIX: &str = "633;SYNARA_AGENT_EVENT=";
+
+fn cap_history_lines(history: &str, max_lines: usize) -> String {
+    if history.is_empty() {
+        return String::new();
     }
+    let trailing_newline = history.ends_with('\n');
+    let mut lines: Vec<&str> = history.split('\n').collect();
+    if trailing_newline {
+        lines.pop();
+    }
+    if lines.len() <= max_lines {
+        return history.to_string();
+    }
+    let capped = lines[lines.len() - max_lines..].join("\n");
+    if trailing_newline {
+        format!("{capped}\n")
+    } else {
+        capped
+    }
+}
+
+fn cap_history_bytes(history: &str, max_bytes: usize, scan_window: usize) -> String {
+    if history.is_empty() {
+        return String::new();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let bytes = history.as_bytes();
+    if bytes.len() <= max_bytes {
+        return history.to_string();
+    }
+    let cut = bytes.len() - max_bytes;
+    let scan_limit = bytes.len().min(cut + scan_window);
+    let mut boundary = None;
+    for index in cut..scan_limit {
+        match bytes[index] {
+            0x1b => {
+                boundary = Some(index);
+                break;
+            }
+            0x0a => {
+                boundary = Some(index + 1);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut boundary = boundary.unwrap_or(cut);
+    while boundary < bytes.len() && (bytes[boundary] & 0xc0) == 0x80 {
+        boundary += 1;
+    }
+    history[boundary..].to_string()
+}
+
+fn cap_history_by_limits(history: &str, max_lines: usize, max_bytes: usize) -> String {
+    cap_history_lines(&cap_history_bytes(history, max_bytes, 65_536), max_lines)
+}
+
+fn is_csi_final_byte(byte: u8) -> bool {
+    (0x40..=0x7e).contains(&byte)
+}
+
+fn should_strip_csi_sequence(_body: &str, final_byte: u8) -> bool {
+    final_byte != b'm'
+}
+
+fn should_strip_osc_sequence(content: &str) -> bool {
+    for prefix in ["10;", "11;", "12;"] {
+        if let Some(rest) = content.strip_prefix(prefix) {
+            if rest.starts_with('?') || rest.starts_with("rgb:") {
+                return true;
+            }
+        }
+    }
+    content.starts_with(TERMINAL_HOOK_OSC_PREFIX)
+}
+
+fn extract_osc_title(content: &str) -> Option<String> {
+    let rest = content
+        .strip_prefix("0;")
+        .or_else(|| content.strip_prefix("2;"))?;
+    let title = rest.trim();
+    (!title.is_empty()).then(|| title.to_string())
+}
+
+fn extract_osc_hook_event(content: &str) -> Option<&'static str> {
+    let event = content.strip_prefix(TERMINAL_HOOK_OSC_PREFIX)?.trim();
+    match event {
+        "Start" => Some("Start"),
+        "Stop" => Some("Stop"),
+        "PermissionRequest" => Some("PermissionRequest"),
+        _ => None,
+    }
+}
+
+fn strip_string_terminator(value: &str) -> &str {
+    if let Some(stripped) = value.strip_suffix(STRING_TERMINATOR) {
+        return stripped;
+    }
+    if let Some(stripped) = value.strip_suffix('\u{7}') {
+        return stripped;
+    }
+    if let Some(stripped) = value.strip_suffix('\u{9c}') {
+        return stripped;
+    }
+    value
+}
+
+fn find_string_terminator_index(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut index = start;
+    while index < bytes.len() {
+        match bytes[index] {
+            0x07 => return Some(index + 1),
+            0x1b if bytes.get(index + 1) == Some(&0x5c) => return Some(index + 2),
+            0xc2 if bytes.get(index + 1) == Some(&0x9c) => return Some(index + 2),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn utf8_char_len_at(input: &str, index: usize) -> usize {
+    input[index..]
+        .chars()
+        .next()
+        .map(char::len_utf8)
+        .unwrap_or(0)
+}
+
+fn find_escape_sequence_end_index(input: &str, start: usize) -> Option<usize> {
+    let mut cursor = start;
+    while cursor < input.len() {
+        let len = utf8_char_len_at(input, cursor);
+        if len == 0 {
+            break;
+        }
+        let ch = input[cursor..].chars().next()?;
+        if (0x20..=0x2f).contains(&(ch as u32)) {
+            cursor += len;
+        } else {
+            break;
+        }
+    }
+    if cursor >= input.len() {
+        return None;
+    }
+    let ch = input[cursor..].chars().next()?;
+    if (0x30..=0x7e).contains(&(ch as u32)) {
+        Some(cursor + ch.len_utf8())
+    } else {
+        Some(start + utf8_char_len_at(input, start).max(1))
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SanitizedHistoryChunk {
+    visible_text: String,
+    pending_control_sequence: String,
+    title_signals: Vec<String>,
+    hook_events: Vec<String>,
+}
+
+fn suspend_history_sequence(
+    input: &str,
+    start: usize,
+    visible_text: String,
+    title_signals: Vec<String>,
+    hook_events: Vec<String>,
+) -> SanitizedHistoryChunk {
+    let pending = &input[start..];
+    if pending.chars().count() > MAX_PENDING_CONTROL_SEQUENCE_LENGTH {
+        return SanitizedHistoryChunk {
+            visible_text: format!("{visible_text}{pending}{STRING_TERMINATOR}"),
+            pending_control_sequence: String::new(),
+            title_signals,
+            hook_events,
+        };
+    }
+    SanitizedHistoryChunk {
+        visible_text,
+        pending_control_sequence: pending.to_string(),
+        title_signals,
+        hook_events,
+    }
+}
+
+fn push_osc_metadata(
+    content: &str,
+    is_osc: bool,
+    title_signals: &mut Vec<String>,
+    hook_events: &mut Vec<String>,
+) {
+    if let Some(event) = extract_osc_hook_event(content) {
+        hook_events.push(event.to_string());
+    }
+    if is_osc {
+        if let Some(title) = extract_osc_title(content) {
+            title_signals.push(title);
+        }
+    }
+}
+
+fn sanitize_terminal_history_chunk(
+    pending_control_sequence: &str,
+    data: &str,
+) -> SanitizedHistoryChunk {
+    let input = format!("{pending_control_sequence}{data}");
+    let bytes = input.as_bytes();
+    let mut visible_text = String::new();
+    let mut title_signals = Vec::new();
+    let mut hook_events = Vec::new();
+    let mut index = 0usize;
+
+    macro_rules! suspend {
+        ($start:expr) => {
+            return suspend_history_sequence(
+                &input,
+                $start,
+                visible_text,
+                title_signals,
+                hook_events,
+            )
+        };
+    }
+
+    while index < bytes.len() {
+        if bytes[index] == 0x1b {
+            let Some(&next) = bytes.get(index + 1) else {
+                suspend!(index);
+            };
+            if next == 0x5b {
+                let mut cursor = index + 2;
+                let mut completed = false;
+                while cursor < bytes.len() {
+                    if is_csi_final_byte(bytes[cursor]) {
+                        let sequence = &input[index..cursor + 1];
+                        let body = &input[index + 2..cursor];
+                        if !should_strip_csi_sequence(body, bytes[cursor]) {
+                            visible_text.push_str(sequence);
+                        }
+                        index = cursor + 1;
+                        completed = true;
+                        break;
+                    }
+                    cursor += 1;
+                }
+                if !completed {
+                    suspend!(index);
+                }
+                continue;
+            }
+            if matches!(next, 0x5d | 0x50 | 0x5e | 0x5f) {
+                let Some(terminator_index) = find_string_terminator_index(&input, index + 2) else {
+                    suspend!(index);
+                };
+                let sequence = &input[index..terminator_index];
+                let content = strip_string_terminator(&input[index + 2..terminator_index]);
+                push_osc_metadata(
+                    content,
+                    next == 0x5d,
+                    &mut title_signals,
+                    &mut hook_events,
+                );
+                if next != 0x5d || !should_strip_osc_sequence(content) {
+                    visible_text.push_str(sequence);
+                }
+                index = terminator_index;
+                continue;
+            }
+            let Some(end_index) = find_escape_sequence_end_index(&input, index + 1) else {
+                suspend!(index);
+            };
+            let sequence = &input[index..end_index];
+            if sequence != "\u{1b}7" && sequence != "\u{1b}8" {
+                visible_text.push_str(sequence);
+            }
+            index = end_index;
+            continue;
+        }
+
+        if bytes[index] == 0xc2 {
+            match bytes.get(index + 1).copied() {
+                Some(0x9b) => {
+                    let mut cursor = index + 2;
+                    let mut completed = false;
+                    while cursor < bytes.len() {
+                        if is_csi_final_byte(bytes[cursor]) {
+                            let sequence = &input[index..cursor + 1];
+                            let body = &input[index + 2..cursor];
+                            if !should_strip_csi_sequence(body, bytes[cursor]) {
+                                visible_text.push_str(sequence);
+                            }
+                            index = cursor + 1;
+                            completed = true;
+                            break;
+                        }
+                        cursor += 1;
+                    }
+                    if !completed {
+                        suspend!(index);
+                    }
+                    continue;
+                }
+                Some(control @ (0x90 | 0x9d | 0x9e | 0x9f)) => {
+                    let Some(terminator_index) = find_string_terminator_index(&input, index + 2)
+                    else {
+                        suspend!(index);
+                    };
+                    let sequence = &input[index..terminator_index];
+                    let content = strip_string_terminator(&input[index + 2..terminator_index]);
+                    push_osc_metadata(
+                        content,
+                        control == 0x9d,
+                        &mut title_signals,
+                        &mut hook_events,
+                    );
+                    if control != 0x9d || !should_strip_osc_sequence(content) {
+                        visible_text.push_str(sequence);
+                    }
+                    index = terminator_index;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        let len = utf8_char_len_at(&input, index).max(1);
+        visible_text.push_str(&input[index..(index + len).min(input.len())]);
+        index += len;
+    }
+
+    SanitizedHistoryChunk {
+        visible_text,
+        pending_control_sequence: String::new(),
+        title_signals,
+        hook_events,
+    }
+}
+
+fn append_output_history(session: &Session, data: &str) {
+    let pending = session
+        .pending_history_control_sequence
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let sanitized = sanitize_terminal_history_chunk(&pending, data);
+    *session
+        .pending_history_control_sequence
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = sanitized.pending_control_sequence;
+    if sanitized.visible_text.is_empty() {
+        return;
+    }
+    let mut history = session.history.lock().unwrap_or_else(|e| e.into_inner());
+    history.push_str(&sanitized.visible_text);
+    let capped = cap_history_by_limits(&history, HISTORY_LINE_MAX, HISTORY_MAX);
+    *history = capped;
 }
 
 fn process_output_batch(session: &Session, batch: &mut OutputBatch, emit_events: bool) {
@@ -1457,6 +1814,7 @@ fn spawn(
         }),
         pid,
         history: Mutex::new(String::new()),
+        pending_history_control_sequence: Mutex::new(String::new()),
         status: Mutex::new("running"),
         exit: Mutex::new((None, None)),
         stream_output: AtomicBool::new(stream_output),
@@ -1559,6 +1917,10 @@ fn spawn(
         }
         *watch.exit.lock().unwrap_or_else(|e| e.into_inner()) = (code, None);
         *watch.status.lock().unwrap_or_else(|e| e.into_inner()) = "exited";
+        *watch
+            .pending_history_control_sequence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = String::new();
         // Upstream drops the process handle when the PTY exits. Keeping a dead
         // writer/master alive made later writes and resizes look acceptable and
         // could make a close target a recycled pid.
@@ -1848,6 +2210,10 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            *session
+                .pending_history_control_sequence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = String::new();
             if let Ok(mut mirror) = session.terminal_mirror.lock() {
                 mirror.process(b"[H[2J[3J");
             }
@@ -2024,6 +2390,62 @@ mod tests {
         assert_eq!(decoder.push(&euro[..1]), "");
         assert_eq!(decoder.push(&euro[1..]), "€");
         assert_eq!(decoder.push(&[0xff]), "�");
+    }
+
+    #[test]
+    fn history_caps_match_upstream_line_byte_and_utf8_boundaries() {
+        assert_eq!(cap_history_lines("l1\nl2\nl3\nl4\n", 2), "l3\nl4\n");
+        assert_eq!(cap_history_bytes("anything", 0, 65_536), "");
+
+        let emoji = "🙂".repeat(2_000);
+        let capped = cap_history_bytes(&emoji, 401, 65_536);
+        assert!(capped.len() <= 401);
+        assert!(!capped.contains('\u{fffd}'));
+
+        let styled = format!("{}{}", "a".repeat(100), "\u{1b}[31mRED\u{1b}[0m".repeat(50));
+        let capped = cap_history_bytes(&styled, 60, 65_536);
+        assert!(capped.starts_with('\u{1b}'));
+
+        let frame = format!("\u{1b}[H{}\n", "y".repeat(500));
+        let capped = cap_history_by_limits(&frame.repeat(1_000), 10, 64_000);
+        assert!(capped.len() <= 64_000);
+        assert!(capped.split('\n').filter(|line| !line.is_empty()).count() <= 10);
+    }
+
+    #[test]
+    fn history_sanitizer_strips_replay_control_but_keeps_sgr() {
+        let sanitized = sanitize_terminal_history_chunk(
+            "",
+            "a\u{1b}[H\u{1b}[2K\u{1b}[31mred\u{1b}[0m\n",
+        );
+        assert_eq!(sanitized.visible_text, "a\u{1b}[31mred\u{1b}[0m\n");
+        assert_eq!(sanitized.pending_control_sequence, "");
+    }
+
+    #[test]
+    fn history_sanitizer_carries_split_csi_and_osc_sequences() {
+        let first = sanitize_terminal_history_chunk("", "before\u{1b}[3");
+        assert_eq!(first.visible_text, "before");
+        assert_eq!(first.pending_control_sequence, "\u{1b}[3");
+        let second = sanitize_terminal_history_chunk(&first.pending_control_sequence, "1mred");
+        assert_eq!(second.visible_text, "\u{1b}[31mred");
+        assert_eq!(second.pending_control_sequence, "");
+
+        let first = sanitize_terminal_history_chunk("", "\u{1b}]0;partial");
+        assert_eq!(first.visible_text, "");
+        let second = sanitize_terminal_history_chunk(&first.pending_control_sequence, " title\u{7}after");
+        assert_eq!(second.visible_text, "\u{1b}]0;partial title\u{7}after");
+        assert_eq!(second.title_signals, vec!["partial title".to_string()]);
+    }
+
+    #[test]
+    fn history_sanitizer_strips_color_queries_and_hook_sequences() {
+        let hook = format!(
+            "\u{1b}]{TERMINAL_HOOK_OSC_PREFIX}Start\u{7}\u{1b}]10;?\u{7}visible"
+        );
+        let sanitized = sanitize_terminal_history_chunk("", &hook);
+        assert_eq!(sanitized.visible_text, "visible");
+        assert_eq!(sanitized.hook_events, vec!["Start".to_string()]);
     }
 
     #[test]
