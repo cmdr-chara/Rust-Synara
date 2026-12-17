@@ -71,6 +71,8 @@ const TERMINAL_ENV_BLOCKLIST: &[&str] = &[
 /// never leaves the shell processes behind; history cleanup follows the same
 /// path as an explicit `terminal.close` without the idle guard.
 pub(crate) fn close_thread_sessions(thread_id: &str) {
+    let lock = terminal_thread_lock(thread_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     close_thread_sessions_for_thread(thread_id, false);
 }
 
@@ -227,7 +229,7 @@ fn register_start_failure(
 /// explicit-id form stays a single-session operation; this one is the
 /// no-`terminalId` shape and has no idle guard (the caller validates that).
 fn close_thread_sessions_for_thread(thread_id: &str, delete_history: bool) {
-    let prefix = format!("{thread_id}:");
+    let prefix = format!("{thread_id}\0");
     let keys: Vec<String> = STORE
         .sessions
         .lock()
@@ -268,7 +270,9 @@ pub(crate) fn close_thread_sessions_opened_at_or_before(
             None,
         )
     })?;
-    let prefix = format!("{thread_id}:");
+    let thread_lock = terminal_thread_lock(thread_id);
+    let _thread_guard = thread_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let prefix = format!("{thread_id}\0");
     let keys: Vec<String> = STORE
         .sessions
         .lock()
@@ -348,7 +352,7 @@ pub struct Session {
 
 impl Session {
     fn key(&self) -> String {
-        format!("{}:{}", self.thread_id, self.terminal_id)
+        terminal_session_map_key(&self.thread_id, &self.terminal_id)
     }
 
     /// A registered session whose initial (or restarting) spawn failed. Upstream
@@ -448,6 +452,18 @@ static STORE: LazyLock<Store> = LazyLock::new(|| {
     }
 });
 
+static THREAD_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn terminal_thread_lock(thread_id: &str) -> Arc<Mutex<()>> {
+    THREAD_LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(thread_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 fn emit(event: Value) {
     let _ = STORE.events.send(event);
 }
@@ -475,13 +491,17 @@ fn emit_start_error(thread_id: &str, terminal_id: &str, error: &WsErr) {
     );
 }
 
+fn terminal_session_map_key(thread_id: &str, terminal_id: &str) -> String {
+    format!("{thread_id}\0{terminal_id}")
+}
+
 pub fn subscribe() -> broadcast::Receiver<Value> {
     STORE.events.subscribe()
 }
 
 #[cfg(test)]
 pub(crate) fn test_session_probe(thread_id: &str, terminal_id: &str) -> Option<Value> {
-    let key = format!("{thread_id}:{terminal_id}");
+    let key = terminal_session_map_key(&thread_id, &terminal_id);
     let session = STORE
         .sessions
         .lock()
@@ -511,7 +531,7 @@ pub(crate) fn test_session_env_probe(
     thread_id: &str,
     terminal_id: &str,
 ) -> Option<Vec<(String, String)>> {
-    let key = format!("{thread_id}:{terminal_id}");
+    let key = terminal_session_map_key(&thread_id, &terminal_id);
     let session = STORE
         .sessions
         .lock()
@@ -559,7 +579,7 @@ fn session_key(payload: &Value) -> Result<(String, String), WsErr> {
 
 fn find_session(payload: &Value) -> Result<Arc<Session>, WsErr> {
     let (thread_id, terminal_id) = session_key(payload)?;
-    let key = format!("{thread_id}:{terminal_id}");
+    let key = terminal_session_map_key(&thread_id, &terminal_id);
     STORE
         .sessions
         .lock()
@@ -2504,12 +2524,14 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
     match tag {
         "terminal.open" => {
             let (thread_id, terminal_id) = session_key(payload)?;
+            let thread_lock = terminal_thread_lock(&thread_id);
+            let _thread_guard = thread_lock.lock().unwrap_or_else(|e| e.into_inner());
             let cwd = string_field(payload, "cwd")?.to_string();
             validate_cwd(&cwd)?;
             let cols = dim(payload, "cols", MIN_COLS, MAX_COLS, DEFAULT_OPEN_COLS)?;
             let rows = dim(payload, "rows", MIN_ROWS, MAX_ROWS, DEFAULT_OPEN_ROWS)?;
             let env = terminal_runtime_env(payload);
-            let key = format!("{thread_id}:{terminal_id}");
+            let key = terminal_session_map_key(&thread_id, &terminal_id);
             let existing = STORE
                 .sessions
                 .lock()
@@ -2629,12 +2651,14 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
         }
         "terminal.restart" => {
             let (thread_id, terminal_id) = session_key(payload)?;
+            let thread_lock = terminal_thread_lock(&thread_id);
+            let _thread_guard = thread_lock.lock().unwrap_or_else(|e| e.into_inner());
             let cwd = string_field(payload, "cwd")?.to_string();
             validate_cwd(&cwd)?;
             let cols = required_dim(payload, "cols", MIN_COLS, MAX_COLS)?;
             let rows = required_dim(payload, "rows", MIN_ROWS, MAX_ROWS)?;
             let env = terminal_runtime_env(payload);
-            let key = format!("{thread_id}:{terminal_id}");
+            let key = terminal_session_map_key(&thread_id, &terminal_id);
             // Upstream `restart` creates and starts a missing session instead of
             // rejecting it, and a fresh restart streams like a normal open while
             // an existing session keeps the mode it was opened with.
@@ -2669,6 +2693,18 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             }
         }
         "terminal.write" => {
+            let only_if_idle = payload
+                .get("onlyIfIdle")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let thread_lock = if only_if_idle {
+                Some(terminal_thread_lock(string_field(payload, "threadId")?))
+            } else {
+                None
+            };
+            let _thread_guard = thread_lock
+                .as_ref()
+                .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
             let session = find_session(payload)?;
             let data = payload
                 .get("data")
@@ -2682,10 +2718,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                         Some("VALIDATION"),
                     )
                 })?;
-            if payload
-                .get("onlyIfIdle")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
+            if only_if_idle
                 && *session.status.lock().unwrap_or_else(|e| e.into_inner()) == "running"
                 && session_activity_busy(&session, now_ms())
             {
@@ -2773,6 +2806,8 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             Ok(None)
         }
         "terminal.clear" => {
+            let thread_lock = terminal_thread_lock(string_field(payload, "threadId")?);
+            let _thread_guard = thread_lock.lock().unwrap_or_else(|e| e.into_inner());
             let session = find_session(payload)?;
             session
                 .history
@@ -2792,6 +2827,8 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
         }
         "terminal.close" => {
             let thread_id = string_field(payload, "threadId")?.to_string();
+            let thread_lock = terminal_thread_lock(&thread_id);
+            let _thread_guard = thread_lock.lock().unwrap_or_else(|e| e.into_inner());
             let only_if_idle = payload
                 .get("onlyIfIdle")
                 .and_then(|v| v.as_bool())
@@ -2812,7 +2849,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 close_thread_sessions_for_thread(&thread_id, delete_history);
                 return Ok(None);
             };
-            let key = format!("{thread_id}:{terminal_id}");
+            let key = terminal_session_map_key(&thread_id, &terminal_id);
             let session = STORE
                 .sessions
                 .lock()
@@ -3259,6 +3296,53 @@ mod tests {
         assert!(next_path.exists(), "legacy history must migrate to the scoped path");
         assert!(!legacy_path.exists(), "legacy history file must be removed");
         let _ = std::fs::remove_file(next_path);
+    }
+
+    #[test]
+    fn terminal_session_keys_do_not_collide_on_colons() {
+        let base = unique_thread_id("terminal-key-collision");
+        let first_thread = base.clone();
+        let first_terminal = "x:y";
+        let second_thread = format!("{base}:x");
+        let second_terminal = "y";
+        with_forced_spawn_failure(|| {
+            handle(
+                "terminal.open",
+                &json!({
+                    "threadId": &first_thread,
+                    "terminalId": first_terminal,
+                    "cwd": std::env::temp_dir().to_string_lossy(),
+                    "streamOutput": false,
+                }),
+            )
+        })
+        .expect("open first colon-key fixture");
+        with_forced_spawn_failure(|| {
+            handle(
+                "terminal.open",
+                &json!({
+                    "threadId": &second_thread,
+                    "terminalId": second_terminal,
+                    "cwd": std::env::temp_dir().to_string_lossy(),
+                    "streamOutput": false,
+                }),
+            )
+        })
+        .expect("open second colon-key fixture");
+        assert!(test_session_probe(&first_thread, first_terminal).is_some());
+        assert!(test_session_probe(&second_thread, second_terminal).is_some());
+        handle(
+            "terminal.close",
+            &json!({"threadId": &first_thread, "terminalId": first_terminal, "deleteHistory": true}),
+        )
+        .expect("close first fixture");
+        assert!(test_session_probe(&first_thread, first_terminal).is_none());
+        assert!(test_session_probe(&second_thread, second_terminal).is_some());
+        handle(
+            "terminal.close",
+            &json!({"threadId": &second_thread, "terminalId": second_terminal, "deleteHistory": true}),
+        )
+        .expect("close second fixture");
     }
 
     #[test]
