@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::todo::WsErr;
 
@@ -7,6 +8,7 @@ pub(crate) const GIT_READ_COMMAND_PERMITS: usize = 4;
 pub(crate) const GIT_CHECKPOINT_COMMAND_PERMITS: usize = 2;
 pub(crate) const GIT_LONG_COMMAND_PERMITS: usize = 2;
 pub(crate) const GIT_COMMAND_MAX_QUEUED_PER_CLASS: usize = 128;
+const GIT_COMMAND_ADMISSION_WARNING: Duration = Duration::from_secs(2);
 pub(crate) const GIT_ADMISSION_QUEUE_FULL_DETAIL: &str =
     "Git command admission queue is full; try again after pending commands finish.";
 
@@ -127,6 +129,7 @@ impl Drop for AdmissionPermit {
 struct TicketInner {
     class: Arc<AdmissionClass>,
     id: u64,
+    operation: String,
 }
 
 impl Drop for TicketInner {
@@ -187,6 +190,8 @@ impl AdmissionTicket {
         let class = &self.inner.class;
         let id = self.inner.id;
         let mut state = class.lock();
+        let mut warned = false;
+        let warning_deadline = Instant::now() + GIT_COMMAND_ADMISSION_WARNING;
         loop {
             match state.statuses.get(&id).copied() {
                 Some(TicketStatus::Running) => {
@@ -200,10 +205,32 @@ impl AdmissionTicket {
                     return Err(AdmissionCancelled);
                 }
                 Some(TicketStatus::Queued) => {
-                    state = class
+                    if warned {
+                        state = class
+                            .condvar
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        continue;
+                    }
+                    // Upstream forks a scoped two-second sleep that warns when a
+                    // queued command is still waiting. A timed condvar wait is the
+                    // Rust equivalent: it adds no thread and releases the queue
+                    // lock exactly like the untimed wait.
+                    let remaining = warning_deadline.saturating_duration_since(Instant::now());
+                    let (next, timeout) = class
                         .condvar
-                        .wait(state)
+                        .wait_timeout(state, remaining)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = next;
+                    if timeout.timed_out()
+                        && matches!(state.statuses.get(&id), Some(TicketStatus::Queued))
+                    {
+                        warned = true;
+                        eprintln!(
+                            "Git command admission waited over two seconds: {}",
+                            self.inner.operation
+                        );
+                    }
                 }
             }
         }
@@ -251,6 +278,7 @@ impl GitCommandAdmission {
         &self,
         kind: AdmissionClassKind,
         opportunistic: bool,
+        operation: &str,
     ) -> Result<AdmissionTicket, RegisterFailure> {
         let class = self.class_for(kind).clone();
         let mut state = class.lock();
@@ -273,7 +301,11 @@ impl GitCommandAdmission {
         state.statuses.insert(id, status);
         drop(state);
         Ok(AdmissionTicket {
-            inner: Arc::new(TicketInner { class, id }),
+            inner: Arc::new(TicketInner {
+                class,
+                id,
+                operation: operation.to_string(),
+            }),
         })
     }
 
@@ -285,7 +317,7 @@ impl GitCommandAdmission {
         timeout_is_none: bool,
     ) -> Result<AdmissionPermit, WsErr> {
         let kind = classify_admission(operation, args, timeout_is_none);
-        match self.register(kind, false) {
+        match self.register(kind, false, operation) {
             Ok(ticket) => ticket.wait().map_err(|_| {
                 WsErr(
                     format!("Git command admission was cancelled for {operation}."),
@@ -307,7 +339,7 @@ impl GitCommandAdmission {
         timeout_is_none: bool,
     ) -> Result<Option<AdmissionPermit>, WsErr> {
         let kind = classify_admission(operation, args, timeout_is_none);
-        match self.register(kind, true) {
+        match self.register(kind, true, operation) {
             Ok(ticket) => ticket.wait().map(Some).map_err(|_| {
                 WsErr(
                     format!("Git command admission was cancelled for {operation}."),
@@ -327,6 +359,11 @@ impl GitCommandAdmission {
         let state = class.lock();
         (state.running, state.queue.len(), state.statuses.len())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn global_snapshot(kind: AdmissionClassKind) -> (usize, usize, usize) {
+    global_admission().snapshot(kind)
 }
 
 fn queue_full_error(operation: &str, cwd: &str) -> String {
@@ -366,7 +403,7 @@ mod admission_tests {
     use std::time::Duration;
 
     fn ticket(admission: &GitCommandAdmission, kind: AdmissionClassKind) -> AdmissionTicket {
-        admission.register(kind, false).unwrap()
+        admission.register(kind, false, "test").unwrap()
     }
 
     fn lease(admission: &GitCommandAdmission, kind: AdmissionClassKind) -> AdmissionPermit {
@@ -770,5 +807,123 @@ mod admission_tests {
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         handle.join().unwrap();
         assert_eq!(admission.snapshot(AdmissionClassKind::Read), (0, 0, 0));
+    }
+
+    #[test]
+    fn checkpoint_class_serializes_apart_from_reads() {
+        let admission = Arc::new(GitCommandAdmission::new());
+        let checkpoint_holders: Vec<AdmissionPermit> = (0..GIT_CHECKPOINT_COMMAND_PERMITS)
+            .map(|_| {
+                admission
+                    .acquire(
+                        "CheckpointStore.captureCheckpoint",
+                        "/repo",
+                        &["add", "-A", "--", "."],
+                        false,
+                    )
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            admission.snapshot(AdmissionClassKind::Checkpoint),
+            (GIT_CHECKPOINT_COMMAND_PERMITS, 0, 0)
+        );
+
+        // Reads have independent permits: checkpoint saturation never blocks them.
+        let read = admission
+            .acquire("GitCore.statusDetails", "/repo", &["status"], false)
+            .unwrap();
+        assert_eq!(admission.snapshot(AdmissionClassKind::Read), (1, 0, 0));
+        assert_eq!(
+            admission.snapshot(AdmissionClassKind::Checkpoint).1,
+            0,
+            "a read must not enter the checkpoint queue"
+        );
+
+        // The next checkpoint command queues in its own class behind the two holders.
+        let queued_admission = admission.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _permit = queued_admission
+                .acquire(
+                    "CheckpointStore.writeTree",
+                    "/repo",
+                    &["write-tree"],
+                    false,
+                )
+                .unwrap();
+            tx.send(()).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while admission.snapshot(AdmissionClassKind::Checkpoint).1 == 0
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            admission.snapshot(AdmissionClassKind::Checkpoint),
+            (GIT_CHECKPOINT_COMMAND_PERMITS, 1, 1)
+        );
+        assert_eq!(admission.snapshot(AdmissionClassKind::Read).1, 0);
+        assert!(rx.try_recv().is_err());
+
+        drop(checkpoint_holders);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(admission.snapshot(AdmissionClassKind::Checkpoint), (0, 0, 0));
+        assert_eq!(admission.snapshot(AdmissionClassKind::Read), (1, 0, 0));
+        drop(read);
+        assert_eq!(admission.snapshot(AdmissionClassKind::Read), (0, 0, 0));
+    }
+
+    #[test]
+    fn checkpoint_operations_only_enter_long_class_for_long_subcommands_or_no_timeout() {
+        let admission = GitCommandAdmission::new();
+        for subcommand in LONG_SUBCOMMANDS {
+            let permit = admission
+                .try_acquire("CheckpointStore.captureCheckpoint", "/repo", &[subcommand], false)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{subcommand} should be admitted immediately"));
+            assert_eq!(
+                admission.snapshot(AdmissionClassKind::Long).0,
+                1,
+                "{subcommand} must use the long class"
+            );
+            assert_eq!(
+                admission.snapshot(AdmissionClassKind::Checkpoint),
+                (0, 0, 0),
+                "{subcommand} must not consume checkpoint capacity"
+            );
+            drop(permit);
+            assert_eq!(admission.snapshot(AdmissionClassKind::Long), (0, 0, 0));
+        }
+
+        // A finite-timeout checkpoint read stays in the checkpoint class even
+        // though Rune carries no per-command timeout metadata.
+        let permit = admission
+            .acquire(
+                "CheckpointStore.resolveCheckpointCommit",
+                "/repo",
+                &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                false,
+            )
+            .unwrap();
+        assert_eq!(admission.snapshot(AdmissionClassKind::Checkpoint).0, 1);
+        assert_eq!(admission.snapshot(AdmissionClassKind::Long), (0, 0, 0));
+        drop(permit);
+
+        // Upstream's timeoutMs === null still forces the long class.
+        let permit = admission
+            .try_acquire(
+                "CheckpointStore.readHeadReflog",
+                "/repo",
+                &["reflog", "show", "-n", "1", "HEAD"],
+                true,
+            )
+            .unwrap()
+            .expect("long class free");
+        assert_eq!(admission.snapshot(AdmissionClassKind::Long).0, 1);
+        assert_eq!(admission.snapshot(AdmissionClassKind::Checkpoint), (0, 0, 0));
+        drop(permit);
     }
 }

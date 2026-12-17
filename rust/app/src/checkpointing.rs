@@ -27,6 +27,29 @@ fn err(message: impl Into<String>) -> WsErr {
 const REFS_PREFIX: &str = "refs/synara/checkpoints";
 const DIFF_MAX_OUTPUT_BYTES: usize = 10_000_000;
 
+// Upstream CheckpointStore passes a finite default timeout on every git call, so
+// these operation names select the checkpoint admission class (commit/fetch/
+// push/pull/clone still take long-class precedence inside classify_admission).
+const OP_IS_REPOSITORY: &str = "CheckpointStore.isGitRepository";
+const OP_RESOLVE_HEAD: &str = "CheckpointStore.resolveHeadCommit";
+const OP_RESOLVE_CHECKPOINT: &str = "CheckpointStore.resolveCheckpointCommit";
+const OP_RESOLVE_INDEX: &str = "CheckpointStore.resolveWorkingIndex";
+const OP_CAPTURE: &str = "CheckpointStore.captureCheckpoint";
+const OP_DIFF: &str = "CheckpointStore.diffCheckpoints";
+const OP_CHANGED_PATHS: &str = "CheckpointStore.changedPaths";
+const OP_RESTORE: &str = "CheckpointStore.restoreCheckpoint";
+#[cfg(test)]
+const OP_TEST: &str = "CheckpointStore.test";
+
+fn admit(
+    cwd: &Path,
+    operation: &str,
+    args: &[&str],
+) -> Result<crate::git_command_admission::AdmissionPermit, WsErr> {
+    let cwd = cwd.to_string_lossy();
+    crate::git_command_admission::acquire(operation, cwd.as_ref(), args, false)
+}
+
 fn thread_token(thread_id: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(thread_id.as_bytes())
 }
@@ -38,7 +61,8 @@ fn ref_for_turn(thread_id: &str, turn_count: i64) -> String {
     )
 }
 
-fn git(cwd: &Path, args: &[&str], env_index: Option<&Path>) -> Result<std::process::Output, WsErr> {
+fn git(cwd: &Path, operation: &str, args: &[&str], env_index: Option<&Path>) -> Result<std::process::Output, WsErr> {
+    let _admission = admit(cwd, operation, args)?;
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(cwd).args(args);
     if let Some(index) = env_index {
@@ -51,7 +75,8 @@ fn git(cwd: &Path, args: &[&str], env_index: Option<&Path>) -> Result<std::proce
     cmd.output().map_err(|e| err(format!("git spawn: {e}")))
 }
 
-fn git_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
+fn git_stdout(cwd: &Path, operation: &str, args: &[&str]) -> Option<String> {
+    let _admission = admit(cwd, operation, args).ok()?;
     let out = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -65,19 +90,28 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
 }
 
 pub(crate) fn is_git_repo(cwd: &Path) -> bool {
-    git_stdout(cwd, &["rev-parse", "--is-inside-work-tree"])
-        .map(|v| v == "true")
-        .unwrap_or(false)
+    git_stdout(
+        cwd,
+        OP_IS_REPOSITORY,
+        &["rev-parse", "--is-inside-work-tree"],
+    )
+    .map(|v| v == "true")
+    .unwrap_or(false)
 }
 
 fn head_commit(cwd: &Path) -> Option<String> {
-    git_stdout(cwd, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-        .filter(|v| !v.is_empty())
+    git_stdout(
+        cwd,
+        OP_RESOLVE_HEAD,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .filter(|v| !v.is_empty())
 }
 
 fn ref_commit(cwd: &Path, reference: &str) -> Option<String> {
     git_stdout(
         cwd,
+        OP_RESOLVE_CHECKPOINT,
         &[
             "rev-parse",
             "--verify",
@@ -104,7 +138,7 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
     let result = (|| -> Result<Option<String>, WsErr> {
         // Seed the throwaway index from the working index to preserve Git's
         // stat cache; fall back to read-tree HEAD when there is no index yet.
-        let working_index = git_stdout(cwd, &["rev-parse", "--git-path", "index"])
+        let working_index = git_stdout(cwd, OP_RESOLVE_INDEX, &["rev-parse", "--git-path", "index"])
             .filter(|v| !v.is_empty())
             .map(|v| {
                 let p = PathBuf::from(&v);
@@ -117,23 +151,24 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
                 // Verify racily-clean entries without discarding the cache.
                 let _ = git(
                     cwd,
+                    OP_CAPTURE,
                     &["update-index", "--really-refresh"],
                     Some(&temp_index),
                 );
             }
         }
         if !seeded && head_commit(cwd).is_some() {
-            git(cwd, &["read-tree", "HEAD"], Some(&temp_index))?;
+            git(cwd, OP_CAPTURE, &["read-tree", "HEAD"], Some(&temp_index))?;
         }
 
-        let add = git(cwd, &["add", "-A", "--", "."], Some(&temp_index))?;
+        let add = git(cwd, OP_CAPTURE, &["add", "-A", "--", "."], Some(&temp_index))?;
         if !add.status.success() {
             return Err(err(format!(
                 "git add failed: {}",
                 String::from_utf8_lossy(&add.stderr).trim()
             )));
         }
-        let tree = git(cwd, &["write-tree"], Some(&temp_index))?;
+        let tree = git(cwd, OP_CAPTURE, &["write-tree"], Some(&temp_index))?;
         if !tree.status.success() {
             return Err(err("git write-tree failed"));
         }
@@ -148,28 +183,36 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
             "synara checkpoint\n\nSynara-Head: {}",
             head_commit(cwd).unwrap_or_default()
         );
-        let commit = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .arg("commit-tree")
-            .args(&commit_args)
-            .arg("-m")
-            .arg(&message)
-            .env("GIT_AUTHOR_NAME", "Synara")
-            .env("GIT_AUTHOR_EMAIL", "synara@users.noreply.github.com")
-            .env("GIT_COMMITTER_NAME", "Synara")
-            .env("GIT_COMMITTER_EMAIL", "synara@users.noreply.github.com")
-            .output()
-            .map_err(|e| err(format!("commit-tree spawn: {e}")))?;
-        if !commit.status.success() {
-            return Err(err(format!(
-                "commit-tree failed: {}",
-                String::from_utf8_lossy(&commit.stderr).trim()
-            )));
-        }
-        let commit_id = String::from_utf8_lossy(&commit.stdout).trim().to_string();
+        let commit_id = {
+            let _admission = admit(cwd, OP_CAPTURE, &["commit-tree"])?;
+            let commit = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .arg("commit-tree")
+                .args(&commit_args)
+                .arg("-m")
+                .arg(&message)
+                .env("GIT_AUTHOR_NAME", "Synara")
+                .env("GIT_AUTHOR_EMAIL", "synara@users.noreply.github.com")
+                .env("GIT_COMMITTER_NAME", "Synara")
+                .env("GIT_COMMITTER_EMAIL", "synara@users.noreply.github.com")
+                .output()
+                .map_err(|e| err(format!("commit-tree spawn: {e}")))?;
+            if !commit.status.success() {
+                return Err(err(format!(
+                    "commit-tree failed: {}",
+                    String::from_utf8_lossy(&commit.stderr).trim()
+                )));
+            }
+            String::from_utf8_lossy(&commit.stdout).trim().to_string()
+        };
 
-        let update = git(cwd, &["update-ref", reference, &commit_id], None)?;
+        let update = git(
+            cwd,
+            OP_CAPTURE,
+            &["update-ref", reference, &commit_id],
+            None,
+        )?;
         if !update.status.success() {
             return Err(err(format!(
                 "update-ref failed: {}",
@@ -190,6 +233,7 @@ fn diff_refs(cwd: &Path, from_ref: &str, to_ref: &str) -> Option<String> {
     if ref_commit(cwd, from_ref).is_none() || ref_commit(cwd, to_ref).is_none() {
         return None;
     }
+    let _admission = admit(cwd, OP_DIFF, &["diff", "--no-color", from_ref, to_ref]).ok()?;
     let out = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -211,18 +255,22 @@ fn diff_refs(cwd: &Path, from_ref: &str, to_ref: &str) -> Option<String> {
 /// Upstream turnSummary files carry per-file stats; capture them at write
 /// time via --numstat + --name-status so readers never re-parse the diff.
 fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
-    let stats = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["diff", "--numstat", "-z", from_ref, to_ref])
-        .output();
-    let names = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["diff", "--name-status", "-z", from_ref, to_ref])
-        .output();
+    let stats = git(
+        cwd,
+        OP_CHANGED_PATHS,
+        &["diff", "--numstat", "-z", from_ref, to_ref],
+        None,
+    )
+    .ok();
+    let names = git(
+        cwd,
+        OP_CHANGED_PATHS,
+        &["diff", "--name-status", "-z", from_ref, to_ref],
+        None,
+    )
+    .ok();
     let mut kinds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    if let Ok(o) = names {
+    if let Some(o) = names {
         if o.status.success() {
             let parts: Vec<&str> = o
                 .stdout
@@ -245,7 +293,7 @@ fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
         }
     }
     match stats {
-        Ok(o) if o.status.success() => {
+        Some(o) if o.status.success() => {
             let mut out = Vec::new();
             // With -z each record is NUL-terminated: `<adds>\t<dels>\t<path>\0`.
             for rec in String::from_utf8_lossy(&o.stdout).split('\0') {
@@ -415,27 +463,34 @@ fn capture_tree_at_head(cwd: &Path, reference: &str) -> Result<Option<String>, W
     let Some(head) = head_commit(cwd) else {
         return Ok(None);
     };
-    let tree = git_stdout(cwd, &["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])
-        .filter(|v| !v.is_empty());
+    let tree = git_stdout(
+        cwd,
+        OP_CAPTURE,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{tree}"],
+    )
+    .filter(|v| !v.is_empty());
     let Some(tree_id) = tree else {
         return Ok(None);
     };
     let message = format!("synara checkpoint base\n\nSynara-Head: {head}");
-    let commit = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["commit-tree", &tree_id, "-p", &head, "-m", &message])
-        .env("GIT_AUTHOR_NAME", "Synara")
-        .env("GIT_AUTHOR_EMAIL", "synara@users.noreply.github.com")
-        .env("GIT_COMMITTER_NAME", "Synara")
-        .env("GIT_COMMITTER_EMAIL", "synara@users.noreply.github.com")
-        .output()
-        .map_err(|e| err(format!("commit-tree spawn: {e}")))?;
-    if !commit.status.success() {
-        return Ok(None);
-    }
-    let commit_id = String::from_utf8_lossy(&commit.stdout).trim().to_string();
-    let update = git(cwd, &["update-ref", reference, &commit_id], None)?;
+    let commit_id = {
+        let _admission = admit(cwd, OP_CAPTURE, &["commit-tree"])?;
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["commit-tree", &tree_id, "-p", &head, "-m", &message])
+            .env("GIT_AUTHOR_NAME", "Synara")
+            .env("GIT_AUTHOR_EMAIL", "synara@users.noreply.github.com")
+            .env("GIT_COMMITTER_NAME", "Synara")
+            .env("GIT_COMMITTER_EMAIL", "synara@users.noreply.github.com")
+            .output()
+            .map_err(|e| err(format!("commit-tree spawn: {e}")))?;
+        if !commit.status.success() {
+            return Ok(None);
+        }
+        String::from_utf8_lossy(&commit.stdout).trim().to_string()
+    };
+    let update = git(cwd, OP_CAPTURE, &["update-ref", reference, &commit_id], None)?;
     if !update.status.success() {
         return Ok(None);
     }
@@ -524,24 +579,30 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
     // Because captures record `git add -A`, every non-ignored file present at
     // capture time is tracked afterward; `git clean -fd` then removes exactly
     // the files created after the checkpoint, which is the revert semantic.
-    let reset = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["read-tree", "--reset", "-u", &reference])
-        .output()
-        .map_err(|e| err(format!("read-tree spawn: {e}")))?;
+    let reset = {
+        let _admission = admit(root, OP_RESTORE, &["read-tree", "--reset", "-u", &reference])?;
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["read-tree", "--reset", "-u", &reference])
+            .output()
+            .map_err(|e| err(format!("read-tree spawn: {e}")))?
+    };
     if !reset.status.success() {
         return Err(err(format!(
             "read-tree --reset failed: {}",
             String::from_utf8_lossy(&reset.stderr).trim()
         )));
     }
-    let clean = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["clean", "-fd"])
-        .output()
-        .map_err(|e| err(format!("clean spawn: {e}")))?;
+    let clean = {
+        let _admission = admit(root, OP_RESTORE, &["clean", "-fd"])?;
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["clean", "-fd"])
+            .output()
+            .map_err(|e| err(format!("clean spawn: {e}")))?
+    };
     if !clean.status.success() {
         return Err(err(format!(
             "git clean failed: {}",
@@ -558,6 +619,7 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
 mod tests {
     use super::*;
     use std::process::Command;
+    use std::time::{Duration, Instant};
 
     fn temp_repo() -> PathBuf {
         let unique = std::time::SystemTime::now()
@@ -603,17 +665,18 @@ mod tests {
             Some(commit.as_str())
         );
         // The checkpoint tree carries the edit and the untracked file.
-        let tree_listing = git_stdout(&dir, &["ls-tree", "-r", "--name-only", reference]).unwrap();
+        let tree_listing =
+            git_stdout(&dir, OP_TEST, &["ls-tree", "-r", "--name-only", reference]).unwrap();
         assert!(tree_listing.contains("a.txt"));
         assert!(tree_listing.contains("new.txt"));
-        let content = git_stdout(&dir, &["show", &format!("{reference}:a.txt")]).unwrap();
+        let content = git_stdout(&dir, OP_TEST, &["show", &format!("{reference}:a.txt")]).unwrap();
         assert_eq!(content, "modified");
         // Capture is idempotent.
         let again = capture(&dir, reference).unwrap().unwrap();
         assert_eq!(again, commit);
         // The user's index and HEAD are untouched.
         assert!(head_commit(&dir).as_deref() != Some(commit.as_str()));
-        let status = git_stdout(&dir, &["status", "--porcelain"]).unwrap();
+        let status = git_stdout(&dir, OP_TEST, &["status", "--porcelain"]).unwrap();
         assert!(status.contains("new.txt") || status.contains("a.txt"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -647,11 +710,71 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "dirty").unwrap();
         let reference = "refs/synara/checkpoints/t/turn/0";
         capture_tree_at_head(&dir, reference).unwrap();
-        let content = git_stdout(&dir, &["show", &format!("{reference}:a.txt")]).unwrap();
+        let content = git_stdout(&dir, OP_TEST, &["show", &format!("{reference}:a.txt")]).unwrap();
         assert_eq!(
             content, "one",
             "base ref must mirror HEAD, not the dirty worktree"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_queues_on_checkpoint_admission_while_reads_stay_free() {
+        use crate::git_command_admission::{
+            GIT_CHECKPOINT_COMMAND_PERMITS, AdmissionClassKind,
+        };
+        let dir = temp_repo();
+        let cwd = dir.to_string_lossy().to_string();
+        // Saturate the checkpoint class only. Read-class permits remain available.
+        let held: Vec<_> = (0..GIT_CHECKPOINT_COMMAND_PERMITS)
+            .map(|_| {
+                crate::git_command_admission::acquire(
+                    "CheckpointStore.test",
+                    &cwd,
+                    &["status"],
+                    false,
+                )
+                .unwrap()
+            })
+            .collect();
+        // A read command is still admitted while checkpoint capacity is full.
+        let _read_probe = crate::git_command_admission::acquire(
+            "GitCore.testRead",
+            &cwd,
+            &["status", "--porcelain"],
+            false,
+        )
+        .unwrap();
+
+        let reference = "refs/synara/checkpoints/t/admission";
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread_dir = dir.clone();
+        let handle = std::thread::spawn(move || {
+            let result = capture(&thread_dir, reference);
+            let _ = tx.send(result.is_ok());
+        });
+
+        // The capture's first git probe must queue behind the held checkpoint
+        // permits rather than borrowing the free read class.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::git_command_admission::global_snapshot(AdmissionClassKind::Checkpoint).1 == 0
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            crate::git_command_admission::global_snapshot(AdmissionClassKind::Checkpoint).1 >= 1,
+            "capture did not enter the checkpoint admission queue"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "capture must not complete while checkpoint permits are held"
+        );
+
+        drop(held);
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        handle.join().unwrap();
+        assert!(ref_commit(&dir, reference).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
