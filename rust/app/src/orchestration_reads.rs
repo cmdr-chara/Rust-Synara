@@ -243,9 +243,90 @@ fn replay_events(payload: &Value) -> Result<Value, WsErr> {
     ))
 }
 
+fn checkpoint_ref_for_turn_state(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    turn_count: i64,
+) -> String {
+    if turn_count > 0 {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT checkpoint_ref FROM projection_turns \
+                 WHERE thread_id = ?1 AND checkpoint_turn_count = ?2",
+                params![thread_id, turn_count],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten();
+        if let Some(reference) = stored.filter(|value| !value.is_empty()) {
+            return reference;
+        }
+    }
+    crate::checkpointing::ref_for_turn(thread_id, turn_count)
+}
+
+/// Recompute a checkpoint diff from the hidden refs. Used when the stored blob
+/// cannot answer the request (whitespace-ignoring diffs or a missing blob).
+fn live_turn_diff(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    from_turn: i64,
+    to_turn: i64,
+    ignore_whitespace: bool,
+) -> Result<String, WsErr> {
+    let candidates: Vec<String> = match conn.query_row(
+        "SELECT COALESCE(NULLIF(working_directory, ''), NULLIF(worktree_path, ''), \
+                NULLIF(associated_worktree_path, ''), ''), \
+                (SELECT workspace_root FROM projection_projects \
+                 WHERE project_id = projection_threads.project_id) \
+         FROM projection_threads WHERE thread_id = ?1",
+        params![thread_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+    ) {
+        Ok((thread_cwd, project_root)) => {
+            let mut values = Vec::new();
+            for value in [Some(thread_cwd), project_root].into_iter().flatten() {
+                if !value.trim().is_empty() && !values.contains(&value) {
+                    values.push(value);
+                }
+            }
+            values
+        }
+        Err(_) => Vec::new(),
+    };
+    if candidates.is_empty() {
+        return Err(err(format!(
+            "Workspace path missing for thread '{thread_id}' when computing turn diff."
+        )));
+    }
+    let from_ref = checkpoint_ref_for_turn_state(conn, thread_id, from_turn);
+    let to_ref = checkpoint_ref_for_turn_state(conn, thread_id, to_turn);
+    let mut last_error = None;
+    for workspace in candidates {
+        match crate::checkpointing::diff_checkpoints(
+            std::path::Path::new(&workspace),
+            &from_ref,
+            &to_ref,
+            ignore_whitespace,
+            false,
+        ) {
+            Ok(diff) => return Ok(diff),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        err(format!(
+            "Checkpoint ref is unavailable for diff operation for thread '{thread_id}'."
+        ))
+    }))
+}
+
 /// `orchestration.getTurnDiff` / `getFullThreadDiff`: diffs are stored
 /// precomputed in `checkpoint_diff_blobs` keyed by (thread, from, to) —
-/// a full-thread diff is the range 0..toTurnCount.
+/// a full-thread diff is the range 0..toTurnCount. Stored blobs carry the
+/// whitespace-sensitive (`ignoreWhitespace: false`) diff, so a requested
+/// whitespace-ignoring diff (the upstream default) recomputes from the hidden
+/// checkpoint refs with `--ignore-all-space`.
 fn turn_diff(payload: &Value, full: bool) -> Result<Value, WsErr> {
     let thread_id = str_opt(payload, "threadId").unwrap_or_default().to_string();
     if thread_id.is_empty() {
@@ -265,16 +346,19 @@ fn turn_diff(payload: &Value, full: bool) -> Result<Value, WsErr> {
     let ignore_ws = payload
         .get("ignoreWhitespace")
         .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if ignore_ws {
-        return Err(err(
-            "ignoreWhitespace requires a live checkpoint recompute, unavailable natively",
-        ));
+        .unwrap_or(true);
+    if from_turn == to_turn {
+        return Ok(json!({
+            "threadId": thread_id,
+            "fromTurnCount": from_turn,
+            "toTurnCount": to_turn,
+            "diff": "",
+        }));
     }
     let Some(copy) = open_state_copy() else {
         return Err(err("state.sqlite is unavailable"));
     };
-    let diff: Option<String> = copy
+    let stored: Option<String> = copy
         .conn
         .query_row(
             "SELECT diff FROM checkpoint_diff_blobs \
@@ -283,10 +367,13 @@ fn turn_diff(payload: &Value, full: bool) -> Result<Value, WsErr> {
             |r| r.get(0),
         )
         .ok();
-    let Some(diff) = diff else {
-        return Err(err(format!(
-            "no checkpoint diff recorded for turns {from_turn}..{to_turn}"
-        )));
+    let diff = if ignore_ws {
+        live_turn_diff(&copy.conn, &thread_id, from_turn, to_turn, true)?
+    } else {
+        match stored {
+            Some(diff) => diff,
+            None => live_turn_diff(&copy.conn, &thread_id, from_turn, to_turn, false)?,
+        }
     };
     Ok(json!({
         "threadId": thread_id,

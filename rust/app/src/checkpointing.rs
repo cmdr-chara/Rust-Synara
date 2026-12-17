@@ -12,10 +12,14 @@
 //! Nothing touches the user's index, worktree, or visible refs.
 
 use base64::Engine;
+use regex::Regex;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
 
 use crate::orchestration_engine::open_state_rw;
 use crate::todo::WsErr;
@@ -26,6 +30,11 @@ fn err(message: impl Into<String>) -> WsErr {
 
 const REFS_PREFIX: &str = "refs/synara/checkpoints";
 const DIFF_MAX_OUTPUT_BYTES: usize = 10_000_000;
+const REFLOG_MAX_OUTPUT_BYTES: usize = 1_000_000;
+const REFLOG_MAX_ENTRIES: usize = 1_000;
+const HISTORY_INTEGRATION_MAX_TIPS: usize = 8;
+const CHECKPOINT_HEAD_TRAILER: &str = "Synara-Head";
+const CHECKPOINT_REFLOG_TRAILER: &str = "Synara-Head-Reflog";
 
 // Upstream CheckpointStore passes a finite default timeout on every git call, so
 // these operation names select the checkpoint admission class (commit/fetch/
@@ -38,6 +47,11 @@ const OP_CAPTURE: &str = "CheckpointStore.captureCheckpoint";
 const OP_DIFF: &str = "CheckpointStore.diffCheckpoints";
 const OP_CHANGED_PATHS: &str = "CheckpointStore.changedPaths";
 const OP_RESTORE: &str = "CheckpointStore.restoreCheckpoint";
+const OP_READ_REFLOG: &str = "CheckpointStore.readHeadReflog";
+const OP_READ_METADATA: &str = "CheckpointStore.readCheckpointMetadata";
+const OP_INTEGRATED_TIPS: &str = "CheckpointStore.resolveIntegratedHistoryTips";
+const OP_MERGE_BASE: &str = "CheckpointStore.resolveIntegratedMergeBase";
+const OP_AUTHORED_TARGET: &str = "CheckpointStore.resolveAuthoredDiffTarget";
 #[cfg(test)]
 const OP_TEST: &str = "CheckpointStore.test";
 
@@ -54,7 +68,7 @@ fn thread_token(thread_id: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(thread_id.as_bytes())
 }
 
-fn ref_for_turn(thread_id: &str, turn_count: i64) -> String {
+pub(crate) fn ref_for_turn(thread_id: &str, turn_count: i64) -> String {
     format!(
         "{REFS_PREFIX}/{}/turn/{turn_count}",
         thread_token(thread_id)
@@ -122,6 +136,652 @@ fn ref_commit(cwd: &Path, reference: &str) -> Option<String> {
     .filter(|v| !v.is_empty())
 }
 
+fn is_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_reflog_anchor(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn checkpoint_reflog_anchor(entry: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(entry.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn format_checkpoint_head_trailer(head: &str, reflog_entry: Option<&str>) -> String {
+    let head_line = format!("{CHECKPOINT_HEAD_TRAILER}: {head}");
+    match reflog_entry {
+        None => head_line,
+        Some(entry) => format!(
+            "{head_line}\n{CHECKPOINT_REFLOG_TRAILER}: {}",
+            checkpoint_reflog_anchor(entry)
+        ),
+    }
+}
+
+struct CheckpointCommitMetadata {
+    head: Option<String>,
+    reflog_anchor: Option<String>,
+}
+
+/// Reads HEAD and the reflog anchor from the checkpoint commit message.
+fn parse_checkpoint_commit(raw: &str) -> CheckpointCommitMetadata {
+    let message = raw
+        .find("\n\n")
+        .map(|index| &raw[index + 2..])
+        .unwrap_or("");
+    let mut head = None;
+    let mut reflog_anchor = None;
+    let head_prefix = format!("{CHECKPOINT_HEAD_TRAILER}: ");
+    let reflog_prefix = format!("{CHECKPOINT_REFLOG_TRAILER}: ");
+    for line in message.split('\n') {
+        if let Some(value) = line.strip_prefix(&head_prefix) {
+            let value = value.trim();
+            head = if is_object_id(value) {
+                Some(value.to_string())
+            } else {
+                None
+            };
+        } else if let Some(value) = line.strip_prefix(&reflog_prefix) {
+            let value = value.trim();
+            reflog_anchor = if is_reflog_anchor(value) {
+                Some(value.to_string())
+            } else {
+                None
+            };
+        }
+    }
+    CheckpointCommitMetadata {
+        head,
+        reflog_anchor,
+    }
+}
+
+fn read_checkpoint_metadata(cwd: &Path, commit_oid: &str) -> CheckpointCommitMetadata {
+    let out = git(
+        cwd,
+        OP_READ_METADATA,
+        &["cat-file", "commit", commit_oid],
+        None,
+    );
+    match out {
+        Ok(out) if out.status.success() => {
+            parse_checkpoint_commit(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => CheckpointCommitMetadata {
+            head: None,
+            reflog_anchor: None,
+        },
+    }
+}
+
+fn read_head_reflog(cwd: &Path, limit: usize) -> Option<String> {
+    let limit_text = limit.to_string();
+    let args = [
+        "reflog",
+        "show",
+        "--date=raw",
+        "--no-color",
+        "--no-decorate",
+        "--no-show-signature",
+        "--format=%H%x09%gD%x09%gs",
+        "-z",
+        "-n",
+        limit_text.as_str(),
+        "HEAD",
+    ];
+    let _admission = admit(cwd, OP_READ_REFLOG, &args).ok()?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let bytes = if out.stdout.len() > REFLOG_MAX_OUTPUT_BYTES {
+        &out.stdout[..REFLOG_MAX_OUTPUT_BYTES]
+    } else {
+        &out.stdout
+    };
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Newest HEAD reflog record when it still points at `head_commit`.
+fn newest_head_reflog_entry(cwd: &Path, head_commit: &str) -> Option<String> {
+    let raw = read_head_reflog(cwd, 1)?;
+    if !raw.starts_with(&format!("{head_commit}\t")) {
+        return None;
+    }
+    Some(raw.split('\0').next().unwrap_or_default().to_string())
+}
+
+#[derive(Clone)]
+struct HeadReflogEntry {
+    head: String,
+    action: String,
+    anchor: String,
+}
+
+static RE_HEAD_AT_DATE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^HEAD@\{[0-9]+ [+-][0-9]{4}\}$").unwrap());
+
+static RE_REBASE_STEP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:rebase|pull[^:]*) \((start|pick|continue|finish)\):").unwrap()
+});
+static RE_CHECKOUT_RESET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(checkout: moving from |reset: moving to )").unwrap());
+static RE_FAST_FORWARD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(merge |pull[ :]).*: Fast-forward$").unwrap());
+static RE_COMMIT_LIKE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(commit(?: \(merge\))?:|cherry-pick: |revert: |merge |pull[ :])").unwrap()
+});
+static RE_INTEGRATION_ACTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(commit|cherry-pick: |revert: |merge |pull[ :]|rebase \()").unwrap()
+});
+
+/// Rejects incomplete or ambiguous slices instead of treating dates as provenance.
+fn checkpoint_head_transitions(
+    raw: &str,
+    from: &CheckpointCommitMetadata,
+    to: &CheckpointCommitMetadata,
+) -> Option<Vec<HeadReflogEntry>> {
+    let from_head = from.head.as_deref()?;
+    let to_head = to.head.as_deref()?;
+    let from_anchor = from.reflog_anchor.as_deref()?;
+    let to_anchor = to.reflog_anchor.as_deref()?;
+
+    let mut entries = Vec::new();
+    for record in raw.split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let mut parts = record.splitn(3, '\t');
+        let head = parts.next()?;
+        let ref_name = parts.next()?;
+        let action = parts.next()?;
+        if !is_object_id(head) || !RE_HEAD_AT_DATE.is_match(ref_name) || action.contains('\n') {
+            return None;
+        }
+        entries.push(HeadReflogEntry {
+            head: head.to_string(),
+            action: action.to_string(),
+            anchor: checkpoint_reflog_anchor(record),
+        });
+    }
+
+    let mut start_index = None;
+    let mut start_count = 0usize;
+    let mut end_index = None;
+    let mut end_count = 0usize;
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.head == from_head && entry.anchor == from_anchor {
+            start_index = Some(index);
+            start_count += 1;
+        }
+        if entry.head == to_head && entry.anchor == to_anchor {
+            end_index = Some(index);
+            end_count += 1;
+        }
+    }
+    if start_count != 1 || end_count != 1 {
+        return None;
+    }
+    let (start, end) = (start_index?, end_index?);
+    if start > end {
+        let mut slice: Vec<HeadReflogEntry> = entries[end..=start].to_vec();
+        slice.reverse();
+        Some(slice)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntegratedTipKind {
+    Direct,
+    Incoming,
+}
+
+struct IntegratedHistoryTip {
+    commit: String,
+    kind: IntegratedTipKind,
+}
+
+fn chunk_argument_groups(groups: &[Vec<String>], max_characters: usize) -> Vec<Vec<String>> {
+    let mut chunks = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut length = 0usize;
+    for group in groups {
+        let group_length: usize = group.iter().map(|arg| arg.encode_utf16().count() + 3).sum();
+        if !current.is_empty() && length + group_length > max_characters {
+            chunks.push(std::mem::take(&mut current));
+            length = 0;
+        }
+        current.extend(group.iter().cloned());
+        length += group_length;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn list_changed_paths(
+    cwd: &Path,
+    from: &str,
+    to: &str,
+    project_relative: bool,
+) -> Option<HashSet<String>> {
+    let relative_flag = if project_relative {
+        "--relative"
+    } else {
+        "--no-relative"
+    };
+    let out = git(
+        cwd,
+        OP_CHANGED_PATHS,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            relative_flag,
+            from,
+            to,
+        ],
+        None,
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let bytes = if out.stdout.len() > DIFF_MAX_OUTPUT_BYTES {
+        &out.stdout[..DIFF_MAX_OUTPUT_BYTES]
+    } else {
+        &out.stdout
+    };
+    Some(
+        String::from_utf8_lossy(bytes)
+            .split('\0')
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn resolve_integrated_history_tips(
+    cwd: &Path,
+    from: &CheckpointCommitMetadata,
+    to: &CheckpointCommitMetadata,
+) -> Option<Vec<IntegratedHistoryTip>> {
+    let reflog = read_head_reflog(cwd, REFLOG_MAX_ENTRIES + 1)?;
+    let entries = checkpoint_head_transitions(&reflog, from, to)?;
+    if entries.len() > REFLOG_MAX_ENTRIES {
+        return None;
+    }
+
+    let mut commits: HashSet<String> = HashSet::new();
+    for entry in &entries[1..] {
+        if RE_INTEGRATION_ACTION.is_match(&entry.action) {
+            commits.insert(entry.head.clone());
+        }
+    }
+
+    let mut parents_by_commit: HashMap<String, Vec<String>> = HashMap::new();
+    let groups: Vec<Vec<String>> = commits.into_iter().map(|commit| vec![commit]).collect();
+    for chunk in chunk_argument_groups(&groups, 8_000) {
+        let mut argv: Vec<&str> = vec![
+            "show",
+            "--no-patch",
+            "--no-show-signature",
+            "--no-notes",
+            "--no-decorate",
+            "--no-color",
+            "--format=%H%x09%P",
+        ];
+        argv.extend(chunk.iter().map(String::as_str));
+        let out = git(cwd, OP_INTEGRATED_TIPS, &argv, None).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.trim_end().split('\n') {
+            if let Some((commit, parent_list)) = line.split_once('\t') {
+                if !commit.is_empty() && !parent_list.is_empty() {
+                    parents_by_commit.insert(
+                        commit.to_string(),
+                        parent_list.split(' ').map(str::to_string).collect(),
+                    );
+                }
+            }
+        }
+    }
+
+    let from_head_oid = from.head.as_deref().unwrap_or_default();
+    let mut previous = entries[0].head.clone();
+    let mut rebasing = false;
+    let mut integration_found = false;
+    let mut authored: HashSet<String> = HashSet::new();
+    let mut tips: Vec<IntegratedHistoryTip> = Vec::new();
+    for entry in &entries[1..] {
+        let head = &entry.head;
+        let action = &entry.action;
+        let parents = parents_by_commit.get(head.as_str());
+        let rebase_step = RE_REBASE_STEP
+            .captures(action)
+            .and_then(|captures| captures.get(1))
+            .map(|matched| matched.as_str());
+        if rebasing {
+            if rebase_step == Some("finish") && head == &previous {
+                rebasing = false;
+            } else if !matches!(rebase_step, Some("pick") | Some("continue"))
+                || parents.and_then(|list| list.first()).map(String::as_str)
+                    != Some(previous.as_str())
+            {
+                return None;
+            } else {
+                authored.insert(head.clone());
+            }
+        } else if rebase_step == Some("start") {
+            if integration_found || authored.contains(head) {
+                return None;
+            }
+            integration_found = true;
+            rebasing = true;
+            tips.push(IntegratedHistoryTip {
+                commit: head.clone(),
+                kind: IntegratedTipKind::Incoming,
+            });
+        } else if head != &previous {
+            if RE_CHECKOUT_RESET.is_match(action) || RE_FAST_FORWARD.is_match(action) {
+                if !authored.contains(head) && head != from_head_oid {
+                    if integration_found {
+                        return None;
+                    }
+                    integration_found = true;
+                    tips.push(IntegratedHistoryTip {
+                        commit: head.clone(),
+                        kind: IntegratedTipKind::Direct,
+                    });
+                }
+            } else if RE_COMMIT_LIKE.is_match(action) {
+                if parents.and_then(|list| list.first()).map(String::as_str)
+                    != Some(previous.as_str())
+                {
+                    return None;
+                }
+                authored.insert(head.clone());
+                let incoming_parents: Vec<String> = parents
+                    .map(|list| {
+                        list.iter()
+                            .skip(1)
+                            .filter(|commit| !authored.contains(commit.as_str()))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !incoming_parents.is_empty() {
+                    if integration_found || incoming_parents.len() > HISTORY_INTEGRATION_MAX_TIPS {
+                        return None;
+                    }
+                    integration_found = true;
+                    for commit in incoming_parents {
+                        tips.push(IntegratedHistoryTip {
+                            commit,
+                            kind: IntegratedTipKind::Incoming,
+                        });
+                    }
+                }
+            } else {
+                return None;
+            }
+        }
+        previous = head.clone();
+    }
+    if rebasing { None } else { Some(tips) }
+}
+
+fn list_integrated_paths(
+    cwd: &Path,
+    from_head: &str,
+    to_head: &str,
+    tip: &IntegratedHistoryTip,
+) -> Option<HashSet<String>> {
+    let baseline = if tip.kind == IntegratedTipKind::Incoming {
+        let bases = git_stdout(
+            cwd,
+            OP_MERGE_BASE,
+            &["merge-base", "--all", from_head, tip.commit.as_str()],
+        )?;
+        if bases.is_empty() || bases.contains('\n') {
+            return None;
+        }
+        bases
+    } else {
+        from_head.to_string()
+    };
+    let mut incoming_paths = list_changed_paths(cwd, &baseline, &tip.commit, false)?;
+    let final_differences = if tip.commit == to_head {
+        HashSet::new()
+    } else {
+        list_changed_paths(cwd, &tip.commit, to_head, false)?
+    };
+    for path in &final_differences {
+        incoming_paths.remove(path);
+    }
+    Some(incoming_paths)
+}
+
+struct RawDiffEntry {
+    path: String,
+    source_mode: String,
+    source_object: String,
+    status: String,
+}
+
+/// Parses `git diff --raw -z --no-renames --no-abbrev` output.
+fn parse_raw_diff(stdout: &str) -> Vec<RawDiffEntry> {
+    let fields: Vec<&str> = stdout.split('\0').collect();
+    let mut entries = Vec::new();
+    let mut index = 0usize;
+    while index + 1 < fields.len() {
+        let meta = fields[index];
+        let path = fields[index + 1];
+        index += 2;
+        if !meta.starts_with(':') || path.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = meta[1..].split(' ').collect();
+        let (Some(source_mode), Some(source_object), Some(status)) =
+            (parts.first(), parts.get(2), parts.get(4))
+        else {
+            continue;
+        };
+        let Some(status_char) = status.chars().next() else {
+            continue;
+        };
+        entries.push(RawDiffEntry {
+            path: path.to_string(),
+            source_mode: (*source_mode).to_string(),
+            source_object: (*source_object).to_string(),
+            status: status_char.to_string(),
+        });
+    }
+    entries
+}
+
+fn build_authored_tree(cwd: &Path, to_oid: &str, integrated: &[&RawDiffEntry]) -> Option<String> {
+    let top_level = git_stdout(cwd, OP_AUTHORED_TARGET, &["rev-parse", "--show-toplevel"])?;
+    if top_level.is_empty() {
+        return None;
+    }
+    let top = Path::new(&top_level);
+    let temp_dir = std::env::temp_dir().join(format!("synara-checkpoint-authored-{}", uuid_v4()));
+    std::fs::create_dir_all(&temp_dir).ok()?;
+    let temp_index = temp_dir.join("index");
+
+    let result = (|| -> Option<String> {
+        let read = git(
+            top,
+            OP_AUTHORED_TARGET,
+            &["read-tree", to_oid],
+            Some(&temp_index),
+        )
+        .ok()?;
+        if !read.status.success() {
+            return None;
+        }
+        let removed: Vec<Vec<String>> = integrated
+            .iter()
+            .filter(|change| change.status == "A")
+            .map(|change| vec![change.path.clone()])
+            .collect();
+        for chunk in chunk_argument_groups(&removed, 8_000) {
+            let mut argv: Vec<&str> = vec!["update-index", "--force-remove", "--"];
+            argv.extend(chunk.iter().map(String::as_str));
+            let out = git(top, OP_AUTHORED_TARGET, &argv, Some(&temp_index)).ok()?;
+            if !out.status.success() {
+                return None;
+            }
+        }
+        let restored: Vec<Vec<String>> = integrated
+            .iter()
+            .filter(|change| change.status != "A")
+            .map(|change| {
+                vec![
+                    "--cacheinfo".to_string(),
+                    change.source_mode.clone(),
+                    change.source_object.clone(),
+                    change.path.clone(),
+                ]
+            })
+            .collect();
+        for chunk in chunk_argument_groups(&restored, 8_000) {
+            let mut argv: Vec<&str> = vec!["update-index", "--add"];
+            argv.extend(chunk.iter().map(String::as_str));
+            let out = git(top, OP_AUTHORED_TARGET, &argv, Some(&temp_index)).ok()?;
+            if !out.status.success() {
+                return None;
+            }
+        }
+        let tree = git(top, OP_AUTHORED_TARGET, &["write-tree"], Some(&temp_index)).ok()?;
+        if !tree.status.success() {
+            return None;
+        }
+        let tree_oid = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+        Some(if tree_oid.is_empty() {
+            to_oid.to_string()
+        } else {
+            tree_oid
+        })
+    })();
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    result
+}
+
+/// Only filter clean paths whose final content matches proven incoming history.
+/// Returns `to_oid` whenever metadata is missing, the reflog cannot be attributed,
+/// or the filtered tree cannot be built (matching upstream `keepUnclassifiedDiff`
+/// for a non-undo diff).
+fn resolve_authored_diff_target(cwd: &Path, from_oid: &str, to_oid: &str) -> String {
+    let from = read_checkpoint_metadata(cwd, from_oid);
+    let to = read_checkpoint_metadata(cwd, to_oid);
+    let (Some(from_head), Some(to_head)) = (from.head.as_deref(), to.head.as_deref()) else {
+        return to_oid.to_string();
+    };
+    if from_head == to_head {
+        return to_oid.to_string();
+    }
+    let Some(tips) = resolve_integrated_history_tips(cwd, &from, &to) else {
+        return to_oid.to_string();
+    };
+    if tips.is_empty() {
+        return to_oid.to_string();
+    }
+
+    let raw_out = git(
+        cwd,
+        OP_AUTHORED_TARGET,
+        &[
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--no-relative",
+            from_oid,
+            to_oid,
+        ],
+        None,
+    )
+    .ok();
+    let Some(raw_out) = raw_out else {
+        return to_oid.to_string();
+    };
+    if !raw_out.status.success() {
+        return to_oid.to_string();
+    }
+    let bytes = if raw_out.stdout.len() > DIFF_MAX_OUTPUT_BYTES {
+        &raw_out.stdout[..DIFF_MAX_OUTPUT_BYTES]
+    } else {
+        &raw_out.stdout
+    };
+    let changes = parse_raw_diff(&String::from_utf8_lossy(bytes));
+    if changes.is_empty() {
+        return to_oid.to_string();
+    }
+
+    let Some(dirty_at_start) = list_changed_paths(cwd, from_head, from_oid, false) else {
+        return to_oid.to_string();
+    };
+    let Some(dirty_at_end) = list_changed_paths(cwd, to_head, to_oid, false) else {
+        return to_oid.to_string();
+    };
+    let mut integrated_paths: Vec<HashSet<String>> = Vec::with_capacity(tips.len());
+    for tip in &tips {
+        let Some(paths) = list_integrated_paths(cwd, from_head, to_head, tip) else {
+            return to_oid.to_string();
+        };
+        integrated_paths.push(paths);
+    }
+
+    let integrated: Vec<&RawDiffEntry> = changes
+        .iter()
+        .filter(|change| {
+            !dirty_at_start.contains(&change.path)
+                && !dirty_at_end.contains(&change.path)
+                && integrated_paths
+                    .iter()
+                    .any(|paths| paths.contains(&change.path))
+        })
+        .collect();
+    if integrated.is_empty() {
+        return to_oid.to_string();
+    }
+    if integrated.len() == changes.len() {
+        return from_oid.to_string();
+    }
+    build_authored_tree(cwd, to_oid, &integrated).unwrap_or_else(|| to_oid.to_string())
+}
+
 /// Capture the full worktree state (tracked + untracked, honoring ignore rules)
 /// into `reference`. No-op when the ref already exists. Returns the commit id.
 fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
@@ -174,15 +834,20 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
         }
         let tree_id = String::from_utf8_lossy(&tree.stdout).trim().to_string();
 
+        let head = head_commit(cwd);
         let mut commit_args: Vec<String> = vec![tree_id.clone()];
-        if let Some(head) = head_commit(cwd) {
+        if let Some(head_ref) = &head {
             commit_args.push("-p".into());
-            commit_args.push(head);
+            commit_args.push(head_ref.clone());
         }
-        let message = format!(
-            "synara checkpoint\n\nSynara-Head: {}",
-            head_commit(cwd).unwrap_or_default()
-        );
+        let message = match &head {
+            Some(head_ref) => {
+                let reflog_entry = newest_head_reflog_entry(cwd, head_ref);
+                let trailer = format_checkpoint_head_trailer(head_ref, reflog_entry.as_deref());
+                format!("Synara checkpoint ref={reference}\n\n{trailer}")
+            }
+            None => format!("Synara checkpoint ref={reference}"),
+        };
         let commit_id = {
             let _admission = admit(cwd, OP_CAPTURE, &["commit-tree"])?;
             let commit = Command::new("git")
@@ -226,17 +891,19 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
     result
 }
 
-/// `git diff` between two refs, bounded like upstream
-/// (`CHECKPOINT_DIFF_MAX_OUTPUT_BYTES`); empty-string diff when the refs
-/// resolve to the same tree. None when either ref is missing.
+/// `git diff` between two resolved commits, bounded like upstream
+/// (`CHECKPOINT_DIFF_MAX_OUTPUT_BYTES`).
 ///
-/// The argument list mirrors upstream `diffCheckpoints` so stored patches keep
-/// the same hunk minimization, prefixes, and external-diff/textconv isolation.
-fn diff_refs(cwd: &Path, from_ref: &str, to_ref: &str) -> Option<String> {
-    if ref_commit(cwd, from_ref).is_none() || ref_commit(cwd, to_ref).is_none() {
-        return None;
-    }
-    let args = [
+/// The argument list mirrors upstream `diffCheckpoints` so patches keep the
+/// same hunk minimization, prefixes, external-diff/textconv isolation, and
+/// whitespace-ignore option.
+fn diff_commits(
+    cwd: &Path,
+    from_oid: &str,
+    to_oid: &str,
+    ignore_whitespace: bool,
+) -> Option<String> {
+    let mut args: Vec<&str> = vec![
         "diff",
         "--patch",
         "--minimal",
@@ -246,35 +913,70 @@ fn diff_refs(cwd: &Path, from_ref: &str, to_ref: &str) -> Option<String> {
         "--src-prefix=a/",
         "--dst-prefix=b/",
         "--no-relative",
-        from_ref,
-        to_ref,
     ];
+    if ignore_whitespace {
+        args.push("--ignore-all-space");
+    }
+    args.push(from_oid);
+    args.push(to_oid);
     let _admission = admit(cwd, OP_DIFF, &args).ok()?;
     let out = Command::new("git")
         .arg("-C")
         .arg(cwd)
-        .args(args)
+        .args(&args)
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
     let bytes = if out.stdout.len() > DIFF_MAX_OUTPUT_BYTES {
-        out.stdout[..DIFF_MAX_OUTPUT_BYTES].to_vec()
+        &out.stdout[..DIFF_MAX_OUTPUT_BYTES]
     } else {
-        out.stdout
+        &out.stdout
     };
-    Some(String::from_utf8_lossy(&bytes).to_string())
+    Some(String::from_utf8_lossy(bytes).to_string())
 }
 
-/// Names of files differing between two refs, newline-free `-z` parsing.
+/// Upstream `CheckpointStore.diffCheckpoints` without `providerPatch`:
+/// resolve both refs, optionally fall back to HEAD when `from` is missing,
+/// filter history integration out of the target tree, and run the bounded diff.
+pub(crate) fn diff_checkpoints(
+    cwd: &Path,
+    from_ref: &str,
+    to_ref: &str,
+    ignore_whitespace: bool,
+    fallback_from_to_head: bool,
+) -> Result<String, WsErr> {
+    let mut from_oid = ref_commit(cwd, from_ref);
+    if from_oid.is_none() && fallback_from_to_head {
+        from_oid = head_commit(cwd);
+    }
+    let to_oid = ref_commit(cwd, to_ref);
+    let (Some(from_oid), Some(to_oid)) = (from_oid, to_oid) else {
+        return Err(err("Checkpoint ref is unavailable for diff operation."));
+    };
+    let target = resolve_authored_diff_target(cwd, &from_oid, &to_oid);
+    diff_commits(cwd, &from_oid, &target, ignore_whitespace).ok_or_else(|| err("git diff failed"))
+}
+
+/// `git diff` between two refs with upstream `ignoreWhitespace: false` and
+/// `fallbackFromToHead: false`. None when either ref is missing; empty output
+/// when both resolve to the same tree.
+fn diff_refs(cwd: &Path, from_ref: &str, to_ref: &str) -> Option<String> {
+    let from_oid = ref_commit(cwd, from_ref)?;
+    let to_oid = ref_commit(cwd, to_ref)?;
+    let target = resolve_authored_diff_target(cwd, &from_oid, &to_oid);
+    diff_commits(cwd, &from_oid, &target, false)
+}
+
+/// Names of files differing between two commits, newline-free `-z` parsing.
 /// Upstream turnSummary files carry per-file stats; capture them at write
 /// time via --numstat + --name-status so readers never re-parse the diff.
 ///
 /// `--no-renames` matches upstream `changedPaths`: a rename is reported as a
 /// delete plus an add so the path set is the same one upstream diffs and
 /// filters, and partial-path consumers never see a synthetic rename entry.
-fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
+fn changed_files_between(cwd: &Path, from_oid: &str, to_oid: &str) -> Vec<Value> {
     let stats = git(
         cwd,
         OP_CHANGED_PATHS,
@@ -284,8 +986,8 @@ fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
             "-z",
             "--no-renames",
             "--no-relative",
-            from_ref,
-            to_ref,
+            from_oid,
+            to_oid,
         ],
         None,
     )
@@ -299,8 +1001,8 @@ fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
             "-z",
             "--no-renames",
             "--no-relative",
-            from_ref,
-            to_ref,
+            from_oid,
+            to_oid,
         ],
         None,
     )
@@ -355,6 +1057,20 @@ fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Changed-file summary for a checkpoint turn: applies the same authored
+/// history filter as `diffCheckpoints` so merged-branch files stay out of the
+/// stored turn summary.
+fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
+    let Some(from_oid) = ref_commit(cwd, from_ref) else {
+        return Vec::new();
+    };
+    let Some(to_oid) = ref_commit(cwd, to_ref) else {
+        return Vec::new();
+    };
+    let target = resolve_authored_diff_target(cwd, &from_oid, &to_oid);
+    changed_files_between(cwd, &from_oid, &target)
 }
 
 fn uuid_v4() -> String {
@@ -508,7 +1224,9 @@ fn capture_tree_at_head(cwd: &Path, reference: &str) -> Result<Option<String>, W
     let Some(tree_id) = tree else {
         return Ok(None);
     };
-    let message = format!("synara checkpoint base\n\nSynara-Head: {head}");
+    let reflog_entry = newest_head_reflog_entry(cwd, &head);
+    let trailer = format_checkpoint_head_trailer(&head, reflog_entry.as_deref());
+    let message = format!("Synara checkpoint base\n\n{trailer}");
     let commit_id = {
         let _admission = admit(cwd, OP_CAPTURE, &["commit-tree"])?;
         let commit = Command::new("git")
@@ -526,7 +1244,12 @@ fn capture_tree_at_head(cwd: &Path, reference: &str) -> Result<Option<String>, W
         }
         String::from_utf8_lossy(&commit.stdout).trim().to_string()
     };
-    let update = git(cwd, OP_CAPTURE, &["update-ref", reference, &commit_id], None)?;
+    let update = git(
+        cwd,
+        OP_CAPTURE,
+        &["update-ref", reference, &commit_id],
+        None,
+    )?;
     if !update.status.success() {
         return Ok(None);
     }
@@ -609,8 +1332,14 @@ pub(crate) fn spawn_revert(thread_id: String, turn_count: i64, root: PathBuf) {
 /// omits `-x`, so ignored files survive; `restore` does not delete untracked
 /// files, so `clean` is what removes them. Returns `Ok(false)` when the ref
 /// does not resolve, matching upstream's false return for a missing ref.
-fn restore_checkpoint(cwd: &Path, reference: &str) -> Result<bool, WsErr> {
-    let Some(commit) = ref_commit(cwd, reference) else {
+/// When `fallback_to_head` is true, a missing checkpoint ref resolves to HEAD
+/// like upstream edit-replay turn-zero restore.
+fn restore_checkpoint(cwd: &Path, reference: &str, fallback_to_head: bool) -> Result<bool, WsErr> {
+    let mut commit = ref_commit(cwd, reference);
+    if commit.is_none() && fallback_to_head {
+        commit = head_commit(cwd);
+    }
+    let Some(commit) = commit else {
         return Ok(false);
     };
 
@@ -692,7 +1421,7 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
     );
     let _ = capture(root, &rescue);
 
-    if !restore_checkpoint(root, &reference)? {
+    if !restore_checkpoint(root, &reference, false)? {
         return Err(err(format!("checkpoint ref {reference} not found")));
     }
     // The rescue ref stays in place — it is the user's only copy of the
@@ -862,7 +1591,7 @@ mod tests {
         capture(&dir, reference).unwrap();
 
         assert!(
-            !restore_checkpoint(&dir, "refs/synara/checkpoints/t/missing").unwrap(),
+            !restore_checkpoint(&dir, "refs/synara/checkpoints/t/missing", false).unwrap(),
             "missing ref must report false without touching the worktree"
         );
 
@@ -875,7 +1604,7 @@ mod tests {
         run_git(&dir, &["add", "staged.txt"]);
         std::fs::write(dir.join("ignored.log"), "keep me\n").unwrap();
 
-        assert!(restore_checkpoint(&dir, reference).unwrap());
+        assert!(restore_checkpoint(&dir, reference, false).unwrap());
 
         // Worktree returns to the checkpoint tree, including tracked deletes.
         assert_eq!(
@@ -907,6 +1636,141 @@ mod tests {
         assert_eq!(
             content, "one",
             "base ref must mirror HEAD, not the dirty worktree"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whitespace_only_change_is_hidden_only_with_ignore_whitespace() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("a.txt"), "alpha beta\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "ws base"]);
+        let base = "refs/synara/checkpoints/t/ws-base";
+        let tip = "refs/synara/checkpoints/t/ws-tip";
+        let base_commit = capture(&dir, base).unwrap().unwrap();
+        let metadata = read_checkpoint_metadata(&dir, &base_commit);
+        assert_eq!(metadata.head, head_commit(&dir));
+        assert!(metadata.reflog_anchor.is_some());
+
+        std::fs::write(dir.join("a.txt"), "alpha    beta\n").unwrap();
+        capture(&dir, tip).unwrap();
+
+        let sensitive = diff_checkpoints(&dir, base, tip, false, false).unwrap();
+        assert!(sensitive.contains("+alpha    beta"), "{sensitive}");
+
+        let ignored = diff_checkpoints(&dir, base, tip, true, false).unwrap();
+        assert!(
+            !ignored.contains("a.txt"),
+            "ignoreWhitespace must omit whitespace-only changes: {ignored}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_falls_back_missing_from_ref_to_head() {
+        let dir = temp_repo();
+        let tip = "refs/synara/checkpoints/t/tip";
+        std::fs::write(dir.join("a.txt"), "two").unwrap();
+        capture(&dir, tip).unwrap();
+        let missing = "refs/synara/checkpoints/t/missing";
+
+        assert!(
+            diff_checkpoints(&dir, missing, tip, false, false).is_err(),
+            "missing from ref must fail without fallback"
+        );
+        let fallback = diff_checkpoints(&dir, missing, tip, false, true).unwrap();
+        assert!(fallback.contains("-one"), "{fallback}");
+        assert!(fallback.contains("+two"), "{fallback}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_falls_back_to_head_when_checkpoint_ref_is_missing() {
+        let dir = temp_repo();
+        let missing = "refs/synara/checkpoints/t/missing";
+        std::fs::write(dir.join("a.txt"), "drift").unwrap();
+        std::fs::write(dir.join("untracked.txt"), "temp").unwrap();
+
+        assert!(!restore_checkpoint(&dir, missing, false).unwrap());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "drift");
+        assert!(dir.join("untracked.txt").exists());
+
+        assert!(restore_checkpoint(&dir, missing, true).unwrap());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one");
+        assert!(!dir.join("untracked.txt").exists());
+        let unstaged = git_stdout(&dir, OP_TEST, &["diff", "--name-only"]).unwrap();
+        assert!(
+            unstaged.is_empty(),
+            "HEAD fallback leaves the worktree matching HEAD, got {unstaged:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authored_diff_filters_merged_branch_but_legacy_checkpoints_keep_full_diff() {
+        let dir = temp_repo();
+        let main_branch =
+            git_stdout(&dir, OP_TEST, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
+        run_git(&dir, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(dir.join("feature.txt"), "feature\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "Feature work"]);
+        run_git(&dir, &["checkout", "-q", main_branch.as_str()]);
+        std::fs::write(dir.join("README.md"), "readme\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "Main work"]);
+        run_git(&dir, &["checkout", "-q", "feature"]);
+
+        let from_ref = "refs/synara/checkpoints/t/turn/1";
+        let to_ref = "refs/synara/checkpoints/t/turn/2";
+        capture(&dir, from_ref).unwrap();
+        run_git(&dir, &["merge", main_branch.as_str(), "--no-edit"]);
+        std::fs::write(dir.join("a.txt"), "authored\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "Authored work"]);
+        capture(&dir, to_ref).unwrap();
+
+        let diff = diff_checkpoints(&dir, from_ref, to_ref, false, false).unwrap();
+        assert!(diff.contains("a.txt"), "{diff}");
+        assert!(diff.contains("+authored"), "{diff}");
+        assert!(
+            !diff.contains("README.md"),
+            "merged branch paths must be filtered out: {diff}"
+        );
+        let files = changed_files(&dir, from_ref, to_ref);
+        let paths: HashSet<&str> = files
+            .iter()
+            .filter_map(|file| file.get("path").and_then(Value::as_str))
+            .collect();
+        assert!(paths.contains("a.txt"), "{paths:?}");
+        assert!(!paths.contains("README.md"), "{paths:?}");
+
+        // Legacy checkpoints without a recorded HEAD keep the full diff.
+        let legacy_tree = git_stdout(
+            &dir,
+            OP_TEST,
+            &["rev-parse", &format!("{from_ref}^{{tree}}")],
+        )
+        .unwrap();
+        let legacy_commit = git_stdout(
+            &dir,
+            OP_TEST,
+            &["commit-tree", &legacy_tree, "-m", "legacy checkpoint"],
+        )
+        .unwrap();
+        run_git(&dir, &["update-ref", from_ref, &legacy_commit]);
+        let legacy_diff = diff_checkpoints(&dir, from_ref, to_ref, false, false).unwrap();
+        assert!(
+            legacy_diff.contains("README.md"),
+            "legacy checkpoint must keep the full diff: {legacy_diff}"
+        );
+        let legacy_files = changed_files(&dir, from_ref, to_ref);
+        assert!(
+            legacy_files
+                .iter()
+                .any(|file| file.get("path").and_then(Value::as_str) == Some("README.md")),
+            "legacy changed-file summary must keep the full path set: {legacy_files:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
