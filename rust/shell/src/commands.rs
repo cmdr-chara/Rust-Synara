@@ -106,7 +106,6 @@ pub enum ShellCommand {
     },
     PersistProjectRunScripts(String, Vec<crate::state::ProjectScriptRow>),
     DiscoverProjectScripts {
-        project_id: String,
         cwd: String,
     },
     OpenPathInEditor(String),
@@ -631,19 +630,24 @@ fn persist_project_run_scripts(
 fn discover_project_scripts(
     client: &Arc<Client>,
     handle: &AppHandle<ShellState>,
-    project_id: String,
     cwd: String,
 ) {
     let result = client.call_result(
         "projects.discoverScripts",
         json!({ "cwd": cwd, "depth": 2 }),
     );
-    let Ok(Some(value)) = result else {
-        return;
-    };
-    let targets = crate::state::parse_project_discovered_targets(&value);
-    handle.update(move |s, _tx| {
-        crate::state::apply_project_discovered_targets(s, &project_id, targets);
+    let now = std::time::Instant::now();
+    let targets = result
+        .ok()
+        .flatten()
+        .map(|value| crate::state::parse_project_discovered_targets(&value));
+    handle.update(move |s, _tx| match targets {
+        Some(targets) => {
+            crate::state::record_project_discovery_success(s, &cwd, targets, now);
+        }
+        None => {
+            crate::state::record_project_discovery_failure(s, &cwd, now);
+        }
     });
 }
 
@@ -1779,8 +1783,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::PersistProjectRunScripts(project_id, scripts) => {
                     persist_project_run_scripts(&client, &project_id, &scripts)
                 },
-                ShellCommand::DiscoverProjectScripts { project_id, cwd } => {
-                    discover_project_scripts(&client, &handle, project_id, cwd)
+                ShellCommand::DiscoverProjectScripts { cwd } => {
+                    discover_project_scripts(&client, &handle, cwd)
                 },
                 ShellCommand::OpenPathInEditor(target) => open_path_in_editor(&client, &handle, target),
                 ShellCommand::OpenKeybindingsFile(target) => open_keybindings_file(&client, &handle, target),

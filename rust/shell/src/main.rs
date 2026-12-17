@@ -1728,6 +1728,10 @@ mod state {
         pub local_servers: Vec<LocalServerRow>,
         pub local_servers_refresh_due_clock: f64,
         pub local_servers_initial_fetch_done: bool,
+        pub threads_hydrated: bool,
+        pub project_run_discovery_enabled: bool,
+        pub project_run_discovery_activation_due_clock: f64,
+        pub project_discovery_cache: std::collections::HashMap<String, ProjectDiscoveryCacheEntry>,
         pub project_discovered_targets: std::collections::HashMap<String, Vec<ProjectDiscoveredTargetRow>>,
         pub project_discovery_requested: std::collections::HashMap<String, String>,
         pub project_run_dialog_project: Option<String>,
@@ -2167,6 +2171,16 @@ mod state {
         pub scripts: Vec<ProjectDiscoveredScriptRow>,
     }
 
+    #[derive(Clone, Debug, Default)]
+    pub struct ProjectDiscoveryCacheEntry {
+        pub targets: Vec<ProjectDiscoveredTargetRow>,
+        pub fetched_at: Option<std::time::Instant>,
+        pub failures: u32,
+        pub next_retry_at: Option<std::time::Instant>,
+        pub in_flight: bool,
+        pub refetch_pending: bool,
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ProjectRunCommandTarget {
         pub source: &'static str,
@@ -2585,6 +2599,10 @@ mod state {
             local_servers: Vec::new(),
             local_servers_refresh_due_clock: 0.0,
             local_servers_initial_fetch_done: false,
+            threads_hydrated: false,
+            project_run_discovery_enabled: false,
+            project_run_discovery_activation_due_clock: 0.0,
+            project_discovery_cache: std::collections::HashMap::new(),
             project_discovered_targets: std::collections::HashMap::new(),
             project_discovery_requested: std::collections::HashMap::new(),
             project_run_dialog_project: None,
@@ -3542,6 +3560,104 @@ mod state {
         }
     }
 
+    pub(crate) const PROJECT_DISCOVERY_STALE_AFTER: std::time::Duration =
+        std::time::Duration::from_secs(30);
+    pub(crate) const PROJECT_DISCOVERY_RETRY_LIMIT: u32 = 3;
+
+    pub(crate) fn project_discovery_retry_delay(failures: u32) -> std::time::Duration {
+        let exponent = failures.saturating_sub(1).min(5);
+        let millis = 1_000u64.saturating_mul(1u64 << exponent);
+        std::time::Duration::from_millis(millis.min(30_000))
+    }
+
+    pub fn project_discovery_cache_fresh(
+        entry: &ProjectDiscoveryCacheEntry,
+        now: std::time::Instant,
+    ) -> bool {
+        entry
+            .fetched_at
+            .is_some_and(|fetched_at| now.saturating_duration_since(fetched_at) < PROJECT_DISCOVERY_STALE_AFTER)
+    }
+
+    pub fn begin_project_discovery_request(
+        s: &mut ShellState,
+        cwd: &str,
+        reset_retries: bool,
+    ) {
+        let entry = s.project_discovery_cache.entry(cwd.to_string()).or_default();
+        entry.in_flight = true;
+        entry.next_retry_at = None;
+        if reset_retries {
+            entry.failures = 0;
+            entry.refetch_pending = false;
+        }
+    }
+
+    pub fn record_project_discovery_success(
+        s: &mut ShellState,
+        cwd: &str,
+        targets: Vec<ProjectDiscoveredTargetRow>,
+        now: std::time::Instant,
+    ) {
+        let entry = s.project_discovery_cache.entry(cwd.to_string()).or_default();
+        entry.targets = targets.clone();
+        entry.fetched_at = Some(now);
+        entry.failures = 0;
+        entry.next_retry_at = None;
+        entry.in_flight = false;
+        entry.refetch_pending = false;
+        let home_dir = s.home_dir.clone();
+        let chat_workspace_root = s.chat_workspace_root.clone();
+        let project_ids: Vec<String> = s
+            .projects
+            .iter()
+            .filter(|project| {
+                project_is_runnable_for_run(project, &home_dir, &chat_workspace_root)
+                    && project.root.trim() == cwd
+            })
+            .map(|project| project.id.clone())
+            .collect();
+        for project_id in project_ids {
+            apply_project_discovered_targets(s, &project_id, targets.clone());
+            s.project_discovery_requested
+                .insert(project_id, cwd.to_string());
+        }
+    }
+
+    pub fn record_project_discovery_failure(
+        s: &mut ShellState,
+        cwd: &str,
+        now: std::time::Instant,
+    ) {
+        let entry = s.project_discovery_cache.entry(cwd.to_string()).or_default();
+        entry.in_flight = false;
+        entry.failures = entry.failures.saturating_add(1);
+        entry.next_retry_at = if entry.failures <= PROJECT_DISCOVERY_RETRY_LIMIT {
+            Some(now + project_discovery_retry_delay(entry.failures))
+        } else {
+            None
+        };
+    }
+
+    pub fn invalidate_stale_project_discovery_on_focus(
+        s: &mut ShellState,
+        now: std::time::Instant,
+    ) -> bool {
+        let mut changed = false;
+        for entry in s.project_discovery_cache.values_mut() {
+            if entry.in_flight || entry.next_retry_at.is_some() {
+                continue;
+            }
+            let stale = !project_discovery_cache_fresh(entry, now);
+            if stale && !entry.refetch_pending {
+                entry.refetch_pending = true;
+                entry.failures = 0;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn parse_dev_server_row(row: &Value) -> Option<DevServerRow> {
         let project_id = row.get("projectId").and_then(Value::as_str)?.trim();
         if project_id.is_empty() {
@@ -4008,6 +4124,7 @@ mod state {
                     .collect()
             })
             .unwrap_or_default();
+        s.threads_hydrated = true;
 
         let desktop_enabled = s
             .settings_toggles
@@ -16722,17 +16839,34 @@ fn open_project_run_dialog(s: &mut ShellState, project_id: &str) {
     s.project_run_dialog_input = TextEdit::new(command);
     s.project_run_dialog_cwd = cwd;
     let root_cwd = project.root.trim().to_string();
-    let needs_discovery = project_saved_primary_run_script(&project).is_none()
+    let needs_discovery = s.project_run_discovery_enabled
+        && project_saved_primary_run_script(&project).is_none()
         && !root_cwd.is_empty()
         && s.project_discovery_requested.get(project_id).map(String::as_str)
             != Some(root_cwd.as_str());
     if needs_discovery {
+        let now = std::time::Instant::now();
+        let cached = s.project_discovery_cache.get(&root_cwd).cloned();
+        let mut dispatch = false;
+        match cached {
+            Some(entry) if state::project_discovery_cache_fresh(&entry, now) => {
+                state::apply_project_discovered_targets(s, project_id, entry.targets);
+            }
+            Some(entry)
+                if entry.in_flight
+                    || entry.next_retry_at.is_some()
+                    || entry.failures > state::PROJECT_DISCOVERY_RETRY_LIMIT => {}
+            Some(_) => dispatch = true,
+            None => dispatch = true,
+        }
         s.project_discovery_requested
             .insert(project_id.to_string(), root_cwd.clone());
-        crate::commands::send(crate::commands::ShellCommand::DiscoverProjectScripts {
-            project_id: project_id.to_string(),
-            cwd: root_cwd,
-        });
+        if dispatch {
+            state::begin_project_discovery_request(s, &root_cwd, true);
+            crate::commands::send(crate::commands::ShellCommand::DiscoverProjectScripts {
+                cwd: root_cwd,
+            });
+        }
     }
 }
 
@@ -21731,14 +21865,53 @@ fn effort_bars_ladder_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) ->
     changed
 }
 
-fn project_run_discovery_poll(s: &mut ShellState) -> Vec<(String, String)> {
+const PROJECT_RUN_DISCOVERY_ACTIVATION_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(500);
+
+fn project_run_discovery_activation_step(
+    s: &mut ShellState,
+    clock: f64,
+) -> (bool, Option<std::time::Duration>) {
+    if s.project_run_discovery_enabled || !s.threads_hydrated {
+        return (false, None);
+    }
+    let due = s.project_run_discovery_activation_due_clock;
+    if due <= 0.0 {
+        s.project_run_discovery_activation_due_clock =
+            clock + PROJECT_RUN_DISCOVERY_ACTIVATION_DELAY.as_secs_f64();
+        return (false, Some(PROJECT_RUN_DISCOVERY_ACTIVATION_DELAY));
+    }
+    if clock < due {
+        return (
+            false,
+            Some(std::time::Duration::from_secs_f64((due - clock).max(0.0))),
+        );
+    }
+    s.project_run_discovery_activation_due_clock = 0.0;
+    s.project_run_discovery_enabled = true;
+    (true, None)
+}
+
+struct ProjectDiscoveryCandidate {
+    project_id: String,
+    cwd: String,
+    new_mount: bool,
+}
+
+fn project_run_discovery_poll_at(
+    s: &mut ShellState,
+    now: std::time::Instant,
+) -> (Vec<String>, Option<std::time::Duration>) {
     let present_ids: std::collections::HashSet<String> =
         s.projects.iter().map(|project| project.id.clone()).collect();
     s.project_discovery_requested
         .retain(|project_id, _| present_ids.contains(project_id));
     s.project_discovered_targets
         .retain(|project_id, _| present_ids.contains(project_id));
-    let candidates: Vec<(String, String)> = s
+    if !s.project_run_discovery_enabled {
+        return (Vec::new(), None);
+    }
+    let candidates: Vec<ProjectDiscoveryCandidate> = s
         .projects
         .iter()
         .filter_map(|project| {
@@ -21752,28 +21925,97 @@ fn project_run_discovery_poll(s: &mut ShellState) -> Vec<(String, String)> {
             if cwd.is_empty() {
                 return None;
             }
-            if s.project_discovery_requested
+            let new_mount = s
+                .project_discovery_requested
                 .get(&project.id)
                 .map(String::as_str)
-                == Some(cwd)
-            {
-                return None;
-            }
-            Some((project.id.clone(), cwd.to_string()))
+                != Some(cwd);
+            Some(ProjectDiscoveryCandidate {
+                project_id: project.id.clone(),
+                cwd: cwd.to_string(),
+                new_mount,
+            })
         })
         .collect();
-    for (project_id, cwd) in &candidates {
-        let previous = s
-            .project_discovery_requested
-            .insert(project_id.clone(), cwd.clone());
-        if previous
-            .as_deref()
-            .is_some_and(|previous| previous != cwd)
+
+    let mut requests: Vec<String> = Vec::new();
+    let mut wake_after: Option<std::time::Duration> = None;
+    for candidate in candidates {
+        if candidate.new_mount
+            && s.project_discovery_requested
+                .get(&candidate.project_id)
+                .is_some_and(|previous| previous != &candidate.cwd)
         {
-            s.project_discovered_targets.remove(project_id);
+            s.project_discovered_targets.remove(&candidate.project_id);
         }
+        let cache_state = s.project_discovery_cache.get(&candidate.cwd).map(|entry| {
+            (
+                entry.in_flight,
+                entry.next_retry_at,
+                entry.fetched_at,
+                entry.failures,
+                entry.refetch_pending,
+            )
+        });
+        if candidate.new_mount
+            || !s
+                .project_discovered_targets
+                .contains_key(&candidate.project_id)
+        {
+            if let Some(targets) = s
+                .project_discovery_cache
+                .get(&candidate.cwd)
+                .map(|entry| entry.targets.clone())
+            {
+                state::apply_project_discovered_targets(s, &candidate.project_id, targets);
+            }
+        }
+        let mut dispatch = false;
+        let mut reset_retries = true;
+        match cache_state {
+            Some((true, _, _, _, _)) => {}
+            Some((false, Some(next_retry_at), _, _, _)) => {
+                if now >= next_retry_at {
+                    dispatch = true;
+                    reset_retries = false;
+                } else {
+                    let remaining = next_retry_at.saturating_duration_since(now);
+                    wake_after = Some(match wake_after {
+                        Some(current) => current.min(remaining),
+                        None => remaining,
+                    });
+                }
+            }
+            Some((false, None, fetched_at, failures, refetch_pending)) => {
+                let fresh = fetched_at.is_some_and(|fetched_at| {
+                    now.saturating_duration_since(fetched_at)
+                        < state::PROJECT_DISCOVERY_STALE_AFTER
+                });
+                let needs_fetch = refetch_pending
+                    || (candidate.new_mount && !fresh)
+                    || (fetched_at.is_none()
+                        && failures <= state::PROJECT_DISCOVERY_RETRY_LIMIT);
+                if needs_fetch {
+                    dispatch = true;
+                }
+            }
+            None => dispatch = true,
+        }
+        if dispatch {
+            state::begin_project_discovery_request(s, &candidate.cwd, reset_retries);
+            if !requests.contains(&candidate.cwd) {
+                requests.push(candidate.cwd.clone());
+            }
+        }
+        s.project_discovery_requested
+            .insert(candidate.project_id, candidate.cwd);
     }
-    candidates
+    (requests, wake_after)
+}
+
+#[cfg(test)]
+fn project_run_discovery_poll(s: &mut ShellState) -> Vec<String> {
+    project_run_discovery_poll_at(s, std::time::Instant::now()).0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21789,7 +22031,8 @@ fn sidebar_local_servers_poll_action(
     clock: f64,
 ) -> ProjectLocalServersPollAction {
     let has_active_project_run = !s.dev_servers.is_empty();
-    let has_projects = !project_run_runnable_projects(s).is_empty();
+    let has_projects = s.project_run_discovery_enabled
+        && !project_run_runnable_projects(s).is_empty();
     let enabled = has_projects || has_active_project_run;
     if !enabled {
         s.local_servers_refresh_due_clock = 0.0;
@@ -21839,13 +22082,18 @@ fn project_dev_servers_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -
 }
 
 fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
-    let discovery_requests = project_run_discovery_poll(s);
-    let mut changed = !discovery_requests.is_empty();
-    for (project_id, cwd) in discovery_requests {
-        crate::commands::send(crate::commands::ShellCommand::DiscoverProjectScripts {
-            project_id,
-            cwd,
-        });
+    let (activation_changed, activation_wake) = project_run_discovery_activation_step(s, clock);
+    if let Some(wait) = activation_wake {
+        tx.wake_after(wait);
+    }
+    let (discovery_requests, discovery_wake) =
+        project_run_discovery_poll_at(s, std::time::Instant::now());
+    if let Some(wait) = discovery_wake {
+        tx.wake_after(wait);
+    }
+    let mut changed = activation_changed || !discovery_requests.is_empty();
+    for cwd in discovery_requests {
+        crate::commands::send(crate::commands::ShellCommand::DiscoverProjectScripts { cwd });
     }
     changed |= crate::composer::composer_footer_poll(s, clock, tx);
     changed |= terminal_search_poll(s, clock, tx);
@@ -24685,6 +24933,7 @@ mod project_bulk_archive_entry_tests {
         let mut s = state::ShellState::default();
         s.home_dir = "/Users/demo".into();
         s.chat_workspace_root = "/Users/demo/Documents/Synara".into();
+        s.project_run_discovery_enabled = true;
         s.projects = vec![
             state::ProjectRow {
                 id: "app".into(),
@@ -24732,10 +24981,7 @@ mod project_bulk_archive_entry_tests {
 
         assert_eq!(
             project_run_discovery_poll(&mut s),
-            vec![
-                ("app".to_string(), "/repo/app".to_string()),
-                ("setup".to_string(), "/repo/setup".to_string()),
-            ]
+            vec!["/repo/app".to_string(), "/repo/setup".to_string()]
         );
         assert!(project_run_discovery_poll(&mut s).is_empty());
 
@@ -24765,7 +25011,7 @@ mod project_bulk_archive_entry_tests {
         s.projects[0].root = "/repo/app-renamed".into();
         assert_eq!(
             project_run_discovery_poll(&mut s),
-            vec![("app".to_string(), "/repo/app-renamed".to_string())]
+            vec!["/repo/app-renamed".to_string()]
         );
         assert!(!s.project_discovered_targets.contains_key("app"));
 
@@ -24794,6 +25040,201 @@ mod project_bulk_archive_entry_tests {
     }
 
     #[test]
+    fn project_run_discovery_activation_waits_500ms_after_thread_hydration() {
+        let mut s = state::ShellState::default();
+        s.projects = vec![state::ProjectRow {
+            id: "app".into(),
+            name: "App".into(),
+            root: "/repo/app".into(),
+            kind: "project".into(),
+            ..Default::default()
+        }];
+        assert_eq!(project_run_discovery_activation_step(&mut s, 5.0), (false, None));
+        assert_eq!(s.project_run_discovery_activation_due_clock, 0.0);
+        assert!(project_run_discovery_poll(&mut s).is_empty());
+
+        s.threads_hydrated = true;
+        let (changed, wake) = project_run_discovery_activation_step(&mut s, 5.0);
+        assert!(!changed);
+        assert_eq!(wake, Some(std::time::Duration::from_millis(500)));
+        assert_eq!(s.project_run_discovery_activation_due_clock, 5.5);
+        let (changed, wake) = project_run_discovery_activation_step(&mut s, 5.25);
+        assert!(!changed);
+        assert_eq!(wake, Some(std::time::Duration::from_millis(250)));
+        assert!(!s.project_run_discovery_enabled);
+        assert!(project_run_discovery_poll(&mut s).is_empty());
+
+        let (changed, wake) = project_run_discovery_activation_step(&mut s, 5.5);
+        assert!(changed);
+        assert_eq!(wake, None);
+        assert!(s.project_run_discovery_enabled);
+        assert_eq!(
+            project_run_discovery_poll(&mut s),
+            vec!["/repo/app".to_string()]
+        );
+
+        let mut snapshot_state = state::ShellState::default();
+        state::apply_snapshot(&mut snapshot_state, &serde_json::json!({ "threads": [] }));
+        assert!(snapshot_state.threads_hydrated);
+    }
+
+    #[test]
+    fn project_run_discovery_reuses_per_cwd_cache_and_refetches_stale_on_new_mount() {
+        fn project(id: &str, root: &str) -> state::ProjectRow {
+            state::ProjectRow {
+                id: id.into(),
+                name: id.into(),
+                root: root.into(),
+                kind: "project".into(),
+                ..Default::default()
+            }
+        }
+        fn target(command: &str) -> state::ProjectDiscoveredTargetRow {
+            state::ProjectDiscoveredTargetRow {
+                cwd: "/repo/app".into(),
+                relative_path: String::new(),
+                package_name: "app".into(),
+                scripts: vec![state::ProjectDiscoveredScriptRow {
+                    name: "dev".into(),
+                    command: command.into(),
+                }],
+            }
+        }
+
+        let mut s = state::ShellState::default();
+        s.project_run_discovery_enabled = true;
+        s.projects = vec![project("app", "/repo/app"), project("twin", "/repo/app")];
+        let t0 = std::time::Instant::now();
+        let (requests, wake) = project_run_discovery_poll_at(&mut s, t0);
+        assert_eq!(requests, vec!["/repo/app".to_string()]);
+        assert_eq!(wake, None);
+        assert_eq!(
+            s.project_discovery_cache
+                .get("/repo/app")
+                .map(|entry| entry.in_flight),
+            Some(true)
+        );
+
+        let targets = vec![target("bun dev")];
+        state::record_project_discovery_success(&mut s, "/repo/app", targets.clone(), t0);
+        assert_eq!(s.project_discovered_targets.get("app"), Some(&targets));
+        assert_eq!(s.project_discovered_targets.get("twin"), Some(&targets));
+        assert!(project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(10))
+            .0
+            .is_empty());
+
+        s.projects.push(project("fresh", "/repo/app"));
+        let (requests, _) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(20));
+        assert!(requests.is_empty());
+        assert_eq!(s.project_discovered_targets.get("fresh"), Some(&targets));
+
+        let stale_at = t0 + std::time::Duration::from_secs(31);
+        assert!(project_run_discovery_poll_at(&mut s, stale_at).0.is_empty());
+        s.projects.push(project("stale", "/repo/app"));
+        let (requests, _) = project_run_discovery_poll_at(&mut s, stale_at);
+        assert_eq!(requests, vec!["/repo/app".to_string()]);
+        assert_eq!(s.project_discovered_targets.get("stale"), Some(&targets));
+
+        let refreshed = vec![target("bun web")];
+        state::record_project_discovery_success(&mut s, "/repo/app", refreshed.clone(), stale_at);
+        assert!(!state::invalidate_stale_project_discovery_on_focus(
+            &mut s,
+            stale_at + std::time::Duration::from_secs(10)
+        ));
+        assert!(state::invalidate_stale_project_discovery_on_focus(
+            &mut s,
+            stale_at + std::time::Duration::from_secs(31)
+        ));
+        let refresh_at = stale_at + std::time::Duration::from_secs(31);
+        let (requests, _) = project_run_discovery_poll_at(&mut s, refresh_at);
+        assert_eq!(requests, vec!["/repo/app".to_string()]);
+        state::record_project_discovery_failure(&mut s, "/repo/app", refresh_at);
+        assert_eq!(s.project_discovered_targets.get("app"), Some(&refreshed));
+    }
+
+    #[test]
+    fn project_run_discovery_retries_failures_with_exponential_backoff_then_stops() {
+        let mut s = state::ShellState::default();
+        s.project_run_discovery_enabled = true;
+        s.projects = vec![state::ProjectRow {
+            id: "app".into(),
+            name: "App".into(),
+            root: "/repo/app".into(),
+            kind: "project".into(),
+            ..Default::default()
+        }];
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            project_run_discovery_poll_at(&mut s, t0).0,
+            vec!["/repo/app".to_string()]
+        );
+        state::record_project_discovery_failure(&mut s, "/repo/app", t0);
+        assert_eq!(s.project_discovery_cache["/repo/app"].failures, 1);
+        assert_eq!(
+            s.project_discovery_cache["/repo/app"].next_retry_at,
+            Some(t0 + std::time::Duration::from_secs(1))
+        );
+        let (requests, wake) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_millis(500));
+        assert!(requests.is_empty());
+        assert_eq!(wake, Some(std::time::Duration::from_millis(500)));
+
+        let retry1 = t0 + std::time::Duration::from_secs(1);
+        assert_eq!(
+            project_run_discovery_poll_at(&mut s, retry1).0,
+            vec!["/repo/app".to_string()]
+        );
+        state::record_project_discovery_failure(&mut s, "/repo/app", retry1);
+        assert_eq!(s.project_discovery_cache["/repo/app"].failures, 2);
+        assert_eq!(
+            s.project_discovery_cache["/repo/app"].next_retry_at,
+            Some(t0 + std::time::Duration::from_secs(3))
+        );
+        let (requests, wake) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(2));
+        assert!(requests.is_empty());
+        assert_eq!(wake, Some(std::time::Duration::from_secs(1)));
+
+        let retry2 = t0 + std::time::Duration::from_secs(3);
+        assert_eq!(
+            project_run_discovery_poll_at(&mut s, retry2).0,
+            vec!["/repo/app".to_string()]
+        );
+        state::record_project_discovery_failure(&mut s, "/repo/app", retry2);
+        assert_eq!(s.project_discovery_cache["/repo/app"].failures, 3);
+        assert_eq!(
+            s.project_discovery_cache["/repo/app"].next_retry_at,
+            Some(t0 + std::time::Duration::from_secs(7))
+        );
+
+        let retry3 = t0 + std::time::Duration::from_secs(7);
+        assert_eq!(
+            project_run_discovery_poll_at(&mut s, retry3).0,
+            vec!["/repo/app".to_string()]
+        );
+        state::record_project_discovery_failure(&mut s, "/repo/app", retry3);
+        assert_eq!(s.project_discovery_cache["/repo/app"].failures, 4);
+        assert_eq!(s.project_discovery_cache["/repo/app"].next_retry_at, None);
+        let (requests, wake) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(8));
+        assert!(requests.is_empty());
+        assert_eq!(wake, None);
+
+        s.projects.push(state::ProjectRow {
+            id: "twin".into(),
+            name: "Twin".into(),
+            root: "/repo/app".into(),
+            kind: "project".into(),
+            ..Default::default()
+        });
+        let (requests, _) =
+            project_run_discovery_poll_at(&mut s, t0 + std::time::Duration::from_secs(9));
+        assert_eq!(requests, vec!["/repo/app".to_string()]);
+        assert_eq!(s.project_discovery_cache["/repo/app"].failures, 0);
+    }
+
+    #[test]
     fn local_server_poll_activation_follows_runnable_projects_and_active_runs() {
         let mut s = state::ShellState::default();
         s.home_dir = "/Users/demo".into();
@@ -24819,6 +25260,12 @@ mod project_bulk_archive_entry_tests {
             kind: "project".into(),
             ..Default::default()
         });
+        assert_eq!(
+            sidebar_local_servers_poll_action(&mut s, 5.0),
+            ProjectLocalServersPollAction::Idle
+        );
+        assert!(!s.local_servers_initial_fetch_done);
+        s.project_run_discovery_enabled = true;
         assert_eq!(
             sidebar_local_servers_poll_action(&mut s, 5.0),
             ProjectLocalServersPollAction::FetchOnce
@@ -27462,6 +27909,15 @@ fn main() {
         .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
         .on_focus(|s: &mut ShellState, focused, tx| {
             s.window_focused = focused;
+            if focused {
+                let invalidated = state::invalidate_stale_project_discovery_on_focus(
+                    s,
+                    std::time::Instant::now(),
+                );
+                if invalidated {
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
+            }
             if focused && s.surface == "plugins" && s.plugins_tab != "mods" {
                 crate::commands::send(crate::commands::ShellCommand::FetchPluginLibrary);
             }
