@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
 use crate::todo::WsErr;
@@ -1659,14 +1659,25 @@ fn token_activity_rows(
     conn: &Connection,
     turn_sel: &HashMap<String, Value>,
     selections: &HashMap<String, Value>,
+    thread_id: Option<&str>,
 ) -> Vec<(String, Value, Vec<Value>)> {
-    let raw = query_rows(
-        conn,
+    let mut sql = String::from(
         "SELECT thread_id AS threadId, turn_id AS turnId, created_at AS createdAt, payload_json \
          FROM projection_thread_activities \
-         WHERE kind = 'context-window.updated' \
-         ORDER BY thread_id, sequence, created_at, activity_id",
+         WHERE kind = 'context-window.updated'",
     );
+    if thread_id.is_some() {
+        sql.push_str(" AND thread_id = ?1");
+    }
+    sql.push_str(" ORDER BY thread_id, sequence, created_at, activity_id");
+    let raw = match thread_id {
+        Some(id) => {
+            let owned = id.to_string();
+            let params: [&dyn rusqlite::ToSql; 1] = [&owned];
+            query_rows_params(conn, &sql, &params)
+        }
+        None => query_rows(conn, &sql),
+    };
     let mut by_thread: HashMap<String, Vec<Value>> = HashMap::new();
     for row in raw {
         let Some(thread) = s(member(&row, "threadId")).map(str::to_string) else {
@@ -1714,6 +1725,264 @@ fn origin_str(origin: &str) -> &'static str {
         "agent" => "agent",
         _ => "user",
     }
+}
+
+// ── profile stats archive snapshot ──────────────────────────────────────────
+
+fn archive_error(context: &str) -> impl Fn(rusqlite::Error) -> WsErr + '_ {
+    move |error| err(format!("profile stats archive {context}: {error}"))
+}
+
+/// Snapshot one thread's live profile-stat aggregates into the durable
+/// `profile_stats_deleted_*` tables before its projection rows are hard-deleted.
+///
+/// Mirrors upstream `snapshotAndPurgeThread`: the thread's existing tombstones
+/// are cleared before the new snapshot so an interrupted purge can safely
+/// re-run, and a thread with no stats contribution leaves no deleted-thread
+/// tombstone. Returns `false` when the thread's projection row is already gone.
+pub(crate) fn snapshot_thread_profile_stats(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<bool, WsErr> {
+    let thread = conn
+        .query_row(
+            "SELECT project_id, model_selection_json, deleted_at \
+             FROM projection_threads WHERE thread_id = ?1",
+            [thread_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(archive_error("thread lookup"))?;
+    let Some((project_id, model_selection_json, deleted_at)) = thread else {
+        return Ok(false);
+    };
+    let deleted_at = deleted_at.unwrap_or_else(crate::todo::iso_now_ms);
+
+    let message_rows: Vec<(String, Option<String>, Option<String>, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT text, skills_json, mentions_json, created_at \
+                 FROM projection_thread_messages \
+                 WHERE thread_id = ?1 AND role = 'user' AND source = 'native' \
+                   AND (dispatch_origin IS NULL OR dispatch_origin = 'user') \
+                 ORDER BY created_at ASC, message_id ASC",
+            )
+            .map_err(archive_error("message query"))?;
+        let rows = stmt
+            .query_map([thread_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(archive_error("message query"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(archive_error("message rows"))?
+    };
+
+    let skill_input: Vec<Value> = message_rows
+        .iter()
+        .map(|(text, skills, mentions, _)| {
+            json!({
+                "text": text,
+                "skillsJson": skills,
+                "mentionsJson": mentions,
+            })
+        })
+        .collect();
+    let skill_rows = profilestats_rs::port::aggregate_profile_skill_usage_rows(
+        Value::Array(skill_input),
+        Value::Array(Vec::new()),
+    )
+    .map_err(err)?;
+
+    let turn_events: Vec<Value> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT e.payload_json \
+                 FROM orchestration_events e \
+                 LEFT JOIN projection_thread_messages m \
+                   ON m.message_id = CASE WHEN json_valid(e.payload_json) \
+                        THEN json_extract(e.payload_json, '$.messageId') END \
+                 WHERE e.event_type = 'thread.turn-start-requested' \
+                   AND (CASE WHEN json_valid(e.payload_json) \
+                         THEN COALESCE(json_extract(e.payload_json, '$.threadId'), e.stream_id) \
+                         ELSE e.stream_id END) = ?1 \
+                   AND (m.dispatch_origin IS NULL OR m.dispatch_origin = 'user')",
+            )
+            .map_err(archive_error("turn query"))?;
+        let rows = stmt
+            .query_map([thread_id], |row| row.get::<_, String>(0))
+            .map_err(archive_error("turn query"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(archive_error("turn rows"))?
+            .into_iter()
+            .map(|payload_json| json!({"payloadJson": payload_json}))
+            .collect()
+    };
+    let thread_selection_json = model_selection_json
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let turn_rows = profilestatsarchive_rs::port::aggregate_thread_turn_snapshot_rows(
+        Value::Array(turn_events),
+        thread_selection_json,
+    )
+    .map_err(err)?;
+
+    let turn_sel = turn_selections(conn);
+    let selections = thread_model_selections(conn);
+    let fallback_selection = selections.get(thread_id).cloned().unwrap_or(Value::Null);
+    let mut token_rows: Vec<Value> = Vec::new();
+    for (_, _, rows) in token_activity_rows(conn, &turn_sel, &selections, Some(thread_id)) {
+        if let Ok(rows) = profilestatsarchive_rs::port::aggregate_thread_token_rows(
+            Value::Array(rows),
+            fallback_selection.clone(),
+        ) {
+            token_rows.extend(rows);
+        }
+    }
+    let lineage = thread_lineage(conn);
+    let session_instances = thread_session_instances(conn);
+    let claude = claude_completion_accounting(conn, &turn_sel, &selections, &lineage);
+    for row in claude.completed_rows.iter().filter(|row| row.thread == thread_id) {
+        if row.provider != "claudeAgent" || !row.turn_id_present {
+            continue;
+        }
+        let key = format!("{}\u{0}{}", row.thread, row.turn);
+        if !claude
+            .claude_token_winner
+            .get(&key)
+            .is_some_and(|(_, winner)| winner == &row.activity_id)
+        {
+            continue;
+        }
+        for token_row in claude_token_rows_for(
+            row,
+            &key,
+            &claude.accounting.resumed_first_turns,
+            &claude.accounting.cache_reads,
+            &claude.legacy_usage,
+            &session_instances,
+        ) {
+            if token_row
+                .dispatch_origin
+                .as_deref()
+                .is_some_and(|origin| origin != "user")
+            {
+                continue;
+            }
+            token_rows.push(json!({
+                "createdAt": token_row.created_at,
+                "provider": token_row.provider,
+                "instanceId": token_row.instance_id,
+                "model": token_row.model,
+                "tokens": token_row.tokens,
+            }));
+        }
+    }
+
+    let has_contribution = !message_rows.is_empty()
+        || turn_rows.iter().any(|row| n(member(row, "turnCount")) > 0.0)
+        || !token_rows.is_empty()
+        || skill_rows.iter().any(|row| n(member(row, "runCount")) > 0.0);
+
+    for table in [
+        "profile_stats_deleted_threads",
+        "profile_stats_deleted_prompts",
+        "profile_stats_deleted_turns",
+        "profile_stats_deleted_skills",
+        "profile_stats_deleted_tokens",
+    ] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE thread_id = ?1"),
+            [thread_id],
+        )
+        .map_err(archive_error("clear"))?;
+    }
+    if !has_contribution {
+        return Ok(true);
+    }
+
+    conn.execute(
+        "INSERT INTO profile_stats_deleted_threads (thread_id, project_id, deleted_at) \
+         VALUES (?1, ?2, ?3)",
+        rusqlite::params![thread_id, project_id, deleted_at],
+    )
+    .map_err(archive_error("thread tombstone"))?;
+    for (_, _, _, created_at) in &message_rows {
+        conn.execute(
+            "INSERT INTO profile_stats_deleted_prompts (thread_id, project_id, created_at) \
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![thread_id, project_id, created_at],
+        )
+        .map_err(archive_error("prompts"))?;
+    }
+    for row in &turn_rows {
+        conn.execute(
+            "INSERT INTO profile_stats_deleted_turns \
+             (thread_id, provider, provider_instance_id, model, reasoning, turn_count) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                thread_id,
+                member(row, "provider").as_str(),
+                member(row, "instanceId").as_str(),
+                member(row, "model").as_str(),
+                member(row, "reasoning").as_str(),
+                n(member(row, "turnCount")),
+            ],
+        )
+        .map_err(archive_error("turns"))?;
+    }
+    for row in &skill_rows {
+        let Some(name) = member(row, "name").as_str() else {
+            continue;
+        };
+        let Some(kind) = member(row, "kind").as_str() else {
+            continue;
+        };
+        let run_count = n(member(row, "runCount"));
+        if run_count <= 0.0 {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO profile_stats_deleted_skills (thread_id, name, kind, run_count) \
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![thread_id, name, kind, run_count],
+        )
+        .map_err(archive_error("skills"))?;
+    }
+    for row in &token_rows {
+        let Some(created_at) = member(row, "createdAt").as_str() else {
+            continue;
+        };
+        let provider = member(row, "provider").as_str();
+        let version = (provider == Some("claudeAgent")).then_some(1i64);
+        conn.execute(
+            "INSERT INTO profile_stats_deleted_tokens \
+             (thread_id, created_at, provider, provider_instance_id, model, tokens, \
+              token_accounting_version) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                thread_id,
+                created_at,
+                provider,
+                member(row, "instanceId").as_str(),
+                member(row, "model").as_str(),
+                n(member(row, "tokens")),
+                version,
+            ],
+        )
+        .map_err(archive_error("tokens"))?;
+    }
+    Ok(true)
 }
 
 // ── stats.getProfileStats ───────────────────────────────────────────────────
@@ -2133,7 +2402,7 @@ fn get_profile_token_stats(payload: &Value) -> Result<Value, WsErr> {
 
     // Live deltas (ported fn keeps user-origin rows only) + Claude accounting.
     let mut deltas: Vec<Value> = Vec::new();
-    for (thread, fb, rows) in token_activity_rows(conn, &turn_sel, &selections) {
+    for (thread, fb, rows) in token_activity_rows(conn, &turn_sel, &selections, None) {
         let _ = thread;
         if let Ok(rows) =
             profilestatsarchive_rs::port::aggregate_thread_token_rows(Value::Array(rows), fb)
@@ -2402,7 +2671,7 @@ fn get_recap(payload: &Value) -> Result<Value, WsErr> {
             }
         }
     };
-    for (thread, fb, rows) in token_activity_rows(conn, &turn_sel, &selections) {
+    for (thread, fb, rows) in token_activity_rows(conn, &turn_sel, &selections, None) {
         let (pid, title) = project_of(&thread);
         for d in token_deltas(&rows, &fb) {
             emit_token(&mut token_rows, &d, &pid, &title);
@@ -2537,7 +2806,7 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
     let in_window = |ms: f64| ms.is_finite() && ms >= from_ms && ms < to_ms;
     // Token rows: quarter-hour buckets over all-origins deltas + Claude usage.
     let mut token_rows: Vec<Value> = Vec::new();
-    for (thread, fb, rows) in token_activity_rows(conn, &turn_sel, &selections) {
+    for (thread, fb, rows) in token_activity_rows(conn, &turn_sel, &selections, None) {
         let (pid, title) = project_of(&thread);
         for d in token_deltas(&rows, &fb) {
             let ms = date_parse_ms(&d.created_at);
@@ -3069,7 +3338,8 @@ fn sanitize_handle(basename: &str) -> String {
 mod usage_analytics_tests {
     use super::{
         HEATMAP_WINDOW_DAYS, add_days_iso, build_heatmap, get_profile_stats,
-        get_profile_token_stats, get_usage_analytics, local_day, now_ms, weekday_of,
+        get_profile_token_stats, get_usage_analytics, local_day, now_ms,
+        snapshot_thread_profile_stats, weekday_of,
     };
     use rusqlite::params;
     use serde_json::{Value, json};
@@ -6903,6 +7173,490 @@ mod usage_analytics_tests {
             json!(66.7),
             "a null reasoningEffort entry blocks falling back to effort: {stats}"
         );
+    }
+
+    #[test]
+    fn profile_stats_archive_snapshot_is_idempotent_and_clears_empty_tombstones() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-profile-archive-snapshot");
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        insert_project_row(&conn, "project-1", "project", "Project", "/repo/project");
+        insert_thread_in_project(&conn, "thread-archive", "project-1");
+        conn.execute(
+            "UPDATE projection_threads SET deleted_at = '2026-06-14T10:10:00.000Z', \
+             model_selection_json = ?1 WHERE thread_id = 'thread-archive'",
+            [json!({
+                "provider": "codex",
+                "instanceId": "thread-inst",
+                "model": "gpt-5",
+                "options": {"reasoningEffort": "medium"},
+            })
+            .to_string()],
+        )
+        .unwrap();
+        insert_user_message(&conn, "m1", "thread-archive", "2026-06-13T09:05:00.000Z");
+        insert_user_message(&conn, "m2", "thread-archive", "2026-06-14T10:05:00.000Z");
+        insert_user_message(&conn, "m-auto", "thread-archive", "2026-06-14T11:05:00.000Z");
+        conn.execute(
+            "UPDATE projection_thread_messages SET text = 'Use /check-code here', \
+             skills_json = '[{\"name\":\"check-code\",\"path\":\"/skills/check-code/SKILL.md\"}]' \
+             WHERE message_id = 'm1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_thread_messages SET mentions_json = \
+             '[{\"name\":\"reviewer\",\"path\":\"agent://reviewer\"}]' \
+             WHERE message_id = 'm2'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_thread_messages SET dispatch_origin = 'automation' \
+             WHERE message_id = 'm-auto'",
+            [],
+        )
+        .unwrap();
+        insert_turn_start_payload(
+            &conn,
+            1,
+            "thread-archive",
+            json!({
+                "threadId": "thread-archive",
+                "turnId": "turn-1",
+                "dispatchOrigin": "user",
+                "modelSelection": {
+                    "provider": "codex",
+                    "instanceId": "work",
+                    "model": "gpt-5-codex",
+                    "options": [{"id": "reasoningEffort", "value": "high"}],
+                },
+            }),
+        );
+        insert_turn_start_payload(
+            &conn,
+            2,
+            "thread-archive",
+            json!({"threadId": "thread-archive", "turnId": "turn-2"}),
+        );
+        insert_turn_start_payload(
+            &conn,
+            3,
+            "thread-archive",
+            json!({
+                "threadId": "thread-archive",
+                "turnId": "turn-auto",
+                "messageId": "m-auto",
+                "modelSelection": {"provider": "cursor", "model": "auto-model"},
+            }),
+        );
+        for (id, turn, seq, created_at, payload) in [
+            (
+                "a1",
+                "turn-1",
+                1,
+                "2026-06-13T09:06:00.000Z",
+                json!({"provider": "codex", "totalProcessedTokens": 3000}),
+            ),
+            (
+                "a2",
+                "turn-2",
+                2,
+                "2026-06-13T18:45:00.000Z",
+                json!({"provider": "codex", "totalProcessedTokens": 5000}),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO projection_thread_activities \
+                 (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
+                 VALUES (?1, 'thread-archive', ?2, 'info', 'context-window.updated', 'tokens', ?3, ?4, ?5)",
+                params![id, turn, payload.to_string(), created_at, seq],
+            )
+            .unwrap();
+        }
+
+        assert!(snapshot_thread_profile_stats(&conn, "thread-archive").unwrap());
+
+        let deleted_thread: (Option<String>, String) = conn
+            .query_row(
+                "SELECT project_id, deleted_at FROM profile_stats_deleted_threads \
+                 WHERE thread_id = 'thread-archive'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            deleted_thread,
+            (
+                Some("project-1".to_string()),
+                "2026-06-14T10:10:00.000Z".to_string()
+            )
+        );
+        let prompt_times: Vec<String> = conn
+            .prepare(
+                "SELECT created_at FROM profile_stats_deleted_prompts \
+                 WHERE thread_id = 'thread-archive' ORDER BY created_at",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            prompt_times,
+            vec![
+                "2026-06-13T09:05:00.000Z".to_string(),
+                "2026-06-14T10:05:00.000Z".to_string(),
+            ]
+        );
+        let turns: Vec<(String, String, String, String, i64)> = conn
+            .prepare(
+                "SELECT COALESCE(provider, ''), COALESCE(provider_instance_id, ''), \
+                 COALESCE(model, ''), COALESCE(reasoning, ''), turn_count \
+                 FROM profile_stats_deleted_turns WHERE thread_id = 'thread-archive' \
+                 ORDER BY provider, provider_instance_id, model, reasoning",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            turns,
+            vec![
+                (
+                    "codex".to_string(),
+                    "thread-inst".to_string(),
+                    "gpt-5".to_string(),
+                    "medium".to_string(),
+                    1,
+                ),
+                (
+                    "codex".to_string(),
+                    "work".to_string(),
+                    "gpt-5-codex".to_string(),
+                    "high".to_string(),
+                    1,
+                ),
+            ]
+        );
+        let skills: Vec<(String, String, i64)> = conn
+            .prepare(
+                "SELECT name, kind, run_count FROM profile_stats_deleted_skills \
+                 WHERE thread_id = 'thread-archive' ORDER BY kind, name",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            skills,
+            vec![
+                ("reviewer".to_string(), "agent".to_string(), 1),
+                ("check-code".to_string(), "skill".to_string(), 1),
+            ]
+        );
+        let tokens: Vec<(String, String, Option<String>, String, i64, Option<i64>)> = conn
+            .prepare(
+                "SELECT created_at, provider, provider_instance_id, model, tokens, \
+                 token_accounting_version FROM profile_stats_deleted_tokens \
+                 WHERE thread_id = 'thread-archive' ORDER BY created_at",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            tokens,
+            vec![
+                (
+                    "2026-06-13T09:06:00.000Z".to_string(),
+                    "codex".to_string(),
+                    Some("work".to_string()),
+                    "gpt-5-codex".to_string(),
+                    3000,
+                    None,
+                ),
+                (
+                    "2026-06-13T18:45:00.000Z".to_string(),
+                    "codex".to_string(),
+                    Some("thread-inst".to_string()),
+                    "gpt-5".to_string(),
+                    2000,
+                    None,
+                ),
+            ]
+        );
+
+        // Re-running the snapshot replaces, never duplicates, per-thread rows.
+        assert!(snapshot_thread_profile_stats(&conn, "thread-archive").unwrap());
+        let counts: (i64, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_threads WHERE thread_id = ?1), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_prompts WHERE thread_id = ?1), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_turns WHERE thread_id = ?1), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_skills WHERE thread_id = ?1), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_tokens WHERE thread_id = ?1)",
+                ["thread-archive"],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 2, 2, 2, 2));
+
+        // Empty threads clear stale tombstones and write no new lifetime rows.
+        insert_thread_in_project(&conn, "thread-empty", "project-1");
+        conn.execute(
+            "UPDATE projection_threads SET deleted_at = '2026-06-14T10:10:00.000Z' \
+             WHERE thread_id = 'thread-empty'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO profile_stats_deleted_threads (thread_id, project_id, deleted_at) \
+             VALUES ('thread-empty', 'project-1', '2026-06-14T10:10:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO profile_stats_deleted_tokens \
+             (thread_id, created_at, provider, tokens) \
+             VALUES ('thread-empty', '2026-06-14T10:10:00.000Z', 'codex', 100)",
+            [],
+        )
+        .unwrap();
+        assert!(snapshot_thread_profile_stats(&conn, "thread-empty").unwrap());
+        let empty_counts: (i64, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_threads WHERE thread_id = ?1), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_prompts WHERE thread_id = ?1), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_turns WHERE thread_id = ?1), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_skills WHERE thread_id = ?1), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_tokens WHERE thread_id = ?1)",
+                ["thread-empty"],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(empty_counts, (0, 0, 0, 0, 0));
+
+        // A thread whose projection row is already gone leaves its tombstones intact.
+        conn.execute(
+            "INSERT INTO profile_stats_deleted_threads (thread_id, project_id, deleted_at) \
+             VALUES ('thread-gone', 'project-1', '2026-06-14T10:10:00.000Z')",
+            [],
+        )
+        .unwrap();
+        assert!(!snapshot_thread_profile_stats(&conn, "thread-gone").unwrap());
+        let gone: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM profile_stats_deleted_threads WHERE thread_id = 'thread-gone'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gone, 1);
+    }
+
+    #[test]
+    fn profile_stats_live_and_archived_merge_unchanged_after_purge() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-profile-archive-purge");
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        insert_project_row(&conn, "project-1", "project", "Project", "/repo/project");
+        insert_thread_in_project(&conn, "thread-keep", "project-1");
+        insert_thread_in_project(&conn, "thread-purge", "project-1");
+        insert_thread_in_project(&conn, "thread-retention", "project-1");
+        insert_user_message(&conn, "keep-m1", "thread-keep", "2026-06-13T08:05:00.000Z");
+        insert_user_message(&conn, "purge-m1", "thread-purge", "2026-06-13T09:05:00.000Z");
+        insert_user_message(&conn, "purge-m2", "thread-purge", "2026-06-14T10:05:00.000Z");
+        insert_user_message(
+            &conn,
+            "retention-m1",
+            "thread-retention",
+            "2026-06-08T09:05:00.000Z",
+        );
+        conn.execute(
+            "UPDATE projection_thread_messages SET text = 'Use /check-code here', \
+             skills_json = '[{\"name\":\"check-code\",\"path\":\"/skills/check-code/SKILL.md\"}]' \
+             WHERE message_id = 'purge-m1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_thread_messages SET mentions_json = \
+             '[{\"name\":\"reviewer\",\"path\":\"agent://reviewer\"}]' \
+             WHERE message_id = 'purge-m2'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_threads SET deleted_at = '2020-01-01T00:00:00.000Z' \
+             WHERE thread_id IN ('thread-purge', 'thread-retention')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              command_id, actor_kind, payload_json, metadata_json) \
+             VALUES ('delete-purge', 'thread', 'thread-purge', 100, 'thread.deleted', \
+              '2020-01-01T00:00:00.000Z', 'manual-delete:test', 'user', \
+              '{\"threadId\":\"thread-purge\",\"deletedAt\":\"2020-01-01T00:00:00.000Z\"}', '{}'), \
+              ('delete-retention', 'thread', 'thread-retention', 1, 'thread.deleted', \
+              '2020-01-01T00:00:00.000Z', 'thread-retention:legacy', 'system', \
+              '{\"threadId\":\"thread-retention\",\"deletedAt\":\"2020-01-01T00:00:00.000Z\"}', '{}')",
+            [],
+        )
+        .unwrap();
+        insert_turn_start_payload(
+            &conn,
+            1,
+            "thread-purge",
+            json!({
+                "threadId": "thread-purge",
+                "turnId": "turn-1",
+                "dispatchOrigin": "user",
+                "modelSelection": {
+                    "provider": "codex",
+                    "instanceId": "work",
+                    "model": "gpt-5-codex",
+                    "options": [{"id": "reasoningEffort", "value": "high"}],
+                },
+            }),
+        );
+        insert_turn_start_payload(
+            &conn,
+            2,
+            "thread-purge",
+            json!({
+                "threadId": "thread-purge",
+                "turnId": "turn-claude",
+                "dispatchOrigin": "user",
+                "modelSelection": {
+                    "provider": "claudeAgent",
+                    "instanceId": "claudeAgent",
+                    "model": "claude-sonnet",
+                    "options": {"reasoningEffort": "high"},
+                },
+            }),
+        );
+        for (id, seq, created_at, total) in [
+            ("purge-c1", 1, "2026-06-13T09:06:00.000Z", 3000),
+            ("purge-c2", 2, "2026-06-13T18:45:00.000Z", 5000),
+        ] {
+            conn.execute(
+                "INSERT INTO projection_thread_activities \
+                 (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
+                 VALUES (?1, 'thread-purge', 'turn-1', 'info', 'context-window.updated', 'tokens', ?2, ?3, ?4)",
+                params![
+                    id,
+                    json!({"provider": "codex", "totalProcessedTokens": total}).to_string(),
+                    created_at,
+                    seq,
+                ],
+            )
+            .unwrap();
+        }
+        insert_completed(
+            &conn,
+            3,
+            "thread-purge",
+            "turn-claude",
+            "2026-06-13T19:00:00.000Z",
+            claude_usage_payload(400),
+        );
+
+        let stats_before = profile_stats();
+        let token_before = profile_token_stats();
+        let stats_before_ist =
+            get_profile_stats(&json!({"utcOffsetMinutes": 330})).expect("profile stats IST");
+        let token_before_ist = get_profile_token_stats(&json!({"utcOffsetMinutes": 330}))
+            .expect("profile token stats IST");
+
+        assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 1);
+
+        let remaining: Vec<String> = conn
+            .prepare("SELECT thread_id FROM projection_threads ORDER BY thread_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            remaining,
+            vec!["thread-keep".to_string(), "thread-retention".to_string()],
+            "only the manual delete is purged; retention-hidden rows stay live"
+        );
+        let archived_claude: Vec<(i64, Option<i64>)> = conn
+            .prepare(
+                "SELECT tokens, token_accounting_version FROM profile_stats_deleted_tokens \
+                 WHERE thread_id = 'thread-purge' AND provider = 'claudeAgent'",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(archived_claude, vec![(400, Some(1))]);
+        let tombstone_counts: (i64, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_threads WHERE thread_id = 'thread-purge'), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_prompts WHERE thread_id = 'thread-purge'), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_turns WHERE thread_id = 'thread-purge'), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_skills WHERE thread_id = 'thread-purge'), \
+                   (SELECT COUNT(*) FROM profile_stats_deleted_tokens WHERE thread_id = 'thread-purge')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(tombstone_counts, (1, 2, 2, 2, 3));
+
+        let stats_after = profile_stats();
+        for field in [
+            "activity",
+            "activeHours",
+            "insights",
+            "providerModels",
+            "skills",
+            "mostUsedSkill",
+            "mostWorkedProject",
+        ] {
+            assert_eq!(
+                stats_after[field], stats_before[field],
+                "profile stats {field} changed across archive purge: {stats_after}"
+            );
+        }
+        assert_eq!(profile_token_stats(), token_before);
+        assert_eq!(
+            get_profile_token_stats(&json!({"utcOffsetMinutes": 330})).unwrap(),
+            token_before_ist
+        );
+        let stats_after_ist = get_profile_stats(&json!({"utcOffsetMinutes": 330})).unwrap();
+        assert_eq!(stats_after_ist["activity"], stats_before_ist["activity"]);
+        assert_eq!(stats_after_ist["activeHours"], stats_before_ist["activeHours"]);
+
+        // Replaying the sweep after the projection row is gone is a no-op.
+        assert_eq!(crate::orchestration_engine::purge_deleted_threads(), 0);
+        assert_eq!(profile_token_stats(), token_before);
     }
 }
 

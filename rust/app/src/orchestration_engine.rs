@@ -6431,9 +6431,10 @@ pub fn persist_runtime_event(
 
 /// Hard-delete counterpart of upstream's deletion purge: soft-deleted threads
 /// past a one-hour grace are physically removed with their dependent rows,
-/// after their token rows are snapshotted into the deleted-stats table so
-/// profile statistics survive the purge. Retention-archived threads are never
-/// purged — archiving is the user's keep-signal; only explicit deletes are.
+/// after their profile-stat aggregates are snapshotted into the
+/// `profile_stats_deleted_*` tables so profile statistics survive the purge.
+/// Only manual deletes (a latest `thread.deleted` event not issued by retention)
+/// are purged; legacy retention deletes and unknown provenance are kept.
 pub fn purge_deleted_threads() -> usize {
     let Ok(conn) = open_state_rw() else { return 0 };
     let grace_ms: i64 = 60 * 60 * 1000;
@@ -6443,8 +6444,13 @@ pub fn purge_deleted_threads() -> usize {
         .unwrap_or(0);
     let rows: Vec<(String, String)> = conn
         .prepare(
-            "SELECT thread_id, deleted_at FROM projection_threads \
-             WHERE deleted_at IS NOT NULL",
+            "SELECT t.thread_id, t.deleted_at FROM projection_threads t \
+             WHERE t.deleted_at IS NOT NULL \
+               AND ( \
+                 SELECT td.command_id FROM orchestration_events td \
+                 WHERE td.event_type = 'thread.deleted' AND td.stream_id = t.thread_id \
+                 ORDER BY td.sequence DESC LIMIT 1 \
+               ) NOT LIKE 'thread-retention:%'",
         )
         .and_then(|mut st| {
             Ok(st
@@ -6473,39 +6479,19 @@ pub fn purge_deleted_threads() -> usize {
         if busy {
             continue;
         }
-        // Snapshot the recorded token total so stats survive the purge,
-        // matching the upstream stats-archive shape. Tokens come from the
-        // turn.completed usage payloads, never from message counts.
-        let mut tokens: i64 = 0;
-        let mut provider: Option<String> = None;
-        if let Ok(mut st) = conn.prepare(
-            "SELECT payload_json FROM projection_thread_activities WHERE thread_id = ?1 AND kind = 'turn.completed'",
-        ) {
-            if let Ok(rows) = st.query_map([&thread_id], |r| r.get::<_, String>(0)) {
-                for raw in rows.filter_map(|r| r.ok()) {
-                    if let Ok(p) = serde_json::from_str::<Value>(&raw) {
-                        if provider.is_none() {
-                            provider = p
-                                .get("provider")
-                                .and_then(Value::as_str)
-                                .map(str::to_string);
-                        }
-                        if let Some(usage) = p.get("modelUsage").and_then(Value::as_object) {
-                            for u in usage.values() {
-                                for key in ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"] {
-                                    tokens += u.get(key).and_then(Value::as_i64).unwrap_or(0);
-                                }
-                            }
-                        }
-                    }
-                }
+        let Ok(tx) = conn.unchecked_transaction() else {
+            continue;
+        };
+        // Snapshot and hard delete in one transaction so a failed or
+        // interrupted purge can be replayed without losing or duplicating data.
+        match crate::stats::snapshot_thread_profile_stats(&tx, &thread_id) {
+            Ok(true) => {}
+            _ => {
+                let _ = tx.rollback();
+                continue;
             }
         }
-        let _ = conn.execute(
-            "INSERT INTO profile_stats_deleted_tokens (thread_id, created_at, provider, tokens) \
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![thread_id, iso_now_ms(), provider, tokens],
-        );
+        let mut failed = false;
         for table in [
             "projection_thread_messages",
             "projection_thread_activities",
@@ -6515,18 +6501,32 @@ pub fn purge_deleted_threads() -> usize {
             "provider_runtime_events",
             "provider_session_runtime",
         ] {
-            let _ = conn.execute(
-                &format!("DELETE FROM {table} WHERE thread_id = ?1"),
-                [&thread_id],
-            );
+            if tx
+                .execute(
+                    &format!("DELETE FROM {table} WHERE thread_id = ?1"),
+                    [&thread_id],
+                )
+                .is_err()
+            {
+                failed = true;
+                break;
+            }
         }
-        let removed = conn
+        if failed {
+            let _ = tx.rollback();
+            continue;
+        }
+        let removed = tx
             .execute(
                 "DELETE FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NOT NULL",
                 [&thread_id],
             )
             .unwrap_or(0);
-        if removed > 0 {
+        if removed == 0 {
+            let _ = tx.rollback();
+            continue;
+        }
+        if tx.commit().is_ok() {
             purged += 1;
         }
     }
