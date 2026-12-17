@@ -160,32 +160,24 @@ async fn handle_mcp(
                     )))
                 } else {
                     let target_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                    match call_tool(target, &target_args, caller_thread.as_deref()).await {
-                        Ok(value) => Ok(gateway_tool_result(
-                            target,
-                            caller_thread.as_deref(),
-                            invocation_turn_id.as_deref(),
-                            value,
-                        )),
-                        Err(error) => match error.gateway() {
-                            Some(gateway) => Ok(gateway_tool_error_result(gateway)),
-                            None => Ok(tool_error_result(&format!(
-                                "{} Call {FIND_TOOLS_TOOL_NAME} to list tool names.",
-                                error.message()
-                            ))),
-                        },
-                    }
-                }
-            } else {
-                match call_tool(name, &args, caller_thread.as_deref()).await {
-                    Ok(value) => Ok(gateway_tool_result(
-                        name,
+                    let outcome = call_tool(target, &target_args, caller_thread.as_deref()).await;
+                    Ok(gateway_tool_call_result(
+                        target,
                         caller_thread.as_deref(),
                         invocation_turn_id.as_deref(),
-                        value,
-                    )),
-                    Err(error) => Ok(tool_call_error_result(&error)),
+                        outcome,
+                        true,
+                    ))
                 }
+            } else {
+                let outcome = call_tool(name, &args, caller_thread.as_deref()).await;
+                Ok(gateway_tool_call_result(
+                    name,
+                    caller_thread.as_deref(),
+                    invocation_turn_id.as_deref(),
+                    outcome,
+                    false,
+                ))
             }
         }
         _ => Err(json!({"code": -32601, "message": format!("Method not found: {method}")})),
@@ -864,22 +856,21 @@ pub async fn handle_ws_call(payload: &Value) -> Result<Value, crate::todo::WsErr
         .and_then(Value::as_str)
         .map(str::to_string);
     let invocation_turn_id = thread.as_deref().and_then(active_turn_id);
-    match call_tool(tool, &args, thread.as_deref()).await {
-        Ok(value) => Ok(gateway_tool_result(
-            tool,
-            thread.as_deref(),
-            invocation_turn_id.as_deref(),
-            value,
-        )),
-        Err(error) => Ok(tool_call_error_result(&error)),
-    }
+    let outcome = call_tool(tool, &args, thread.as_deref()).await;
+    Ok(gateway_tool_call_result(
+        tool,
+        thread.as_deref(),
+        invocation_turn_id.as_deref(),
+        outcome,
+        false,
+    ))
 }
 
 async fn call_tool(
     name: &str,
     args: &Value,
     thread: Option<&str>,
-) -> Result<Value, crate::agent_gateway_synara::SynaraToolError> {
+) -> GatewayToolCallOutcome {
     let rewritten_args;
     let args = match crate::mods::evaluate_tool_call(name, args) {
         crate::mods::ToolDecision::Allow => args,
@@ -888,10 +879,9 @@ async fn call_tool(
             reason,
             rule_id,
         } => {
-            return Err(format!(
+            return GatewayToolCallOutcome::error(format!(
                 "Blocked by mod `{mod_id}` ({rule_id}): {reason}"
-            )
-            .into());
+            ));
         }
         crate::mods::ToolDecision::AskUser {
             mod_id,
@@ -900,10 +890,9 @@ async fn call_tool(
             risk,
             ..
         } => {
-            return Err(format!(
+            return GatewayToolCallOutcome::error(format!(
                 "Held by mod `{mod_id}` [{risk}] ({title}): {reason} — explicit user confirmation required."
-            )
-            .into());
+            ));
         }
         crate::mods::ToolDecision::Rewrite { args: next, .. } => {
             rewritten_args = next;
@@ -912,22 +901,32 @@ async fn call_tool(
     };
     if name == "synara_request_secret" {
         let Some(thread_id) = thread else {
-            return Err("Secrets can only be requested from a thread-scoped caller.".into());
+            return GatewayToolCallOutcome::error(
+                "Secrets can only be requested from a thread-scoped caller.",
+            );
         };
         let Some(turn_id) = active_turn_id(thread_id) else {
-            return Err("Secrets can only be requested during an active turn.".into());
+            return GatewayToolCallOutcome::error(
+                "Secrets can only be requested during an active turn.",
+            );
         };
-        return crate::secret_requests::request_secret_tool(args, thread_id, &turn_id)
-            .await
-            .map_err(crate::agent_gateway_synara::SynaraToolError::from);
+        return GatewayToolCallOutcome::from_result(
+            crate::secret_requests::request_secret_tool(args, thread_id, &turn_id)
+                .await
+                .map_err(crate::agent_gateway_synara::SynaraToolError::from),
+        );
     }
     if name.starts_with("synara_") {
-        return crate::agent_gateway_synara::call_synara_tool_structured(name, args, thread);
+        return GatewayToolCallOutcome::from_result(
+            crate::agent_gateway_synara::call_synara_tool_structured(name, args, thread),
+        );
     }
     if name.starts_with("browser_") {
-        return crate::browser_automation::call_browser_tool(name, args, thread)
-            .await
-            .map_err(crate::agent_gateway_synara::SynaraToolError::from);
+        return GatewayToolCallOutcome::from_result(
+            crate::browser_automation::call_browser_tool(name, args, thread)
+                .await
+                .map_err(crate::agent_gateway_synara::SynaraToolError::from),
+        );
     }
     let approval_name = if name == "computer_batch" {
         "computer_run"
@@ -936,26 +935,47 @@ async fn call_tool(
     };
     if computer_tool_requires_approval(approval_name) {
         let Some(thread_id) = thread else {
-            return Err("Computer action requires a thread-scoped caller.".into());
+            return GatewayToolCallOutcome::error(
+                "Computer action requires a thread-scoped caller.",
+            );
         };
-        if !authorize_computer_task(thread_id, approval_name, args).await? {
-            return Err("Computer action was denied or cancelled; no input was sent.".into());
+        match authorize_computer_task(thread_id, approval_name, args).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return GatewayToolCallOutcome::error(
+                    "Computer action was denied or cancelled; no input was sent.",
+                );
+            }
+            Err(error) => return GatewayToolCallOutcome::error(error),
         }
         if computer_tool_requires_foreground(approval_name, args) {
-            let consent = authorize_foreground_activation(thread_id, approval_name, args).await?;
+            let consent = match authorize_foreground_activation(thread_id, approval_name, args).await {
+                Ok(consent) => consent,
+                Err(error) => return GatewayToolCallOutcome::error(error),
+            };
             if consent != ForegroundConsent::Authorized {
-                return Err(foreground_not_requested_result(consent).into());
+                return GatewayToolCallOutcome::error(foreground_not_requested_result(consent));
             }
         }
     }
-    if name == "computer_run" || name == "computer_batch" {
-        return computer_batch(args, thread)
+    let result = if name == "computer_run" || name == "computer_batch" {
+        computer_batch(args, thread)
             .await
-            .map_err(crate::agent_gateway_synara::SynaraToolError::from);
+            .map_err(crate::agent_gateway_synara::SynaraToolError::from)
+    } else {
+        call_simple_tool(name, args, thread)
+            .await
+            .map_err(crate::agent_gateway_synara::SynaraToolError::from)
+    };
+    let setup_signal = if computer_setup_signal_applies(name) {
+        computer_setup_signal_for_outcome(&result)
+    } else {
+        None
+    };
+    GatewayToolCallOutcome {
+        result,
+        setup_signal,
     }
-    call_simple_tool(name, args, thread)
-        .await
-        .map_err(crate::agent_gateway_synara::SynaraToolError::from)
 }
 
 fn active_turn_id(thread_id: &str) -> Option<String> {
@@ -1407,6 +1427,485 @@ fn surface_computer_control_disclosure(thread_id: &str, turn_id: Option<&str>) {
     }
 }
 
+const COMPUTER_SETUP_REQUIRED_ACTIVITY_KIND: &str = "computer.setup-required";
+const COMPUTER_SETUP_PROMPT_SUMMARY: &str = "Computer control needs setup";
+const SURFACED_SETUP_PROMPTS_MAX: usize = 512;
+const SYNARA_DESKTOP_BUNDLE_ID_ENV: &str = "SYNARA_DESKTOP_BUNDLE_ID";
+
+/// Upstream `ComputerSetupSignal`: the missing grants worth a chat setup card,
+/// whether they block control, and the backend facts the card needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ComputerSetupSignal {
+    missing: Vec<String>,
+    blocking: bool,
+    build_signature: Option<String>,
+    bundle_id: Option<String>,
+}
+
+/// One gateway tool call's result plus the setup signal, when the call earned
+/// one. Early approval/foreground denials never carry a signal.
+struct GatewayToolCallOutcome {
+    result: Result<Value, crate::agent_gateway_synara::SynaraToolError>,
+    setup_signal: Option<ComputerSetupSignal>,
+}
+
+impl GatewayToolCallOutcome {
+    fn error(error: impl Into<crate::agent_gateway_synara::SynaraToolError>) -> Self {
+        Self {
+            result: Err(error.into()),
+            setup_signal: None,
+        }
+    }
+
+    fn from_result(
+        result: Result<Value, crate::agent_gateway_synara::SynaraToolError>,
+    ) -> Self {
+        Self {
+            result,
+            setup_signal: None,
+        }
+    }
+}
+
+fn responsible_desktop_bundle_id_from(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn responsible_desktop_bundle_id() -> Option<String> {
+    let value = std::env::var(SYNARA_DESKTOP_BUNDLE_ID_ENV).ok();
+    responsible_desktop_bundle_id_from(value.as_deref())
+}
+
+fn sort_computer_permissions(missing: &[String]) -> Vec<String> {
+    ["accessibility", "screenRecording", "inputMonitoring"]
+        .iter()
+        .filter(|permission| missing.iter().any(|entry| entry.as_str() == **permission))
+        .map(|permission| (*permission).to_string())
+        .collect()
+}
+
+fn computer_permission_label(permission: &str) -> Option<&'static str> {
+    match permission {
+        "accessibility" => Some("Accessibility"),
+        "screenRecording" => Some("Screen Recording"),
+        "inputMonitoring" => Some("Input Monitoring"),
+        _ => None,
+    }
+}
+
+fn list_computer_permissions(missing: &[String]) -> String {
+    let labels: Vec<&'static str> = sort_computer_permissions(missing)
+        .iter()
+        .filter_map(|permission| computer_permission_label(permission))
+        .collect();
+    if labels.is_empty() {
+        return String::new();
+    }
+    if labels.len() == 1 {
+        return labels[0].to_string();
+    }
+    let (last, head) = labels.split_last().expect("at least two labels");
+    format!("{} and {}", head.join(", "), last)
+}
+
+fn computer_grants_block_control(missing: &[String]) -> bool {
+    missing
+        .iter()
+        .any(|permission| matches!(permission.as_str(), "accessibility" | "inputMonitoring"))
+}
+
+fn execution_result_availability(value: &Value) -> Option<Value> {
+    if !value.is_object() {
+        return None;
+    }
+    if let Some(content) = value.get("content").and_then(Value::as_array) {
+        let text = content
+            .iter()
+            .find(|entry| entry.get("type").and_then(Value::as_str) == Some("text"))
+            .and_then(|entry| entry.get("text"))
+            .and_then(Value::as_str)?;
+        let parsed: Value = serde_json::from_str(text).ok()?;
+        if !parsed.is_object() {
+            return None;
+        }
+        return parsed
+            .get("availability")
+            .filter(|availability| availability.is_object())
+            .cloned();
+    }
+    value
+        .get("availability")
+        .filter(|availability| availability.is_object())
+        .cloned()
+}
+
+fn value_needs_setup_required(value: &Value) -> bool {
+    match value {
+        Value::String(text) => crate::computer_native::message_needs_setup(text),
+        Value::Object(object) => {
+            if object.get("setupRequired").and_then(Value::as_bool) == Some(true) {
+                return true;
+            }
+            if object
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(crate::computer_native::message_needs_setup)
+            {
+                return true;
+            }
+            object.get("error").is_some_and(value_needs_setup_required)
+                || object.get("cause").is_some_and(value_needs_setup_required)
+        }
+        _ => false,
+    }
+}
+
+/// Upstream `computerFailureNeedsSetup`, adapted to the Rust port's string
+/// and gateway error envelopes. Unwraps one or more structured `cause` layers.
+fn computer_failure_needs_setup(
+    error: &crate::agent_gateway_synara::SynaraToolError,
+) -> bool {
+    match error {
+        crate::agent_gateway_synara::SynaraToolError::Message(message) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(message) {
+                if value_needs_setup_required(&parsed) {
+                    return true;
+                }
+            }
+            crate::computer_native::message_needs_setup(message)
+        }
+        crate::agent_gateway_synara::SynaraToolError::Gateway(gateway) => {
+            value_needs_setup_required(&gateway.details)
+                || crate::computer_native::message_needs_setup(&gateway.message)
+        }
+    }
+}
+
+fn computer_error_is_ordinary_denial(
+    error: &crate::agent_gateway_synara::SynaraToolError,
+) -> bool {
+    let message = error.message();
+    if message.contains("was denied or cancelled") {
+        return true;
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(&message) {
+        if parsed.get("error").and_then(Value::as_str) == Some("foreground_not_requested") {
+            return true;
+        }
+    }
+    false
+}
+
+fn computer_setup_signal_with_bundle(
+    error_needs_setup: bool,
+    availability: Option<&Value>,
+    missing: &[String],
+    build_signature: Option<&str>,
+    bundle_id: Option<&str>,
+    env_bundle_id: Option<&str>,
+) -> Option<ComputerSetupSignal> {
+    let resolved_bundle = bundle_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| responsible_desktop_bundle_id_from(env_bundle_id));
+    if let Some(availability) = availability {
+        if availability.get("kind").and_then(Value::as_str) == Some("permission-required") {
+            let missing = availability
+                .get("missing")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let build_signature = availability
+                .get("buildSignature")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            return Some(ComputerSetupSignal {
+                missing,
+                blocking: true,
+                build_signature,
+                bundle_id: resolved_bundle,
+            });
+        }
+    }
+    let build_signature = build_signature.map(str::to_string);
+    if error_needs_setup {
+        return Some(ComputerSetupSignal {
+            missing: missing.to_vec(),
+            blocking: true,
+            build_signature,
+            bundle_id: resolved_bundle,
+        });
+    }
+    if !missing.is_empty() {
+        return Some(ComputerSetupSignal {
+            missing: missing.to_vec(),
+            blocking: computer_grants_block_control(missing),
+            build_signature,
+            bundle_id: resolved_bundle,
+        });
+    }
+    None
+}
+
+fn computer_setup_signal(
+    error_needs_setup: bool,
+    availability: Option<&Value>,
+    missing: &[String],
+    build_signature: Option<&str>,
+    bundle_id: Option<&str>,
+) -> Option<ComputerSetupSignal> {
+    let env_bundle_id = responsible_desktop_bundle_id();
+    computer_setup_signal_with_bundle(
+        error_needs_setup,
+        availability,
+        missing,
+        build_signature,
+        bundle_id,
+        env_bundle_id.as_deref(),
+    )
+}
+
+fn computer_setup_tool_note(signal: &ComputerSetupSignal) -> String {
+    let labels = list_computer_permissions(&signal.missing);
+    let needed = if labels.is_empty() {
+        "a macOS privacy permission".to_string()
+    } else {
+        labels
+    };
+    let asked =
+        format!("Synara needs {needed} and has shown the user a setup card with a guided flow.");
+    if signal.blocking {
+        format!(
+            "{asked} Nothing on the desktop can be driven without it. Stop desktop automation, say in one sentence that you are waiting for the user to grant it, and do not retry or work around it until the user says it is granted."
+        )
+    } else {
+        format!(
+            "{asked} This one does not block desktop control — only the pictures: screenshots and the computer pane will fail while it is missing, and the window list, the accessibility state and every input still work. Do not stop. Carry on with those, say once that you cannot see the screen until the user grants it, and target controls by label rather than by coordinates."
+        )
+    }
+}
+
+fn with_setup_note_in_text(text: &str, note: &str) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(mut object)) => {
+            object.insert("setupRequired".to_string(), json!(note));
+            serde_json::to_string(&Value::Object(object))
+                .unwrap_or_else(|_| format!("{text}\n\n{note}"))
+        }
+        _ => format!("{text}\n\n{note}"),
+    }
+}
+
+fn with_setup_note_on_result(result: &mut Value, signal: Option<&ComputerSetupSignal>) {
+    let Some(signal) = signal else {
+        return;
+    };
+    let note = computer_setup_tool_note(signal);
+    let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(index) = content
+        .iter()
+        .position(|entry| entry.get("type").and_then(Value::as_str) == Some("text"))
+    else {
+        content.push(json!({ "type": "text", "text": note }));
+        return;
+    };
+    let updated = content[index]
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|text| with_setup_note_in_text(text, &note));
+    if let Some(text) = updated {
+        content[index] = json!({ "type": "text", "text": text });
+    }
+}
+
+fn with_setup_note(value: &mut Value, signal: Option<&ComputerSetupSignal>) {
+    let Some(signal) = signal else {
+        return;
+    };
+    if !value.is_object() {
+        return;
+    }
+    let availability = execution_result_availability(value);
+    let note = computer_setup_tool_note(signal);
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(availability) = availability {
+        if availability.get("kind").and_then(Value::as_str) == Some("permission-required") {
+            object.insert(
+                "availability".to_string(),
+                json!({
+                    "kind": availability.get("kind").cloned().unwrap_or(json!("permission-required")),
+                    "missing": availability.get("missing").cloned().unwrap_or(json!([])),
+                }),
+            );
+        }
+    }
+    object.insert("setupRequired".to_string(), json!(note));
+}
+
+fn is_mcp_tool_result(value: &Value) -> bool {
+    value.get("content").is_some_and(Value::is_array)
+}
+
+fn apply_setup_note_to_value(
+    mut value: Value,
+    signal: Option<&ComputerSetupSignal>,
+) -> Value {
+    if signal.is_none() {
+        return value;
+    }
+    if is_mcp_tool_result(&value) {
+        with_setup_note_on_result(&mut value, signal);
+    } else {
+        with_setup_note(&mut value, signal);
+    }
+    value
+}
+
+fn computer_setup_signal_applies(tool_name: &str) -> bool {
+    tool_name.starts_with("computer_")
+}
+
+fn computer_setup_signal_for_outcome(
+    result: &Result<Value, crate::agent_gateway_synara::SynaraToolError>,
+) -> Option<ComputerSetupSignal> {
+    if let Err(error) = result {
+        if computer_error_is_ordinary_denial(error) {
+            return None;
+        }
+    }
+    let availability = match result {
+        Ok(value) => execution_result_availability(value),
+        Err(_) => None,
+    };
+    let error_needs_setup = match result {
+        Ok(_) => false,
+        Err(error) => computer_failure_needs_setup(error),
+    };
+    let missing = crate::computer_native::missing_permissions();
+    let build_signature = crate::computer_native::build_signature();
+    computer_setup_signal(
+        error_needs_setup,
+        availability.as_ref(),
+        &missing,
+        build_signature,
+        None,
+    )
+}
+
+fn computer_setup_missing_key(missing: &[String]) -> String {
+    let mut sorted: Vec<&str> = missing.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.join(",")
+}
+
+fn computer_setup_prompt_key(
+    thread_id: &str,
+    turn_id: Option<&str>,
+    missing: &[String],
+) -> String {
+    format!(
+        "{thread_id}:{}:{}",
+        turn_id.unwrap_or("no-turn"),
+        computer_setup_missing_key(missing)
+    )
+}
+
+fn surfaced_setup_prompts() -> &'static std::sync::Mutex<FifoDedupe> {
+    static SEEN: OnceLock<std::sync::Mutex<FifoDedupe>> = OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(FifoDedupe::new(SURFACED_SETUP_PROMPTS_MAX)))
+}
+
+/// Upstream `surfaceComputerSetupRequired`'s command. Built separately so the
+/// deterministic marker, activity tone/kind/summary, and payload shape can be
+/// unit-tested.
+fn computer_setup_required_command(
+    tool_name: &str,
+    thread_id: &str,
+    turn_id: Option<&str>,
+    signal: &ComputerSetupSignal,
+) -> Value {
+    let missing_key = computer_setup_missing_key(&signal.missing);
+    let marker = crate::hub_work::stable_gateway_digest(
+        &json!({
+            "kind": "computer-setup-required",
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "missing": missing_key,
+        }),
+        32,
+    );
+    let created_at = crate::todo::iso_now_ms();
+    let mut payload = serde_json::Map::new();
+    payload.insert("toolName".to_string(), json!(tool_name));
+    payload.insert("missing".to_string(), json!(signal.missing));
+    if let Some(build_signature) = &signal.build_signature {
+        payload.insert("buildSignature".to_string(), json!(build_signature));
+    }
+    if let Some(bundle_id) = &signal.bundle_id {
+        payload.insert("bundleId".to_string(), json!(bundle_id));
+    }
+    json!({
+        "type": "thread.activity.append",
+        "commandId": format!("agent:{marker}:computer-setup-required"),
+        "threadId": thread_id,
+        "activity": {
+            "id": format!("gateway:{marker}:computer-setup-required"),
+            "tone": "error",
+            "kind": COMPUTER_SETUP_REQUIRED_ACTIVITY_KIND,
+            "summary": COMPUTER_SETUP_PROMPT_SUMMARY,
+            "payload": Value::Object(payload),
+            "turnId": turn_id,
+            "createdAt": created_at,
+        },
+        "createdAt": created_at,
+    })
+}
+
+/// Upstream `surfaceComputerSetupRequired`: one error-activity setup card per
+/// (thread, turn, missing-grant set), FIFO-bounded at 512. Dispatched as
+/// `thread.activity.append`; failures are logged and never block the action.
+fn surface_computer_setup_required(
+    tool_name: &str,
+    thread: Option<&str>,
+    turn_id: Option<&str>,
+    signal: &ComputerSetupSignal,
+) {
+    let Some(thread_id) = thread else {
+        return;
+    };
+    let key = computer_setup_prompt_key(thread_id, turn_id, &signal.missing);
+    let fresh = surfaced_setup_prompts()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .mark(key);
+    if !fresh {
+        return;
+    }
+    let command = computer_setup_required_command(tool_name, thread_id, turn_id, signal);
+    if let Err(error) =
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", &command)
+    {
+        eprintln!(
+            "agent gateway could not surface a computer setup prompt: thread={thread_id} tool={tool_name} error={}",
+            error.0
+        );
+    }
+}
+
 /// Upstream `withDisclosureOnResult`: a JSON object text part gains a
 /// `disclosure` field; any other text (or a result with no text part) takes
 /// the disclosure line without disturbing image content.
@@ -1467,14 +1966,45 @@ fn apply_first_mutation_disclosure(
     }
 }
 
-fn gateway_tool_result(
+fn gateway_tool_call_result(
     tool_name: &str,
     thread: Option<&str>,
     invocation_turn_id: Option<&str>,
-    value: Value,
+    outcome: GatewayToolCallOutcome,
+    fallback_call_tool_error: bool,
 ) -> Value {
-    let mut result = tool_json(value);
-    apply_first_mutation_disclosure(tool_name, thread, invocation_turn_id, &mut result);
+    let signal = outcome.setup_signal;
+    let mut result = match outcome.result {
+        Ok(value) => {
+            let value = apply_setup_note_to_value(value, signal.as_ref());
+            let mut result =
+                if computer_setup_signal_applies(tool_name) && is_mcp_tool_result(&value) {
+                    value
+                } else {
+                    tool_json(value)
+                };
+            apply_first_mutation_disclosure(tool_name, thread, invocation_turn_id, &mut result);
+            result
+        }
+        Err(error) => {
+            let mut result = if fallback_call_tool_error {
+                match error.gateway() {
+                    Some(gateway) => gateway_tool_error_result(gateway),
+                    None => tool_error_result(&format!(
+                        "{} Call {FIND_TOOLS_TOOL_NAME} to list tool names.",
+                        error.message()
+                    )),
+                }
+            } else {
+                tool_call_error_result(&error)
+            };
+            with_setup_note_on_result(&mut result, signal.as_ref());
+            result
+        }
+    };
+    if let Some(signal) = signal.as_ref() {
+        surface_computer_setup_required(tool_name, thread, invocation_turn_id, signal);
+    }
     result
 }
 
@@ -3459,5 +3989,440 @@ mod computer_control_disclosure_tests {
         assert!(!computer_first_mutation_disclosure_applies("computer_get_state"));
         assert!(!computer_first_mutation_disclosure_applies("computer_help"));
         assert!(!computer_first_mutation_disclosure_applies("device_tap"));
+    }
+}
+
+#[cfg(test)]
+mod computer_setup_signal_tests {
+    use super::*;
+    use crate::agent_gateway_synara::SynaraToolError;
+
+    fn signal(missing: &[&str], blocking: bool) -> ComputerSetupSignal {
+        ComputerSetupSignal {
+            missing: missing.iter().map(|value| value.to_string()).collect(),
+            blocking,
+            build_signature: None,
+            bundle_id: None,
+        }
+    }
+
+    #[test]
+    fn responsible_desktop_bundle_id_trims_and_treats_blank_as_unknown() {
+        assert_eq!(
+            responsible_desktop_bundle_id_from(Some(" com.x.synara ")),
+            Some("com.x.synara".to_string())
+        );
+        assert_eq!(responsible_desktop_bundle_id_from(Some("   ")), None);
+        assert_eq!(responsible_desktop_bundle_id_from(None), None);
+    }
+
+    #[test]
+    fn setup_signal_availability_outranks_error_and_carries_grants() {
+        let availability = json!({
+            "kind": "permission-required",
+            "missing": ["accessibility"],
+            "message": "needs Accessibility",
+            "buildSignature": "adhoc",
+        });
+        let from_availability = computer_setup_signal_with_bundle(
+            false,
+            Some(&availability),
+            &[],
+            None,
+            None,
+            Some("com.x.synara.dev"),
+        )
+        .unwrap();
+        assert_eq!(
+            from_availability,
+            ComputerSetupSignal {
+                missing: vec!["accessibility".to_string()],
+                blocking: true,
+                build_signature: Some("adhoc".to_string()),
+                bundle_id: Some("com.x.synara.dev".to_string()),
+            }
+        );
+
+        let from_error = computer_setup_signal_with_bundle(
+            true,
+            None,
+            &[],
+            None,
+            None,
+            Some("com.x.synara.dev"),
+        )
+        .unwrap();
+        assert_eq!(
+            from_error,
+            ComputerSetupSignal {
+                missing: Vec::new(),
+                blocking: true,
+                build_signature: None,
+                bundle_id: Some("com.x.synara.dev".to_string()),
+            }
+        );
+
+        let degrading = computer_setup_signal_with_bundle(
+            false,
+            None,
+            &["screenRecording".to_string()],
+            None,
+            None,
+            Some("com.x.synara.dev"),
+        )
+        .unwrap();
+        assert_eq!(
+            degrading,
+            ComputerSetupSignal {
+                missing: vec!["screenRecording".to_string()],
+                blocking: false,
+                build_signature: None,
+                bundle_id: Some("com.x.synara.dev".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn setup_signal_explicit_bundle_wins_and_absent_bundle_is_omitted() {
+        let with_bundle = computer_setup_signal_with_bundle(
+            true,
+            None,
+            &[],
+            Some("signed"),
+            Some(" com.explicit "),
+            Some("com.env"),
+        )
+        .unwrap();
+        assert_eq!(with_bundle.bundle_id.as_deref(), Some("com.explicit"));
+        assert_eq!(with_bundle.build_signature.as_deref(), Some("signed"));
+
+        let no_bundle =
+            computer_setup_signal_with_bundle(true, None, &[], None, None, None).unwrap();
+        assert!(no_bundle.bundle_id.is_none());
+        let command =
+            computer_setup_required_command("computer_list_windows", "thread-1", Some("turn-1"), &no_bundle);
+        assert!(command["activity"]["payload"].get("bundleId").is_none());
+        assert!(command["activity"]["payload"].get("buildSignature").is_none());
+    }
+
+    #[test]
+    fn setup_signal_reports_nothing_when_no_grant_missing_or_failed() {
+        assert!(computer_setup_signal_with_bundle(false, None, &[], None, None, Some("com.x")).is_none());
+        assert!(
+            computer_setup_signal_with_bundle(false, None, &[], Some("adhoc"), None, Some("com.x"))
+                .is_none()
+        );
+        assert!(!computer_failure_needs_setup(&SynaraToolError::Message(
+            "window moved".into()
+        )));
+    }
+
+    #[test]
+    fn setup_signal_labels_and_note_wording_match_upstream() {
+        assert_eq!(
+            list_computer_permissions(&[
+                "screenRecording".to_string(),
+                "accessibility".to_string()
+            ]),
+            "Accessibility and Screen Recording"
+        );
+        assert_eq!(
+            list_computer_permissions(&[
+                "inputMonitoring".to_string(),
+                "screenRecording".to_string(),
+                "accessibility".to_string()
+            ]),
+            "Accessibility, Screen Recording and Input Monitoring"
+        );
+        assert_eq!(list_computer_permissions(&[]), "");
+
+        let blocking = signal(&["accessibility"], true);
+        let note = computer_setup_tool_note(&blocking);
+        assert!(note.contains(
+            "Synara needs Accessibility and has shown the user a setup card with a guided flow."
+        ));
+        assert!(note.contains("Nothing on the desktop can be driven without it"));
+        assert!(note.contains("Stop desktop automation"));
+
+        let degrading = signal(&["screenRecording"], false);
+        let note = computer_setup_tool_note(&degrading);
+        assert!(note.contains("does not block desktop control"));
+        assert!(note.contains("Do not stop"));
+        assert!(!note.contains("Stop desktop automation"));
+
+        let unnamed = ComputerSetupSignal {
+            missing: Vec::new(),
+            blocking: true,
+            build_signature: None,
+            bundle_id: None,
+        };
+        assert!(computer_setup_tool_note(&unnamed).starts_with(
+            "Synara needs a macOS privacy permission and has shown the user a setup card with a guided flow."
+        ));
+    }
+
+    #[test]
+    fn setup_failure_classification_distinguishes_grants_from_ordinary_errors() {
+        let structured = SynaraToolError::Message(
+            json!({"error": {"code": "permission_denied", "setupRequired": true}}).to_string(),
+        );
+        assert!(computer_failure_needs_setup(&structured));
+
+        let wrapped = SynaraToolError::Message(
+            json!({"message": "the desktop refused", "cause": {"setupRequired": true}}).to_string(),
+        );
+        assert!(computer_failure_needs_setup(&wrapped));
+
+        let native = SynaraToolError::Message(
+            crate::computer_native::ACCESSIBILITY_SETUP_MESSAGE.to_string(),
+        );
+        assert!(computer_failure_needs_setup(&native));
+
+        let ordinary = SynaraToolError::Message("The click was not delivered.".into());
+        assert!(!computer_failure_needs_setup(&ordinary));
+        let target = SynaraToolError::Message("No control matches that label.".into());
+        assert!(!computer_failure_needs_setup(&target));
+
+        let gateway_setup = SynaraToolError::Gateway(
+            crate::automation_target::GatewayTargetError {
+                code: "computer_permission_denied",
+                message: "denied".into(),
+                details: json!({"setupRequired": true}),
+            },
+        );
+        assert!(computer_failure_needs_setup(&gateway_setup));
+    }
+
+    #[test]
+    fn ordinary_tool_denial_is_not_a_setup_signal() {
+        let denied = SynaraToolError::Message(foreground_not_requested_result(
+            ForegroundConsent::Declined,
+        ));
+        assert!(computer_error_is_ordinary_denial(&denied));
+        assert!(computer_setup_signal_for_outcome(&Err(denied)).is_none());
+    }
+
+    #[test]
+    fn setup_required_command_matches_upstream_activity_shape_and_marker() {
+        let signal = ComputerSetupSignal {
+            missing: vec![
+                "screenRecording".to_string(),
+                "accessibility".to_string(),
+            ],
+            blocking: true,
+            build_signature: Some("adhoc".to_string()),
+            bundle_id: Some("com.x.synara".to_string()),
+        };
+        let command =
+            computer_setup_required_command("computer_list_windows", "thread-1", Some("turn-1"), &signal);
+        let missing_key = "accessibility,screenRecording";
+        let marker = crate::hub_work::stable_gateway_digest(
+            &json!({
+                "kind": "computer-setup-required",
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "missing": missing_key,
+            }),
+            32,
+        );
+        assert_eq!(command["type"], json!("thread.activity.append"));
+        assert_eq!(
+            command["commandId"],
+            json!(format!("agent:{marker}:computer-setup-required"))
+        );
+        assert_eq!(command["threadId"], json!("thread-1"));
+        let activity = &command["activity"];
+        assert_eq!(
+            activity["id"],
+            json!(format!("gateway:{marker}:computer-setup-required"))
+        );
+        assert_eq!(activity["tone"], json!("error"));
+        assert_eq!(activity["kind"], json!("computer.setup-required"));
+        assert_eq!(activity["summary"], json!("Computer control needs setup"));
+        assert_eq!(
+            activity["payload"],
+            json!({
+                "toolName": "computer_list_windows",
+                "missing": ["screenRecording", "accessibility"],
+                "buildSignature": "adhoc",
+                "bundleId": "com.x.synara",
+            })
+        );
+        assert_eq!(activity["turnId"], json!("turn-1"));
+        let created_at = activity["createdAt"].as_str().unwrap();
+        assert!(!created_at.is_empty());
+        assert_eq!(command["createdAt"], json!(created_at));
+
+        let no_turn =
+            computer_setup_required_command("computer_list_windows", "thread-1", None, &signal);
+        let no_turn_marker = crate::hub_work::stable_gateway_digest(
+            &json!({
+                "kind": "computer-setup-required",
+                "threadId": "thread-1",
+                "turnId": Value::Null,
+                "missing": missing_key,
+            }),
+            32,
+        );
+        assert_ne!(no_turn_marker, marker);
+        assert_eq!(
+            no_turn["activity"]["id"],
+            json!(format!("gateway:{no_turn_marker}:computer-setup-required"))
+        );
+        assert_eq!(no_turn["activity"]["turnId"], Value::Null);
+    }
+
+    #[test]
+    fn setup_prompt_dedupe_key_orders_missing_grants_and_splits_by_gap() {
+        let sorted = computer_setup_prompt_key(
+            "thread-1",
+            Some("turn-1"),
+            &[
+                "screenRecording".to_string(),
+                "accessibility".to_string(),
+            ],
+        );
+        let other_order = computer_setup_prompt_key(
+            "thread-1",
+            Some("turn-1"),
+            &[
+                "accessibility".to_string(),
+                "screenRecording".to_string(),
+            ],
+        );
+        assert_eq!(sorted, other_order);
+        assert_eq!(sorted, "thread-1:turn-1:accessibility,screenRecording");
+        assert_eq!(
+            computer_setup_prompt_key("thread-1", None, &["accessibility".to_string()]),
+            "thread-1:no-turn:accessibility"
+        );
+        assert_ne!(
+            sorted,
+            computer_setup_prompt_key("thread-1", Some("turn-1"), &["accessibility".to_string()])
+        );
+    }
+
+    #[test]
+    fn with_setup_note_adds_field_and_trims_permission_availability() {
+        let signal = signal(&["accessibility"], true);
+        let mut value = json!({
+            "computerId": "desktop",
+            "windows": [],
+            "availability": {
+                "kind": "permission-required",
+                "missing": ["accessibility"],
+                "message": "Synara needs Accessibility to control this Mac.",
+                "buildSignature": "signed",
+                "extra": true,
+            },
+        });
+        with_setup_note(&mut value, Some(&signal));
+        assert_eq!(value["computerId"], json!("desktop"));
+        assert_eq!(
+            value["availability"],
+            json!({"kind": "permission-required", "missing": ["accessibility"]})
+        );
+        assert_eq!(value["setupRequired"], json!(computer_setup_tool_note(&signal)));
+
+        let mut original = json!({"ok": true});
+        with_setup_note(&mut original, None);
+        assert_eq!(original, json!({"ok": true}));
+
+        let mut scalar = json!("text");
+        with_setup_note(&mut scalar, Some(&signal));
+        assert_eq!(scalar, json!("text"));
+    }
+
+    #[test]
+    fn with_setup_note_on_result_updates_text_part_and_preserves_images() {
+        let signal = signal(&["accessibility"], true);
+        let mut result = json!({
+            "content": [
+                {"type": "image", "data": "abc", "mimeType": "image/png"},
+                {"type": "text", "text": "{\"ok\":true,\"count\":2}"}
+            ]
+        });
+        with_setup_note_on_result(&mut result, Some(&signal));
+        assert_eq!(
+            result["content"][0],
+            json!({"type": "image", "data": "abc", "mimeType": "image/png"})
+        );
+        let parsed: Value =
+            serde_json::from_str(result["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["ok"], json!(true));
+        assert_eq!(
+            parsed["setupRequired"],
+            json!(computer_setup_tool_note(&signal))
+        );
+
+        let mut prose = json!({"content": [{"type": "text", "text": "The desktop refused."}]});
+        with_setup_note_on_result(&mut prose, Some(&signal));
+        assert!(prose["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("The desktop refused.\n\nSynara needs Accessibility"));
+
+        let mut only_image =
+            json!({"content": [{"type": "image", "data": "abc", "mimeType": "image/png"}]});
+        with_setup_note_on_result(&mut only_image, Some(&signal));
+        assert_eq!(only_image["content"].as_array().unwrap().len(), 2);
+        assert_eq!(only_image["content"][1]["type"], json!("text"));
+
+        let untouched = json!({"content": [{"type": "text", "text": "unchanged"}]});
+        let mut original = untouched.clone();
+        with_setup_note_on_result(&mut original, None);
+        assert_eq!(original, untouched);
+    }
+
+    #[test]
+    fn gateway_result_carries_setup_note_for_success_and_error_shapes() {
+        let signal = ComputerSetupSignal {
+            missing: vec!["accessibility".to_string()],
+            blocking: true,
+            build_signature: Some("adhoc".to_string()),
+            bundle_id: None,
+        };
+        let success = GatewayToolCallOutcome {
+            result: Ok(json!({
+                "computerId": "desktop",
+                "windows": [],
+                "availability": {
+                    "kind": "permission-required",
+                    "missing": ["accessibility"],
+                    "message": "needs Accessibility",
+                    "buildSignature": "adhoc",
+                },
+            })),
+            setup_signal: Some(signal.clone()),
+        };
+        let result =
+            gateway_tool_call_result("computer_list_windows", None, None, success, false);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            parsed["setupRequired"],
+            json!(computer_setup_tool_note(&signal))
+        );
+        assert_eq!(
+            parsed["availability"],
+            json!({"kind": "permission-required", "missing": ["accessibility"]})
+        );
+        assert_eq!(
+            result["structuredContent"]["setupRequired"],
+            json!(computer_setup_tool_note(&signal))
+        );
+
+        let failure = GatewayToolCallOutcome {
+            result: Err(SynaraToolError::Message(
+                "The helper refused: -32000.".into(),
+            )),
+            setup_signal: Some(signal.clone()),
+        };
+        let result =
+            gateway_tool_call_result("computer_list_windows", None, None, failure, false);
+        assert_eq!(result["isError"], json!(true));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("The helper refused: -32000."));
+        assert!(text.contains("setup card"));
     }
 }

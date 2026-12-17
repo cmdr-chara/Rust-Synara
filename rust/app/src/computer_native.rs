@@ -81,15 +81,48 @@ fn helper(cmd: &str, arg: &Value) -> Result<Value, String> {
         .map_err(|e| format!("computer-helper {cmd} invalid output: {e}"))
 }
 
-fn missing_permissions() -> Vec<&'static str> {
+pub fn missing_permissions() -> Vec<String> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
     let mut m = Vec::new();
     if !ax_trusted() {
-        m.push("accessibility");
+        m.push("accessibility".to_string());
     }
     if !screen_capture_granted() {
-        m.push("screenRecording");
+        m.push("screenRecording".to_string());
     }
     m
+}
+
+/// How this build is code-signed. The native helper reports permissions but
+/// not the signature, so the honest stable answer is `unknown`, matching
+/// upstream `CuaComputerBackend.buildSignature`.
+pub fn build_signature() -> Option<&'static str> {
+    if cfg!(target_os = "macos") {
+        Some("unknown")
+    } else {
+        None
+    }
+}
+
+pub const ACCESSIBILITY_SETUP_MESSAGE: &str =
+    "Synara needs accessibility permission to control this Mac. Grant it in System Settings > Privacy & Security, then try again.";
+
+/// Whether a native backend refusal is the OS withholding a privacy grant
+/// rather than an ordinary action failure. Rust carries native errors as text,
+/// so this recognizes the permission-refusal shapes the helper emits.
+pub fn message_needs_setup(message: &str) -> bool {
+    let text = message.trim();
+    if text == ACCESSIBILITY_SETUP_MESSAGE {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("screen capture is unavailable or not permitted")
+        || lower.contains("(-25211)")
+        || (lower.contains("synara needs")
+            && lower.contains("permission")
+            && lower.contains("grant it in system settings"))
 }
 
 fn availability() -> Value {
@@ -102,7 +135,7 @@ fn availability() -> Value {
             "kind": "permission-required",
             "missing": missing,
             "message": format!("Synara needs {list} permission to control this Mac. Grant it in System Settings > Privacy & Security, then try again."),
-            "buildSignature": "unknown"
+            "buildSignature": build_signature().unwrap_or("unknown")
         })
     }
 }
@@ -326,7 +359,7 @@ fn require_ax() -> Result<(), String> {
     if ax_trusted() {
         Ok(())
     } else {
-        Err("Synara needs accessibility permission to control this Mac. Grant it in System Settings > Privacy & Security, then try again.".into())
+        Err(ACCESSIBILITY_SETUP_MESSAGE.into())
     }
 }
 
