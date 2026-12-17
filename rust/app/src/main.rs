@@ -112,6 +112,7 @@ mod projects_provision;
 mod projects_refs;
 mod projects_search;
 mod provider_attachments;
+mod provider_auth;
 mod provider_cache;
 mod provider_env;
 mod provider_instances;

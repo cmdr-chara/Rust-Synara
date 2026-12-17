@@ -133,6 +133,9 @@ fn evict_inactive_sessions_if_needed() {
         .iter()
         .filter(|(_, session)| {
             *session.status.lock().unwrap_or_else(|e| e.into_inner()) != "running"
+                // Provider-auth sessions are never evicted: upstream keeps the
+                // finished login so a reconnect can show its outcome.
+                && session.provider_auth_instance_id.is_none()
         })
         .map(|(key, session)| {
             (
@@ -213,6 +216,7 @@ fn register_start_failure(
     stream_output: bool,
     initial_history: &str,
     error: &WsErr,
+    auth_instance_id: Option<&str>,
 ) -> Arc<Session> {
     let session = Session::errored(
         thread_id,
@@ -223,6 +227,7 @@ fn register_start_failure(
         env,
         stream_output,
         initial_history,
+        auth_instance_id,
     );
     *session
         .detected_cli_kind
@@ -359,6 +364,7 @@ pub struct Session {
     status: Mutex<&'static str>,
     exit: Mutex<(Option<i64>, Option<i64>)>,
     stream_output: AtomicBool,
+    provider_auth_instance_id: Option<String>,
     retired: AtomicBool,
     output_unacked_bytes: AtomicU64,
     output_ack_paused: AtomicBool,
@@ -401,6 +407,7 @@ impl Session {
         env: &[(String, String)],
         stream_output: bool,
         initial_history: &str,
+        auth_instance_id: Option<&str>,
     ) -> Arc<Session> {
         Arc::new(Session {
             thread_id: thread_id.to_string(),
@@ -423,6 +430,7 @@ impl Session {
             status: Mutex::new("error"),
             exit: Mutex::new((None, None)),
             stream_output: AtomicBool::new(stream_output),
+            provider_auth_instance_id: auth_instance_id.map(str::to_string),
             retired: AtomicBool::new(false),
             output_unacked_bytes: AtomicU64::new(0),
             output_ack_paused: AtomicBool::new(false),
@@ -2848,6 +2856,10 @@ static HISTORY_PERSIST_TX: LazyLock<mpsc::Sender<HistoryPersistMessage>> = LazyL
 });
 
 fn queue_history_persist(session: &Arc<Session>) {
+    // Authentication windows never persist scrollback upstream.
+    if session.provider_auth_instance_id.is_some() {
+        return;
+    }
     let _ = HISTORY_PERSIST_TX.send(HistoryPersistMessage::Dirty {
         key: (session.thread_id.clone(), session.terminal_id.clone()),
         session: Arc::clone(session),
@@ -3340,6 +3352,7 @@ fn spawn(
     env: &[(String, String)],
     stream_output: bool,
     initial_history: &str,
+    auth: Option<&crate::provider_auth::ProviderAuthLaunch>,
 ) -> Result<Arc<Session>, WsErr> {
     #[cfg(test)]
     if FORCE_SPAWN_FAILURE.with(std::cell::Cell::get) {
@@ -3360,27 +3373,56 @@ fn spawn(
     let mut errors = Vec::new();
     let mut child = None;
     let mut startup_gate_required = false;
-    for candidate in shell_candidates() {
-        let mut cmd = CommandBuilder::new(&candidate.shell);
-        for arg in &candidate.args {
+    // Provider authentication windows spawn the server-selected login entry
+    // point instead of a shell, upstream `startSession` with a
+    // `providerAuthInstanceId` session. The launch environment is already the
+    // exact account boundary, so it replaces the inherited base env and no
+    // runtime overlay applies.
+    let auth_launch = auth.map(|launch| {
+        (
+            launch.command.clone(),
+            launch.args.clone(),
+            launch.cwd.clone(),
+            launch.env.clone(),
+        )
+    });
+    let shell_candidates: Vec<(String, Vec<String>)> = match &auth_launch {
+        Some((command, args, _, _)) => vec![(command.clone(), args.clone())],
+        None => shell_candidates()
+            .into_iter()
+            .map(|candidate| (candidate.shell, candidate.args))
+            .collect(),
+    };
+    for (shell, args) in &shell_candidates {
+        let mut cmd = CommandBuilder::new(shell);
+        for arg in args {
             cmd.arg(arg);
         }
-        cmd.cwd(cwd);
-        let base_env: Vec<(String, String)> = cmd
-            .iter_full_env_as_str()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect();
+        let spawn_cwd = auth_launch
+            .as_ref()
+            .map(|(_, _, cwd, _)| cwd.as_str())
+            .unwrap_or(cwd);
+        cmd.cwd(spawn_cwd);
+        let inherited_env: Vec<(String, String)> = match &auth_launch {
+            Some((_, _, _, launch_env)) => launch_env.clone(),
+            None => cmd
+                .iter_full_env_as_str()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        };
         cmd.env_clear();
-        for (key, value) in terminal_spawn_env(&base_env, env, terminal_id, windows) {
+        let runtime_env: &[(String, String)] = if auth_launch.is_some() { &[] } else { env };
+        for (key, value) in terminal_spawn_env(&inherited_env, runtime_env, terminal_id, windows) {
             cmd.env(key, value);
         }
         match pair.slave.spawn_command(cmd) {
             Ok(spawned) => {
                 child = Some(spawned);
-                startup_gate_required = shell_requires_cursor_handshake(&candidate.shell, windows);
+                startup_gate_required =
+                    auth_launch.is_none() && shell_requires_cursor_handshake(shell, windows);
                 break;
             }
-            Err(error) => errors.push(format!("{}: {error}", candidate.shell)),
+            Err(error) => errors.push(format!("{shell}: {error}")),
         }
     }
     let child = child.ok_or_else(|| {
@@ -3414,7 +3456,12 @@ fn spawn(
     let session = Arc::new(Session {
         thread_id: thread_id.to_string(),
         terminal_id: terminal_id.to_string(),
-        cwd: Mutex::new(cwd.to_string()),
+        cwd: Mutex::new(
+            auth_launch
+                .as_ref()
+                .map(|(_, _, cwd, _)| cwd.clone())
+                .unwrap_or_else(|| cwd.to_string()),
+        ),
         env: Mutex::new(env.to_vec()),
         cols: Mutex::new(cols),
         rows: Mutex::new(rows),
@@ -3435,6 +3482,7 @@ fn spawn(
         status: Mutex::new("running"),
         exit: Mutex::new((None, None)),
         stream_output: AtomicBool::new(stream_output),
+        provider_auth_instance_id: auth.map(|launch| launch.instance_id.clone()),
         retired: AtomicBool::new(false),
         output_unacked_bytes: AtomicU64::new(0),
         output_ack_paused: AtomicBool::new(false),
@@ -3635,6 +3683,68 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&key)
                 .cloned();
+            let auth_instance_id = payload
+                .get("providerAuthInstanceId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            // Upstream: a terminal is bound at creation to at most one account;
+            // reopening it for a different sign-in attempt is rejected.
+            if let Some(existing) = existing.as_ref() {
+                if existing.provider_auth_instance_id != auth_instance_id {
+                    return Err(WsErr(
+                        "A terminal cannot switch its authentication account.".to_string(),
+                        Some("TERMINAL_FAILED"),
+                    ));
+                }
+                // Reconnecting an authentication window preserves a finished
+                // login; it must never start another login, even after the
+                // process exits.
+                if existing.provider_auth_instance_id.is_some() {
+                    let auth_running =
+                        *existing.status.lock().unwrap_or_else(|e| e.into_inner()) == "running";
+                    if auth_running {
+                        let target_cols = if payload.get("cols").is_some() {
+                            cols
+                        } else {
+                            *existing.cols.lock().unwrap_or_else(|e| e.into_inner())
+                        };
+                        let target_rows = if payload.get("rows").is_some() {
+                            rows
+                        } else {
+                            *existing.rows.lock().unwrap_or_else(|e| e.into_inner())
+                        };
+                        let current = (
+                            *existing.cols.lock().unwrap_or_else(|e| e.into_inner()),
+                            *existing.rows.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
+                        if current != (target_cols, target_rows) {
+                            if let Some(master) = existing
+                                .master
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_mut()
+                            {
+                                let _ = master.resize(PtySize {
+                                    rows: target_rows,
+                                    cols: target_cols,
+                                    pixel_width: 0,
+                                    pixel_height: 0,
+                                });
+                            }
+                            *existing.cols.lock().unwrap_or_else(|e| e.into_inner()) = target_cols;
+                            *existing.rows.lock().unwrap_or_else(|e| e.into_inner()) = target_rows;
+                        }
+                    }
+                    *existing
+                        .last_opened_at
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = crate::todo::iso_now_ms();
+                    flush_output_batch(existing, true);
+                    return Ok(Some(existing.snapshot()));
+                }
+            }
             // Retrying a non-running session keeps its previous headless mode
             // unless the caller explicitly overrides it, like upstream `open`.
             let stream = payload
@@ -3712,7 +3822,18 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 }
             }
             retire_stored_session(&key);
-            let initial_history = if had_existing {
+            let auth_launch = match auth_instance_id.as_deref() {
+                Some(instance_id) => Some(
+                    crate::provider_auth::resolve_provider_authentication_launch(instance_id)
+                        .map_err(|message| WsErr(message, Some("TERMINAL_FAILED")))?,
+                ),
+                None => None,
+            };
+            // Authentication windows never restore or persist scrollback:
+            // login output is transient and may contain account secrets.
+            let initial_history = if auth_launch.is_some() {
+                String::new()
+            } else if had_existing {
                 persist_history_now(&thread_id, &terminal_id, String::new())?;
                 String::new()
             } else {
@@ -3727,6 +3848,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 &env,
                 stream,
                 &initial_history,
+                auth_launch.as_ref(),
             ) {
                 Ok(session) => {
                     session.emit(json!({"type": "started", "snapshot": session.snapshot()}));
@@ -3754,6 +3876,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                         stream,
                         &initial_history,
                         &error,
+                        auth_instance_id.as_deref(),
                     )
                     .snapshot(),
                 )),
@@ -3779,9 +3902,21 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .get(&key)
                 .map(|session| session.stream_output.load(Ordering::Relaxed))
                 .unwrap_or(true);
+            if STORE
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .is_some_and(|session| session.provider_auth_instance_id.is_some())
+            {
+                return Err(WsErr(
+                    "Close this authentication window and start a new sign-in attempt.".to_string(),
+                    Some("TERMINAL_FAILED"),
+                ));
+            }
             retire_stored_session(&key);
             persist_history_now(&thread_id, &terminal_id, String::new())?;
-            match spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream, "") {
+            match spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream, "", None) {
                 Ok(fresh) => {
                     fresh.emit(json!({"type": "restarted", "snapshot": fresh.snapshot()}));
                     if fresh
@@ -3805,6 +3940,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                         stream,
                         "",
                         &error,
+                        None,
                     )
                     .snapshot(),
                 )),
@@ -4096,6 +4232,7 @@ mod tests {
             &[],
             false,
             "",
+            None,
         );
         *session.status.lock().unwrap_or_else(|e| e.into_inner()) = "running";
         let mut batch = OutputBatch::default();
@@ -4369,6 +4506,7 @@ mod tests {
             &env,
             false,
             "",
+            None,
         );
         assert_eq!(
             *session
@@ -4411,6 +4549,7 @@ mod tests {
             &[],
             false,
             "",
+            None,
         );
         session.last_input_ms.store(1_000, Ordering::Relaxed);
         assert!(is_provider_session_busy(&session, 120_999));
@@ -4434,6 +4573,7 @@ mod tests {
             &[],
             false,
             "",
+            None,
         );
         consume_session_input_identity(&session, "codex\r");
         let now = now_ms();
@@ -4467,6 +4607,7 @@ mod tests {
             &[],
             false,
             "",
+            None,
         );
         consume_hook_events(&session, &["Start".to_string()]);
         assert!(session.managed_agent_observed.load(Ordering::Relaxed));
@@ -4529,6 +4670,7 @@ mod tests {
             &[],
             false,
             "",
+            None,
         );
         let chunk = "\u{1b}]633;SYNARA_AGENT_EVENT=Start\u{7}";
         let sanitized = sanitize_terminal_history_chunk("", chunk);
@@ -4551,6 +4693,7 @@ mod tests {
             &[],
             false,
             "",
+            None,
         );
         consume_hook_events(&session, &["Start".to_string()]);
         let empty_tree = SubprocessActivity::default();
@@ -5341,6 +5484,92 @@ mod tests {
             &json!({"threadId": thread_id, "terminalId": "default"}),
         )
         .expect("closing it again is a silent no-op");
+    }
+
+    #[test]
+    fn provider_auth_session_reconnects_without_relogin_and_rejects_restart() {
+        let thread_id = unique_thread_id("terminal-auth-reconnect");
+        let session = register_start_failure(
+            &thread_id,
+            "default",
+            std::env::temp_dir().to_string_lossy().as_ref(),
+            80,
+            24,
+            &[],
+            true,
+            "",
+            &WsErr("spawn failed".to_string(), Some("TERMINAL_FAILED")),
+            Some("claude:default"),
+        );
+        drop(session);
+
+        // Reconnecting with the same account returns the finished login
+        // snapshot instead of starting another login, even after it errored.
+        let snapshot = handle(
+            "terminal.open",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "providerAuthInstanceId": "claude:default",
+            }),
+        )
+        .expect("auth reconnect resolves")
+        .expect("snapshot");
+        assert_eq!(snapshot["status"], "error");
+
+        // A different account, or no account, cannot reuse the terminal.
+        for extra in [
+            json!({"providerAuthInstanceId": "codex:default"}),
+            json!({}),
+        ] {
+            let mut request = json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+            });
+            request
+                .as_object_mut()
+                .expect("request object")
+                .extend(extra.as_object().expect("extra object").clone());
+            let err = handle("terminal.open", &request).expect_err("mismatched account rejected");
+            assert!(err.0.contains("cannot switch"), "{}", err.0);
+        }
+
+        let err = handle(
+            "terminal.restart",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .expect_err("auth terminals cannot restart");
+        assert!(err.0.contains("start a new sign-in attempt"), "{}", err.0);
+
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "terminalId": "default"}),
+        )
+        .expect("close auth session");
+    }
+
+    #[test]
+    fn provider_auth_open_with_unknown_instance_fails_upstream() {
+        let thread_id = unique_thread_id("terminal-auth-unknown");
+        let err = handle(
+            "terminal.open",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "providerAuthInstanceId": "no-such-instance",
+            }),
+        )
+        .expect_err("unknown provider account rejected");
+        assert!(err.0.contains("missing or disabled"), "{}", err.0);
     }
 
     #[test]
