@@ -64,8 +64,12 @@ fn admit(
     crate::git_command_admission::acquire(operation, cwd.as_ref(), args, false)
 }
 
+fn encoded_token(value: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.as_bytes())
+}
+
 fn thread_token(thread_id: &str) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(thread_id.as_bytes())
+    encoded_token(thread_id)
 }
 
 pub(crate) fn ref_for_turn(thread_id: &str, turn_count: i64) -> String {
@@ -73,6 +77,65 @@ pub(crate) fn ref_for_turn(thread_id: &str, turn_count: i64) -> String {
         "{REFS_PREFIX}/{}/turn/{turn_count}",
         thread_token(thread_id)
     )
+}
+
+pub(crate) fn ref_for_turn_start(thread_id: &str, turn_id: &str) -> String {
+    format!(
+        "{REFS_PREFIX}/{}/turn-start/{}",
+        thread_token(thread_id),
+        encoded_token(turn_id)
+    )
+}
+
+pub(crate) fn ref_for_turn_live(thread_id: &str, turn_id: &str, revision: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(revision.as_bytes());
+    let suffix = format!("{:x}", hasher.finalize());
+    format!(
+        "{REFS_PREFIX}/{}/turn-live/{}_{suffix}",
+        thread_token(thread_id),
+        encoded_token(turn_id)
+    )
+}
+
+static RE_MANAGED_CHECKPOINT_REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^refs/([A-Za-z0-9._-]+)/checkpoints/([A-Za-z0-9_-]+)/(turn|message-start|turn-start|turn-live|revert-rescue)/([A-Za-z0-9_-]+)$",
+    )
+    .unwrap()
+});
+
+fn managed_family_prefix_for_thread(value: &str, thread_id: &str) -> Option<String> {
+    let captures = RE_MANAGED_CHECKPOINT_REF.captures(value)?;
+    let namespace = captures.get(1)?.as_str();
+    let thread = captures.get(2)?.as_str();
+    let kind = captures.get(3)?.as_str();
+    let value_token = captures.get(4)?.as_str();
+    if kind == "turn" && !value_token.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if thread != thread_token(thread_id) {
+        return None;
+    }
+    Some(format!("refs/{namespace}/checkpoints/{thread}"))
+}
+
+pub(crate) fn turn_ref_in_managed_family(
+    reference: &str,
+    thread_id: &str,
+    turn_count: i64,
+) -> Option<String> {
+    let prefix = managed_family_prefix_for_thread(reference, thread_id)?;
+    Some(format!("{prefix}/turn/{turn_count}"))
+}
+
+pub(crate) fn turn_start_ref_in_managed_family(
+    reference: &str,
+    thread_id: &str,
+    turn_id: &str,
+) -> Option<String> {
+    let prefix = managed_family_prefix_for_thread(reference, thread_id)?;
+    Some(format!("{prefix}/turn-start/{}", encoded_token(turn_id)))
 }
 
 fn git(cwd: &Path, operation: &str, args: &[&str], env_index: Option<&Path>) -> Result<std::process::Output, WsErr> {
@@ -134,6 +197,10 @@ fn ref_commit(cwd: &Path, reference: &str) -> Option<String> {
         ],
     )
     .filter(|v| !v.is_empty())
+}
+
+pub(crate) fn has_checkpoint_ref(cwd: &Path, reference: &str) -> bool {
+    ref_commit(cwd, reference).is_some()
 }
 
 fn is_object_id(value: &str) -> bool {
@@ -891,6 +958,58 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
     result
 }
 
+fn git_command_label(args: &[&str]) -> String {
+    format!("git {}", args.join(" "))
+}
+
+fn git_command_failed(
+    operation: &str,
+    cwd: &Path,
+    args: &[&str],
+    output: &std::process::Output,
+) -> WsErr {
+    let label = git_command_label(args);
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let detail = if stderr.is_empty() {
+        match output.status.code() {
+            Some(code) => format!("{label} failed with code {code}."),
+            None => format!("{label} failed."),
+        }
+    } else {
+        format!("{label} failed: {stderr}")
+    };
+    WsErr(
+        format!(
+            "Git command failed in {operation}: {label} ({}) - {detail}",
+            cwd.display()
+        ),
+        None,
+    )
+}
+
+fn git_output_exceeded(
+    operation: &str,
+    cwd: &Path,
+    args: &[&str],
+    max_output_bytes: usize,
+) -> WsErr {
+    let label = git_command_label(args);
+    WsErr(
+        format!(
+            "Git command failed in {operation}: {label} ({}) - {label} output exceeded {max_output_bytes} bytes and was truncated.",
+            cwd.display()
+        ),
+        None,
+    )
+}
+
+fn invariant_error(operation: &str, detail: &str) -> WsErr {
+    WsErr(
+        format!("Checkpoint invariant violation in {operation}: {detail}"),
+        None,
+    )
+}
+
 /// `git diff` between two resolved commits, bounded like upstream
 /// (`CHECKPOINT_DIFF_MAX_OUTPUT_BYTES`).
 ///
@@ -937,6 +1056,177 @@ fn diff_commits(
     Some(String::from_utf8_lossy(bytes).to_string())
 }
 
+fn diff_commits_bounded(
+    cwd: &Path,
+    from_oid: &str,
+    to_oid: &str,
+    ignore_whitespace: bool,
+    max_output_bytes: usize,
+) -> Result<String, WsErr> {
+    let mut args: Vec<&str> = vec![
+        "diff",
+        "--patch",
+        "--minimal",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-relative",
+    ];
+    if ignore_whitespace {
+        args.push("--ignore-all-space");
+    }
+    args.push(from_oid);
+    args.push(to_oid);
+    let _admission = admit(cwd, OP_DIFF, &args)?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(&args)
+        .output()
+        .map_err(|e| err(format!("git spawn: {e}")))?;
+    if !out.status.success() {
+        return Err(git_command_failed(OP_DIFF, cwd, &args, &out));
+    }
+    if out.stdout.len() > max_output_bytes || out.stderr.len() > max_output_bytes {
+        return Err(git_output_exceeded(OP_DIFF, cwd, &args, max_output_bytes));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn diff_provider_patch(
+    cwd: &Path,
+    from_ref: &str,
+    provider_patch: &str,
+    ignore_whitespace: bool,
+    max_output_bytes: usize,
+) -> Result<String, WsErr> {
+    let baseline = ref_commit(cwd, from_ref);
+    if baseline.is_none() || provider_patch.len() > DIFF_MAX_OUTPUT_BYTES {
+        return Err(invariant_error(
+            OP_DIFF,
+            "Provider patch baseline or size is unavailable.",
+        ));
+    }
+    let Some(baseline) = baseline else {
+        unreachable!();
+    };
+    if provider_patch.is_empty() {
+        return Ok(String::new());
+    }
+
+    let temp_dir = std::env::temp_dir().join(format!("synara-provider-patch-{}", uuid_v4()));
+    if std::fs::create_dir_all(&temp_dir).is_err() {
+        return Err(invariant_error(
+            OP_DIFF,
+            "Could not prepare a private provider patch index.",
+        ));
+    }
+    let temp_index = temp_dir.join("index");
+    let patch_path = temp_dir.join("provider.patch");
+
+    let result = (|| -> Result<String, WsErr> {
+        if std::fs::write(&patch_path, provider_patch.as_bytes()).is_err() {
+            return Err(invariant_error(
+                OP_DIFF,
+                "Could not prepare a private provider patch index.",
+            ));
+        }
+        let baseline = baseline.as_str();
+        let read_args = ["read-tree", baseline];
+        let read = git(cwd, OP_DIFF, &read_args, Some(&temp_index))?;
+        if !read.status.success() {
+            return Err(git_command_failed(OP_DIFF, cwd, &read_args, &read));
+        }
+        let patch_arg = patch_path.to_string_lossy().into_owned();
+        let apply_args = [
+            "apply",
+            "--cached",
+            "--whitespace=nowarn",
+            "--",
+            patch_arg.as_str(),
+        ];
+        let apply = git(cwd, OP_DIFF, &apply_args, Some(&temp_index))?;
+        if !apply.status.success() {
+            return Err(git_command_failed(OP_DIFF, cwd, &apply_args, &apply));
+        }
+        let mut diff_args: Vec<&str> = vec![
+            "diff",
+            "--cached",
+            "--patch",
+            "--minimal",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ];
+        if ignore_whitespace {
+            diff_args.push("--ignore-all-space");
+        }
+        diff_args.push(baseline);
+        let diff = git(cwd, OP_DIFF, &diff_args, Some(&temp_index))?;
+        if !diff.status.success() {
+            return Err(git_command_failed(OP_DIFF, cwd, &diff_args, &diff));
+        }
+        if diff.stdout.len() > max_output_bytes || diff.stderr.len() > max_output_bytes {
+            return Err(git_output_exceeded(
+                OP_DIFF,
+                cwd,
+                &diff_args,
+                max_output_bytes,
+            ));
+        }
+        Ok(String::from_utf8_lossy(&diff.stdout).into_owned())
+    })();
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    result
+}
+
+/// Input for upstream `CheckpointStore.diffCheckpoints` with its optional
+/// `providerPatch` and `maxOutputBytes` fields.
+pub(crate) struct DiffCheckpointsOptions<'a> {
+    pub from_ref: &'a str,
+    pub to_ref: &'a str,
+    pub ignore_whitespace: bool,
+    pub fallback_from_to_head: bool,
+    pub provider_patch: Option<&'a str>,
+    pub max_output_bytes: Option<usize>,
+}
+
+pub(crate) fn diff_checkpoints_input(
+    cwd: &Path,
+    options: DiffCheckpointsOptions<'_>,
+) -> Result<String, WsErr> {
+    if let Some(provider_patch) = options.provider_patch {
+        return diff_provider_patch(
+            cwd,
+            options.from_ref,
+            provider_patch,
+            options.ignore_whitespace,
+            options.max_output_bytes.unwrap_or(DIFF_MAX_OUTPUT_BYTES),
+        );
+    }
+    let mut from_oid = ref_commit(cwd, options.from_ref);
+    if from_oid.is_none() && options.fallback_from_to_head {
+        from_oid = head_commit(cwd);
+    }
+    let to_oid = ref_commit(cwd, options.to_ref);
+    let (Some(from_oid), Some(to_oid)) = (from_oid, to_oid) else {
+        return Err(err("Checkpoint ref is unavailable for diff operation."));
+    };
+    let target = resolve_authored_diff_target(cwd, &from_oid, &to_oid);
+    diff_commits_bounded(
+        cwd,
+        &from_oid,
+        &target,
+        options.ignore_whitespace,
+        options.max_output_bytes.unwrap_or(DIFF_MAX_OUTPUT_BYTES),
+    )
+}
+
 /// Upstream `CheckpointStore.diffCheckpoints` without `providerPatch`:
 /// resolve both refs, optionally fall back to HEAD when `from` is missing,
 /// filter history integration out of the target tree, and run the bounded diff.
@@ -947,16 +1237,17 @@ pub(crate) fn diff_checkpoints(
     ignore_whitespace: bool,
     fallback_from_to_head: bool,
 ) -> Result<String, WsErr> {
-    let mut from_oid = ref_commit(cwd, from_ref);
-    if from_oid.is_none() && fallback_from_to_head {
-        from_oid = head_commit(cwd);
-    }
-    let to_oid = ref_commit(cwd, to_ref);
-    let (Some(from_oid), Some(to_oid)) = (from_oid, to_oid) else {
-        return Err(err("Checkpoint ref is unavailable for diff operation."));
-    };
-    let target = resolve_authored_diff_target(cwd, &from_oid, &to_oid);
-    diff_commits(cwd, &from_oid, &target, ignore_whitespace).ok_or_else(|| err("git diff failed"))
+    diff_checkpoints_input(
+        cwd,
+        DiffCheckpointsOptions {
+            from_ref,
+            to_ref,
+            ignore_whitespace,
+            fallback_from_to_head,
+            provider_patch: None,
+            max_output_bytes: None,
+        },
+    )
 }
 
 /// `git diff` between two refs with upstream `ignoreWhitespace: false` and
@@ -1832,6 +2123,268 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
         handle.join().unwrap();
         assert!(ref_commit(&dir, reference).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn git_capture(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn provider_options<'a>(
+        from_ref: &'a str,
+        patch: Option<&'a str>,
+        ignore_whitespace: bool,
+        max_output_bytes: Option<usize>,
+    ) -> DiffCheckpointsOptions<'a> {
+        DiffCheckpointsOptions {
+            from_ref,
+            to_ref: "provider-diff:test",
+            ignore_whitespace,
+            fallback_from_to_head: false,
+            provider_patch: patch,
+            max_output_bytes,
+        }
+    }
+
+    #[test]
+    fn provider_patch_reconstructs_from_baseline_in_private_index() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("a.txt"), "before\n").unwrap();
+        std::fs::write(dir.join("ws.txt"), "hello world\n").unwrap();
+        std::fs::write(dir.join("crlf.txt"), "windows\r\n").unwrap();
+        std::fs::write(dir.join("delete.txt"), "delete me\n").unwrap();
+        std::fs::write(dir.join("no-newline.txt"), "before").unwrap();
+        std::fs::write(dir.join("binary.dat"), [0u8, 1, 2]).unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "Captured baseline"]);
+        let baseline = "refs/synara/checkpoints/raw/turn-start/exact";
+        run_git(&dir, &["update-ref", baseline, "HEAD"]);
+
+        std::fs::write(dir.join("a.txt"), "after\n").unwrap();
+        std::fs::write(dir.join("ws.txt"), "hello    world\n").unwrap();
+        std::fs::write(dir.join("crlf.txt"), "windows \t\r\n").unwrap();
+        std::fs::write(dir.join("no-newline.txt"), "after").unwrap();
+        std::fs::remove_file(dir.join("delete.txt")).unwrap();
+        std::fs::write(dir.join("unicode-π.txt"), "added\n").unwrap();
+        std::fs::write(dir.join("binary.dat"), [0u8, 3, 2]).unwrap();
+        run_git(&dir, &["add", "."]);
+        let provider_patch = git_capture(
+            &dir,
+            &["diff", "--cached", "--binary", "--full-index", baseline],
+        );
+
+        // Real staged/working content can diverge after the selected event.
+        std::fs::write(dir.join("a.txt"), "another session\n").unwrap();
+        std::fs::write(dir.join("peer.txt"), "unrelated staged work\n").unwrap();
+        run_git(&dir, &["add", "a.txt", "peer.txt"]);
+        let index_before = std::fs::read(dir.join(".git").join("index")).unwrap();
+        let refs_before = git_capture(&dir, &["for-each-ref", "--format=%(refname)"]);
+
+        for ignore_whitespace in [false, true] {
+            let patch = diff_checkpoints_input(
+                &dir,
+                provider_options(baseline, Some(&provider_patch), ignore_whitespace, None),
+            )
+            .unwrap();
+            assert!(patch.contains("+after"), "{patch}");
+            assert!(patch.contains("delete.txt"), "{patch}");
+            assert!(patch.contains("new file mode 100644"), "{patch}");
+            assert!(patch.contains("+added"), "{patch}");
+            assert!(patch.contains("binary.dat"), "{patch}");
+            assert!(patch.contains("No newline at end of file"), "{patch}");
+            for file in ["ws.txt", "crlf.txt"] {
+                assert_eq!(
+                    patch.contains(file),
+                    !ignore_whitespace,
+                    "file {file} ignore_whitespace={ignore_whitespace}: {patch}"
+                );
+            }
+            assert!(!patch.contains("another session"), "{patch}");
+            assert!(!patch.contains("peer.txt"), "{patch}");
+        }
+
+        assert_eq!(
+            std::fs::read(dir.join(".git").join("index")).unwrap(),
+            index_before,
+            "provider patch reconstruction must not touch the user's index"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "another session\n"
+        );
+        assert!(dir.join("peer.txt").exists());
+        assert_eq!(
+            git_capture(&dir, &["for-each-ref", "--format=%(refname)"]),
+            refs_before,
+            "provider patch reconstruction must not create or move refs"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_patch_empty_and_missing_baseline() {
+        let dir = temp_repo();
+        let baseline = "refs/synara/checkpoints/raw/turn-start/exact";
+        run_git(&dir, &["update-ref", baseline, "HEAD"]);
+
+        let empty = diff_checkpoints_input(
+            &dir,
+            provider_options(baseline, Some(""), false, None),
+        )
+        .unwrap();
+        assert_eq!(empty, "");
+
+        let missing = diff_checkpoints_input(
+            &dir,
+            provider_options(
+                "refs/synara/checkpoints/raw/missing",
+                Some(""),
+                false,
+                None,
+            ),
+        )
+        .unwrap_err();
+        assert!(
+            missing.0.contains(
+                "Checkpoint invariant violation in CheckpointStore.diffCheckpoints: Provider patch baseline or size is unavailable."
+            ),
+            "{missing:?}"
+        );
+        let missing_non_empty = diff_checkpoints_input(
+            &dir,
+            provider_options(
+                "refs/synara/checkpoints/raw/missing",
+                Some("not a patch"),
+                false,
+                None,
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(missing_non_empty.0, missing.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_patch_rejects_oversize_patch() {
+        let dir = temp_repo();
+        let baseline = "refs/synara/checkpoints/raw/turn-start/exact";
+        run_git(&dir, &["update-ref", baseline, "HEAD"]);
+        let oversize = "x".repeat(DIFF_MAX_OUTPUT_BYTES + 1);
+        let error = diff_checkpoints_input(
+            &dir,
+            provider_options(baseline, Some(&oversize), false, None),
+        )
+        .unwrap_err();
+        assert!(
+            error.0.contains(
+                "Checkpoint invariant violation in CheckpointStore.diffCheckpoints: Provider patch baseline or size is unavailable."
+            ),
+            "{error:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_patch_rejects_invalid_and_wrong_baseline_patches() {
+        let dir = temp_repo();
+        let baseline = "refs/synara/checkpoints/raw/turn-start/exact";
+        run_git(&dir, &["update-ref", baseline, "HEAD"]);
+        std::fs::write(dir.join("a.txt"), "after\n").unwrap();
+        run_git(&dir, &["add", "a.txt"]);
+        let provider_patch =
+            git_capture(&dir, &["diff", "--cached", "--binary", "--full-index", baseline]);
+
+        let invalid = diff_checkpoints_input(
+            &dir,
+            provider_options(baseline, Some("not a patch"), false, None),
+        )
+        .unwrap_err();
+        assert!(
+            invalid.0.contains(
+                "Git command failed in CheckpointStore.diffCheckpoints: git apply --cached --whitespace=nowarn --"
+            ),
+            "{invalid:?}"
+        );
+        assert!(invalid.0.contains("failed"), "{invalid:?}");
+
+        let mismatched_context = provider_patch.replace("-one", "-wrong baseline");
+        assert_ne!(mismatched_context, provider_patch);
+        let mismatch = diff_checkpoints_input(
+            &dir,
+            provider_options(baseline, Some(&mismatched_context), false, None),
+        )
+        .unwrap_err();
+        assert!(
+            mismatch.0.contains(
+                "Git command failed in CheckpointStore.diffCheckpoints: git apply --cached --whitespace=nowarn --"
+            ),
+            "{mismatch:?}"
+        );
+
+        // A different baseline tree also rejects a patch reconstructed for another baseline.
+        std::fs::write(dir.join("a.txt"), "different base\n").unwrap();
+        run_git(&dir, &["add", "a.txt"]);
+        run_git(&dir, &["commit", "-q", "-m", "Other baseline"]);
+        let other_ref = "refs/synara/checkpoints/raw/turn-start/other";
+        run_git(&dir, &["update-ref", other_ref, "HEAD"]);
+        let wrong_baseline = diff_checkpoints_input(
+            &dir,
+            provider_options(other_ref, Some(&provider_patch), false, None),
+        )
+        .unwrap_err();
+        assert!(
+            wrong_baseline.0.contains(
+                "Git command failed in CheckpointStore.diffCheckpoints: git apply --cached --whitespace=nowarn --"
+            ),
+            "{wrong_baseline:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_patch_honors_max_output_bytes() {
+        let dir = temp_repo();
+        let baseline = "refs/synara/checkpoints/raw/turn-start/exact";
+        run_git(&dir, &["update-ref", baseline, "HEAD"]);
+        std::fs::write(dir.join("a.txt"), "after\n").unwrap();
+        run_git(&dir, &["add", "a.txt"]);
+        let provider_patch =
+            git_capture(&dir, &["diff", "--cached", "--binary", "--full-index", baseline]);
+
+        let full = diff_checkpoints_input(
+            &dir,
+            provider_options(baseline, Some(&provider_patch), false, None),
+        )
+        .unwrap();
+        assert!(full.contains("+after"), "{full}");
+
+        let bounded = diff_checkpoints_input(
+            &dir,
+            provider_options(baseline, Some(&provider_patch), false, Some(8)),
+        )
+        .unwrap_err();
+        assert!(
+            bounded.0.contains(
+                "Git command failed in CheckpointStore.diffCheckpoints: git diff --cached --patch"
+            ),
+            "{bounded:?}"
+        );
+        assert!(
+            bounded.0.contains("output exceeded 8 bytes and was truncated."),
+            "{bounded:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

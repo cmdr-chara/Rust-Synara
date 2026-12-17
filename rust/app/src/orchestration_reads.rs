@@ -243,6 +243,54 @@ fn replay_events(payload: &Value) -> Result<Value, WsErr> {
     ))
 }
 
+#[derive(Clone, Default)]
+struct TurnCheckpointInfo {
+    turn_id: Option<String>,
+    checkpoint_ref: Option<String>,
+    checkpoint_status: Option<String>,
+}
+
+fn turn_checkpoint_info(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    turn_count: i64,
+) -> Option<TurnCheckpointInfo> {
+    conn.query_row(
+        "SELECT turn_id, checkpoint_ref, checkpoint_status FROM projection_turns \
+         WHERE thread_id = ?1 AND checkpoint_turn_count = ?2",
+        params![thread_id, turn_count],
+        |row| {
+            Ok(TurnCheckpointInfo {
+                turn_id: row.get::<_, Option<String>>(0)?,
+                checkpoint_ref: row.get::<_, Option<String>>(1)?,
+                checkpoint_status: row.get::<_, Option<String>>(2)?,
+            })
+        },
+    )
+    .ok()
+}
+
+fn earliest_managed_baseline_ref(conn: &rusqlite::Connection, thread_id: &str) -> Option<String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT checkpoint_ref FROM projection_turns \
+             WHERE thread_id = ?1 AND checkpoint_ref IS NOT NULL \
+             ORDER BY checkpoint_turn_count ASC, row_id ASC",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(params![thread_id], |row| row.get::<_, String>(0))
+        .ok()?;
+    for reference in rows.flatten() {
+        if let Some(baseline) =
+            crate::checkpointing::turn_ref_in_managed_family(&reference, thread_id, 0)
+        {
+            return Some(baseline);
+        }
+    }
+    None
+}
+
 fn checkpoint_ref_for_turn_state(
     conn: &rusqlite::Connection,
     thread_id: &str,
@@ -261,20 +309,103 @@ fn checkpoint_ref_for_turn_state(
         if let Some(reference) = stored.filter(|value| !value.is_empty()) {
             return reference;
         }
+    } else if let Some(baseline) = earliest_managed_baseline_ref(conn, thread_id) {
+        return baseline;
     }
     crate::checkpointing::ref_for_turn(thread_id, turn_count)
 }
 
-/// Recompute a checkpoint diff from the hidden refs. Used when the stored blob
-/// cannot answer the request (whitespace-ignoring diffs or a missing blob).
-fn live_turn_diff(
+fn checkpoint_unavailable(thread_id: &str, turn_count: i64, detail: impl Into<String>) -> WsErr {
+    err(format!(
+        "Checkpoint unavailable for thread {thread_id} turn {turn_count}: {}",
+        detail.into()
+    ))
+}
+
+fn safe_integer(value: &Value) -> Option<i64> {
+    const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+    if let Some(integer) = value.as_i64() {
+        return (integer >= -MAX_SAFE_INTEGER && integer <= MAX_SAFE_INTEGER).then_some(integer);
+    }
+    let float = value.as_f64()?;
+    if float.fract() == 0.0 && float.abs() <= MAX_SAFE_INTEGER as f64 {
+        Some(float as i64)
+    } else {
+        None
+    }
+}
+
+/// Upstream `CheckpointDiffQuery` only trusts a Codex cumulative provider patch
+/// that still carries its original journal provenance and exact UTF-8 size.
+fn validate_provider_patch_event(
+    event: &Value,
+    thread_id: &str,
+    turn_id: &str,
+    revision: &str,
+) -> Option<String> {
+    if event.get("type").and_then(Value::as_str) != Some("turn.diff.updated") {
+        return None;
+    }
+    if event.get("provider").and_then(Value::as_str) != Some("codex") {
+        return None;
+    }
+    if event.get("eventId").and_then(Value::as_str) != Some(revision) {
+        return None;
+    }
+    if event.get("threadId").and_then(Value::as_str) != Some(thread_id) {
+        return None;
+    }
+    if event.get("turnId").and_then(Value::as_str) != Some(turn_id) {
+        return None;
+    }
+    let raw = event.get("raw")?;
+    if raw.get("source").and_then(Value::as_str) != Some("codex.app-server.notification") {
+        return None;
+    }
+    if raw.get("method").and_then(Value::as_str) != Some("turn/diff/updated") {
+        return None;
+    }
+    let raw_payload = raw.get("payload")?.as_object()?;
+    if raw_payload.get("synaraTruncated").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let original_bytes = safe_integer(raw_payload.get("unifiedDiffBytes")?)?;
+    let unified_diff = event.get("payload")?.get("unifiedDiff")?.as_str()?;
+    if original_bytes != unified_diff.len() as i64 {
+        return None;
+    }
+    Some(unified_diff.to_string())
+}
+
+fn provider_patch_for_turn(
     conn: &rusqlite::Connection,
     thread_id: &str,
-    from_turn: i64,
-    to_turn: i64,
-    ignore_whitespace: bool,
-) -> Result<String, WsErr> {
-    let candidates: Vec<String> = match conn.query_row(
+    turn_id: &str,
+    revision: &str,
+) -> Option<String> {
+    let high_water: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM provider_runtime_events",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT event_json FROM provider_runtime_events \
+             WHERE thread_id = ?1 AND turn_id = ?2 AND event_id = ?3 \
+               AND event_type = 'turn.diff.updated' AND sequence <= ?4 \
+             ORDER BY sequence DESC LIMIT 1",
+            params![thread_id, turn_id, revision, high_water],
+            |row| row.get::<_, String>(0),
+        )
+        .ok();
+    let event: Value = serde_json::from_str(raw.as_deref()?).ok()?;
+    validate_provider_patch_event(&event, thread_id, turn_id, revision)
+}
+
+fn workspace_candidates(conn: &rusqlite::Connection, thread_id: &str) -> Vec<String> {
+    match conn.query_row(
         "SELECT COALESCE(NULLIF(working_directory, ''), NULLIF(worktree_path, ''), \
                 NULLIF(associated_worktree_path, ''), ''), \
                 (SELECT workspace_root FROM projection_projects \
@@ -293,20 +424,184 @@ fn live_turn_diff(
             values
         }
         Err(_) => Vec::new(),
+    }
+}
+
+/// Resolve a turn diff from stored blobs, hidden checkpoint refs, or the exact
+/// provider patch event upstream prefers for a single live Codex turn.
+fn resolve_turn_diff(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    from_turn: i64,
+    to_turn: i64,
+    ignore_whitespace: bool,
+    full: bool,
+) -> Result<String, WsErr> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT diff FROM checkpoint_diff_blobs \
+             WHERE thread_id = ?1 AND from_turn_count = ?2 AND to_turn_count = ?3",
+            params![thread_id, from_turn, to_turn],
+            |r| r.get(0),
+        )
+        .ok();
+
+    let from_state = if from_turn > 0 {
+        turn_checkpoint_info(conn, thread_id, from_turn)
+    } else {
+        None
     };
+    let to_state = turn_checkpoint_info(conn, thread_id, to_turn);
+    let from_ref = checkpoint_ref_for_turn_state(conn, thread_id, from_turn);
+    let to_ref = to_state
+        .as_ref()
+        .and_then(|state| state.checkpoint_ref.clone())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| crate::checkpointing::ref_for_turn(thread_id, to_turn));
+    let to_status = to_state
+        .as_ref()
+        .and_then(|state| state.checkpoint_status.as_deref());
+    let single_turn = to_turn == from_turn + 1;
+    let is_live_snapshot = !full
+        && to_status == Some("missing")
+        && to_ref.starts_with("provider-diff:")
+        && single_turn;
+    let is_captured_interrupted_snapshot = !full
+        && to_status == Some("missing")
+        && single_turn
+        && to_state
+            .as_ref()
+            .and_then(|state| state.checkpoint_ref.as_deref())
+            .is_some_and(|reference| {
+                crate::checkpointing::turn_ref_in_managed_family(reference, thread_id, to_turn)
+                    .as_deref()
+                    == Some(reference)
+            });
+
+    if !full {
+        if let Some(from) = &from_state {
+            if from.checkpoint_status.as_deref() == Some("missing")
+                && !is_live_snapshot
+                && !is_captured_interrupted_snapshot
+            {
+                return Err(checkpoint_unavailable(
+                    thread_id,
+                    from_turn,
+                    format!("Checkpoint diff is not available yet for turn {from_turn}."),
+                ));
+            }
+        }
+    }
+
+    let to_turn_id = to_state
+        .as_ref()
+        .and_then(|state| state.turn_id.clone())
+        .filter(|value| !value.is_empty());
+    let provider_diff_revision = to_ref
+        .strip_prefix("provider-diff:")
+        .map(str::to_string);
+    let live_to_ref = if is_live_snapshot {
+        match (&to_turn_id, &provider_diff_revision) {
+            (Some(turn_id), Some(revision)) => Some(crate::checkpointing::ref_for_turn_live(
+                thread_id, turn_id, revision,
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let to_checkpoint_ref_for_checks = if is_live_snapshot {
+        live_to_ref.clone().unwrap_or_else(|| to_ref.clone())
+    } else {
+        to_ref.clone()
+    };
+    let turn_start_ref = if !full && single_turn {
+        to_turn_id.as_ref().map(|turn_id| {
+            crate::checkpointing::turn_start_ref_in_managed_family(
+                &to_checkpoint_ref_for_checks,
+                thread_id,
+                turn_id,
+            )
+            .unwrap_or_else(|| crate::checkpointing::ref_for_turn_start(thread_id, turn_id))
+        })
+    } else {
+        None
+    };
+
+    let special = !full && (to_status == Some("missing") || to_ref.starts_with("provider-diff:"));
+    if !ignore_whitespace && !special {
+        if let Some(diff) = stored.as_ref() {
+            return Ok(diff.clone());
+        }
+    }
+
+    let candidates = workspace_candidates(conn, thread_id);
     if candidates.is_empty() {
         return Err(err(format!(
             "Workspace path missing for thread '{thread_id}' when computing turn diff."
         )));
     }
-    let from_ref = checkpoint_ref_for_turn_state(conn, thread_id, from_turn);
-    let to_ref = checkpoint_ref_for_turn_state(conn, thread_id, to_turn);
     let mut last_error = None;
     for workspace in candidates {
+        let path = std::path::Path::new(&workspace);
+        let mut attempt_from_ref = from_ref.clone();
+        let mut attempt_to_ref = to_ref.clone();
+        let mut provider_patch = None;
+        if !full {
+            let turn_start_exists = turn_start_ref
+                .as_deref()
+                .is_some_and(|reference| crate::checkpointing::has_checkpoint_ref(path, reference));
+            let missing_snapshot_exists = (is_live_snapshot
+                || is_captured_interrupted_snapshot)
+                && crate::checkpointing::has_checkpoint_ref(path, &to_checkpoint_ref_for_checks);
+            if is_live_snapshot && turn_start_exists && !missing_snapshot_exists {
+                if let (Some(turn_id), Some(revision)) =
+                    (to_turn_id.as_deref(), provider_diff_revision.as_deref())
+                {
+                    provider_patch = provider_patch_for_turn(conn, thread_id, turn_id, revision);
+                }
+            }
+            if to_status == Some("missing")
+                && (!turn_start_exists || (!missing_snapshot_exists && provider_patch.is_none()))
+            {
+                return Err(checkpoint_unavailable(
+                    thread_id,
+                    to_turn,
+                    format!("Checkpoint diff is not available yet for turn {to_turn}."),
+                ));
+            }
+            if turn_start_exists {
+                if let Some(reference) = &turn_start_ref {
+                    attempt_from_ref = reference.clone();
+                }
+            }
+            if is_live_snapshot {
+                attempt_to_ref = to_checkpoint_ref_for_checks.clone();
+            }
+        }
+        if let Some(patch) = provider_patch.as_deref() {
+            match crate::checkpointing::diff_checkpoints_input(
+                path,
+                crate::checkpointing::DiffCheckpointsOptions {
+                    from_ref: &attempt_from_ref,
+                    to_ref: &attempt_to_ref,
+                    ignore_whitespace,
+                    fallback_from_to_head: false,
+                    provider_patch: Some(patch),
+                    max_output_bytes: None,
+                },
+            ) {
+                Ok(diff) => return Ok(diff),
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            }
+        }
         match crate::checkpointing::diff_checkpoints(
-            std::path::Path::new(&workspace),
-            &from_ref,
-            &to_ref,
+            path,
+            &attempt_from_ref,
+            &attempt_to_ref,
             ignore_whitespace,
             false,
         ) {
@@ -326,7 +621,8 @@ fn live_turn_diff(
 /// a full-thread diff is the range 0..toTurnCount. Stored blobs carry the
 /// whitespace-sensitive (`ignoreWhitespace: false`) diff, so a requested
 /// whitespace-ignoring diff (the upstream default) recomputes from the hidden
-/// checkpoint refs with `--ignore-all-space`.
+/// checkpoint refs with `--ignore-all-space`. Single live Codex turns prefer
+/// the exact provider patch event when its provenance validates.
 fn turn_diff(payload: &Value, full: bool) -> Result<Value, WsErr> {
     let thread_id = str_opt(payload, "threadId").unwrap_or_default().to_string();
     if thread_id.is_empty() {
@@ -358,23 +654,14 @@ fn turn_diff(payload: &Value, full: bool) -> Result<Value, WsErr> {
     let Some(copy) = open_state_copy() else {
         return Err(err("state.sqlite is unavailable"));
     };
-    let stored: Option<String> = copy
-        .conn
-        .query_row(
-            "SELECT diff FROM checkpoint_diff_blobs \
-             WHERE thread_id = ?1 AND from_turn_count = ?2 AND to_turn_count = ?3",
-            params![thread_id, from_turn, to_turn],
-            |r| r.get(0),
-        )
-        .ok();
-    let diff = if ignore_ws {
-        live_turn_diff(&copy.conn, &thread_id, from_turn, to_turn, true)?
-    } else {
-        match stored {
-            Some(diff) => diff,
-            None => live_turn_diff(&copy.conn, &thread_id, from_turn, to_turn, false)?,
-        }
-    };
+    let diff = resolve_turn_diff(
+        &copy.conn,
+        &thread_id,
+        from_turn,
+        to_turn,
+        ignore_ws,
+        full,
+    )?;
     Ok(json!({
         "threadId": thread_id,
         "fromTurnCount": from_turn,
@@ -806,5 +1093,215 @@ mod tests {
             normalized["providerOptions"]["opencode"]["baseUrl"],
             json!("http://localhost")
         );
+    }
+
+    fn turn_diff_fixture() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY,
+                workspace_root TEXT
+            );
+            CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT,
+                working_directory TEXT,
+                worktree_path TEXT,
+                associated_worktree_path TEXT
+            );
+            CREATE TABLE projection_turns (
+                row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id TEXT NOT NULL,
+                turn_id TEXT,
+                checkpoint_turn_count INTEGER,
+                checkpoint_ref TEXT,
+                checkpoint_status TEXT,
+                checkpoint_files_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE checkpoint_diff_blobs (
+                thread_id TEXT NOT NULL,
+                from_turn_count INTEGER NOT NULL,
+                to_turn_count INTEGER NOT NULL,
+                diff TEXT NOT NULL
+            );
+            CREATE TABLE provider_runtime_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                turn_id TEXT,
+                event_type TEXT NOT NULL,
+                event_json TEXT NOT NULL,
+                persisted_at TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn git_run(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn provider_test_repo() -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "synara-reads-provider-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git_run(&dir, &["init", "-q"]);
+        git_run(&dir, &["config", "user.email", "test@test"]);
+        git_run(&dir, &["config", "user.name", "Test"]);
+        git_run(&dir, &["config", "core.autocrlf", "false"]);
+        std::fs::write(dir.join("a.txt"), "before\n").unwrap();
+        std::fs::write(dir.join("ws.txt"), "hello world\n").unwrap();
+        git_run(&dir, &["add", "."]);
+        git_run(&dir, &["commit", "-q", "-m", "baseline"]);
+        dir
+    }
+
+    #[test]
+    fn turn_diff_prefers_valid_codex_provider_patch_event() {
+        let dir = provider_test_repo();
+        let thread_id = "thread-provider";
+        let turn_id = "turn-1";
+        let baseline = crate::checkpointing::ref_for_turn_start(thread_id, turn_id);
+        git_run(&dir, &["update-ref", &baseline, "HEAD"]);
+
+        std::fs::write(dir.join("a.txt"), "after\n").unwrap();
+        std::fs::write(dir.join("ws.txt"), "hello  world\n").unwrap();
+        let patch = git_run(&dir, &["diff", "--binary", "--full-index", &baseline]);
+        assert!(patch.contains("+after"), "{patch}");
+
+        let conn = turn_diff_fixture();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES ('p', ?1)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, project_id, working_directory) \
+             VALUES (?1, 'p', ?2)",
+            params![thread_id, dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, checkpoint_turn_count, checkpoint_ref, checkpoint_status) \
+             VALUES (?1, ?2, 1, 'provider-diff:evt-provider', 'missing')",
+            params![thread_id, turn_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO checkpoint_diff_blobs (thread_id, from_turn_count, to_turn_count, diff) \
+             VALUES (?1, 0, 1, 'stale stored blob')",
+            params![thread_id],
+        )
+        .unwrap();
+        let event = json!({
+            "type": "turn.diff.updated",
+            "eventId": "evt-provider",
+            "provider": "codex",
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "payload": {"unifiedDiff": patch},
+            "raw": {
+                "source": "codex.app-server.notification",
+                "method": "turn/diff/updated",
+                "payload": {"unifiedDiffBytes": patch.len()}
+            }
+        });
+        conn.execute(
+            "INSERT INTO provider_runtime_events \
+             (event_id, thread_id, turn_id, event_type, event_json) \
+             VALUES ('evt-provider', ?1, ?2, 'turn.diff.updated', ?3)",
+            params![thread_id, turn_id, event.to_string()],
+        )
+        .unwrap();
+
+        let index_before = std::fs::read(dir.join(".git").join("index")).unwrap();
+        let sensitive =
+            resolve_turn_diff(&conn, thread_id, 0, 1, false, false).unwrap();
+        assert!(sensitive.contains("+after"), "{sensitive}");
+        assert!(sensitive.contains("ws.txt"), "{sensitive}");
+        assert!(!sensitive.contains("stale stored blob"), "{sensitive}");
+
+        let ignored = resolve_turn_diff(&conn, thread_id, 0, 1, true, false).unwrap();
+        assert!(ignored.contains("+after"), "{ignored}");
+        assert!(!ignored.contains("ws.txt"), "{ignored}");
+        assert_eq!(
+            std::fs::read(dir.join(".git").join("index")).unwrap(),
+            index_before
+        );
+
+        for tampered in [
+            json!({
+                "type": "turn.diff.updated",
+                "eventId": "evt-provider",
+                "provider": "claudeAgent",
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "payload": {"unifiedDiff": patch},
+                "raw": {
+                    "source": "codex.app-server.notification",
+                    "method": "turn/diff/updated",
+                    "payload": {"unifiedDiffBytes": patch.len()}
+                }
+            }),
+            json!({
+                "type": "turn.diff.updated",
+                "eventId": "evt-provider",
+                "provider": "codex",
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "payload": {"unifiedDiff": patch},
+                "raw": {
+                    "source": "codex.app-server.notification",
+                    "method": "turn/diff/updated",
+                    "payload": {"unifiedDiffBytes": patch.len(), "synaraTruncated": true}
+                }
+            }),
+            json!({
+                "type": "turn.diff.updated",
+                "eventId": "evt-provider",
+                "provider": "codex",
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "payload": {"unifiedDiff": patch},
+                "raw": {
+                    "source": "codex.app-server.notification",
+                    "method": "turn/diff/updated",
+                    "payload": {"unifiedDiffBytes": patch.len() + 1}
+                }
+            }),
+        ] {
+            conn.execute(
+                "UPDATE provider_runtime_events SET event_json = ?1 WHERE event_id = 'evt-provider'",
+                params![tampered.to_string()],
+            )
+            .unwrap();
+            let error = resolve_turn_diff(&conn, thread_id, 0, 1, true, false).unwrap_err();
+            assert!(
+                error.0.contains("Checkpoint diff is not available yet for turn 1."),
+                "{error:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
