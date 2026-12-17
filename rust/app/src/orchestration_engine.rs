@@ -6461,14 +6461,54 @@ fn encode_persistable_provider_runtime_event(mut event: Value) -> Result<String,
     }
 }
 
-pub(crate) fn persist_provider_runtime_event_sync(
+/// Per-thread retention sweep over the durable runtime journal.
+///
+/// Upstream releases journal history through consumer cursors, keeping open
+/// turns and checkpoint-relevant rows. The Rust slice keeps a flat per-thread
+/// tail but must never delete a `turn.diff.updated` row that a live
+/// `provider-diff:<eventId>` checkpoint placeholder still points at, because
+/// that reference is how a running turn resolves its provider patch.
+fn prune_provider_runtime_events(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<usize, rusqlite::Error> {
+    conn.execute(
+        "DELETE FROM provider_runtime_events \
+         WHERE thread_id = ?1 AND sequence < ( \
+           SELECT MIN(sequence) FROM ( \
+             SELECT sequence FROM provider_runtime_events \
+             WHERE thread_id = ?1 ORDER BY sequence DESC LIMIT ?2)) \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM projection_turns AS turn \
+             WHERE turn.thread_id = provider_runtime_events.thread_id \
+               AND turn.checkpoint_ref = \
+                   'provider-diff:' || provider_runtime_events.event_id)",
+        params![thread_id, RUNTIME_EVENTS_RETENTION_PER_THREAD],
+    )
+}
+
+/// Single ordered durable append for provider runtime events.
+///
+/// Callers pass their own connection, so writes land on
+/// `provider_runtime_events.sequence` in the exact order the provider
+/// notifications were handled. That is the ordering guarantee the async
+/// forensics writer cannot give: its background thread may flush later than a
+/// synchronous neighbour. The row contract matches upstream
+/// `ProviderRuntimeEventRepository.append`: ingress compaction, size
+/// compaction, idempotent insert by `event_id`, conflict detection for a
+/// reused id, and a bounded retention sweep afterwards.
+///
+/// Returns the stored `sequence`; a duplicate id returns the sequence of the
+/// original row (SQLite may have burned an AUTOINCREMENT value on the ignored
+/// insert, so sequence gaps are valid).
+pub(crate) fn append_provider_runtime_event_ordered(
     conn: &Connection,
     event_id: &str,
     thread_id: &str,
     turn_id: Option<&str>,
     event_type: &str,
     event: Value,
-) -> Result<(), WsErr> {
+) -> Result<i64, WsErr> {
     let ingress_compacted = compact_provider_runtime_event_for_ingress(event);
     let serialized = encode_persistable_provider_runtime_event(ingress_compacted)?;
     let inserted = conn
@@ -6486,22 +6526,40 @@ pub(crate) fn persist_provider_runtime_event_sync(
             ],
         )
         .map_err(|e| err(format!("provider runtime event: {e}")))?;
-    if inserted == 0 {
-        let existing: Option<String> = conn
+    let sequence = if inserted == 0 {
+        let existing: Option<(i64, String)> = conn
             .query_row(
-                "SELECT event_json FROM provider_runtime_events WHERE event_id = ?1",
+                "SELECT sequence, event_json FROM provider_runtime_events WHERE event_id = ?1",
                 params![event_id],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()
             .map_err(|e| err(format!("provider runtime event conflict: {e}")))?;
-        if existing.as_deref() != Some(serialized.as_str()) {
+        let Some((sequence, existing_json)) = existing else {
+            // INSERT OR IGNORE also swallows CHECK violations; an ignored row
+            // that cannot be found is a persistence failure, not a no-op.
+            return Err(err(
+                "Provider runtime event was not persisted and no stored row matches its id.",
+            ));
+        };
+        if existing_json != serialized {
             return Err(err(format!(
                 "Provider event '{event_id}' was reused with different content."
             )));
         }
+        sequence
+    } else {
+        conn.query_row(
+            "SELECT sequence FROM provider_runtime_events WHERE event_id = ?1",
+            params![event_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|e| err(format!("provider runtime event sequence: {e}")))?
+    };
+    if sequence % RUNTIME_EVENTS_PRUNE_INTERVAL as i64 == 0 {
+        let _ = prune_provider_runtime_events(conn, thread_id);
     }
-    Ok(())
+    Ok(sequence)
 }
 
 struct RuntimeEventWrite {
@@ -6551,12 +6609,7 @@ fn runtime_event_sender() -> &'static std::sync::mpsc::SyncSender<RuntimeEventWr
                     );
                     writes_since_prune = writes_since_prune.wrapping_add(1);
                     if writes_since_prune % RUNTIME_EVENTS_PRUNE_INTERVAL == 0 {
-                        let _ = conn.execute(
-                            "DELETE FROM provider_runtime_events WHERE thread_id = ?1 AND sequence < \
-                             (SELECT MIN(sequence) FROM (SELECT sequence FROM provider_runtime_events \
-                              WHERE thread_id = ?1 ORDER BY sequence DESC LIMIT ?2))",
-                            rusqlite::params![item.thread_id, RUNTIME_EVENTS_RETENTION_PER_THREAD],
-                        );
+                        let _ = prune_provider_runtime_events(conn, &item.thread_id);
                     }
                 }
             });

@@ -1604,6 +1604,173 @@ pub(crate) fn codex_turn_diff_runtime_event(
     event
 }
 
+/// Ordering scope for the Codex runtime journal: one provider turn. Ordinals
+/// only have to be stable within a turn, and a provider turn is the unit that
+/// survives the active -> late notification handoff.
+fn codex_runtime_event_scope(thread_id: &str, provider_turn_id: &str, turn_id: &str) -> String {
+    let turn_key = if provider_turn_id.is_empty() {
+        turn_id
+    } else {
+        provider_turn_id
+    };
+    format!("{thread_id}:{turn_key}")
+}
+
+/// Arrival ordinals per Codex turn. Codex notifications carry no native id, so
+/// the journal identity is the turn scope plus the ordinal the runner observed
+/// that notification at. Replaying the same provider stream therefore reuses
+/// the same ids, which makes the durable append idempotent instead of
+/// duplicating rows with fresh random ids.
+static CODEX_RUNTIME_EVENT_ORDINALS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn next_codex_runtime_event_ordinal(scope: &str) -> u64 {
+    let mut ordinals = match CODEX_RUNTIME_EVENT_ORDINALS.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let next = ordinals.entry(scope.to_string()).or_insert(0);
+    let ordinal = *next;
+    *next += 1;
+    ordinal
+}
+
+fn codex_runtime_event_id(scope: &str, ordinal: u64) -> String {
+    format!("codex-rt:{scope}:{ordinal}")
+}
+
+fn clear_codex_runtime_event_ordinals(thread_id: &str) {
+    if let Ok(mut ordinals) = CODEX_RUNTIME_EVENT_ORDINALS.lock() {
+        let prefix = format!("{thread_id}:");
+        ordinals.retain(|scope, _| !scope.starts_with(prefix.as_str()));
+    }
+}
+
+/// Canonical durable envelope for one Codex runtime notification. Field naming
+/// follows the upstream `ProviderRuntimeEvent` contract (eventId, provider,
+/// threadId, turnId, type, payload, raw, providerRefs) so the journal is
+/// readable by the same diagnostics consumers as `turn.diff.updated`.
+#[allow(clippy::too_many_arguments)]
+fn codex_runtime_event_envelope(
+    event_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    provider_thread_id: &str,
+    provider_turn_id: &str,
+    method: &str,
+    params: &Value,
+    created_at: &str,
+) -> Value {
+    let mut event = json!({
+        "eventId": event_id,
+        "provider": "codex",
+        "threadId": thread_id,
+        "createdAt": created_at,
+        "type": method,
+        "payload": params,
+        "raw": {
+            "source": "codex.app-server.notification",
+            "method": method,
+        },
+    });
+    if !turn_id.is_empty() {
+        event["turnId"] = json!(turn_id);
+    }
+    if let Some(item_id) = params
+        .pointer("/item/id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        event["itemId"] = json!(item_id);
+    }
+    if let Some(request_id) = params
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        event["requestId"] = json!(request_id);
+    }
+    let mut provider_refs = serde_json::Map::new();
+    if !provider_thread_id.is_empty() {
+        provider_refs.insert(
+            "providerThreadId".to_string(),
+            json!(provider_thread_id),
+        );
+    }
+    if !provider_turn_id.is_empty() {
+        provider_refs.insert("providerTurnId".to_string(), json!(provider_turn_id));
+    }
+    if !provider_refs.is_empty() {
+        event["providerRefs"] = Value::Object(provider_refs);
+    }
+    event
+}
+
+/// Append one Codex runtime notification through the single ordered durable
+/// path. Callers must supply the connection the turn is already using: the
+/// insert order on that connection is the journal order. `created_at` is
+/// supplied by the caller so a retried notification keeps byte-identical
+/// content and the duplicate-id append stays a no-op instead of a conflict.
+#[allow(clippy::too_many_arguments)]
+fn persist_codex_runtime_event_with_identity(
+    conn: &Connection,
+    event_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    provider_thread_id: &str,
+    provider_turn_id: &str,
+    method: &str,
+    params: &Value,
+    created_at: &str,
+) -> Result<i64, WsErr> {
+    let event = codex_runtime_event_envelope(
+        event_id,
+        thread_id,
+        turn_id,
+        provider_thread_id,
+        provider_turn_id,
+        method,
+        params,
+        created_at,
+    );
+    crate::orchestration_engine::append_provider_runtime_event_ordered(
+        conn,
+        event_id,
+        thread_id,
+        (!turn_id.is_empty()).then_some(turn_id),
+        method,
+        event,
+    )
+}
+
+/// Persist a Codex notification under its stable per-turn identity and return
+/// that id (used by the checkpoint placeholder reference).
+#[allow(clippy::too_many_arguments)]
+fn persist_codex_runtime_event(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    provider_thread_id: &str,
+    provider_turn_id: &str,
+    method: &str,
+    params: &Value,
+) -> Result<String, WsErr> {
+    let scope = codex_runtime_event_scope(thread_id, provider_turn_id, turn_id);
+    let event_id = codex_runtime_event_id(&scope, next_codex_runtime_event_ordinal(&scope));
+    persist_codex_runtime_event_with_identity(
+        conn,
+        &event_id,
+        thread_id,
+        turn_id,
+        provider_thread_id,
+        provider_turn_id,
+        method,
+        params,
+        &iso_now_ms(),
+    )?;
+    Ok(event_id)
+}
+
 pub(crate) fn ingest_codex_turn_diff_notification(
     conn: &Connection,
     thread_id: &str,
@@ -1613,7 +1780,8 @@ pub(crate) fn ingest_codex_turn_diff_notification(
     params: &Value,
     root: Option<&std::path::Path>,
 ) -> Result<(), WsErr> {
-    let event_id = uuid_v4();
+    let scope = codex_runtime_event_scope(thread_id, provider_turn_id, turn_id);
+    let event_id = codex_runtime_event_id(&scope, next_codex_runtime_event_ordinal(&scope));
     let unified_diff = codex_turn_diff_text(params);
     let event = codex_turn_diff_runtime_event(
         &event_id,
@@ -1624,11 +1792,11 @@ pub(crate) fn ingest_codex_turn_diff_notification(
         &iso_now_ms(),
         &unified_diff,
     );
-    crate::orchestration_engine::persist_provider_runtime_event_sync(
+    crate::orchestration_engine::append_provider_runtime_event_ordered(
         conn,
         &event_id,
         thread_id,
-        Some(turn_id),
+        (!turn_id.is_empty()).then_some(turn_id),
         "turn.diff.updated",
         event,
     )?;
@@ -1673,6 +1841,7 @@ fn clear_late_codex_assistants_for_thread(thread_id: &str) {
     if let Ok(mut map) = LATE_CODEX_ASSISTANTS.lock() {
         map.remove(thread_id);
     }
+    clear_codex_runtime_event_ordinals(thread_id);
 }
 
 fn settle_late_codex_assistants_for_thread(
@@ -1918,16 +2087,28 @@ fn route_late_codex_notification(thread_id: &str, v: &Value) -> bool {
     let sequence = next_provider_runtime_sequence();
     match try_apply_codex_late_runtime_event(&conn, thread_id, method, params, sequence) {
         Ok(true) => {
-            let turn_id = LATE_CODEX_ASSISTANTS.lock().ok().and_then(|map| {
-                map.get(thread_id)
-                    .map(|entry| entry.tracker.turn_id().to_string())
+            let entry = LATE_CODEX_ASSISTANTS.lock().ok().and_then(|map| {
+                map.get(thread_id).map(|entry| {
+                    (
+                        entry.tracker.turn_id().to_string(),
+                        entry.provider_thread_id.clone(),
+                        entry.provider_turn_id.clone(),
+                    )
+                })
             });
-            crate::orchestration_engine::persist_runtime_event(
-                thread_id,
-                turn_id.as_deref(),
-                method,
-                params,
-            );
+            if let Some((turn_id, provider_thread_id, provider_turn_id)) = entry {
+                if let Err(error) = persist_codex_runtime_event(
+                    &conn,
+                    thread_id,
+                    &turn_id,
+                    &provider_thread_id,
+                    &provider_turn_id,
+                    method,
+                    params,
+                ) {
+                    eprintln!("codex_runner: late runtime journal failed: {}", error.0);
+                }
+            }
             true
         }
         Ok(false) => false,
@@ -3886,12 +4067,17 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         eprintln!("codex_runner: turn diff ingestion failed: {}", error.0);
                     }
                 } else {
-                    crate::orchestration_engine::persist_runtime_event(
+                    if let Err(error) = persist_codex_runtime_event(
+                        &conn,
                         thread_id,
-                        Some(&turn_id),
+                        &turn_id,
+                        &provider_thread_id,
+                        &provider_turn_id,
                         method,
                         params,
-                    );
+                    ) {
+                        eprintln!("codex_runner: runtime journal failed: {}", error.0);
+                    }
                 }
             }
             let owner = event_thread_id(&v);
@@ -4142,12 +4328,19 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             match try_apply_codex_late_runtime_event(
                 &conn, thread_id, method, params, sequence,
             ) {
-                Ok(true) => crate::orchestration_engine::persist_runtime_event(
-                    thread_id,
-                    Some(&turn_id),
-                    method,
-                    params,
-                ),
+                Ok(true) => {
+                    if let Err(error) = persist_codex_runtime_event(
+                        &conn,
+                        thread_id,
+                        &turn_id,
+                        &provider_thread_id,
+                        &provider_turn_id,
+                        method,
+                        params,
+                    ) {
+                        eprintln!("codex_runner: late runtime journal failed: {}", error.0);
+                    }
+                }
                 Ok(false) => {}
                 Err(error) => {
                     eprintln!("codex_runner: late assistant event failed: {}", error.0)
@@ -6547,5 +6740,400 @@ exec python3 '{}' \"$@\"
                 .len()
                 <= 64 * 1024
         );
+    }
+
+    fn journal_rows(conn: &rusqlite::Connection, thread_id: &str) -> Vec<(i64, String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT sequence, event_id, event_type FROM provider_runtime_events \
+                 WHERE thread_id = ?1 ORDER BY sequence ASC",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(params![thread_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        rows
+    }
+
+    fn journal_event(conn: &rusqlite::Connection, event_id: &str) -> Value {
+        let raw: String = conn
+            .query_row(
+                "SELECT event_json FROM provider_runtime_events WHERE event_id = ?1",
+                params![event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    fn journal_count(conn: &rusqlite::Connection, thread_id: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM provider_runtime_events WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn codex_runtime_journal_keeps_cross_type_arrival_order_and_stable_ids() {
+        let conn = turn_diff_ingestion_conn();
+        let thread = "thread-order";
+        let turn = "turn-order";
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, checkpoint_files_json) \
+             VALUES (?1, ?2, 'running', '2026-01-01T00:00:00.000Z', '[]')",
+            params![thread, turn],
+        )
+        .unwrap();
+
+        let first_id = super::persist_codex_runtime_event(
+            &conn,
+            thread,
+            turn,
+            "pthread-order",
+            "pturn-order",
+            "item/started",
+            &json!({"item": {"id": "item-1", "type": "commandExecution"}}),
+        )
+        .unwrap();
+        super::ingest_codex_turn_diff_notification(
+            &conn,
+            thread,
+            turn,
+            "pthread-order",
+            "pturn-order",
+            &json!({"unifiedDiff": "diff --git a/a.txt b/a.txt\n"}),
+            None,
+        )
+        .unwrap();
+        let last_id = super::persist_codex_runtime_event(
+            &conn,
+            thread,
+            turn,
+            "pthread-order",
+            "pturn-order",
+            "item/completed",
+            &json!({"item": {"id": "item-1"}}),
+        )
+        .unwrap();
+
+        // Ordinals are assigned strictly in arrival order across event types,
+        // including the synchronously persisted turn diff.
+        let scope = super::codex_runtime_event_scope(thread, "pturn-order", turn);
+        assert_eq!(first_id, format!("codex-rt:{scope}:0"));
+        assert_eq!(last_id, format!("codex-rt:{scope}:2"));
+
+        let rows = journal_rows(&conn, thread);
+        let types: Vec<&str> = rows.iter().map(|(_, _, t)| t.as_str()).collect();
+        assert_eq!(
+            types,
+            vec!["item/started", "turn.diff.updated", "item/completed"]
+        );
+        let sequences: Vec<i64> = rows.iter().map(|(s, _, _)| *s).collect();
+        assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]), "{sequences:?}");
+
+        let first = journal_event(&conn, &first_id);
+        assert_eq!(first["eventId"], first_id);
+        assert_eq!(first["provider"], "codex");
+        assert_eq!(first["threadId"], thread);
+        assert_eq!(first["turnId"], turn);
+        assert_eq!(first["type"], "item/started");
+        assert_eq!(first["itemId"], "item-1");
+        assert_eq!(
+            first["payload"]["item"]["type"],
+            json!("commandExecution")
+        );
+        assert_eq!(first["raw"]["source"], "codex.app-server.notification");
+        assert_eq!(first["raw"]["method"], "item/started");
+        assert_eq!(first["providerRefs"]["providerThreadId"], "pthread-order");
+        assert_eq!(first["providerRefs"]["providerTurnId"], "pturn-order");
+    }
+
+    #[test]
+    fn codex_runtime_journal_deduplicates_stable_ids_and_rejects_conflicts() {
+        let conn = turn_diff_ingestion_conn();
+        let thread = "thread-idem";
+        let event_id = "codex-rt:thread-idem:pturn-idem:0";
+        let params = json!({"delta": "hello"});
+        let created_at = "2026-01-01T00:00:00.000Z";
+
+        let first = super::persist_codex_runtime_event_with_identity(
+            &conn,
+            event_id,
+            thread,
+            "turn-idem",
+            "pthread-idem",
+            "pturn-idem",
+            "item/agentMessage/delta",
+            &params,
+            created_at,
+        )
+        .unwrap();
+        // A retried notification with the same id and content is a no-op that
+        // returns the original sequence.
+        let again = super::persist_codex_runtime_event_with_identity(
+            &conn,
+            event_id,
+            thread,
+            "turn-idem",
+            "pthread-idem",
+            "pturn-idem",
+            "item/agentMessage/delta",
+            &params,
+            created_at,
+        )
+        .unwrap();
+        assert_eq!(first, again);
+        assert_eq!(journal_count(&conn, thread), 1);
+
+        let conflict = super::persist_codex_runtime_event_with_identity(
+            &conn,
+            event_id,
+            thread,
+            "turn-idem",
+            "pthread-idem",
+            "pturn-idem",
+            "item/agentMessage/delta",
+            &json!({"delta": "different"}),
+            created_at,
+        )
+        .unwrap_err();
+        assert!(
+            conflict.0.contains("reused with different content"),
+            "{conflict:?}"
+        );
+        assert_eq!(journal_count(&conn, thread), 1);
+        assert_eq!(journal_event(&conn, event_id)["payload"]["delta"], "hello");
+    }
+
+    #[test]
+    fn codex_runtime_journal_compacts_oversized_events() {
+        let conn = turn_diff_ingestion_conn();
+        let thread = "thread-oversize";
+        let huge = "x".repeat(3 * 1024 * 1024);
+        let event_id = super::persist_codex_runtime_event(
+            &conn,
+            thread,
+            "turn-oversize",
+            "pthread-oversize",
+            "pturn-oversize",
+            "item/completed",
+            &json!({"item": {"id": "item-huge"}, "output": huge}),
+        )
+        .unwrap();
+
+        let raw: String = conn
+            .query_row(
+                "SELECT event_json FROM provider_runtime_events WHERE event_id = ?1",
+                params![event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(raw.len() <= 2 * 1024 * 1024, "{}", raw.len());
+        let event = journal_event(&conn, &event_id);
+        assert!(
+            event["payload"]["output"].as_str().unwrap().len() <= 64 * 1024,
+            "payload string leaf must be shrunk"
+        );
+        assert_eq!(event["raw"]["payload"]["synaraTruncated"], json!(true));
+        assert_eq!(
+            event["raw"]["payload"]["reason"],
+            json!("provider runtime event exceeded the durable journal size limit")
+        );
+        // Structural fields survive compaction.
+        assert_eq!(event["payload"]["item"]["id"], "item-huge");
+        assert_eq!(event["eventId"], event_id);
+    }
+
+    #[test]
+    fn codex_runtime_journal_preserves_active_then_late_order() {
+        let conn = turn_diff_ingestion_conn();
+        let thread = "thread-late";
+        let turn = "turn-late";
+        let provider_turn = "pturn-late";
+
+        let active: Vec<String> = ["item/started", "item/updated"]
+            .iter()
+            .map(|method| {
+                super::persist_codex_runtime_event(
+                    &conn,
+                    thread,
+                    turn,
+                    "pthread-late",
+                    provider_turn,
+                    method,
+                    &json!({"method": method}),
+                )
+                .unwrap()
+            })
+            .collect();
+        // Notifications drained after the terminal event continue the same
+        // per-turn ordinals, so their ids never collide with active events.
+        let late: Vec<String> = ["item/completed", "turn/completed"]
+            .iter()
+            .map(|method| {
+                super::persist_codex_runtime_event(
+                    &conn,
+                    thread,
+                    turn,
+                    "pthread-late",
+                    provider_turn,
+                    method,
+                    &json!({"method": method}),
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let scope = super::codex_runtime_event_scope(thread, provider_turn, turn);
+        assert_eq!(active[0], format!("codex-rt:{scope}:0"));
+        assert_eq!(active[1], format!("codex-rt:{scope}:1"));
+        assert_eq!(late[0], format!("codex-rt:{scope}:2"));
+        assert_eq!(late[1], format!("codex-rt:{scope}:3"));
+
+        let rows = journal_rows(&conn, thread);
+        let ordered_ids: Vec<&str> = rows.iter().map(|(_, id, _)| id.as_str()).collect();
+        assert_eq!(
+            ordered_ids,
+            active
+                .iter()
+                .chain(late.iter())
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        let sequences: Vec<i64> = rows.iter().map(|(s, _, _)| *s).collect();
+        assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]), "{sequences:?}");
+
+        // A different turn interleaved between active and late must not move
+        // either turn's rows or reuse its ids.
+        let other = super::persist_codex_runtime_event(
+            &conn,
+            "thread-late-other",
+            "turn-other",
+            "pthread-other",
+            "pturn-other",
+            "item/started",
+            &json!({}),
+        )
+        .unwrap();
+        assert!(other.starts_with("codex-rt:thread-late-other:"));
+        let late_after_interleave = super::persist_codex_runtime_event(
+            &conn,
+            thread,
+            turn,
+            "pthread-late",
+            provider_turn,
+            "turn/diff/updated-adjacent",
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            late_after_interleave,
+            format!("codex-rt:{scope}:4")
+        );
+        let rows_after = journal_rows(&conn, thread);
+        assert_eq!(rows_after.len(), 5);
+        assert_eq!(rows_after[4].1, late_after_interleave);
+    }
+
+    #[test]
+    fn codex_runtime_journal_retention_keeps_checkpoint_placeholder_resolvable() {
+        let conn = turn_diff_ingestion_conn();
+        let thread = "thread-retain";
+        let turn = "turn-retain";
+        let provider_turn = "pturn-retain";
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, checkpoint_files_json) \
+             VALUES (?1, ?2, 'running', '2026-01-01T00:00:00.000Z', '[]')",
+            params![thread, turn],
+        )
+        .unwrap();
+        super::ingest_codex_turn_diff_notification(
+            &conn,
+            thread,
+            turn,
+            "pthread-retain",
+            provider_turn,
+            &json!({"unifiedDiff": "diff --git a/a.txt b/a.txt\n"}),
+            None,
+        )
+        .unwrap();
+        let placeholder_ref: String = conn
+            .query_row(
+                "SELECT checkpoint_ref FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2",
+                params![thread, turn],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let diff_event_id = placeholder_ref
+            .strip_prefix("provider-diff:")
+            .expect("provider diff placeholder")
+            .to_string();
+        let scope = super::codex_runtime_event_scope(thread, provider_turn, turn);
+        let early_event_id = format!("codex-rt:{scope}:1");
+
+        // Enough events to cross the per-thread cap several times. Retention
+        // runs on the ordered path itself, so no background flush is involved.
+        for index in 0..5_184 {
+            super::persist_codex_runtime_event(
+                &conn,
+                thread,
+                turn,
+                "pthread-retain",
+                provider_turn,
+                "item/updated",
+                &json!({"index": index}),
+            )
+            .unwrap();
+        }
+
+        let retained = journal_count(&conn, thread);
+        assert!(
+            retained <= 5_000 + 64,
+            "retention must bound the thread tail, got {retained}"
+        );
+        // Old ordinary rows were reclaimed...
+        let early_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM provider_runtime_events WHERE event_id = ?1",
+                params![early_event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(early_exists, 0, "unreferenced old event must be pruned");
+        // ...but the event a live checkpoint placeholder points at survives,
+        // so the placeholder reference stays resolvable.
+        let referenced_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM provider_runtime_events WHERE event_id = ?1",
+                params![diff_event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            referenced_exists, 1,
+            "checkpoint placeholder event must be retained"
+        );
+        let resolved: String = conn
+            .query_row(
+                "SELECT event_json FROM provider_runtime_events WHERE event_id = ?1",
+                params![diff_event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let resolved: Value = serde_json::from_str(&resolved).unwrap();
+        assert_eq!(resolved["type"], "turn.diff.updated");
+        assert_eq!(resolved["eventId"], diff_event_id);
     }
 }
