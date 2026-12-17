@@ -19,6 +19,7 @@ fn err(msg: impl Into<String>) -> WsErr {
     WsErr(msg.into(), Some("LOCAL_SERVERS"))
 }
 
+#[derive(Clone)]
 struct Proc {
     command: String,
     addresses: Vec<(String, u32, &'static str)>,
@@ -1206,18 +1207,57 @@ fn enrich_page_titles_with(
     }
 }
 
-pub fn list_local_servers() -> Result<Value, WsErr> {
-    // Upstream reads listeners only through `lsof`/`ps`, which do not exist on
-    // Windows; the monitor is inert there rather than guessing from netstat.
-    if cfg!(windows) {
-        return Ok(json!({ "generatedAt": iso_now(), "servers": [] }));
+/// A classified local-server row, shared by `listLocalServers` and stop
+/// revalidation so stop cannot signal a pid/port pair that listing would have
+/// excluded (ignored daemons, app internals, generic non-dev port holders).
+/// Mirrors upstream `toServerProcess` / `buildLocalServerProcesses`.
+struct LocalServerRow {
+    id: String,
+    pid: u32,
+    ppid: Option<u32>,
+    command: String,
+    display_name: &'static str,
+    public_args: String,
+    ports: Vec<u32>,
+    addresses: Vec<Value>,
+    candidate_urls: Vec<String>,
+    detection_args: String,
+    cwd: Option<String>,
+    is_stoppable: bool,
+}
+
+impl LocalServerRow {
+    fn to_json(&self) -> Value {
+        let mut entry = json!({
+            "id": self.id.clone(),
+            "pid": self.pid,
+            "command": self.command.clone(),
+            "displayName": self.display_name,
+            "args": self.public_args.clone(),
+            "ports": self.ports.clone(),
+            "addresses": self.addresses.clone(),
+        });
+        apply_stoppability_fields(&mut entry, self.is_stoppable);
+        if let Some(ppid) = self.ppid.filter(|ppid| *ppid > 0) {
+            entry["ppid"] = json!(ppid);
+        }
+        if let Some(cwd) = &self.cwd {
+            entry["cwd"] = json!(cwd);
+        }
+        entry
     }
-    let self_pid = std::process::id();
-    let listener_map = listeners();
-    let listener_pids: Vec<u32> = listener_map.keys().copied().collect();
-    let table = ProcTable::load(&listener_pids);
-    let mut servers = Vec::new();
-    let mut probe_targets: Vec<PageTitleProbeTarget> = Vec::new();
+}
+
+fn build_local_server_rows_with<F>(
+    self_pid: u32,
+    listener_map: BTreeMap<u32, Proc>,
+    table: &ProcTable,
+    is_signalable: F,
+) -> Vec<LocalServerRow>
+where
+    F: Fn(u32) -> bool,
+{
+    let mut rows = Vec::new();
     for (pid, proc_) in listener_map {
         if pid == self_pid || proc_.addresses.is_empty() {
             continue;
@@ -1280,37 +1320,106 @@ pub fn list_local_servers() -> Result<Value, WsErr> {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let is_stoppable = is_process_signalable(pid);
-        let mut entry = json!({
-            "id": id,
-            "pid": pid,
-            "command": proc_.command,
-            "displayName": display_name,
-            "args": public_args,
-            "ports": ports,
-            "addresses": addresses,
+        let is_stoppable = is_signalable(pid);
+        rows.push(LocalServerRow {
+            id,
+            pid,
+            ppid,
+            command: proc_.command,
+            display_name,
+            public_args,
+            ports,
+            addresses,
+            candidate_urls,
+            detection_args,
+            cwd,
+            is_stoppable,
         });
-        apply_stoppability_fields(&mut entry, is_stoppable);
-        if let Some(ppid) = ppid.filter(|ppid| *ppid > 0) {
-            entry["ppid"] = json!(ppid);
-        }
-        if let Some(cwd) = cwd {
-            entry["cwd"] = json!(cwd);
-        }
-        let server_index = servers.len();
-        servers.push(entry);
-        if !candidate_urls.is_empty()
-            && allows_page_title_probe(&proc_.command, display_name, &detection_args)
+    }
+    rows
+}
+
+fn build_local_server_rows() -> Vec<LocalServerRow> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    let self_pid = std::process::id();
+    let listener_map = listeners();
+    let listener_pids: Vec<u32> = listener_map.keys().copied().collect();
+    let table = ProcTable::load(&listener_pids);
+    build_local_server_rows_with(self_pid, listener_map, &table, is_process_signalable)
+}
+
+fn find_local_server_row<'a>(
+    rows: &'a [LocalServerRow],
+    pid: u32,
+    port: u32,
+) -> Option<&'a LocalServerRow> {
+    rows.iter()
+        .find(|row| row.pid == pid && row.ports.contains(&port))
+}
+
+pub fn list_local_servers() -> Result<Value, WsErr> {
+    // Upstream reads listeners only through `lsof`/`ps`, which do not exist on
+    // Windows; the monitor is inert there rather than guessing from netstat.
+    if cfg!(windows) {
+        return Ok(json!({ "generatedAt": iso_now(), "servers": [] }));
+    }
+    let rows = build_local_server_rows();
+    let mut servers = Vec::with_capacity(rows.len());
+    let mut probe_targets: Vec<PageTitleProbeTarget> = Vec::new();
+    for (server_index, row) in rows.iter().enumerate() {
+        if !row.candidate_urls.is_empty()
+            && allows_page_title_probe(&row.command, row.display_name, &row.detection_args)
         {
             probe_targets.push(PageTitleProbeTarget {
                 server_index,
-                urls: candidate_urls,
+                urls: row.candidate_urls.clone(),
             });
         }
+        servers.push(row.to_json());
     }
     let fetch: &(dyn Fn(&str) -> Option<String> + Sync) = &fetch_page_title_from_url;
     enrich_page_titles_with(&mut servers, &probe_targets, fetch);
     Ok(json!({ "generatedAt": iso_now(), "servers": servers }))
+}
+
+/// Core stop pipeline shared by the RPC handler and focused tests. Mirrors
+/// upstream `stopLocalServer` with a prevalidated target: reuse the classified
+/// row's ppid/cwd for tracked reconciliation instead of recomputing a divergent
+/// listener target.
+fn stop_local_server_target_with<Signal, Reconcile, Settle, Alive>(
+    pid: u32,
+    target: Option<&LocalServerRow>,
+    signal: Signal,
+    reconcile: Reconcile,
+    settle: Settle,
+    alive: Alive,
+) -> Value
+where
+    Signal: FnOnce(u32) -> Result<(), String>,
+    Reconcile: FnOnce(u32, Option<u32>, Option<&str>),
+    Settle: FnOnce(),
+    Alive: FnOnce(u32) -> bool,
+{
+    let Some(target) = target else {
+        return stop_result(pid, false, STOP_STALE_MESSAGE);
+    };
+    if !target.is_stoppable {
+        return stop_result(
+            pid,
+            false,
+            unstoppable_stop_message(Some(STOP_DISABLED_SIGNAL_MESSAGE)),
+        );
+    }
+    let signal_result = signal(pid);
+    reconcile(pid, target.ppid, target.cwd.as_deref());
+    if let Err(message) = signal_result {
+        return stop_result(pid, false, message);
+    }
+    settle();
+    let still_alive = alive(pid);
+    stop_result(pid, !still_alive, settle_message(still_alive))
 }
 
 pub fn stop_local_server(payload: &Value) -> Result<Value, WsErr> {
@@ -1332,61 +1441,44 @@ pub fn stop_local_server(payload: &Value) -> Result<Value, WsErr> {
     if cfg!(windows) {
         return Ok(stop_result(pid, false, STOP_STALE_MESSAGE));
     }
-    // Only kill when the pid actually owns the advertised port.
-    let listeners_map = listeners();
-    let Some(target) = listeners_map.get(&pid) else {
-        return Ok(stop_result(pid, false, STOP_STALE_MESSAGE));
-    };
-    if !target.addresses.iter().any(|a| a.1 == port) {
-        return Ok(stop_result(pid, false, STOP_STALE_MESSAGE));
-    }
-    if !is_process_signalable(pid) {
-        return Ok(stop_result(
-            pid,
-            false,
-            unstoppable_stop_message(Some(STOP_DISABLED_SIGNAL_MESSAGE)),
-        ));
-    }
-    // Capture the listener identity before signaling. Upstream
-    // `stopLocalServerAndTrackedProjectRun` reconciles a tracked project dev
-    // server after the port owner is stopped, matching it by pid lineage or cwd
-    // containment (`localServerMatchesRun`). Resolve cwd across the lineage so a
-    // generic port-holding child still matches its dev-tool parent's directory.
-    // On Windows no listener is detected here, so this path never signals
-    // arbitrary processes.
-    let table = ProcTable::load(&[pid]);
-    let ppid = table.info(pid).0;
-    let cwd = table.cwd_with_lineage(pid);
-    let signal_result = send_sigterm(pid);
-    crate::projects_devserver::stop_tracked_dev_server_for_local_server(pid, ppid, cwd.as_deref());
-    if let Err(message) = signal_result {
-        return Ok(stop_result(pid, false, message));
-    }
-    std::thread::sleep(Duration::from_millis(STOP_SIGNAL_SETTLE_MS));
-    let still_alive = is_process_alive(pid);
-    Ok(stop_result(
+    // Revalidate against the same classified rows that `listLocalServers`
+    // produces, so ignored/non-dev raw port holders cannot be signaled merely
+    // because they own the port.
+    let rows = build_local_server_rows();
+    let target = find_local_server_row(&rows, pid, port);
+    Ok(stop_local_server_target_with(
         pid,
-        !still_alive,
-        settle_message(still_alive),
+        target,
+        send_sigterm,
+        |pid, ppid, cwd| {
+            crate::projects_devserver::stop_tracked_dev_server_for_local_server(
+                pid, ppid, cwd,
+            );
+        },
+        || std::thread::sleep(Duration::from_millis(STOP_SIGNAL_SETTLE_MS)),
+        is_process_alive,
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        PageTitleCache, ProcTable, address_url, allows_page_title_probe, apply_stoppability_fields,
+        LocalServerRow, PageTitleCache, Proc, ProcTable, STOP_SIGNAL_SETTLE_MS,
+        STOP_SIGNAL_SENT_MESSAGE, STOP_STALE_MESSAGE, STOP_STOPPED_MESSAGE, address_url,
+        allows_page_title_probe, apply_stoppability_fields, build_local_server_rows_with,
         candidate_page_title_urls, detect_dev_server_kind_from_text,
-        extract_local_server_page_title, fetch_page_title_from_url, first_resolved_page_title,
-        is_ignored_local_server_process, is_local_page_title_host, is_local_page_title_probe_url,
-        map_indices_with_concurrency, normalize_command_name, normalize_page_title,
-        parse_lsof_cwd_output, parse_process_info, public_local_server_args,
-        read_process_info_with_ancestors_with, resolve_local_page_title_redirect,
-        resolve_page_title_from_url, settle_message, signal_failure_message, stop_local_server,
-        tokenize_command_line, unstoppable_stop_message, STOP_SIGNAL_SETTLE_MS,
-        STOP_SIGNAL_SENT_MESSAGE, STOP_STALE_MESSAGE, STOP_STOPPED_MESSAGE,
+        extract_local_server_page_title, fetch_page_title_from_url, find_local_server_row,
+        first_resolved_page_title, is_ignored_local_server_process, is_local_page_title_host,
+        is_local_page_title_probe_url, map_indices_with_concurrency, normalize_command_name,
+        normalize_page_title, parse_lsof_cwd_output, parse_process_info,
+        public_local_server_args, read_process_info_with_ancestors_with,
+        resolve_local_page_title_redirect, resolve_page_title_from_url, settle_message,
+        signal_failure_message, stop_local_server, stop_local_server_target_with,
+        tokenize_command_line, unstoppable_stop_message,
     };
     use serde_json::json;
-    use std::collections::HashMap;
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, HashMap};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2151,5 +2243,213 @@ mod tests {
         assert_eq!(result["pid"], json!(u32::MAX));
         assert_eq!(result["stopped"], json!(false));
         assert_eq!(result["message"], json!("That local server is no longer running."));
+    }
+
+    fn listener_proc(command: &str, addresses: &[(&str, u32, &'static str)]) -> Proc {
+        Proc {
+            command: command.to_string(),
+            addresses: addresses
+                .iter()
+                .map(|(host, port, family)| (host.to_string(), *port, *family))
+                .collect(),
+        }
+    }
+
+    fn row_factory(pid: u32, port: u32) -> LocalServerRow {
+        LocalServerRow {
+            id: format!("{pid}:{port}"),
+            pid,
+            ppid: Some(pid.saturating_sub(1)),
+            command: "node".to_string(),
+            display_name: "Vite",
+            public_args: "node /repo/node_modules/.bin/vite".to_string(),
+            ports: vec![port],
+            addresses: vec![json!({
+                "host": "127.0.0.1",
+                "port": port,
+                "family": "tcp4",
+                "url": format!("http://127.0.0.1:{port}"),
+            })],
+            candidate_urls: vec![format!("http://127.0.0.1:{port}")],
+            detection_args: "node /repo/node_modules/.bin/vite".to_string(),
+            cwd: Some("/repo/app".to_string()),
+            is_stoppable: true,
+        }
+    }
+
+    #[test]
+    fn classified_rows_are_stoppable_and_excluded_raw_listeners_are_not() {
+        let mut listener_map = BTreeMap::new();
+        listener_map.insert(
+            100,
+            listener_proc("node", &[("127.0.0.1", 5173, "tcp4")]),
+        );
+        listener_map.insert(
+            200,
+            listener_proc("postgres", &[("127.0.0.1", 5432, "tcp4")]),
+        );
+        listener_map.insert(
+            300,
+            listener_proc("node", &[("127.0.0.1", 3000, "tcp4")]),
+        );
+        let info = parse_process_info(
+            "100 1 node /repo/node_modules/.bin/vite\n\
+             200 1 postgres -D /data\n\
+             300 1 node server.js\n",
+        );
+        let table = ProcTable {
+            info,
+            cwds: HashMap::new(),
+        };
+
+        let rows = build_local_server_rows_with(999, listener_map.clone(), &table, |_| true);
+        assert_eq!(rows.len(), 1, "only the classified dev server is a row");
+        assert_eq!(rows[0].pid, 100);
+        assert_eq!(rows[0].ports, vec![5173]);
+        assert!(rows[0].is_stoppable);
+        assert_eq!(rows[0].display_name, "Vite");
+
+        // The classified row is a stoppable stop target.
+        let target = find_local_server_row(&rows, 100, 5173).expect("classified target");
+        assert!(target.is_stoppable);
+
+        // Raw listeners excluded by classification are not stop targets even
+        // though they own the advertised port.
+        assert!(
+            find_local_server_row(&rows, 200, 5432).is_none(),
+            "ignored postgres listener must not be stoppable"
+        );
+        assert!(
+            find_local_server_row(&rows, 300, 3000).is_none(),
+            "generic non-dev node listener must not be stoppable"
+        );
+
+        let unstoppable = build_local_server_rows_with(999, listener_map, &table, |_| false);
+        assert!(!unstoppable[0].is_stoppable, "signalability flows from the row");
+    }
+
+    #[test]
+    fn stale_and_excluded_targets_report_exact_stale_message_without_signaling() {
+        let signaled = Cell::new(false);
+        let reconciled = Cell::new(false);
+
+        // `None` models both a stale row and a raw listener excluded by
+        // classification (find_local_server_row returns None for both).
+        let result = stop_local_server_target_with(
+            4242,
+            None,
+            |_| {
+                signaled.set(true);
+                Ok(())
+            },
+            |_, _, _| reconciled.set(true),
+            || panic!("settle must not run for a stale target"),
+            |_| panic!("alive probe must not run for a stale target"),
+        );
+
+        assert!(!signaled.get(), "excluded/stale target must not be signaled");
+        assert!(!reconciled.get());
+        assert_eq!(result["pid"], json!(4242));
+        assert_eq!(result["stopped"], json!(false));
+        assert_eq!(result["message"], json!(STOP_STALE_MESSAGE));
+    }
+
+    #[test]
+    fn unstoppable_row_reports_disabled_message_without_signaling() {
+        let mut row = row_factory(700, 5173);
+        row.is_stoppable = false;
+        let result = stop_local_server_target_with(
+            700,
+            Some(&row),
+            |_| panic!("unstoppable target must not be signaled"),
+            |_, _, _| panic!("unstoppable target must not reconcile a tracked run"),
+            || panic!("settle must not run"),
+            |_| panic!("alive probe must not run"),
+        );
+        assert_eq!(result["stopped"], json!(false));
+        assert_eq!(
+            result["message"],
+            json!("Synara cannot signal this process.")
+        );
+    }
+
+    #[test]
+    fn tracked_reconciliation_reuses_the_classified_row_target() {
+        // A generic child listener that inherits a dev-tool parent's lineage and
+        // cwd: the builder resolves ppid/cwd from lineage, and stop must hand
+        // that same classified target to tracked-run reconciliation rather than
+        // recomputing it.
+        let mut listener_map = BTreeMap::new();
+        listener_map.insert(
+            100,
+            listener_proc("node", &[("127.0.0.1", 5173, "tcp4")]),
+        );
+        let info = parse_process_info(
+            "100 456 node generic-listener.js\n\
+             456 1 node /repo/node_modules/.bin/vite\n",
+        );
+        let cwds = parse_lsof_cwd_output("p456\nn/repo/app\n");
+        let table = ProcTable { info, cwds };
+        let rows = build_local_server_rows_with(999, listener_map, &table, |_| true);
+        assert_eq!(rows.len(), 1);
+        let target = find_local_server_row(&rows, 100, 5173).expect("classified target");
+        assert_eq!(target.ppid, Some(456));
+        assert_eq!(target.cwd.as_deref(), Some("/repo/app"));
+
+        let signaled = Cell::new(false);
+        let reconciled: std::cell::RefCell<Option<(u32, Option<u32>, Option<String>)>> =
+            std::cell::RefCell::new(None);
+        let settled = Cell::new(false);
+        let result = stop_local_server_target_with(
+            100,
+            Some(target),
+            |pid| {
+                signaled.set(pid == 100);
+                Ok(())
+            },
+            |pid, ppid, cwd| {
+                *reconciled.borrow_mut() = Some((pid, ppid, cwd.map(str::to_string)));
+            },
+            || settled.set(true),
+            |_| false,
+        );
+
+        assert!(signaled.get());
+        assert!(settled.get());
+        assert_eq!(
+            reconciled.borrow().clone(),
+            Some((100, Some(456), Some("/repo/app".to_string()))),
+            "reconciliation must use the classified row's ppid/cwd"
+        );
+        assert_eq!(result["stopped"], json!(true));
+        assert_eq!(result["message"], json!(STOP_STOPPED_MESSAGE));
+    }
+
+    #[test]
+    fn stop_target_reports_signal_failure_and_keeps_settle_messages() {
+        let row = row_factory(800, 5173);
+        let reconciled = Cell::new(false);
+        let result = stop_local_server_target_with(
+            800,
+            Some(&row),
+            |_| Err("kill: (800) - No such process".to_string()),
+            |_, _, _| reconciled.set(true),
+            || panic!("settle must not run after signal failure"),
+            |_| panic!("alive probe must not run after signal failure"),
+        );
+        assert!(reconciled.get(), "reconciliation still runs like upstream");
+        assert_eq!(result["stopped"], json!(false));
+        assert_eq!(result["message"], json!("kill: (800) - No such process"));
+
+        let alive = stop_local_server_target_with(
+            800,
+            Some(&row),
+            |_| Ok(()),
+            |_, _, _| {},
+            || {},
+            |_| true,
+        );
+        assert_eq!(alive["stopped"], json!(false));
+        assert_eq!(alive["message"], json!(STOP_SIGNAL_SENT_MESSAGE));
     }
 }
