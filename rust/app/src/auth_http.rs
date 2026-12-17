@@ -20,6 +20,12 @@ use crate::orchestration_engine::{open_state_rw, uuid_v4};
 const PAIRING_TOKEN_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const PAIRING_TOKEN_LENGTH: usize = 12;
 
+/// Upstream `AUTH_JSON_BODY_MAX_BYTES`: every auth JSON body is capped at
+/// 16 KiB before decoding, whether the length is declared or streamed.
+const AUTH_JSON_BODY_MAX_BYTES: usize = 16 * 1024;
+const REQUEST_BODY_TOO_LARGE_ERROR: &str = "Request body too large.";
+const INVALID_BOOTSTRAP_PAYLOAD_ERROR: &str = "Invalid bootstrap payload.";
+
 fn now_iso() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -176,6 +182,47 @@ fn owner_manage_network_access_rejection(session: &AuthenticatedSession) -> Opti
 
 fn invalid_payload_response(message: &str) -> Response {
     json_response(StatusCode::BAD_REQUEST, json!({ "error": message }))
+}
+
+fn body_too_large_response() -> Response {
+    json_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        json!({ "error": REQUEST_BODY_TOO_LARGE_ERROR }),
+    )
+}
+
+/// Upstream `readEffectJson`: reject a declared `content-length` above the
+/// auth cap before reading, then treat a buffered body above the cap the same
+/// way (covers absent or chunked length).
+fn auth_json_body_exceeds_limit(headers: &HeaderMap, body: &[u8]) -> bool {
+    let declared_exceeds = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .is_some_and(|length| length.is_finite() && length > AUTH_JSON_BODY_MAX_BYTES as f64);
+    declared_exceeds || body.len() > AUTH_JSON_BODY_MAX_BYTES
+}
+
+/// Upstream `decodeBootstrapInput`: a JSON object with one trimmed,
+/// non-empty `credential` string. Anything else is `Invalid bootstrap
+/// payload.`; only a well-formed credential that fails the exchange is
+/// `Invalid bootstrap credential.`.
+fn read_bootstrap_credential(headers: &HeaderMap, body: &[u8]) -> Result<String, Response> {
+    if auth_json_body_exceeds_limit(headers, body) {
+        return Err(body_too_large_response());
+    }
+    let payload: Value = serde_json::from_slice(body)
+        .map_err(|_| invalid_payload_response(INVALID_BOOTSTRAP_PAYLOAD_ERROR))?;
+    if !payload.is_object() {
+        return Err(invalid_payload_response(INVALID_BOOTSTRAP_PAYLOAD_ERROR));
+    }
+    let credential = payload
+        .get("credential")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| invalid_payload_response(INVALID_BOOTSTRAP_PAYLOAD_ERROR))?;
+    Ok(credential.to_uppercase())
 }
 
 fn trimmed_non_empty_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -344,19 +391,10 @@ pub fn seed_bootstrap_credential() {
 }
 
 pub async fn bootstrap(headers: HeaderMap, body: Bytes) -> Response {
-    let payload: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-    let credential = payload
-        .get("credential")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_uppercase();
-    if credential.is_empty() {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"error": "Invalid bootstrap credential."}),
-        );
-    }
+    let credential = match read_bootstrap_credential(&headers, &body) {
+        Ok(credential) => credential,
+        Err(response) => return response,
+    };
     let Ok(conn) = open_state_rw() else {
         return json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -734,19 +772,10 @@ pub async fn clients_revoke(headers: HeaderMap, body: Bytes) -> Response {
 /// Bearer bootstrap variant: same exchange, but the session token travels in
 /// the JSON body instead of a cookie — for non-browser clients.
 pub async fn bootstrap_bearer(headers: HeaderMap, body: Bytes) -> Response {
-    let payload: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-    let credential = payload
-        .get("credential")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_uppercase();
-    if credential.is_empty() {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"error": "Invalid bootstrap credential."}),
-        );
-    }
+    let credential = match read_bootstrap_credential(&headers, &body) {
+        Ok(credential) => credential,
+        Err(response) => return response,
+    };
     let Ok(conn) = open_state_rw() else {
         return json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1699,5 +1728,219 @@ mod tests {
         assert_eq!(rows[1]["current"], false);
 
         let _ = client_token;
+    }
+
+    fn insert_active_link(credential: &str, method: &str, access_origin: &str) {
+        let conn = open_state_rw().unwrap();
+        conn.execute(
+            "INSERT INTO auth_pairing_links (id, credential, method, role, subject, label, created_at, expires_at, access_origin) VALUES (?1,?2,?3,'client','one-time-token',NULL,?4,?5,?6)",
+            params![uuid_v4(), credential, method, now_iso(), iso_plus_ms(60 * 60 * 1000), access_origin],
+        )
+        .unwrap();
+    }
+
+    fn auth_session_count() -> i64 {
+        open_state_rw()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM auth_sessions", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    async fn assert_invalid_bootstrap_payload(response: Response, label: &str) {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{label}");
+        assert_eq!(
+            response_json(response).await,
+            json!({ "error": INVALID_BOOTSTRAP_PAYLOAD_ERROR }),
+            "{label}"
+        );
+    }
+
+    async fn assert_invalid_bootstrap_credential(response: Response, label: &str) {
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{label}");
+        assert_eq!(
+            response_json(response).await,
+            json!({ "error": "Invalid bootstrap credential." }),
+            "{label}"
+        );
+    }
+
+    async fn assert_body_too_large(response: Response, label: &str) {
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{label}");
+        assert_eq!(
+            response_json(response).await,
+            json!({ "error": REQUEST_BODY_TOO_LARGE_ERROR }),
+            "{label}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_and_bearer_payload_validation_matches_upstream_schema() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-bootstrap-payload");
+        let baseline = auth_session_count();
+
+        for raw in [
+            "",
+            "{",
+            "tru",
+            "null",
+            "[]",
+            "\"VALIDTOKEN12\"",
+            "5",
+            "{}",
+            r#"{"credential":null}"#,
+            r#"{"credential":5}"#,
+            r#"{"credential":[]}"#,
+            r#"{"credential":{}}"#,
+            r#"{"credential":true}"#,
+            r#"{"credential":"   "}"#,
+        ] {
+            let response = bootstrap(HeaderMap::new(), Bytes::from(raw)).await;
+            assert_invalid_bootstrap_payload(response, raw).await;
+            let response = bootstrap_bearer(HeaderMap::new(), Bytes::from(raw)).await;
+            assert_invalid_bootstrap_payload(response, raw).await;
+        }
+        assert_eq!(auth_session_count(), baseline, "invalid payloads must not issue sessions");
+
+        for credential in ["UNKNOWNTOKEN", "validtoken12"] {
+            let body = json!({ "credential": credential }).to_string();
+            let response = bootstrap(HeaderMap::new(), Bytes::from(body.clone())).await;
+            assert_invalid_bootstrap_credential(response, credential).await;
+            let response = bootstrap_bearer(HeaderMap::new(), Bytes::from(body)).await;
+            assert_invalid_bootstrap_credential(response, credential).await;
+        }
+        assert_eq!(auth_session_count(), baseline, "unknown credentials must not issue sessions");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_and_bearer_reject_oversized_json_bodies_before_exchange() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-bootstrap-oversize");
+        let baseline = auth_session_count();
+        let valid_credential = "OVERSIZETOKN";
+        insert_active_link(valid_credential, "browser-session-cookie", "local");
+        let oversized_body =
+            json!({ "credential": "x".repeat(AUTH_JSON_BODY_MAX_BYTES) }).to_string();
+        assert!(oversized_body.len() > AUTH_JSON_BODY_MAX_BYTES);
+
+        let mut declared = HeaderMap::new();
+        declared.insert(
+            header::CONTENT_LENGTH,
+            oversized_body.len().to_string().parse().unwrap(),
+        );
+        let mut understated = HeaderMap::new();
+        understated.insert(header::CONTENT_LENGTH, "10".parse().unwrap());
+
+        for (label, headers, body) in [
+            ("declared", declared.clone(), Bytes::new()),
+            ("streamed", HeaderMap::new(), Bytes::from(oversized_body.clone())),
+            ("understated", understated.clone(), Bytes::from(oversized_body.clone())),
+        ] {
+            let response = bootstrap(headers, body).await;
+            assert_body_too_large(response, label).await;
+            let bearer_headers = match label {
+                "declared" => declared.clone(),
+                "understated" => understated.clone(),
+                _ => HeaderMap::new(),
+            };
+            let response = bootstrap_bearer(bearer_headers, Bytes::from(oversized_body.clone())).await;
+            assert_body_too_large(response, label).await;
+        }
+        assert_eq!(auth_session_count(), baseline, "oversized bodies must not issue sessions");
+
+        // Exactly the cap is allowed by the declared-length check; a
+        // non-numeric length is treated as zero like `Number(value)` → NaN.
+        for declared_length in [
+            AUTH_JSON_BODY_MAX_BYTES.to_string(),
+            "not-a-number".to_string(),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_LENGTH,
+                declared_length.parse().unwrap(),
+            );
+            let response = bootstrap(
+                headers,
+                Bytes::from(json!({ "credential": "UNKNOWNTOKEN" }).to_string()),
+            )
+            .await;
+            assert_invalid_bootstrap_credential(response, &declared_length).await;
+        }
+        assert_eq!(auth_session_count(), baseline);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_exchange_success_shape_and_cookie_are_unchanged() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-bootstrap-shape");
+        let credential = "SHAPETOKEN12";
+        insert_active_link(credential, "browser-session-cookie", "local");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::USER_AGENT, "Test UA".parse().unwrap());
+        let response = bootstrap(
+            headers,
+            Bytes::from(json!({ "credential": format!("  {credential}  ") }).to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cookie.starts_with(&format!("{}=", session_cookie_name())));
+        assert!(cookie.contains("Path=/"));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Lax"));
+        let body = response_json(response).await;
+        assert_eq!(body["authenticated"], true);
+        assert_eq!(body["role"], "client");
+        assert_eq!(body["sessionMethod"], "browser-session-cookie");
+        assert!(body["expiresAt"].as_str().is_some());
+        assert!(body.get("sessionToken").is_none());
+
+        let token = cookie.split(';').next().unwrap().split_once('=').unwrap().1;
+        let session = authenticate(&cookie_headers(token)).expect("bootstrap session");
+        assert_eq!(session.role, "client");
+        assert_eq!(session.method, "browser-session-cookie");
+        assert_eq!(session.access_origin.as_deref(), Some("local"));
+    }
+
+    #[tokio::test]
+    async fn bearer_exchange_success_shape_is_unchanged() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-bearer-shape");
+        let credential = "BEARERTOKEN1";
+        insert_active_link(credential, "browser-session-cookie", "remote");
+
+        let response = bootstrap_bearer(
+            HeaderMap::new(),
+            Bytes::from(json!({ "credential": credential }).to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        let body = response_json(response).await;
+        assert_eq!(body["authenticated"], true);
+        assert_eq!(body["role"], "client");
+        assert_eq!(body["sessionMethod"], "bearer-session-token");
+        assert!(body["expiresAt"].as_str().is_some());
+        let session_token = body["sessionToken"].as_str().expect("session token");
+
+        let session = authenticate(&bearer_headers(session_token)).expect("bearer session");
+        assert_eq!(session.role, "client");
+        assert_eq!(session.method, "bearer-session-token");
+        assert_eq!(session.access_origin.as_deref(), Some("remote"));
     }
 }
