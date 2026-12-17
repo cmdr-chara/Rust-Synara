@@ -156,6 +156,8 @@ fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 /// Shared upstream putAssets semantics: metadata rows live on the work,
 /// bytes go to the content-addressed store. Returns nothing; mutates work.
 fn put_assets(work: &mut design_canvas::DesignWork, uploads: Vec<Value>) -> Result<(), WsErr> {
+    let mut assets = work.assets.clone();
+    let mut added: Vec<Vec<u8>> = Vec::new();
     for upload in uploads {
         let data = upload
             .get("data")
@@ -165,11 +167,10 @@ fn put_assets(work: &mut design_canvas::DesignWork, uploads: Vec<Value>) -> Resu
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|e| err(format!("asset decode: {e}")))?;
-        let hash = put_asset(&bytes)?;
+        let hash = design_canvas::sha256_hex(&bytes);
         let id = upload.get("id").and_then(Value::as_str).unwrap_or("");
         let mime = upload.get("mimeType").and_then(Value::as_str).unwrap_or("");
-        if let Some(previous) = work
-            .assets
+        if let Some(previous) = assets
             .iter()
             .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
         {
@@ -188,12 +189,42 @@ fn put_assets(work: &mut design_canvas::DesignWork, uploads: Vec<Value>) -> Resu
             obj.insert("sizeBytes".to_string(), json!(bytes.len()));
             obj.insert("sha256".to_string(), json!(hash));
         }
-        work.assets.push(row);
-        if work.assets.len() > 192 {
-            return Err(err("A canvas holds at most 192 assets."));
-        }
+        assets.push(row);
+        added.push(bytes);
     }
+    if assets.len() > design_canvas::DESIGN_CANVAS_MAX_ASSETS {
+        return Err(err("A canvas holds at most 192 assets."));
+    }
+    for bytes in &added {
+        put_asset(bytes)?;
+    }
+    work.assets = assets;
     Ok(())
+}
+
+const CANVAS_ADD_FONT_MAX_FAMILY_CODE_UNITS: usize = 120;
+
+pub(crate) fn add_font_with<F>(payload: &Value, download: F) -> Result<Value, WsErr>
+where
+    F: FnOnce(&str) -> Result<Vec<Value>, WsErr>,
+{
+    let work_id = payload
+        .get("workId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("canvas.addFont missing workId"))?;
+    let family = payload
+        .get("family")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("canvas.addFont missing family"))?;
+    let family_len = family.encode_utf16().count();
+    if family_len == 0 || family_len > CANVAS_ADD_FONT_MAX_FAMILY_CODE_UNITS {
+        return Err(err("canvas.addFont family out of bounds"));
+    }
+    let uploads = download(family)?;
+    let mut work = load_work(work_id)?;
+    put_assets(&mut work, uploads)?;
+    save_work(&mut work)?;
+    Ok(json!({"work": work}))
 }
 
 const CHAT_SELECTION_TTL_MS: u64 = 30 * 60 * 1000;
@@ -1595,19 +1626,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         }
 
         "canvas.addFont" => {
-            let work_id = payload
-                .get("workId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| err("canvas.addFont missing workId"))?;
-            let family = payload
-                .get("family")
-                .and_then(Value::as_str)
-                .ok_or_else(|| err("canvas.addFont missing family"))?;
-            let uploads = crate::canvas_fonts::download(family)?;
-            let mut work = load_work(work_id)?;
-            put_assets(&mut work, uploads)?;
-            save_work(&mut work)?;
-            Ok(json!({"work": work}))
+            add_font_with(payload, |family| crate::canvas_fonts::download(family))
         }
         "canvas.getAsset" => {
             let key = payload
@@ -1643,29 +1662,38 @@ mod tests {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    fn with_home<F: FnOnce()>(f: F) {
+    fn with_home_path<F: FnOnce(std::path::PathBuf)>(f: F) {
         let _guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
             .lock()
             .unwrap();
         let _guard2 = ENV_LOCK.lock().unwrap();
         let home = std::env::temp_dir().join(format!(
-            "synara-canvas-rpc-test-{}-{}",
+            "synara-canvas-rpc-test-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_millis()
+                .as_millis(),
+            {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
         ));
         std::fs::create_dir_all(home.join("userdata")).unwrap();
         unsafe {
             std::env::set_var("SYNARA_HOME", &home);
             std::env::set_var("SYNARA_DESIGN_CANVAS", "1");
         }
-        f();
+        f(home.clone());
         unsafe {
             std::env::remove_var("SYNARA_DESIGN_CANVAS");
+            std::env::remove_var("SYNARA_HOME");
         }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn with_home<F: FnOnce()>(f: F) {
+        with_home_path(|_| f());
     }
 
     #[test]
@@ -1676,8 +1704,17 @@ mod tests {
         unsafe {
             std::env::remove_var("SYNARA_DESIGN_CANVAS");
         }
-        let out = handle("canvas.list", &json!({}));
-        assert!(out.unwrap_err().0.contains("PRO_REQUIRED"));
+        for (tag, payload) in [
+            ("canvas.list", json!({})),
+            ("canvas.fontCatalog", json!({})),
+            ("canvas.addFont", json!({"workId": "w", "family": "Inter"})),
+        ] {
+            let out = handle(tag, &payload);
+            assert!(
+                out.unwrap_err().0.contains("PRO_REQUIRED"),
+                "{tag} should require Pro"
+            );
+        }
     }
 
     #[test]
@@ -1965,6 +2002,124 @@ mod tests {
                 }),
             );
             assert!(bad.unwrap_err().0.contains("unavailable"));
+        });
+    }
+
+    #[test]
+    fn font_catalog_reads_fresh_cache_without_network() {
+        with_home_path(|home| {
+            let dir = home
+                .join("userdata")
+                .join("design-canvases")
+                .join("fonts");
+            std::fs::create_dir_all(&dir).unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            let file = json!({
+                "version": 1,
+                "fetchedAt": now,
+                "families": [{
+                    "family": "Inter",
+                    "category": "Sans Serif",
+                    "axis": {"min": 100, "max": 900},
+                    "upright": [100, 900],
+                    "italic": [100, 900]
+                }]
+            });
+            std::fs::write(dir.join("catalog.json"), file.to_string()).unwrap();
+            let out = handle("canvas.fontCatalog", &json!({})).unwrap();
+            assert_eq!(out["available"], json!(true));
+            assert_eq!(
+                out["families"],
+                json!([{
+                    "family": "Inter",
+                    "category": "Sans Serif",
+                    "weights": [100, 900],
+                    "italic": true,
+                    "variable": true
+                }])
+            );
+        });
+    }
+
+    #[test]
+    fn add_font_with_validates_and_appends_idempotently() {
+        with_home_path(|home| {
+            let created = handle("canvas.create", &json!({"title": "Fonts"})).unwrap();
+            let work_id = created["work"]["id"].as_str().unwrap().to_string();
+            let bytes = b"woff2-test-bytes".to_vec();
+            use base64::Engine;
+            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let hash = crate::design_canvas::sha256_hex(&bytes);
+            let upload = json!({
+                "id": "font_inter_400_normal_latin",
+                "name": "Inter",
+                "mimeType": "font/woff2",
+                "sizeBytes": bytes.len(),
+                "data": data,
+                "font": {"family": "Inter", "weight": "400", "style": "normal"},
+            });
+            let payload = json!({"workId": work_id, "family": "Inter"});
+            let first = add_font_with(&payload, |_| Ok(vec![upload.clone()])).unwrap();
+            let assets = first["work"]["assets"].as_array().unwrap();
+            assert_eq!(assets.len(), 1);
+            assert_eq!(assets[0]["id"], json!("font_inter_400_normal_latin"));
+            assert_eq!(assets[0]["sha256"], json!(hash));
+            assert_eq!(assets[0]["sizeBytes"], json!(bytes.len()));
+            assert!(assets[0].get("data").is_none());
+            assert_eq!(crate::design_canvas::get_asset(&hash).unwrap(), bytes);
+
+            let second = add_font_with(&payload, |_| Ok(vec![upload.clone()])).unwrap();
+            assert_eq!(second["work"]["assets"], first["work"]["assets"]);
+            let got = handle("canvas.get", &json!({"id": work_id})).unwrap();
+            assert_eq!(got["work"]["assets"].as_array().unwrap().len(), 1);
+
+            let other_bytes = b"different-font-bytes".to_vec();
+            let other_data = base64::engine::general_purpose::STANDARD.encode(&other_bytes);
+            let other_hash = crate::design_canvas::sha256_hex(&other_bytes);
+            let mut different = upload.clone();
+            different["data"] = json!(other_data);
+            let error = add_font_with(&payload, |_| Ok(vec![different])).unwrap_err();
+            assert!(error.0.contains("Asset ID already exists"));
+            assert!(crate::design_canvas::get_asset(&other_hash).is_err());
+
+            let missing = add_font_with(&json!({"workId": work_id}), |_| Ok(Vec::new()))
+                .unwrap_err();
+            assert!(missing.0.contains("missing family"));
+            let empty = add_font_with(
+                &json!({"workId": work_id, "family": ""}),
+                |_| Ok(Vec::new()),
+            )
+            .unwrap_err();
+            assert!(empty.0.contains("out of bounds"));
+            let too_long = "x".repeat(121);
+            let long_error = add_font_with(
+                &json!({"workId": work_id, "family": too_long}),
+                |_| Ok(Vec::new()),
+            )
+            .unwrap_err();
+            assert!(long_error.0.contains("out of bounds"));
+
+            let production_missing =
+                handle("canvas.addFont", &json!({"workId": work_id})).unwrap_err();
+            assert!(production_missing.0.contains("missing family"));
+            let production_empty =
+                handle("canvas.addFont", &json!({"workId": work_id, "family": ""})).unwrap_err();
+            assert!(production_empty.0.contains("out of bounds"));
+
+            let uploaded_dir = home
+                .join("userdata")
+                .join("design-canvases")
+                .join("assets");
+            let mut entries: Vec<String> = std::fs::read_dir(&uploaded_dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect();
+            entries.sort();
+            assert_eq!(entries, vec![hash]);
         });
     }
 
