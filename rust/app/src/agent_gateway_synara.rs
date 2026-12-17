@@ -3928,183 +3928,106 @@ fn resolve_thread_runtime_mode(
     Ok(runtime_mode)
 }
 
-fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, SynaraToolError> {
+const CREATOR_RESUME_NEXT: &str = "Synara resumes this thread with the results once every initial run has finished. Do not wait or poll: finish any other work, then end your turn. Call synara_wait_for_threads only if this same turn must use the results.";
+const CREATOR_WAIT_NEXT: &str = "This thread will not be resumed for these runs. When their results are required, wait with synara_wait_for_threads until allTerminal.";
+const MAX_GATEWAY_RESUME_CHAIN: usize = 4;
+const MAX_GATEWAY_THREADS_PER_TURN: i64 = 20;
+const CREATION_REPLAY_WAIT_MS: u64 = 60_000;
+const GATEWAY_WAKE_PREFIX: &str = "gateway-wake:";
+const GATEWAY_WAKE_MESSAGE_SUFFIX: &str = ":message";
+
+fn gateway_tool_error(
+    code: &'static str,
+    message: impl Into<String>,
+    details: Value,
+) -> SynaraToolError {
+    SynaraToolError::Gateway(crate::automation_target::GatewayTargetError {
+        code,
+        message: message.into(),
+        details,
+    })
+}
+
+fn read_optional_resume_creator(args: &Value) -> Option<bool> {
+    args.get("resumeCreatorOnComplete").and_then(Value::as_bool)
+}
+
+fn normalized_single_thread_payload(args: &Value) -> Result<Value, SynaraToolError> {
     let request_id = validate_thread_request_id(args)?;
     validate_resume_creator_on_complete(args, "")?;
     validate_thread_spec_fields(args, "")?;
-    let thread_id = deterministic_thread_id(&format!("gateway:{request_id}"));
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
-    if conn
-        .query_row(
-            "SELECT 1 FROM projection_threads WHERE thread_id = ?1",
-            [&thread_id],
-            |_| Ok(()),
-        )
-        .is_ok()
-    {
-        return Ok(json!({"threadId": thread_id, "replayed": true}));
-    }
-    let now = crate::todo::iso_now_ms();
-    let title = {
-        let t = arg_str(args, "title").unwrap_or_default();
-        let t = t.trim();
-        if t.is_empty() {
-            let prompt = arg_str(args, "prompt").unwrap_or_default();
-            let first = prompt.lines().next().unwrap_or("New thread").trim();
-            first.chars().take(80).collect::<String>()
-        } else {
-            t.chars().take(200).collect()
+    let target = read_thread_target(args)?;
+    let mut spec = serde_json::Map::new();
+    for key in [
+        "prompt",
+        "title",
+        "projectId",
+        "environment",
+        "baseRef",
+        "baseBranch",
+        "branchName",
+        "runtimeMode",
+        "contextMessageIds",
+        "notifyCreatorOnComplete",
+        "taskKey",
+        "routingReason",
+        "enableComputerControl",
+    ] {
+        if let Some(value) = args.get(key) {
+            spec.insert(key.into(), value.clone());
         }
+    }
+    if let Some(target) = target {
+        spec.insert("target".into(), target);
+    }
+    let mut input = serde_json::Map::new();
+    input.insert("requestId".into(), json!(request_id));
+    if let Some(resume) = args.get("resumeCreatorOnComplete") {
+        if !resume.is_null() {
+            input.insert("resumeCreatorOnComplete".into(), resume.clone());
+        }
+    }
+    input.insert("threads".into(), json!([Value::Object(spec)]));
+    Ok(Value::Object(input))
+}
+
+fn flatten_single_creation_result(batch: Value) -> Value {
+    if batch.get("workItems").is_some() {
+        return batch;
+    }
+    let Some(thread) = batch
+        .get("threads")
+        .and_then(Value::as_array)
+        .and_then(|threads| threads.first())
+        .cloned()
+    else {
+        return batch;
     };
-    let project_id = resolve_thread_project_id(&conn, caller_thread, args)?;
-    let explicit_target = read_thread_target(args)?;
-    let resolved_target = match &explicit_target {
-        Some(target) => Some(resolve_thread_creation_target(&conn, &project_id, target)?),
-        None => None,
-    };
-    {
-        let wants_local = arg_str(args, "environment").as_deref() != Some("worktree");
-        if let Err(e) = assert_may_drive_local(&conn, caller_thread, wants_local) {
-            return Err(e.into());
+    let mut out = serde_json::Map::new();
+    if let Some(value) = batch.get("operationId") {
+        out.insert("operationId".into(), value.clone());
+    }
+    if let Some(value) = batch.get("requestId") {
+        out.insert("requestId".into(), value.clone());
+    }
+    if let Some(object) = thread.as_object() {
+        for (key, value) in object {
+            out.insert(key.clone(), value.clone());
         }
     }
-    let runtime_mode =
-        resolve_thread_runtime_mode(&conn, caller_thread, args, resolved_target.as_ref())?;
-    validate_delegated_computer_control(args)?;
-    // Isolated worktree environment: the worktree is created before dispatch
-    // so the thread projection is born pointing at it. Managed branch naming
-    // matches the reclaim rule (`synara/*` branches are disposable).
-    let mut worktree: Option<(String, String)> = None; // (path, branch)
-    if arg_str(args, "environment").as_deref() == Some("worktree") {
-        let repo_root: String = conn
-            .query_row(
-                "SELECT workspace_root FROM projection_projects WHERE project_id = ?1",
-                [&project_id],
-                |r| r.get(0),
-            )
-            .map_err(|_| "Project has no workspace to isolate.".to_string())?;
-        let is_repo = std::process::Command::new("git")
-            .args(["rev-parse", "--is-inside-work-tree"])
-            .current_dir(&repo_root)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !is_repo {
-            return Err("Worktree isolation requires a git repository workspace.".into());
-        }
-        let base_ref = arg_str(args, "baseRef")
-            .or_else(|| arg_str(args, "baseBranch"))
-            .unwrap_or_else(|| "HEAD".into());
-        if base_ref.starts_with('#') || base_ref.starts_with("http") {
-            return Err(
-                "Pull-request baseRef resolution is not supported yet; pass a local ref.".into(),
-            );
-        }
-        if base_ref.starts_with('-') {
-            return Err("Invalid baseRef.".into());
-        }
-        let branch = format!("synara/thread-{}", &thread_id[..13]);
-        let repo_name = std::path::Path::new(&repo_root)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("repo")
-            .to_string();
-        let path = format!(
-            "{}/{repo_name}/{thread_id}",
-            crate::git_domain::worktrees_dir()
-        );
-        let out = std::process::Command::new("git")
-            .args(["worktree", "add", "-b", &branch, &path, &base_ref])
-            .current_dir(&repo_root)
-            .output()
-            .map_err(|e| format!("git worktree add failed: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!(
-                "git worktree add failed: {}",
-                stderr.trim().lines().next().unwrap_or("git failed")
-            )
-            .into());
-        }
-        worktree = Some((path, branch));
+    if let Some(value) = batch.get("completion") {
+        out.insert("completion".into(), value.clone());
     }
-    let mut create = json!({
-        "type": "thread.create",
-        "commandId": format!("gateway-mcp-{request_id}-thread-create"),
-        "threadId": thread_id,
-        "projectId": project_id,
-        "title": title,
-        "createdAt": now,
-    });
-    let interaction_mode = resolved_target
-        .as_ref()
-        .map(|target| {
-            interaction_mode_for_gateway_target(
-                target.get("provider").and_then(Value::as_str),
-                target.get("options"),
-            )
-        })
-        .unwrap_or("default");
-    {
-        let obj = create.as_object_mut().unwrap();
-        obj.insert("runtimeMode".into(), json!(runtime_mode));
-        obj.insert("interactionMode".into(), json!(interaction_mode));
-        if let Some(target) = &resolved_target {
-            obj.insert("modelSelection".into(), target.clone());
-        }
+    Value::Object(out)
+}
+
+fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, SynaraToolError> {
+    let normalized = normalized_single_thread_payload(args)?;
+    let result = create_threads_coordinator(&normalized, caller_thread, true)?;
+    if result.get("workItems").is_some() {
+        return Ok(result);
     }
-    if let Some(caller) = caller_thread {
-        let obj = create.as_object_mut().unwrap();
-        obj.insert("creationSource".into(), json!("synara_mcp"));
-        obj.insert("sourceThreadId".into(), json!(caller));
-    }
-    if let Some((path, _branch)) = &worktree {
-        let obj = create.as_object_mut().unwrap();
-        obj.insert("envMode".into(), json!("worktree"));
-        obj.insert("worktreePath".into(), json!(path));
-        obj.insert("workingDirectory".into(), json!(path));
-    }
-    drop(conn);
-    if let Err(e) = dispatch_command(create) {
-        if e.contains("UNIQUE") || e.contains("already exists") {
-            return Ok(json!({"threadId": thread_id, "replayed": true}));
-        }
-        return Err(format!("thread create failed: {e}").into());
-    }
-    let started = if let Some(prompt) = arg_str(args, "prompt") {
-        if !prompt.trim().is_empty() {
-            let mut turn = json!({
-                "type": "thread.turn.start",
-                "commandId": format!("gateway-mcp-{request_id}-turn-start"),
-                "threadId": thread_id,
-                "createdAt": crate::todo::iso_now_ms(),
-                "dispatchMode": "queue",
-                "dispatchOrigin": "agent",
-                "runtimeMode": runtime_mode,
-                "interactionMode": interaction_mode,
-                "message": {
-                    "messageId": format!("gateway-mcp-{request_id}-message"),
-                    "role": "user",
-                    "text": prompt,
-                    "attachments": [],
-                },
-            });
-            if let Some(target) = &resolved_target {
-                turn.as_object_mut()
-                    .unwrap()
-                    .insert("modelSelection".into(), target.clone());
-            }
-            dispatch_command(turn).map_err(|e| format!("turn start failed: {e}"))?;
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    Ok(json!({"threadId": thread_id, "started": started}))
+    Ok(flatten_single_creation_result(result))
 }
 
 fn provider_supports_native_turn_steering(provider: &str, negotiated: Option<bool>) -> bool {
@@ -5139,7 +5062,775 @@ fn list_mcp_connectors_tool() -> Result<Value, String> {
         .map_err(|e| e.0)
 }
 
-fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Value, SynaraToolError> {
+#[derive(Debug)]
+struct GatewayOperationSnapshot {
+    operation_id: String,
+    fingerprint: String,
+    status: String,
+    result_json: Option<String>,
+    error_json: Option<String>,
+}
+
+fn load_operation_by_request(
+    conn: &rusqlite::Connection,
+    caller_thread_id: &str,
+    caller_turn_id: &str,
+    request_id: &str,
+) -> Result<Option<GatewayOperationSnapshot>, SynaraToolError> {
+    conn.query_row(
+        "SELECT operation_id, fingerprint, status, result_json, error_json \
+         FROM agent_gateway_operations \
+         WHERE caller_thread_id = ?1 AND caller_turn_id = ?2 \
+           AND operation_kind = 'create_threads' AND request_id = ?3 \
+         ORDER BY created_at ASC, operation_id ASC LIMIT 1",
+        rusqlite::params![caller_thread_id, caller_turn_id, request_id],
+        |row| {
+            Ok(GatewayOperationSnapshot {
+                operation_id: row.get(0)?,
+                fingerprint: row.get(1)?,
+                status: row.get(2)?,
+                result_json: row.get(3)?,
+                error_json: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| SynaraToolError::from(error.to_string()))
+}
+
+fn load_operation_by_id(
+    conn: &rusqlite::Connection,
+    operation_id: &str,
+) -> Result<Option<GatewayOperationSnapshot>, SynaraToolError> {
+    conn.query_row(
+        "SELECT operation_id, fingerprint, status, result_json, error_json \
+         FROM agent_gateway_operations WHERE operation_id = ?1 LIMIT 1",
+        [operation_id],
+        |row| {
+            Ok(GatewayOperationSnapshot {
+                operation_id: row.get(0)?,
+                fingerprint: row.get(1)?,
+                status: row.get(2)?,
+                result_json: row.get(3)?,
+                error_json: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| SynaraToolError::from(error.to_string()))
+}
+
+fn operation_result_json(row: &GatewayOperationSnapshot) -> Result<Value, SynaraToolError> {
+    serde_json::from_str(row.result_json.as_deref().unwrap_or("{}"))
+        .map_err(|error| SynaraToolError::from(error.to_string()))
+}
+
+fn operation_failed_gateway_error(row: &GatewayOperationSnapshot) -> SynaraToolError {
+    let error = row
+        .error_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or(Value::Null);
+    gateway_tool_error(
+        "operation_failed",
+        "The original thread-creation operation failed; it will not create replacement threads.",
+        json!({"operationId": row.operation_id, "error": error}),
+    )
+}
+
+fn await_creation_operation_replay(
+    conn: &rusqlite::Connection,
+    operation_id: &str,
+) -> Result<Value, SynaraToolError> {
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(CREATION_REPLAY_WAIT_MS);
+    loop {
+        let Some(row) = load_operation_by_id(conn, operation_id)? else {
+            return Err(gateway_tool_error(
+                "operation_failed",
+                "The original thread-creation operation is still in progress. Retry only with the same request id; Synara will not create replacement threads.",
+                json!({"operationId": operation_id, "status": "missing"}),
+            ));
+        };
+        match row.status.as_str() {
+            "completed" => return operation_result_json(&row),
+            "failed" => return Err(operation_failed_gateway_error(&row)),
+            _ if std::time::Instant::now() >= deadline => {
+                return Err(gateway_tool_error(
+                    "operation_failed",
+                    "The original thread-creation operation is still in progress. Retry only with the same request id; Synara will not create replacement threads.",
+                    json!({"operationId": operation_id, "status": row.status}),
+                ));
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(25)),
+        }
+    }
+}
+
+fn handle_existing_creation_operation(
+    conn: &rusqlite::Connection,
+    existing: GatewayOperationSnapshot,
+    fingerprint: &str,
+    request_id: &str,
+) -> Result<Value, SynaraToolError> {
+    if existing.fingerprint != fingerprint {
+        return Err(gateway_tool_error(
+            "idempotency_conflict",
+            format!("Request id \"{request_id}\" was already used with a different creation plan."),
+            json!({"operationId": existing.operation_id}),
+        ));
+    }
+    match existing.status.as_str() {
+        "completed" => operation_result_json(&existing),
+        "failed" => Err(operation_failed_gateway_error(&existing)),
+        _ => await_creation_operation_replay(conn, &existing.operation_id),
+    }
+}
+
+fn provider_session_operation_id(
+    caller_thread_id: &str,
+    caller_turn_id: Option<&str>,
+    request_id: &str,
+) -> String {
+    let mut input = serde_json::Map::new();
+    input.insert("principalKind".into(), json!("provider-session"));
+    input.insert("principalId".into(), json!(caller_thread_id));
+    if let Some(turn_id) = caller_turn_id {
+        input.insert("callerTurnId".into(), json!(turn_id));
+    }
+    input.insert("requestId".into(), json!(request_id));
+    format!(
+        "gateway:create:{}",
+        crate::hub_work::stable_gateway_digest(&Value::Object(input), 32)
+    )
+}
+
+fn creation_fingerprint(
+    request_id: &str,
+    resume_creator: Option<bool>,
+    threads: &[Value],
+) -> String {
+    let mut input = serde_json::Map::new();
+    input.insert("requestId".into(), json!(request_id));
+    if let Some(resume) = resume_creator {
+        input.insert("resumeCreatorOnComplete".into(), json!(resume));
+    }
+    let normalized: Vec<Value> = threads
+        .iter()
+        .map(|spec| {
+            let mut map = spec.as_object().cloned().unwrap_or_default();
+            map.remove("taskKey");
+            map.remove("routingReason");
+            Value::Object(map)
+        })
+        .collect();
+    input.insert("threads".into(), Value::Array(normalized));
+    crate::hub_work::stable_gateway_digest(&Value::Object(input), 64)
+}
+
+enum CreationReservation {
+    Reserved,
+    Replay(Value),
+    Pending(String),
+}
+
+fn reserve_creation_operation(
+    conn: &rusqlite::Connection,
+    caller_thread_id: &str,
+    caller_turn_id: &str,
+    operation_id: &str,
+    request_id: &str,
+    fingerprint: &str,
+    requested_count: i64,
+    plan_json: &str,
+    resume_context_json: Option<&str>,
+    now: &str,
+) -> Result<CreationReservation, SynaraToolError> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|error| SynaraToolError::from(error.to_string()))?;
+    let outcome = (|| -> Result<CreationReservation, SynaraToolError> {
+        if let Some(existing) =
+            load_operation_by_request(conn, caller_thread_id, caller_turn_id, request_id)?
+        {
+            if existing.fingerprint != fingerprint {
+                return Err(gateway_tool_error(
+                    "idempotency_conflict",
+                    format!(
+                        "Request id \"{request_id}\" was already used with a different creation plan."
+                    ),
+                    json!({"operationId": existing.operation_id}),
+                ));
+            }
+            return match existing.status.as_str() {
+                "completed" => {
+                    Ok(CreationReservation::Replay(operation_result_json(&existing)?))
+                }
+                "failed" => Err(operation_failed_gateway_error(&existing)),
+                _ => Ok(CreationReservation::Pending(existing.operation_id)),
+            };
+        }
+        let used_count: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(requested_count), 0) FROM agent_gateway_operations \
+                 WHERE caller_thread_id = ?1 AND caller_turn_id = ?2 \
+                   AND operation_kind = 'create_threads'",
+                rusqlite::params![caller_thread_id, caller_turn_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| SynaraToolError::from(error.to_string()))?;
+        if used_count + requested_count > MAX_GATEWAY_THREADS_PER_TURN {
+            return Err(gateway_tool_error(
+                "creation_limit_exceeded",
+                format!(
+                    "This turn has reserved {used_count} of its {MAX_GATEWAY_THREADS_PER_TURN} delegated task slots."
+                ),
+                json!({
+                    "usedCount": used_count,
+                    "limit": MAX_GATEWAY_THREADS_PER_TURN,
+                    "requestedCount": requested_count,
+                }),
+            ));
+        }
+        conn.execute(
+            "INSERT INTO agent_gateway_operations \
+             (operation_id, caller_thread_id, caller_turn_id, operation_kind, request_id, \
+              fingerprint, requested_count, plan_json, status, result_json, error_json, \
+              resume_context_json, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'create_threads', ?4, ?5, ?6, ?7, 'reserved', NULL, NULL, ?8, ?9, ?9)",
+            rusqlite::params![
+                operation_id,
+                caller_thread_id,
+                caller_turn_id,
+                request_id,
+                fingerprint,
+                requested_count,
+                plan_json,
+                resume_context_json,
+                now,
+            ],
+        )
+        .map_err(|error| SynaraToolError::from(error.to_string()))?;
+        Ok(CreationReservation::Reserved)
+    })();
+    match &outcome {
+        Ok(_) => conn
+            .execute_batch("COMMIT")
+            .map_err(|error| SynaraToolError::from(error.to_string()))?,
+        Err(_) => {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+    }
+    outcome
+}
+
+fn complete_creation_operation(
+    conn: &rusqlite::Connection,
+    operation_id: &str,
+    result_json: &str,
+    now: &str,
+    creator_thread_id: &str,
+    prepared: &[PreparedCreation],
+    resume_context: Option<&str>,
+    created_at: &str,
+) -> Result<(), SynaraToolError> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|error| SynaraToolError::from(error.to_string()))?;
+    let outcome = (|| -> Result<(), SynaraToolError> {
+        conn.execute(
+            "UPDATE agent_gateway_operations SET status = 'completed', result_json = ?2, \
+             error_json = NULL, updated_at = ?3 WHERE operation_id = ?1",
+            rusqlite::params![operation_id, result_json, now],
+        )
+        .map_err(|error| SynaraToolError::from(error.to_string()))?;
+        for item in prepared {
+            if resume_context.is_some() || item.notify_creator {
+                conn.execute(
+                    "INSERT OR IGNORE INTO agent_gateway_completions \
+                     (child_thread_id, creator_thread_id, initial_message_id, created_at) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        item.thread_id,
+                        creator_thread_id,
+                        item.message_id,
+                        created_at,
+                    ],
+                )
+                .map_err(|error| SynaraToolError::from(error.to_string()))?;
+            }
+        }
+        Ok(())
+    })();
+    match &outcome {
+        Ok(_) => conn
+            .execute_batch("COMMIT")
+            .map_err(|error| SynaraToolError::from(error.to_string()))?,
+        Err(_) => {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+    }
+    outcome
+}
+
+fn fail_creation_operation(
+    conn: &rusqlite::Connection,
+    operation_id: &str,
+    error_message: &str,
+    now: &str,
+) -> Result<(), SynaraToolError> {
+    let error_json = json!({"code": "dispatch_failed", "message": error_message}).to_string();
+    conn.execute(
+        "UPDATE agent_gateway_operations SET status = 'failed', error_json = ?2, updated_at = ?3 \
+         WHERE operation_id = ?1",
+        rusqlite::params![operation_id, error_json, now],
+    )
+    .map(|_| ())
+    .map_err(|error| SynaraToolError::from(error.to_string()))
+}
+
+struct CallerCompletionInfo {
+    provider: Option<String>,
+    instance_id: Option<String>,
+    runtime_mode: Option<String>,
+    latest_user_message_at: Option<String>,
+    latest_human_message_at: Option<String>,
+    goal_active: bool,
+}
+
+fn load_caller_completion_info(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Option<CallerCompletionInfo> {
+    conn.query_row(
+        "SELECT model_selection_json, runtime_mode, latest_user_message_at, \
+         latest_human_message_at, goal, goal_paused_at \
+         FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
+        [thread_id],
+        |row| {
+            let model_raw: Option<String> = row.get(0)?;
+            let model = model_raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            let provider = model
+                .as_ref()
+                .and_then(|value| value.get("provider"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let instance_id = model
+                .as_ref()
+                .and_then(|value| value.get("instanceId"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let runtime_mode: Option<String> = row.get(1)?;
+            let latest_user_message_at: Option<String> = row.get(2)?;
+            let latest_human_message_at: Option<String> = row.get(3)?;
+            let goal: Option<String> = row.get(4)?;
+            let goal_paused_at: Option<String> = row.get(5)?;
+            let goal_active = goal_paused_at.is_none()
+                && goal.as_deref().is_some_and(|value| !value.trim().is_empty());
+            Ok(CallerCompletionInfo {
+                provider,
+                instance_id,
+                runtime_mode,
+                latest_user_message_at,
+                latest_human_message_at,
+                goal_active,
+            })
+        },
+    )
+    .ok()
+}
+
+fn latest_turn_requested_at(conn: &rusqlite::Connection, thread_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT requested_at FROM projection_turns WHERE thread_id = ?1 \
+         ORDER BY COALESCE(requested_at, '') DESC, turn_id DESC LIMIT 1",
+        [thread_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+}
+
+fn human_started_turn(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    info: &CallerCompletionInfo,
+) -> bool {
+    let Some(human) = info.latest_human_message_at.as_deref() else {
+        return false;
+    };
+    let Some(user) = info.latest_user_message_at.as_deref() else {
+        return false;
+    };
+    if human != user {
+        return false;
+    }
+    latest_turn_requested_at(conn, thread_id)
+        .is_some_and(|requested| human <= requested.as_str())
+}
+
+fn gateway_wake_operation_id(message_id: Option<&str>) -> Option<&str> {
+    let message_id = message_id?;
+    if message_id.starts_with(GATEWAY_WAKE_PREFIX)
+        && message_id.ends_with(GATEWAY_WAKE_MESSAGE_SUFFIX)
+        && message_id.len() > GATEWAY_WAKE_PREFIX.len() + GATEWAY_WAKE_MESSAGE_SUFFIX.len()
+    {
+        Some(
+            &message_id[GATEWAY_WAKE_PREFIX.len()
+                ..message_id.len() - GATEWAY_WAKE_MESSAGE_SUFFIX.len()],
+        )
+    } else {
+        None
+    }
+}
+
+fn gateway_resume_chain_length(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    caller_turn_id: &str,
+) -> usize {
+    let mut turn_id = caller_turn_id.to_string();
+    for length in 0..MAX_GATEWAY_RESUME_CHAIN {
+        let pending_row = conn
+            .query_row(
+                "SELECT pending_message_id FROM projection_turns \
+                 WHERE thread_id = ?1 AND turn_id = ?2 LIMIT 1",
+                rusqlite::params![thread_id, turn_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional();
+        let pending_message = match pending_row {
+            Ok(Some(value)) => value,
+            Ok(None) => return length,
+            Err(_) => return MAX_GATEWAY_RESUME_CHAIN,
+        };
+        let Some(operation_id) = gateway_wake_operation_id(pending_message.as_deref()) else {
+            return length;
+        };
+        let operation_row = conn
+            .query_row(
+                "SELECT caller_turn_id FROM agent_gateway_operations \
+                 WHERE operation_id = ?1 LIMIT 1",
+                [operation_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional();
+        let caller_turn = match operation_row {
+            Ok(Some(Some(value))) => value,
+            Ok(_) => return MAX_GATEWAY_RESUME_CHAIN,
+            Err(_) => return MAX_GATEWAY_RESUME_CHAIN,
+        };
+        turn_id = caller_turn;
+    }
+    MAX_GATEWAY_RESUME_CHAIN
+}
+
+fn resolve_resume_context(
+    conn: &rusqlite::Connection,
+    caller_thread_id: &str,
+    caller_turn_id: Option<&str>,
+    explicit_resume: Option<bool>,
+    passive_only: bool,
+) -> Result<Option<String>, SynaraToolError> {
+    let info = load_caller_completion_info(conn, caller_thread_id);
+    let goal_driven = info.as_ref().is_some_and(|entry| entry.goal_active);
+    let requested_resume = explicit_resume.unwrap_or(false)
+        || (explicit_resume.is_none() && !passive_only && !goal_driven);
+    if !requested_resume {
+        return Ok(None);
+    }
+    let mut resume_context: Option<String> = None;
+    if let Some(info) = info.as_ref() {
+        if let (Some(provider), Some(runtime_mode)) =
+            (info.provider.clone(), info.runtime_mode.clone())
+        {
+            let human_started = human_started_turn(conn, caller_thread_id, info);
+            let chain_length = if human_started || caller_turn_id.is_none() {
+                0
+            } else {
+                gateway_resume_chain_length(conn, caller_thread_id, caller_turn_id.unwrap_or(""))
+            };
+            let armable =
+                human_started || (chain_length > 0 && chain_length < MAX_GATEWAY_RESUME_CHAIN);
+            if armable {
+                let mut context = serde_json::Map::new();
+                context.insert("provider".into(), json!(provider));
+                if let Some(instance_id) = info
+                    .instance_id
+                    .as_ref()
+                    .filter(|value| !value.is_empty())
+                {
+                    context.insert("instanceId".into(), json!(instance_id));
+                }
+                context.insert("runtimeMode".into(), json!(runtime_mode));
+                context.insert(
+                    "latestUserMessageAt".into(),
+                    json!(info.latest_user_message_at),
+                );
+                resume_context = Some(Value::Object(context).to_string());
+            }
+        }
+    }
+    if resume_context.is_none() && explicit_resume == Some(true) {
+        return Err(gateway_tool_error(
+            "capability_denied",
+            "Asynchronous continuation can only be armed by a human-started turn or by a turn it resumed, within the resume limit.",
+            json!({}),
+        ));
+    }
+    Ok(resume_context)
+}
+
+#[derive(Clone, Debug)]
+struct PreparedCreation {
+    index: usize,
+    item_request_id: String,
+    spec: Value,
+    project_id: String,
+    workspace_root: String,
+    resolved_target: Option<Value>,
+    runtime_mode: String,
+    interaction_mode: &'static str,
+    environment: String,
+    title: String,
+    thread_id: String,
+    message_id: String,
+    notify_creator: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CreationOperationMeta<'a> {
+    operation_id: &'a str,
+    source_turn_id: Option<&'a str>,
+}
+
+fn creation_title(spec: &Value) -> String {
+    let explicit = spec
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !explicit.is_empty() {
+        explicit.chars().take(200).collect()
+    } else {
+        let prompt = spec.get("prompt").and_then(Value::as_str).unwrap_or("");
+        prompt
+            .lines()
+            .next()
+            .unwrap_or("New thread")
+            .trim()
+            .chars()
+            .take(80)
+            .collect()
+    }
+}
+
+fn creation_plan_entry(prepared: &PreparedCreation) -> Value {
+    json!({
+        "index": prepared.index,
+        "notifyCreatorOnComplete": prepared.notify_creator,
+        "projectId": prepared.project_id.clone(),
+        "workspaceRoot": prepared.workspace_root.clone(),
+        "environment": prepared.environment.clone(),
+        "runtimeMode": prepared.runtime_mode.clone(),
+        "worktreeRef": Value::Null,
+        "newBranch": Value::Null,
+        "plannedWorktreePath": Value::Null,
+        "ownershipPreflightPassed": true,
+        "ids": {
+            "threadId": prepared.thread_id.clone(),
+            "messageId": prepared.message_id.clone(),
+            "threadCreateCommandId": format!("gateway-mcp-{}-thread-create", prepared.item_request_id),
+            "turnStartCommandId": format!("gateway-mcp-{}-turn-start", prepared.item_request_id),
+            "compensateCommandId": format!("gateway-mcp-{}-compensate-delete", prepared.item_request_id),
+        },
+    })
+}
+
+fn creation_thread_result(
+    prepared: &PreparedCreation,
+    worktree: Option<(&str, &str)>,
+) -> Value {
+    let target = prepared.resolved_target.clone().unwrap_or(Value::Null);
+    let provider = target.get("provider").cloned().unwrap_or(Value::Null);
+    let model = target.get("model").cloned().unwrap_or(Value::Null);
+    let branch = worktree.map(|(_, branch)| branch.to_string());
+    let worktree_path = worktree.map(|(path, _)| path.to_string());
+    json!({
+        "index": prepared.index,
+        "threadId": prepared.thread_id.clone(),
+        "projectId": prepared.project_id.clone(),
+        "title": prepared.title.clone(),
+        "target": target,
+        "provider": provider,
+        "model": model,
+        "runtimeMode": prepared.runtime_mode.clone(),
+        "environment": prepared.environment.clone(),
+        "branch": branch,
+        "worktreePath": worktree_path,
+        "link": format!("thread://{}", prepared.thread_id),
+        "status": "task_dispatched",
+    })
+}
+
+fn create_prepared_thread(
+    prepared: &PreparedCreation,
+    caller_thread: Option<&str>,
+    operation: Option<CreationOperationMeta<'_>>,
+) -> Result<Value, SynaraToolError> {
+    let mut worktree: Option<(String, String)> = None;
+    if prepared.environment == "worktree" {
+        let conn = state_conn()?;
+        let repo_root: String = conn
+            .query_row(
+                "SELECT workspace_root FROM projection_projects WHERE project_id = ?1",
+                [&prepared.project_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| SynaraToolError::from("Project has no workspace to isolate.".to_string()))?;
+        let is_repo = std::process::Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(&repo_root)
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !is_repo {
+            return Err(SynaraToolError::from(
+                "Worktree isolation requires a git repository workspace.",
+            ));
+        }
+        let base_ref = prepared
+            .spec
+            .get("baseRef")
+            .and_then(Value::as_str)
+            .or_else(|| prepared.spec.get("baseBranch").and_then(Value::as_str))
+            .unwrap_or("HEAD");
+        if base_ref.starts_with('#') || base_ref.starts_with("http") {
+            return Err(SynaraToolError::from(
+                "Pull-request baseRef resolution is not supported yet; pass a local ref.",
+            ));
+        }
+        if base_ref.starts_with('-') {
+            return Err(SynaraToolError::from("Invalid baseRef."));
+        }
+        let branch = format!("synara/thread-{}", &prepared.thread_id[..13]);
+        let repo_name = std::path::Path::new(&repo_root)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("repo")
+            .to_string();
+        let path = format!(
+            "{}/{repo_name}/{}",
+            crate::git_domain::worktrees_dir(),
+            prepared.thread_id
+        );
+        let output = std::process::Command::new("git")
+            .args(["worktree", "add", "-b", &branch, &path, base_ref])
+            .current_dir(&repo_root)
+            .output()
+            .map_err(|error| {
+                SynaraToolError::from(format!("git worktree add failed: {error}"))
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(SynaraToolError::from(format!(
+                "git worktree add failed: {}",
+                stderr.trim().lines().next().unwrap_or("git failed")
+            )));
+        }
+        worktree = Some((path, branch));
+    }
+    let now = crate::todo::iso_now_ms();
+    let mut create = json!({
+        "type": "thread.create",
+        "commandId": format!("gateway-mcp-{}-thread-create", prepared.item_request_id),
+        "threadId": prepared.thread_id.clone(),
+        "projectId": prepared.project_id.clone(),
+        "title": prepared.title.clone(),
+        "createdAt": now,
+        "runtimeMode": prepared.runtime_mode.clone(),
+        "interactionMode": prepared.interaction_mode,
+    });
+    {
+        let object = create.as_object_mut().unwrap();
+        if let Some(target) = &prepared.resolved_target {
+            object.insert("modelSelection".into(), target.clone());
+        }
+        if let Some(caller) = caller_thread {
+            object.insert("creationSource".into(), json!("synara_mcp"));
+            object.insert("sourceThreadId".into(), json!(caller));
+        }
+        if let Some(operation) = operation.as_ref() {
+            object.insert("gatewayOperationId".into(), json!(operation.operation_id));
+            object.insert("gatewayOperationIndex".into(), json!(prepared.index));
+            if let Some(turn_id) = operation.source_turn_id {
+                object.insert("sourceTurnId".into(), json!(turn_id));
+            }
+        }
+        if let Some((path, branch)) = &worktree {
+            object.insert("envMode".into(), json!("worktree"));
+            object.insert("worktreePath".into(), json!(path));
+            object.insert("workingDirectory".into(), json!(path));
+            object.insert("branch".into(), json!(branch));
+        }
+    }
+    match dispatch_command(create) {
+        Ok(_) => {}
+        Err(error)
+            if error.contains("UNIQUE") || error.contains("already exists") =>
+        {
+            let worktree_ref = worktree
+                .as_ref()
+                .map(|(path, branch)| (path.as_str(), branch.as_str()));
+            return Ok(creation_thread_result(prepared, worktree_ref));
+        }
+        Err(error) => {
+            return Err(SynaraToolError::from(format!(
+                "thread create failed: {error}"
+            )));
+        }
+    }
+    let prompt = prepared
+        .spec
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let started = !prompt.trim().is_empty();
+    if started {
+        let mut turn = json!({
+            "type": "thread.turn.start",
+            "commandId": format!("gateway-mcp-{}-turn-start", prepared.item_request_id),
+            "threadId": prepared.thread_id.clone(),
+            "createdAt": crate::todo::iso_now_ms(),
+            "dispatchMode": "queue",
+            "dispatchOrigin": "agent",
+            "runtimeMode": prepared.runtime_mode.clone(),
+            "interactionMode": prepared.interaction_mode,
+            "message": {
+                "messageId": prepared.message_id.clone(),
+                "role": "user",
+                "text": prompt,
+                "attachments": [],
+            },
+        });
+        if let Some(target) = &prepared.resolved_target {
+            turn.as_object_mut()
+                .unwrap()
+                .insert("modelSelection".into(), target.clone());
+        }
+        dispatch_command(turn).map_err(|error| {
+            SynaraToolError::from(format!("turn start failed: {error}"))
+        })?;
+    }
+    let worktree_ref = worktree
+        .as_ref()
+        .map(|(path, branch)| (path.as_str(), branch.as_str()));
+    Ok(creation_thread_result(prepared, worktree_ref))
+}
+
+fn create_threads_coordinator(
+    args: &Value,
+    caller_thread: Option<&str>,
+    single: bool,
+) -> Result<Value, SynaraToolError> {
     let request_id = validate_thread_request_id(args)?;
     reject_unknown_thread_keys(
         args,
@@ -5154,26 +5845,27 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
     if threads.is_empty() || threads.len() > 20 {
         return Err("threads must contain 1-20 items.".into());
     }
-    // Pre-validate everything before creating anything.
     for (i, item) in threads.iter().enumerate() {
+        let prefix = format!("threads[{i}].");
         if !item.is_object() {
             return Err(format!("threads[{i}] must be an object.").into());
         }
-        validate_thread_spec_fields(item, &format!("threads[{i}]."))?;
+        validate_thread_spec_fields(item, &prefix)?;
+        if item.get("branchName").is_some_and(|value| !value.is_null()) {
+            return Err("\"branchName\" is no longer supported for managed worktrees. Synara creates a managed temporary branch and renames it after the first prompt; create additional branches inside the new thread if needed.".into());
+        }
         if read_model_selection_arg(item, "target")?.is_none() {
             return Err(format!("threads[{i}].target is required.").into());
         }
         reject_unknown_thread_keys(item, THREAD_SPEC_ALLOWED_KEYS, &format!("threads[{i}]"))?;
     }
-    // Hub coordinators never create threads directly: their tasks go into the
-    // durable hub work queue, where keys freeze at first decision and the
-    // admission loop spawns workers. `accepted` does not mean `started`.
     if let Some(caller) = caller_thread {
         let is_coordinator = state_conn()
             .ok()
             .and_then(|conn| {
                 conn.query_row(
-                    "SELECT project_id FROM project_agent_configs WHERE coordinator_thread_id = ?1 AND enabled = 1",
+                    "SELECT project_id FROM project_agent_configs \
+                     WHERE coordinator_thread_id = ?1 AND enabled = 1",
                     [caller],
                     |r| r.get::<_, String>(0),
                 )
@@ -5199,13 +5891,13 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
                     })
                 })
                 .collect();
-            // The calling turn's latest user message freezes as the source request.
             let source_messages = state_conn()
                 .ok()
                 .and_then(|conn| {
                     conn.query_row(
                         "SELECT message_id FROM projection_thread_messages \
-                         WHERE thread_id = ?1 AND role = 'user' ORDER BY created_at DESC LIMIT 1",
+                         WHERE thread_id = ?1 AND role = 'user' \
+                         ORDER BY created_at DESC LIMIT 1",
                         [caller],
                         |r| r.get::<_, String>(0),
                     )
@@ -5215,9 +5907,14 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
                 .unwrap_or_else(|| {
                     vec![json!({"threadId": caller, "messageId": format!("gateway-{request_id}")})]
                 });
-            let outcome =
-                crate::hub_work::submit(caller, active_caller_turn(caller).as_deref(), &request_id, &source_messages, &tasks)
-                    .map_err(|e| e.0)?;
+            let outcome = crate::hub_work::submit(
+                caller,
+                active_caller_turn(caller).as_deref(),
+                &request_id,
+                &source_messages,
+                &tasks,
+            )
+            .map_err(|e| e.0)?;
             let items: Vec<Value> = outcome
                 .items
                 .iter()
@@ -5237,60 +5934,248 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
             }));
         }
     }
+    let fingerprint = creation_fingerprint(&request_id, read_optional_resume_creator(args), threads);
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|error| SynaraToolError::from(error.to_string()))?;
+    let caller_turn_active =
+        caller_thread.and_then(|caller| active_caller_turn_with_conn(&conn, caller));
+    if caller_thread.is_some() && caller_turn_active.is_none() {
+        return Err(gateway_tool_error(
+            "caller_turn_inactive",
+            "Thread creation requires an active caller turn.",
+            json!({}),
+        ));
+    }
+    let caller_turn_id = caller_turn_active
+        .clone()
+        .unwrap_or_else(|| "inactive".to_string());
+    let operation_id = match caller_thread {
+        Some(caller) => {
+            provider_session_operation_id(caller, caller_turn_active.as_deref(), &request_id)
+        }
+        None => provider_session_operation_id("", None, &request_id),
+    };
+    let mut operation_created_at = String::new();
+    let mut resume_context_json: Option<String> = None;
+    if let Some(caller) = caller_thread {
+        if let Some(existing) =
+            load_operation_by_request(&conn, caller, &caller_turn_id, &request_id)?
+        {
+            return handle_existing_creation_operation(
+                &conn,
+                existing,
+                &fingerprint,
+                &request_id,
+            );
+        }
+        let explicit_resume = read_optional_resume_creator(args);
+        let passive_only = threads.iter().any(|spec| {
+            spec.get("notifyCreatorOnComplete").and_then(Value::as_bool) == Some(true)
+        });
+        resume_context_json = resolve_resume_context(
+            &conn,
+            caller,
+            caller_turn_active.as_deref(),
+            explicit_resume,
+            passive_only,
+        )?;
+    }
+    let caller_isolated_in_worktree = caller_thread.is_some_and(|caller| {
+        conn.query_row(
+            "SELECT COALESCE(env_mode, 'local') FROM projection_threads              WHERE thread_id = ?1 AND deleted_at IS NULL",
+            [caller],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .as_deref()
+        == Some("worktree")
+    });
     let mut prepared = Vec::with_capacity(threads.len());
     for (i, item) in threads.iter().enumerate() {
-        let mut item_args = item.clone();
-        if let Some(object) = item_args.as_object_mut() {
-            object.insert("requestId".into(), json!(format!("batch-{request_id}-{i}")));
-        }
-        prepared.push(item_args);
-    }
-    // Target resolution is part of preflight: an invalid target in any item must
-    // fail before an earlier item creates a thread or worktree.
-    for item_args in &prepared {
-        let conn = state_conn()?;
-        let explicit_target = read_thread_target(item_args)?;
+        let project_id = resolve_thread_project_id(&conn, caller_thread, item)?;
+        let explicit_target = read_thread_target(item)?;
         let resolved_target = match &explicit_target {
-            Some(target) => {
-                let project_id = resolve_thread_project_id(&conn, caller_thread, item_args)?;
-                Some(resolve_thread_creation_target(&conn, &project_id, target)?)
-            }
+            Some(target) => Some(resolve_thread_creation_target(&conn, &project_id, target)?),
             None => None,
         };
-        resolve_thread_runtime_mode(&conn, caller_thread, item_args, resolved_target.as_ref())?;
-        validate_delegated_computer_control(item_args)?;
-        let wants_local = arg_str(item_args, "environment").as_deref() != Some("worktree");
+        let runtime_mode =
+            resolve_thread_runtime_mode(&conn, caller_thread, item, resolved_target.as_ref())?;
+        validate_delegated_computer_control(item)?;
+        let wants_local = item.get("environment").and_then(Value::as_str) != Some("worktree");
         assert_may_drive_local(&conn, caller_thread, wants_local)?;
+        let title = creation_title(item);
+        let environment = match item.get("environment").and_then(Value::as_str) {
+            Some("worktree") => "worktree".to_string(),
+            Some("local") => "local".to_string(),
+            _ if caller_isolated_in_worktree => "worktree".to_string(),
+            _ => "local".to_string(),
+        };
+        if environment == "local" && caller_isolated_in_worktree {
+            return Err("Your thread runs in an isolated worktree, so created threads cannot use environment \"local\".".into());
+        }
+        let workspace_root = conn
+            .query_row(
+                "SELECT workspace_root FROM projection_projects \
+                 WHERE project_id = ?1 AND deleted_at IS NULL",
+                [&project_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| SynaraToolError::from(error.to_string()))?
+            .unwrap_or_default();
+        let item_request_id = if single {
+            request_id.to_string()
+        } else {
+            format!("batch-{request_id}-{i}")
+        };
+        let thread_id = deterministic_thread_id(&format!("gateway:{item_request_id}"));
+        let message_id = format!("gateway-mcp-{item_request_id}-message");
+        let interaction_mode = resolved_target
+            .as_ref()
+            .map(|target| {
+                interaction_mode_for_gateway_target(
+                    target.get("provider").and_then(Value::as_str),
+                    target.get("options"),
+                )
+            })
+            .unwrap_or("default");
+        let notify_creator = item
+            .get("notifyCreatorOnComplete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        prepared.push(PreparedCreation {
+            index: i,
+            item_request_id,
+            spec: item.clone(),
+            project_id,
+            workspace_root,
+            resolved_target,
+            runtime_mode,
+            interaction_mode,
+            environment,
+            title,
+            thread_id,
+            message_id,
+            notify_creator,
+        });
     }
-    let mut results = Vec::new();
-    for (i, item_args) in prepared.iter().enumerate() {
-        match create_thread_tool(item_args, caller_thread) {
-            Ok(mut result) => {
-                let link = result
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .map(|tid| format!("thread://{tid}"));
-                if let Some(link) = link {
-                    result
-                        .as_object_mut()
-                        .unwrap()
-                        .insert("link".into(), json!(link));
-                }
-                result
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("index".into(), json!(i));
-                results.push(result);
+    let plan_json = Value::Array(prepared.iter().map(creation_plan_entry).collect()).to_string();
+    let mut operation_claimed = false;
+    if let Some(caller) = caller_thread {
+        operation_created_at = crate::todo::iso_now_ms();
+        match reserve_creation_operation(
+            &conn,
+            caller,
+            &caller_turn_id,
+            &operation_id,
+            &request_id,
+            &fingerprint,
+            threads.len() as i64,
+            &plan_json,
+            resume_context_json.as_deref(),
+            &operation_created_at,
+        )? {
+            CreationReservation::Replay(result) => return Ok(result),
+            CreationReservation::Pending(pending_id) => {
+                return await_creation_operation_replay(&conn, &pending_id);
             }
+            CreationReservation::Reserved => {}
+        }
+        let now = crate::todo::iso_now_ms();
+        let updated = conn
+            .execute(
+                "UPDATE agent_gateway_operations SET status = 'dispatching', updated_at = ?2 \
+                 WHERE operation_id = ?1 AND status = 'reserved'",
+                rusqlite::params![operation_id, now],
+            )
+            .map_err(|error| SynaraToolError::from(error.to_string()))?;
+        if updated == 0 {
+            return await_creation_operation_replay(&conn, &operation_id);
+        }
+        operation_claimed = true;
+    }
+    drop(conn);
+    let operation_meta = caller_thread.map(|_| CreationOperationMeta {
+        operation_id: operation_id.as_str(),
+        source_turn_id: caller_turn_active.as_deref(),
+    });
+    let mut results = Vec::with_capacity(prepared.len());
+    for item in &prepared {
+        match create_prepared_thread(item, caller_thread, operation_meta) {
+            Ok(result) => results.push(result),
             Err(error) => {
-                if error.gateway().is_some() {
+                if operation_claimed {
+                    if let Ok(conn) = state_conn() {
+                        let _ = fail_creation_operation(
+                            &conn,
+                            &operation_id,
+                            &error.message(),
+                            &crate::todo::iso_now_ms(),
+                        );
+                    }
+                }
+                if error.gateway().is_some() || single {
                     return Err(error);
                 }
-                return Err(format!("threads[{i}] creation failed: {}", error.message()).into());
+                return Err(format!(
+                    "threads[{}] creation failed: {}",
+                    item.index,
+                    error.message()
+                )
+                .into());
             }
         }
     }
-    Ok(json!({"threads": results}))
+    let thread_ids: Vec<String> = results
+        .iter()
+        .filter_map(|result| {
+            result
+                .get("threadId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    let mut batch_result = json!({
+        "operationId": operation_id,
+        "requestId": request_id,
+        "requestedCount": threads.len(),
+        "createdCount": results.len(),
+        "threadIds": thread_ids,
+        "threads": results,
+    });
+    if caller_thread.is_some() {
+        let armed = resume_context_json.is_some();
+        batch_result.as_object_mut().unwrap().insert(
+            "completion".into(),
+            json!({
+                "resumesCreator": armed,
+                "next": if armed { CREATOR_RESUME_NEXT } else { CREATOR_WAIT_NEXT },
+            }),
+        );
+    }
+    if operation_claimed {
+        let conn = state_conn()?;
+        let result_json = batch_result.to_string();
+        complete_creation_operation(
+            &conn,
+            &operation_id,
+            &result_json,
+            &crate::todo::iso_now_ms(),
+            caller_thread.unwrap_or_default(),
+            &prepared,
+            resume_context_json.as_deref(),
+            &operation_created_at,
+        )?;
+    }
+    Ok(batch_result)
+}
+
+fn create_threads_batch(
+    args: &Value,
+    caller_thread: Option<&str>,
+) -> Result<Value, SynaraToolError> {
+    create_threads_coordinator(args, caller_thread, false)
 }
 
 fn update_plan(args: &Value) -> Result<Value, String> {
@@ -7257,6 +8142,7 @@ mod gateway_command_parity_tests {
             "approval-required",
             "default",
         );
+        activate_thread_turn(&conn, "parent-thread");
         drop(conn);
 
         let created = create_thread_tool(
@@ -7272,7 +8158,6 @@ mod gateway_command_parity_tests {
         )
         .expect("create thread");
         let thread_id = created["threadId"].as_str().unwrap().to_string();
-        assert_eq!(created["started"], json!(true));
 
         let conn = state.conn();
         let events = thread_events(&conn, &thread_id);
@@ -7296,6 +8181,7 @@ mod gateway_command_parity_tests {
         let conn = state.conn();
         insert_project(&conn, "project-1", "C:\\synara-fixture");
         insert_thread(&conn, "caller", "project-1", "approval-required", "default");
+        activate_thread_turn(&conn, "caller");
         drop(conn);
 
         let create = |args: Value| {
@@ -7390,6 +8276,7 @@ mod gateway_command_parity_tests {
         let conn = state.conn();
         insert_project(&conn, "project-1", "C:\\synara-fixture");
         insert_thread(&conn, "caller", "project-1", "approval-required", "default");
+        activate_thread_turn(&conn, "caller");
         drop(conn);
 
         let mut harness = default_test_target_harness();
@@ -7513,6 +8400,7 @@ mod gateway_command_parity_tests {
         let conn = state.conn();
         insert_project(&conn, "project-1", "C:\\synara-fixture");
         insert_thread(&conn, "caller", "project-1", "approval-required", "default");
+        activate_thread_turn(&conn, "caller");
         update_thread_model_selection(
             &conn,
             "caller",
@@ -7662,6 +8550,7 @@ mod gateway_command_parity_tests {
         let conn = state.conn();
         insert_project(&conn, "project-1", "C:\\synara-fixture");
         insert_thread(&conn, "caller", "project-1", "approval-required", "default");
+        activate_thread_turn(&conn, "caller");
         drop(conn);
 
         let single = |args: Value| {
@@ -7724,6 +8613,12 @@ mod gateway_command_parity_tests {
         let bad_computer_control = single(base_single(json!({"enableComputerControl": "yes"})))
             .expect_err("non-boolean enableComputerControl");
         assert!(bad_computer_control.message().contains("boolean"));
+        let deprecated_branch = single(base_single(json!({"branchName": "custom-branch"})))
+            .expect_err("deprecated branchName");
+        assert_eq!(
+            deprecated_branch.message(),
+            "\"branchName\" is no longer supported for managed worktrees. Synara creates a managed temporary branch and renames it after the first prompt; create additional branches inside the new thread if needed."
+        );
         let delegated_computer_control = single(base_single(json!({"enableComputerControl": true})))
             .expect_err("delegated computer control");
         assert_eq!(
@@ -7825,6 +8720,9 @@ mod gateway_command_parity_tests {
         insert_thread(&conn, "approval", "project-1", "approval-required", "default");
         insert_thread(&conn, "elevated", "project-1", "full-access", "default");
         insert_thread(&conn, "auto", "project-1", "auto", "default");
+        activate_thread_turn(&conn, "approval");
+        activate_thread_turn(&conn, "elevated");
+        activate_thread_turn(&conn, "auto");
         drop(conn);
 
         let escalation = call_synara_tool_structured(
@@ -8019,6 +8917,7 @@ mod gateway_command_parity_tests {
         let conn = state.conn();
         insert_project(&conn, "project-1", "C:\\synara-fixture");
         insert_thread(&conn, "caller", "project-1", "approval-required", "default");
+        activate_thread_turn(&conn, "caller");
         drop(conn);
 
         let error = call_synara_tool_structured(
@@ -8101,6 +9000,7 @@ mod gateway_command_parity_tests {
         let conn = state.conn();
         insert_project(&conn, "project-1", "C:\\synara-fixture");
         insert_thread(&conn, "caller", "project-1", "approval-required", "default");
+        activate_thread_turn(&conn, "caller");
         drop(conn);
 
         let error = call_synara_tool_structured(
@@ -8147,6 +9047,318 @@ mod gateway_command_parity_tests {
             missing_provider.message(),
             "Missing required argument \"provider\"."
         );
+    }
+
+    #[test]
+    fn create_thread_records_operation_replays_and_arms_creator_completion() {
+        let state = TestState::new("create-op-arming");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        conn.execute(
+            "UPDATE projection_threads SET latest_user_message_at = ?2, latest_human_message_at = ?2 WHERE thread_id = ?1",
+            params!["caller", "2026-12-16T00:00:00.000Z"],
+        )
+        .unwrap();
+        insert_projection_turn(&conn, "caller", "turn-active", None, "running");
+        conn.execute(
+            "UPDATE projection_turns SET requested_at = ?2 WHERE thread_id = ?1 AND turn_id = ?3",
+            params!["caller", "2026-12-16T01:00:00.000Z", "turn-active"],
+        )
+        .unwrap();
+        drop(conn);
+
+        let args = json!({
+            "requestId": "create-complete",
+            "prompt": "delegated task",
+            "projectId": "p",
+            "provider": "codex",
+            "model": "gpt-5-codex"
+        });
+        let first = call_synara_tool_structured("synara_create_thread", &args, Some("caller"))
+            .expect("create thread");
+        assert_eq!(first["completion"]["resumesCreator"], json!(true));
+        assert!(first["completion"]["next"].as_str().unwrap().contains("end your turn"));
+        let operation_id = first["operationId"].as_str().unwrap().to_string();
+        let thread_id = first["threadId"].as_str().unwrap().to_string();
+        assert!(operation_id.starts_with("gateway:create:"));
+        assert_eq!(first["link"], json!(format!("thread://{thread_id}")));
+        assert_eq!(first["status"], json!("task_dispatched"));
+
+        let conn = state.conn();
+        let (status, resume_context): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, resume_context_json FROM agent_gateway_operations WHERE operation_id = ?1",
+                params![&operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
+        assert!(resume_context.is_some());
+        let (creator, initial_message_id, delivery_state): (String, String, String) = conn
+            .query_row(
+                "SELECT creator_thread_id, initial_message_id, delivery_state FROM agent_gateway_completions WHERE child_thread_id = ?1",
+                params![&thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(creator, "caller");
+        assert_eq!(initial_message_id, "gateway-mcp-create-complete-message");
+        assert_eq!(delivery_state, "pending");
+
+        let events = thread_events(&conn, &thread_id);
+        let created = events
+            .iter()
+            .find(|(event_type, _, _, _)| event_type == "thread.created")
+            .expect("thread.created");
+        assert_eq!(created.1["gatewayOperationId"], json!(operation_id));
+        assert_eq!(created.1["gatewayOperationIndex"], json!(0));
+        assert_eq!(created.1["sourceTurnId"], json!("turn-active"));
+        assert_eq!(created.1["creationSource"], json!("synara_mcp"));
+        assert_eq!(created.1["sourceThreadId"], json!("caller"));
+        let event_count = events.len();
+        drop(conn);
+
+        let replay = call_synara_tool_structured("synara_create_thread", &args, Some("caller"))
+            .expect("replay");
+        assert_eq!(replay, first);
+        let conn = state.conn();
+        assert_eq!(thread_events(&conn, &thread_id).len(), event_count);
+        drop(conn);
+
+        let conflict = call_synara_tool_structured(
+            "synara_create_thread",
+            &json!({
+                "requestId": "create-complete",
+                "prompt": "changed payload",
+                "projectId": "p",
+                "provider": "codex",
+                "model": "gpt-5-codex"
+            }),
+            Some("caller"),
+        )
+        .unwrap_err();
+        let gateway = conflict.gateway().expect("structured error");
+        assert_eq!(gateway.code, "idempotency_conflict");
+        assert_eq!(gateway.details["operationId"], json!(operation_id));
+    }
+
+    #[test]
+    fn create_threads_batch_persists_passive_completion_opt_in() {
+        let state = TestState::new("create-batch-passive");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        activate_thread_turn(&conn, "caller");
+        drop(conn);
+
+        let args = json!({
+            "requestId": "batch-passive",
+            "threads": [
+                {
+                    "notifyCreatorOnComplete": true,
+                    "prompt": "delegated one",
+                    "projectId": "p",
+                    "target": {"provider": "codex", "model": "gpt-5-codex"}
+                },
+                {
+                    "prompt": "delegated two",
+                    "projectId": "p",
+                    "target": {"provider": "codex", "model": "gpt-5-codex"}
+                }
+            ]
+        });
+        let result = call_synara_tool_structured("synara_create_threads", &args, Some("caller"))
+            .expect("batch create");
+        assert_eq!(result["completion"]["resumesCreator"], json!(false));
+        assert!(result["completion"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("synara_wait_for_threads until allTerminal"));
+        let threads = result["threads"].as_array().unwrap();
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0]["index"], json!(0));
+        assert_eq!(threads[1]["index"], json!(1));
+        assert_eq!(result["threadIds"].as_array().unwrap().len(), 2);
+        let operation_id = result["operationId"].as_str().unwrap().to_string();
+
+        let conn = state.conn();
+        let (status, requested_count, resume_context): (String, i64, Option<String>) = conn
+            .query_row(
+                "SELECT status, requested_count, resume_context_json FROM agent_gateway_operations WHERE operation_id = ?1",
+                params![&operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
+        assert_eq!(requested_count, 2);
+        assert!(resume_context.is_none());
+        let completion_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_gateway_completions WHERE creator_thread_id = ?1",
+                params!["caller"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(completion_count, 1);
+        let first_thread = threads[0]["threadId"].as_str().unwrap().to_string();
+        let second_thread = threads[1]["threadId"].as_str().unwrap().to_string();
+        let first_events = thread_events(&conn, &first_thread);
+        let first_created = first_events
+            .iter()
+            .find(|(event_type, _, _, _)| event_type == "thread.created")
+            .expect("first created");
+        assert_eq!(first_created.1["gatewayOperationId"], json!(operation_id));
+        assert_eq!(first_created.1["gatewayOperationIndex"], json!(0));
+        let second_events = thread_events(&conn, &second_thread);
+        let second_created = second_events
+            .iter()
+            .find(|(event_type, _, _, _)| event_type == "thread.created")
+            .expect("second created");
+        assert_eq!(second_created.1["gatewayOperationId"], json!(operation_id));
+        assert_eq!(second_created.1["gatewayOperationIndex"], json!(1));
+        drop(conn);
+
+        let replay = call_synara_tool_structured("synara_create_threads", &args, Some("caller"))
+            .expect("batch replay");
+        assert_eq!(replay, result);
+
+        let conflict = call_synara_tool_structured(
+            "synara_create_threads",
+            &json!({
+                "requestId": "batch-passive",
+                "threads": [{
+                    "prompt": "changed",
+                    "projectId": "p",
+                    "target": {"provider": "codex", "model": "gpt-5-codex"}
+                }]
+            }),
+            Some("caller"),
+        )
+        .unwrap_err();
+        let gateway = conflict.gateway().expect("structured error");
+        assert_eq!(gateway.code, "idempotency_conflict");
+    }
+
+    #[test]
+    fn create_thread_explicit_resume_requires_armable_turn() {
+        let state = TestState::new("create-resume-denied");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        activate_thread_turn(&conn, "caller");
+        drop(conn);
+
+        let error = call_synara_tool_structured(
+            "synara_create_thread",
+            &json!({
+                "requestId": "explicit-resume",
+                "resumeCreatorOnComplete": true,
+                "prompt": "delegated task",
+                "projectId": "p",
+                "provider": "codex",
+                "model": "gpt-5-codex"
+            }),
+            Some("caller"),
+        )
+        .unwrap_err();
+        let gateway = error.gateway().expect("structured error");
+        assert_eq!(gateway.code, "capability_denied");
+
+        let conn = state.conn();
+        let thread_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projection_threads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(thread_count, 1);
+        let operation_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_gateway_operations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(operation_count, 0);
+    }
+
+    #[test]
+    fn create_thread_resume_chain_arms_until_limit() {
+        let state = TestState::new("create-resume-chain");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        conn.execute(
+            "UPDATE projection_threads SET latest_user_message_at = ?2, latest_human_message_at = ?3 WHERE thread_id = ?1",
+            params!["caller", "2026-12-16T00:00:00.000Z", "2026-01-01T00:00:00.000Z"],
+        )
+        .unwrap();
+        insert_projection_turn(&conn, "caller", "t1", Some("gateway-wake:w0:message"), "running");
+        let now = crate::todo::iso_now_ms();
+        conn.execute(
+            "INSERT INTO agent_gateway_operations (operation_id, caller_thread_id, caller_turn_id, operation_kind, request_id, fingerprint, requested_count, plan_json, status, result_json, error_json, resume_context_json, created_at, updated_at) VALUES (?1, ?2, ?3, 'create_threads', ?4, ?5, 1, '[]', 'completed', '{}', NULL, NULL, ?6, ?6)",
+            params!["w0", "caller", "t0", "w0", "fp0", now],
+        )
+        .unwrap();
+        drop(conn);
+
+        let armed = call_synara_tool_structured(
+            "synara_create_thread",
+            &json!({
+                "requestId": "chain-armed",
+                "prompt": "chain work",
+                "projectId": "p",
+                "provider": "codex",
+                "model": "gpt-5-codex"
+            }),
+            Some("caller"),
+        )
+        .expect("chain armed");
+        assert_eq!(armed["completion"]["resumesCreator"], json!(true));
+
+        let conn = state.conn();
+        insert_projection_turn(&conn, "caller", "t2", Some("gateway-wake:w1:message"), "running");
+        insert_projection_turn(&conn, "caller", "t3", Some("gateway-wake:w2:message"), "running");
+        insert_projection_turn(&conn, "caller", "t4", Some("gateway-wake:w3:message"), "running");
+        for (operation_id, caller_turn_id, index) in [
+            ("w1", "t1", "1"),
+            ("w2", "t2", "2"),
+            ("w3", "t3", "3"),
+        ] {
+            conn.execute(
+                "INSERT INTO agent_gateway_operations (operation_id, caller_thread_id, caller_turn_id, operation_kind, request_id, fingerprint, requested_count, plan_json, status, result_json, error_json, resume_context_json, created_at, updated_at) VALUES (?1, ?2, ?3, 'create_threads', ?4, ?5, 1, '[]', 'completed', '{}', NULL, NULL, ?6, ?6)",
+                params![operation_id, "caller", caller_turn_id, operation_id, index, now],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let limited = call_synara_tool_structured(
+            "synara_create_thread",
+            &json!({
+                "requestId": "chain-limit-default",
+                "prompt": "limit work",
+                "projectId": "p",
+                "provider": "codex",
+                "model": "gpt-5-codex"
+            }),
+            Some("caller"),
+        )
+        .expect("chain limited");
+        assert_eq!(limited["completion"]["resumesCreator"], json!(false));
+
+        let denied = call_synara_tool_structured(
+            "synara_create_thread",
+            &json!({
+                "requestId": "chain-limit-explicit",
+                "resumeCreatorOnComplete": true,
+                "prompt": "explicit limit work",
+                "projectId": "p",
+                "provider": "codex",
+                "model": "gpt-5-codex"
+            }),
+            Some("caller"),
+        )
+        .unwrap_err();
+        assert_eq!(denied.gateway().expect("structured").code, "capability_denied");
     }
 
     #[test]
@@ -8709,6 +9921,16 @@ mod gateway_command_parity_tests {
             params![thread_id, turn_id, pending_message_id, state, now],
         )
         .unwrap();
+    }
+
+    fn activate_thread_turn(conn: &rusqlite::Connection, thread_id: &str) {
+        insert_projection_turn(
+            conn,
+            thread_id,
+            &format!("{thread_id}-active-turn"),
+            None,
+            "running",
+        );
     }
 
     fn automation_manage_denied(automation_id: &str) -> String {
