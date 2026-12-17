@@ -208,15 +208,10 @@ pub fn run_dev_server(payload: &Value) -> Result<Value, WsErr> {
     Ok(json!({ "server": out }))
 }
 
-pub fn stop_dev_server(payload: &Value) -> Result<Value, WsErr> {
-    let project_id = payload
-        .get("projectId")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| err("projectId is required"))?;
-    // Remove from the registry before teardown so the child watcher cannot
-    // treat the deliberate stop as an unexpected exit.
+/// Remove a tracked dev server, publish a `stopped` removal, then tear the child
+/// tree down. Registry removal happens before teardown so the child watcher
+/// cannot mistake the deliberate stop for an unexpected exit.
+fn stop_by_project_id(project_id: &str) -> bool {
     let removed = {
         let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
         servers.remove(project_id)
@@ -229,10 +224,155 @@ pub fn stop_dev_server(payload: &Value) -> Result<Value, WsErr> {
                 "reason": "stopped",
             }));
             teardown_server(server);
-            Ok(json!({ "stopped": true }))
+            true
         }
-        None => Ok(json!({ "stopped": false })),
+        None => false,
     }
+}
+
+pub fn stop_dev_server(payload: &Value) -> Result<Value, WsErr> {
+    let project_id = payload
+        .get("projectId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("projectId is required"))?;
+    Ok(json!({ "stopped": stop_by_project_id(project_id) }))
+}
+
+/// Upstream `normalizeWorkspaceRootForComparison`: identity-normalize a root so
+/// trailing separators, separator style, UNC prefixes, and (on Windows) casing
+/// do not defeat comparison. The original display path is never mutated.
+fn normalize_root_for_comparison(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let forward = trimmed.replace('\\', "/");
+    let forward_bytes = forward.as_bytes();
+    let is_windows_drive_root = forward_bytes.len() >= 3
+        && forward_bytes[0].is_ascii_alphabetic()
+        && forward_bytes[1] == b':'
+        && forward[2..].bytes().all(|b| b == b'/');
+
+    let has_unc_prefix = forward.starts_with("//");
+    let prefix = if has_unc_prefix {
+        "//"
+    } else if forward.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+
+    let mut body = String::new();
+    for ch in forward[prefix.len()..].chars() {
+        if ch == '/' && body.ends_with('/') {
+            continue;
+        }
+        body.push(ch);
+    }
+    let body = body.trim_end_matches('/');
+    let normalized = if prefix.is_empty() {
+        body.to_string()
+    } else {
+        format!("{prefix}{body}")
+    };
+    let mut final_value = if is_windows_drive_root {
+        format!("{}/", &forward[..2])
+    } else if !normalized.is_empty() {
+        normalized
+    } else {
+        prefix.to_string()
+    };
+    // macOS exposes the same temporary/workspace location through both
+    // `/var/...` and `/private/var/...` (and `/tmp` vs `/private/tmp`).
+    if cfg!(target_os = "macos")
+        && (final_value.starts_with("/private/var/") || final_value.starts_with("/private/tmp/"))
+    {
+        final_value = final_value["/private".len()..].to_string();
+    }
+
+    let windows_like = cfg!(windows)
+        || (forward_bytes.len() >= 2
+            && forward_bytes[0].is_ascii_alphabetic()
+            && forward_bytes[1] == b':'
+            && (forward_bytes.len() == 2 || forward_bytes[2] == b'/'))
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//");
+    if windows_like {
+        final_value.to_lowercase()
+    } else {
+        final_value
+    }
+}
+
+/// Upstream `isWorkspaceRootWithin`: `candidate` equals `ancestor` or nests
+/// beneath it on a path-segment boundary, so `/a/app` is not inside `/a/ap`.
+fn workspace_root_within(candidate: &str, ancestor: &str) -> bool {
+    let candidate = normalize_root_for_comparison(candidate);
+    let ancestor = normalize_root_for_comparison(ancestor);
+    if candidate.is_empty() || ancestor.is_empty() {
+        return false;
+    }
+    if candidate == ancestor {
+        return true;
+    }
+    let prefix = if ancestor.ends_with('/') {
+        ancestor.clone()
+    } else {
+        format!("{ancestor}/")
+    };
+    candidate.starts_with(&prefix)
+}
+
+/// Upstream `localServerMatchesRun`: a detected listener belongs to a tracked
+/// run when its pid (or parent pid) is the run pid, or its resolved cwd sits
+/// inside the run cwd.
+pub(crate) fn local_server_matches_run(
+    server_pid: u32,
+    server_ppid: Option<u32>,
+    server_cwd: Option<&str>,
+    run_pid: u32,
+    run_cwd: &str,
+) -> bool {
+    if server_pid == run_pid || server_ppid == Some(run_pid) {
+        return true;
+    }
+    match server_cwd.map(str::trim).filter(|cwd| !cwd.is_empty()) {
+        Some(cwd) => workspace_root_within(cwd, run_cwd),
+        None => false,
+    }
+}
+
+/// Upstream `findProjectDevServerForLocalServer`: the tracked dev server that
+/// owns a detected listener. Project ids are sorted so selection is stable
+/// across the unordered Rust registry.
+pub(crate) fn find_project_dev_server_for_local_server(
+    local_pid: u32,
+    local_ppid: Option<u32>,
+    local_cwd: Option<&str>,
+) -> Option<String> {
+    let servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut project_ids: Vec<String> = servers.keys().cloned().collect();
+    project_ids.sort();
+    project_ids.into_iter().find(|project_id| {
+        servers.get(project_id).is_some_and(|server| {
+            local_server_matches_run(local_pid, local_ppid, local_cwd, server.pid, &server.cwd)
+        })
+    })
+}
+
+/// `server.stopLocalServer` reconciliation: when the listener we just stopped is
+/// attributed to a tracked project run, stop that run too so the registry and
+/// event stream stay consistent. Returns the project id when one was stopped.
+pub(crate) fn stop_tracked_dev_server_for_local_server(
+    local_pid: u32,
+    local_ppid: Option<u32>,
+    local_cwd: Option<&str>,
+) -> Option<String> {
+    let project_id = find_project_dev_server_for_local_server(local_pid, local_ppid, local_cwd)?;
+    stop_by_project_id(&project_id).then_some(project_id)
 }
 
 pub fn list_dev_servers() -> Result<Value, WsErr> {
@@ -441,5 +581,119 @@ mod tests {
 
         let again = stop_dev_server(&json!({"projectId": project_id})).expect("stop again");
         assert_eq!(again["stopped"], false);
+    }
+
+    #[test]
+    fn local_server_matches_run_uses_pid_lineage_and_cwd_containment() {
+        // Exact pid ownership.
+        assert!(local_server_matches_run(200, None, None, 200, "/repo/app"));
+        // The listening child's parent is the tracked run shell.
+        assert!(local_server_matches_run(
+            200,
+            Some(100),
+            None,
+            100,
+            "/repo/app"
+        ));
+        // Nested listening children fall back to cwd containment.
+        assert!(local_server_matches_run(
+            200,
+            Some(9),
+            Some("/repo/app/packages/web"),
+            100,
+            "/repo/app"
+        ));
+        // Sibling folders sharing a prefix are not contained.
+        assert!(!local_server_matches_run(
+            200,
+            Some(9),
+            Some("/repo/app-other"),
+            100,
+            "/repo/app"
+        ));
+        // No pid lineage and no cwd cannot match.
+        assert!(!local_server_matches_run(
+            200,
+            Some(9),
+            None,
+            100,
+            "/repo/app"
+        ));
+        // Empty cwd is treated as unknown, never as a match-all.
+        assert!(!local_server_matches_run(
+            200,
+            None,
+            Some("   "),
+            100,
+            "/repo/app"
+        ));
+    }
+
+    #[test]
+    fn workspace_root_comparison_normalizes_separators_and_case() {
+        assert!(workspace_root_within("/repo/app/", "/repo/app"));
+        assert!(workspace_root_within(
+            "/repo/app/packages/web",
+            "/repo/app/"
+        ));
+        assert!(!workspace_root_within("/repo/app-other", "/repo/app"));
+        assert!(workspace_root_within("C:\\repo\\app\\web", "C:\\repo\\app"));
+        assert!(workspace_root_within("c:/REPO/APP", "C:/repo/app"));
+    }
+
+    #[tokio::test]
+    async fn tracked_run_is_found_and_stopped_for_matching_local_listener() {
+        let project_id = format!("devserver-reconcile-{}", std::process::id());
+        let cwd = std::env::temp_dir().join(&project_id);
+        std::fs::create_dir_all(&cwd).expect("temp cwd");
+        let payload = json!({
+            "projectId": project_id,
+            "command": LONG_RUNNING,
+            "cwd": cwd.to_string_lossy(),
+        });
+        let mut rx = subscribe();
+
+        let started = run_dev_server(&payload).expect("run");
+        let pid = started["server"]["pid"].as_u64().expect("pid") as u32;
+
+        // The listening pid is the tracked run pid: ownership matches by lineage
+        // regardless of cwd.
+        assert_eq!(
+            find_project_dev_server_for_local_server(pid, None, None).as_deref(),
+            Some(project_id.as_str())
+        );
+        // An unrelated pid with a cwd that no tracked run contains does not match.
+        assert_eq!(
+            find_project_dev_server_for_local_server(
+                u32::MAX,
+                None,
+                Some("/synara-no-such-tracked-root")
+            ),
+            None
+        );
+
+        let stopped = stop_tracked_dev_server_for_local_server(pid, None, None);
+        assert_eq!(stopped.as_deref(), Some(project_id.as_str()));
+
+        let events = drain_events(&mut rx, &project_id);
+        assert!(events.iter().any(|event| {
+            event.get("type").and_then(Value::as_str) == Some("removed")
+                && event.get("reason").and_then(Value::as_str) == Some("stopped")
+        }));
+        let listed = list_dev_servers().expect("list");
+        assert!(
+            listed["servers"]
+                .as_array()
+                .expect("servers")
+                .iter()
+                .all(|server| server["projectId"] != project_id.as_str())
+        );
+        // A second reconciliation finds nothing left to stop.
+        assert_eq!(
+            stop_tracked_dev_server_for_local_server(pid, None, None),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }

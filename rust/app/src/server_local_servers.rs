@@ -185,22 +185,35 @@ pub fn stop_local_server(payload: &Value) -> Result<Value, WsErr> {
         }));
     }
     // Only kill when the pid actually owns the advertised port.
-    let owns = listeners()
-        .get(&pid)
-        .map(|p| p.addresses.iter().any(|a| a.1 == port))
-        .unwrap_or(false);
-    if !owns {
+    let listeners_map = listeners();
+    let Some(target) = listeners_map.get(&pid) else {
+        return Ok(json!({
+            "pid": pid,
+            "stopped": false,
+            "message": "process is not listening on that port",
+        }));
+    };
+    if !target.addresses.iter().any(|a| a.1 == port) {
         return Ok(json!({
             "pid": pid,
             "stopped": false,
             "message": "process is not listening on that port",
         }));
     }
+    // Capture the listener identity before signaling. Upstream
+    // `stopLocalServerAndTrackedProjectRun` reconciles a tracked project dev
+    // server after the port owner is stopped, matching it by pid lineage or cwd
+    // containment (`localServerMatchesRun`). On Windows no listener is detected
+    // here, so this path never signals arbitrary processes.
+    let ppid = ps_field(pid, "ppid").and_then(|s| s.parse::<u32>().ok());
+    let cwd = proc_cwd(pid).filter(|c| !c.is_empty());
     let status = Command::new("/bin/kill")
         .arg(pid.to_string())
         .status()
         .map_err(|e| err(format!("kill failed: {e}")))?;
-    Ok(json!({ "pid": pid, "stopped": status.success() }))
+    let stopped = status.success();
+    crate::projects_devserver::stop_tracked_dev_server_for_local_server(pid, ppid, cwd.as_deref());
+    Ok(json!({ "pid": pid, "stopped": stopped }))
 }
 
 #[cfg(test)]
