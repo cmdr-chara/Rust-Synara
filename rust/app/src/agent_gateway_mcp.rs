@@ -1970,6 +1970,53 @@ fn apply_first_mutation_disclosure(
 /// the cadence below and appended/prepended to computer tool results.
 const COMPUTER_TOOL_REFRESH_GUIDANCE: &str = "Computer routing reminder: inspect unknown controls with computer_get_state. On macOS, type into a known field with bundle_id and label or an observed writable ref, even in a partial tree. Use background typing when it can reach the field. App-wide macOS menu: computer_run({steps:[{type:\"invoke_menu\",bundle_id:bundleId,path:[menu,item]}]}). Returns app state. Use window_id for window-specific commands. Visible-use consent required. Use screenshot coordinates for an unlisted control or when scroll guidance requests them. computer_type_text with window_id alone inserts the whole string into the focused field; never spell text through computer_press_key. Background text is focus-neutral only when Cua proves one writable Accessibility target. Foreground delivery requires the user's visible-use authorization; never replay uncertain delivery; off-Space pixels are not live.";
 
+/// Upstream `LAUNCH_NULL_WINDOW_GUIDANCE`: attached to every null-window launch
+/// result, always rather than on cadence.
+const LAUNCH_NULL_WINDOW_GUIDANCE: &str = "No usable window was established. The launch may already have started the app; never launch again automatically. Inspect computer_list_windows once using the returned app identity. If no usable target exists, report the limitation instead of looping. An isolated browser via computer_browser_prepare is an alternative only when compatible with the requested task; do not silently replace a requested personal browser or incognito window.";
+
+/// Upstream `withLaunchGuidance`'s visible-window branch.
+const LAUNCH_VISIBLE_WINDOW_GUIDANCE: &str = "A window of the requested app was visible on the current Space. If the task only required opening the app and confirming a visible window, it is complete. For further interaction, first observe the exact target window. Never launch again automatically.";
+
+/// Upstream `withLaunchGuidance`'s focus-change branch.
+const LAUNCH_FOCUS_CHANGED_GUIDANCE: &str = "The app changed desktop focus during launch despite the background request. Do not relaunch or continue input from the previous observation. Read fresh state and respect the user's visible-use permission.";
+
+/// Upstream `withLaunchGuidance`: attach launch next-step guidance only under
+/// the same conditions. A focus change always earns its guidance and appends
+/// the window guidance only when no window was returned. Otherwise only a
+/// null-window result earns guidance, using the visible-window wording when
+/// `visibleWindowObserved` is true.
+fn with_launch_guidance(mut result: Value) -> Value {
+    let window_guidance = if result
+        .get("visibleWindowObserved")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        LAUNCH_VISIBLE_WINDOW_GUIDANCE
+    } else {
+        LAUNCH_NULL_WINDOW_GUIDANCE
+    };
+    let focus_changed =
+        result.get("focusChangedDuringLaunch").and_then(Value::as_bool) == Some(true);
+    let window_is_null = matches!(result.get("window"), Some(Value::Null));
+    let guidance = if focus_changed {
+        if window_is_null {
+            Some(format!("{LAUNCH_FOCUS_CHANGED_GUIDANCE} {window_guidance}"))
+        } else {
+            Some(LAUNCH_FOCUS_CHANGED_GUIDANCE.to_string())
+        }
+    } else if window_is_null {
+        Some(window_guidance.to_string())
+    } else {
+        None
+    };
+    if let Some(guidance) = guidance {
+        if let Some(object) = result.as_object_mut() {
+            object.insert("toolGuidance".to_string(), json!(guidance));
+        }
+    }
+    result
+}
+
 const COMPUTER_TOOL_GUIDANCE_INTERVAL: u64 = 10;
 const COMPUTER_TOOL_GUIDANCE_MAX_THREADS: usize = 256;
 
@@ -2944,7 +2991,8 @@ async fn call_simple_tool(name: &str, args: &Value, thread: Option<&str>) -> Res
                 "hidden": args.get("hidden").and_then(Value::as_bool).unwrap_or(false),
             }),
             thread,
-        ),
+        )
+        .map(with_launch_guidance),
         "computer_wait" => computer_wait(args, thread).await,
         _ => Err(format!("Unknown tool: {name}")),
     }
@@ -2997,6 +3045,7 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
                 "type_text" => "computer_type_text",
                 "press_key" => "computer_press_key",
                 "scroll" => "computer_scroll",
+                "launch_app" => "computer_launch_app",
                 _ => return false,
             };
             computer_tool_requires_foreground(tool_name, step)
@@ -3033,6 +3082,7 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
             "type_text" => "computer_type_text",
             "press_key" => "computer_press_key",
             "scroll" => "computer_scroll",
+            "launch_app" => "computer_launch_app",
             "wait" => "computer_wait",
             _ => {
                 if continue_on_error {
@@ -3092,7 +3142,31 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    static NATIVE_TEST_RESPONSES: std::cell::RefCell<HashMap<String, Result<Value, String>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+fn set_native_test_response(tag: &str, response: Result<Value, String>) {
+    NATIVE_TEST_RESPONSES.with(|responses| {
+        responses.borrow_mut().insert(tag.to_string(), response);
+    });
+}
+
+#[cfg(test)]
+fn clear_native_test_responses() {
+    NATIVE_TEST_RESPONSES.with(|responses| responses.borrow_mut().clear());
+}
+
 fn native_call(tag: &str, payload: &Value) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(response) =
+        NATIVE_TEST_RESPONSES.with(|responses| responses.borrow().get(tag).cloned())
+    {
+        return response;
+    }
     match crate::computer_native::handle(tag, payload) {
         Some(result) => result,
         None => Err("No computer backend is available on this server.".into()),
@@ -4725,5 +4799,238 @@ mod computer_tool_guidance_tests {
             parsed["disclosure"],
             json!(COMPUTER_CONTROL_ON_DISCLOSURE)
         );
+    }
+
+    const LAUNCH_NULL_GUIDANCE_TEXT: &str = "No usable window was established. The launch may already have started the app; never launch again automatically. Inspect computer_list_windows once using the returned app identity. If no usable target exists, report the limitation instead of looping. An isolated browser via computer_browser_prepare is an alternative only when compatible with the requested task; do not silently replace a requested personal browser or incognito window.";
+    const LAUNCH_VISIBLE_GUIDANCE_TEXT: &str = "A window of the requested app was visible on the current Space. If the task only required opening the app and confirming a visible window, it is complete. For further interaction, first observe the exact target window. Never launch again automatically.";
+    const LAUNCH_FOCUS_GUIDANCE_TEXT: &str = "The app changed desktop focus during launch despite the background request. Do not relaunch or continue input from the previous observation. Read fresh state and respect the user's visible-use permission.";
+
+    struct NativeMockGuard;
+    impl NativeMockGuard {
+        fn new() -> Self {
+            clear_native_test_responses();
+            Self
+        }
+    }
+    impl Drop for NativeMockGuard {
+        fn drop(&mut self) {
+            clear_native_test_responses();
+        }
+    }
+
+    #[test]
+    fn launch_guidance_constants_match_upstream_text() {
+        assert_eq!(LAUNCH_NULL_WINDOW_GUIDANCE, LAUNCH_NULL_GUIDANCE_TEXT);
+        assert_eq!(
+            LAUNCH_VISIBLE_WINDOW_GUIDANCE,
+            LAUNCH_VISIBLE_GUIDANCE_TEXT
+        );
+        assert_eq!(
+            LAUNCH_FOCUS_CHANGED_GUIDANCE,
+            LAUNCH_FOCUS_GUIDANCE_TEXT
+        );
+    }
+
+    #[test]
+    fn launch_guidance_follows_upstream_window_and_focus_conditions() {
+        // Null window with no focus change earns the no-relaunch guidance.
+        let null_window = with_launch_guidance(json!({"app": "A", "window": null}));
+        assert_eq!(
+            null_window["toolGuidance"],
+            json!(LAUNCH_NULL_GUIDANCE_TEXT)
+        );
+
+        // A visible window observed under the upstream flag uses its wording
+        // even when the launch returned no usable window.
+        let visible_null = with_launch_guidance(json!({
+            "app": "A",
+            "window": null,
+            "visibleWindowObserved": true
+        }));
+        assert_eq!(
+            visible_null["toolGuidance"],
+            json!(LAUNCH_VISIBLE_GUIDANCE_TEXT)
+        );
+
+        // A returned window gets no guidance even when it was visible.
+        let ready = with_launch_guidance(json!({
+            "app": "A",
+            "window": {"id": "cua:1:2"},
+            "visibleWindowObserved": true
+        }));
+        assert!(ready.get("toolGuidance").is_none());
+
+        // Focus change with a window keeps only the focus guidance.
+        let focus_with_window = with_launch_guidance(json!({
+            "app": "A",
+            "window": {"id": "cua:1:2"},
+            "focusChangedDuringLaunch": true
+        }));
+        assert_eq!(
+            focus_with_window["toolGuidance"],
+            json!(LAUNCH_FOCUS_GUIDANCE_TEXT)
+        );
+
+        // Focus change with a null window appends the window guidance.
+        let focus_null = with_launch_guidance(json!({
+            "app": "A",
+            "window": null,
+            "focusChangedDuringLaunch": true
+        }));
+        assert_eq!(
+            focus_null["toolGuidance"],
+            json!(format!(
+                "{LAUNCH_FOCUS_GUIDANCE_TEXT} {LAUNCH_NULL_GUIDANCE_TEXT}"
+            ))
+        );
+
+        // Focus change with a visible window observed appends that wording.
+        let focus_visible_null = with_launch_guidance(json!({
+            "app": "A",
+            "window": null,
+            "focusChangedDuringLaunch": true,
+            "visibleWindowObserved": true
+        }));
+        assert_eq!(
+            focus_visible_null["toolGuidance"],
+            json!(format!(
+                "{LAUNCH_FOCUS_GUIDANCE_TEXT} {LAUNCH_VISIBLE_GUIDANCE_TEXT}"
+            ))
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn direct_launch_attaches_null_and_visible_window_guidance() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response(
+            "computer.launchApp",
+            Ok(json!({
+                "computerId": "desktop",
+                "app": "TestApp",
+                "focusChangedDuringLaunch": false,
+                "windowStatus": "no_usable_window",
+                "window": null
+            })),
+        );
+        let result = call_simple_tool(
+            "computer_launch_app",
+            &json!({"app": "TestApp", "hidden": true}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["toolGuidance"], json!(LAUNCH_NULL_GUIDANCE_TEXT));
+
+        set_native_test_response(
+            "computer.launchApp",
+            Ok(json!({
+                "computerId": "desktop",
+                "app": "TestApp",
+                "visibleWindowObserved": true,
+                "window": null
+            })),
+        );
+        let visible = call_simple_tool(
+            "computer_launch_app",
+            &json!({"app": "TestApp", "hidden": true}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            visible["toolGuidance"],
+            json!(LAUNCH_VISIBLE_GUIDANCE_TEXT)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_launch_step_attaches_guidance() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response(
+            "computer.launchApp",
+            Ok(json!({
+                "computerId": "desktop",
+                "app": "Helium",
+                "focusChangedDuringLaunch": false,
+                "windowStatus": "no_usable_window",
+                "window": null
+            })),
+        );
+        let batch = computer_batch(
+            &json!({"steps": [{"type": "launch_app", "app": "Helium", "hidden": true}]}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch["steps"][0]["type"], json!("launch_app"));
+        assert_eq!(batch["steps"][0]["ok"], json!(true));
+        assert_eq!(
+            batch["steps"][0]["result"]["toolGuidance"],
+            json!(LAUNCH_NULL_GUIDANCE_TEXT)
+        );
+
+        // Focus change with no window appends both upstream sentences.
+        set_native_test_response(
+            "computer.launchApp",
+            Ok(json!({
+                "computerId": "desktop",
+                "app": "Helium",
+                "focusChangedDuringLaunch": true,
+                "window": null
+            })),
+        );
+        let focused = computer_batch(
+            &json!({"steps": [{"type": "launch_app", "app": "Helium", "hidden": true}]}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            focused["steps"][0]["result"]["toolGuidance"],
+            json!(format!(
+                "{LAUNCH_FOCUS_GUIDANCE_TEXT} {LAUNCH_NULL_GUIDANCE_TEXT}"
+            ))
+        );
+    }
+
+    #[test]
+    fn launch_guidance_interacts_with_generic_cadence() {
+        let thread = "launch-guidance-cadence-thread";
+        let launch = with_launch_guidance(json!({
+            "computerId": "desktop",
+            "app": "TestApp",
+            "window": null
+        }));
+        let first = gateway_tool_call_result(
+            "computer_launch_app",
+            Some(thread),
+            None,
+            GatewayToolCallOutcome::from_result(Ok(launch)),
+            false,
+        );
+        let parsed: Value =
+            serde_json::from_str(first["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            parsed["toolGuidance"],
+            json!(format!(
+                "{LAUNCH_NULL_GUIDANCE_TEXT} {COMPUTER_TOOL_REFRESH_GUIDANCE}"
+            ))
+        );
+
+        // The next launch on the same thread keeps only the targeted receipt.
+        let second = gateway_tool_call_result(
+            "computer_launch_app",
+            Some(thread),
+            None,
+            GatewayToolCallOutcome::from_result(Ok(with_launch_guidance(json!({
+                "computerId": "desktop",
+                "app": "TestApp",
+                "window": null
+            })))),
+            false,
+        );
+        let parsed: Value =
+            serde_json::from_str(second["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["toolGuidance"], json!(LAUNCH_NULL_GUIDANCE_TEXT));
     }
 }
