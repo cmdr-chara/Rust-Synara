@@ -1436,6 +1436,42 @@ fn cancelled_run_result() -> Value {
     })
 }
 
+fn interrupt_command_for_run(run: &Value, now: &str) -> Option<Value> {
+    let thread_id = run
+        .get("threadId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())?;
+    let run_id = run.get("id").and_then(Value::as_str).unwrap_or_default();
+    let mut command = Map::new();
+    command.insert("type".into(), json!("thread.turn.interrupt"));
+    command.insert("commandId".into(), json!(format!("automation:{run_id}:interrupt")));
+    command.insert("threadId".into(), json!(thread_id));
+    if let Some(turn_id) = run
+        .get("turnId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        command.insert("turnId".into(), json!(turn_id));
+    }
+    command.insert("createdAt".into(), json!(now));
+    Some(Value::Object(command))
+}
+
+fn interrupt_automation_run_best_effort(run: &Value, now: &str) {
+    let Some(command) = interrupt_command_for_run(run, now) else {
+        return;
+    };
+    let run_id = run.get("id").and_then(Value::as_str).unwrap_or_default();
+    if let Err(error) =
+        crate::orchestration_engine::handle("orchestration.dispatchCommand", &command)
+    {
+        eprintln!(
+            "automation run interrupt failed for {run_id}: {}",
+            error.0
+        );
+    }
+}
+
 fn cancel_run_on(conn: &Connection, run_id: &str, now: &str) -> Result<Value, WsErr> {
     conn.execute(
         "UPDATE automation_runs \
@@ -1445,10 +1481,13 @@ fn cancel_run_on(conn: &Connection, run_id: &str, now: &str) -> Result<Value, Ws
         params![run_id, now],
     )
     .map_err(|_| err("Failed to cancel automation run."))?;
-    let run = load_run(conn, run_id)?;
+    let run = load_run(conn, run_id).map_err(|_| err("Failed to cancel automation run."))?;
     if run.get("status").and_then(Value::as_str) == Some("cancelled") {
-        write_run_result(conn, run_id, cancelled_run_result(), now)?;
-        let updated = load_run(conn, run_id)?;
+        write_run_result(conn, run_id, cancelled_run_result(), now)
+            .map_err(|_| err("Failed to update automation run result."))?;
+        let updated = load_run(conn, run_id)
+            .map_err(|_| err("Failed to update automation run result."))?;
+        interrupt_automation_run_best_effort(&updated, now);
         publish_run_upserted(&updated);
         return Ok(updated);
     }
@@ -1502,7 +1541,8 @@ fn delete_on(conn: &Connection, id: &str, now: &str) -> Result<Value, WsErr> {
     let mut stmt = conn
         .prepare(
             "SELECT run_id FROM automation_runs \
-             WHERE automation_id = ?1 AND status IN ('pending','claimed','running','waiting-for-approval')",
+             WHERE automation_id = ?1 AND status IN ('pending','claimed','running','waiting-for-approval') \
+             ORDER BY created_at ASC, run_id ASC",
         )
         .map_err(|_| err("Failed to delete automation."))?;
     let active: Vec<String> = stmt
@@ -2344,6 +2384,59 @@ pub fn snapshot_event(project_id: Option<&str>, include_archived: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CancelStateDir {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        home: std::path::PathBuf,
+        previous_home: Option<String>,
+    }
+
+    impl CancelStateDir {
+        fn new(tag: &str) -> Self {
+            let guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous_home = std::env::var("SYNARA_HOME").ok();
+            let home = std::env::temp_dir().join(format!(
+                "synara-automation-cancel-{}-{tag}-{}",
+                std::process::id(),
+                crate::orchestration_engine::uuid_v4()
+            ));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            unsafe {
+                std::env::set_var("SYNARA_HOME", &home);
+            }
+            crate::migrations::run_state_migrations()
+                .map_err(|error| error.0)
+                .unwrap();
+            Self {
+                _guard: guard,
+                home,
+                previous_home,
+            }
+        }
+
+        fn conn(&self) -> Connection {
+            crate::orchestration_engine::open_state_rw()
+                .map_err(|error| error.0)
+                .unwrap()
+        }
+    }
+
+    impl Drop for CancelStateDir {
+        fn drop(&mut self) {
+            match &self.previous_home {
+                Some(value) => unsafe {
+                    std::env::set_var("SYNARA_HOME", value);
+                },
+                None => unsafe {
+                    std::env::remove_var("SYNARA_HOME");
+                },
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
 
     fn test_conn() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -3578,6 +3671,576 @@ mod tests {
                 && event["run"]["id"] == json!("run-cancel-readonly")
         });
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn cancel_run_cancels_claimed_and_deferred_pending_runs_without_iteration_refund() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-cancel-deferred", "heartbeat", None);
+        conn.execute(
+            "UPDATE automation_definitions SET iteration_count = 2 \
+             WHERE automation_id = 'auto-cancel-deferred'",
+            [],
+        )
+        .unwrap();
+        insert_active_run(
+            &conn,
+            "run-cancel-deferred",
+            "auto-cancel-deferred",
+            None,
+            "pending",
+            "manual",
+            now,
+        );
+        conn.execute(
+            "UPDATE automation_runs \
+             SET deferred_until = '2026-06-16T10:00:15.000Z', \
+                 claimed_by = 'deferred-worker', \
+                 claimed_at = '2026-06-16T09:59:00.000Z', \
+                 lease_expires_at = '2026-06-16T10:05:00.000Z' \
+             WHERE run_id = 'run-cancel-deferred'",
+            [],
+        )
+        .unwrap();
+        set_run_permission_snapshot_provider_options(&conn, "run-cancel-deferred", now);
+        insert_active_run(
+            &conn,
+            "run-cancel-claimed",
+            "auto-cancel-deferred",
+            None,
+            "claimed",
+            "manual",
+            now,
+        );
+        conn.execute(
+            "UPDATE automation_runs \
+             SET claimed_by = 'claim-worker', \
+                 claimed_at = '2026-06-16T09:58:00.000Z', \
+                 lease_expires_at = '2026-06-16T10:05:00.000Z' \
+             WHERE run_id = 'run-cancel-claimed'",
+            [],
+        )
+        .unwrap();
+        insert_active_run(
+            &conn,
+            "run-cancel-waiting",
+            "auto-cancel-deferred",
+            None,
+            "waiting-for-approval",
+            "manual",
+            now,
+        );
+        let mut receiver = subscribe_events();
+
+        let deferred = cancel_run_on(&conn, "run-cancel-deferred", now).unwrap();
+        assert_eq!(deferred["status"], json!("cancelled"));
+        assert_eq!(deferred["finishedAt"], json!(now));
+        assert_eq!(deferred["deferredUntil"], Value::Null);
+        assert_eq!(deferred["claimedBy"], Value::Null);
+        assert_eq!(deferred["leaseExpiresAt"], Value::Null);
+        assert_eq!(deferred["claimedAt"], json!("2026-06-16T09:59:00.000Z"));
+        assert_eq!(deferred["result"], cancelled_run_result());
+        assert_eq!(
+            deferred["permissionSnapshot"]["providerOptions"]["codex"]["apiKey"],
+            json!("do-not-stream")
+        );
+        assert_eq!(load_run(&conn, "run-cancel-deferred").unwrap(), deferred);
+
+        let claimed = cancel_run_on(&conn, "run-cancel-claimed", now).unwrap();
+        assert_eq!(claimed["status"], json!("cancelled"));
+        assert_eq!(claimed["finishedAt"], json!(now));
+        assert_eq!(claimed["claimedBy"], Value::Null);
+        assert_eq!(claimed["leaseExpiresAt"], Value::Null);
+        assert_eq!(claimed["claimedAt"], json!("2026-06-16T09:58:00.000Z"));
+        assert_eq!(claimed["result"], cancelled_run_result());
+        assert_eq!(load_run(&conn, "run-cancel-claimed").unwrap(), claimed);
+
+        let waiting = cancel_run_on(&conn, "run-cancel-waiting", now).unwrap();
+        assert_eq!(waiting["status"], json!("cancelled"));
+        assert_eq!(waiting["finishedAt"], json!(now));
+        assert_eq!(waiting["result"], cancelled_run_result());
+        assert_eq!(load_run(&conn, "run-cancel-waiting").unwrap(), waiting);
+
+        let iteration_count: i64 = conn
+            .query_row(
+                "SELECT iteration_count FROM automation_definitions \
+                 WHERE automation_id = 'auto-cancel-deferred'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(iteration_count, 2);
+
+        let deferred_event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("run-upserted")
+                && event["run"]["id"] == json!("run-cancel-deferred")
+        });
+        assert_eq!(
+            deferred_event,
+            json!({"type": "run-upserted", "run": sanitize_run_for_stream(&deferred)})
+        );
+        assert!(
+            deferred_event["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+        let claimed_event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("run-upserted")
+                && event["run"]["id"] == json!("run-cancel-claimed")
+        });
+        assert_eq!(
+            claimed_event,
+            json!({"type": "run-upserted", "run": sanitize_run_for_stream(&claimed)})
+        );
+        let waiting_event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("run-upserted")
+                && event["run"]["id"] == json!("run-cancel-waiting")
+        });
+        assert_eq!(
+            waiting_event,
+            json!({"type": "run-upserted", "run": sanitize_run_for_stream(&waiting)})
+        );
+    }
+
+    #[test]
+    fn cancel_run_terminal_statuses_are_unchanged_noops_with_sanitized_publication() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        let previous = "2026-06-16T09:30:00.000Z";
+        insert_definition(&conn, "auto-cancel-terminal", "standalone", None);
+        let mut receiver = subscribe_events();
+
+        for status in ["succeeded", "failed", "interrupted", "skipped"] {
+            let run_id = format!("run-cancel-terminal-{status}");
+            insert_active_run(
+                &conn,
+                &run_id,
+                "auto-cancel-terminal",
+                None,
+                status,
+                "manual",
+                previous,
+            );
+            let original_result = json!({
+                "outcome": "findings",
+                "summary": format!("original {status} result"),
+                "severity": "info",
+                "unread": false,
+                "archivedAt": null,
+            });
+            conn.execute(
+                "UPDATE automation_runs \
+                 SET finished_at = ?2, result_json = ?3, updated_at = ?2 \
+                 WHERE run_id = ?1",
+                params![run_id, previous, original_result.to_string()],
+            )
+            .unwrap();
+            set_run_permission_snapshot_provider_options(&conn, &run_id, previous);
+            let before = load_run(&conn, &run_id).unwrap();
+
+            let returned = cancel_run_on(&conn, &run_id, now).unwrap();
+            assert_eq!(returned, before);
+            assert_eq!(returned["status"], json!(status));
+            assert_eq!(returned["finishedAt"], json!(previous));
+            assert_eq!(returned["updatedAt"], json!(previous));
+            assert_eq!(returned["result"], original_result);
+            assert_eq!(load_run(&conn, &run_id).unwrap(), before);
+
+            let event = next_event_matching(&mut receiver, |event| {
+                event["type"] == json!("run-upserted")
+                    && event["run"]["id"] == json!(run_id)
+            });
+            assert_eq!(
+                event,
+                json!({"type": "run-upserted", "run": sanitize_run_for_stream(&before)})
+            );
+            assert!(
+                event["run"]["permissionSnapshot"]
+                    .get("providerOptions")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_run_already_cancelled_keeps_canonical_result_shape() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        let previous_finished = "2026-06-16T09:30:00.000Z";
+        let previous_updated = "2026-06-16T09:31:00.000Z";
+        insert_active_run(
+            &conn,
+            "run-cancel-twice",
+            "auto-cancel-twice",
+            None,
+            "cancelled",
+            "manual",
+            previous_finished,
+        );
+        conn.execute(
+            "UPDATE automation_runs \
+             SET finished_at = ?2, updated_at = ?3, \
+                 result_json = '{\"outcome\":\"unknown\",\"summary\":\"stale\",\"unread\":false,\"archivedAt\":null}' \
+             WHERE run_id = ?1",
+            params!["run-cancel-twice", previous_finished, previous_updated],
+        )
+        .unwrap();
+        set_run_permission_snapshot_provider_options(&conn, "run-cancel-twice", previous_finished);
+        let mut receiver = subscribe_events();
+
+        let returned = cancel_run_on(&conn, "run-cancel-twice", now).unwrap();
+        assert_eq!(returned["status"], json!("cancelled"));
+        assert_eq!(returned["finishedAt"], json!(previous_finished));
+        assert_eq!(returned["updatedAt"], json!(now));
+        assert_eq!(returned["result"], cancelled_run_result());
+        assert_eq!(load_run(&conn, "run-cancel-twice").unwrap(), returned);
+
+        let event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("run-upserted")
+                && event["run"]["id"] == json!("run-cancel-twice")
+        });
+        assert_eq!(
+            event,
+            json!({"type": "run-upserted", "run": sanitize_run_for_stream(&returned)})
+        );
+        assert!(
+            event["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cancel_run_missing_row_rejection_publishes_no_event() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        let mut receiver = subscribe_events();
+
+        let error = cancel_run_on(&conn, "run-cancel-missing", now).unwrap_err();
+        assert_eq!(error.0, "Failed to cancel automation run.");
+        let events = drain_matching_events(&mut receiver, |event| {
+            event["type"] == json!("run-upserted")
+                && event["run"]["id"] == json!("run-cancel-missing")
+        });
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn cancel_run_result_write_failure_publishes_no_event() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_active_run(
+            &conn,
+            "run-cancel-result-fail",
+            "auto-cancel-result-fail",
+            None,
+            "running",
+            "manual",
+            now,
+        );
+        conn.execute_batch(
+            "CREATE TRIGGER fail_cancel_result_update \
+             BEFORE UPDATE OF result_json ON automation_runs \
+             BEGIN SELECT RAISE(ABORT, 'result write failed'); END;",
+        )
+        .unwrap();
+        let mut receiver = subscribe_events();
+
+        let error = cancel_run_on(&conn, "run-cancel-result-fail", now).unwrap_err();
+        assert_eq!(error.0, "Failed to update automation run result.");
+        let events = drain_matching_events(&mut receiver, |event| {
+            event["type"] == json!("run-upserted")
+                && event["run"]["id"] == json!("run-cancel-result-fail")
+        });
+        assert!(events.is_empty());
+        let stored = load_run(&conn, "run-cancel-result-fail").unwrap();
+        assert_eq!(stored["status"], json!("cancelled"));
+        assert_eq!(stored["finishedAt"], json!(now));
+        assert_eq!(stored["result"], Value::Null);
+    }
+
+    #[test]
+    fn delete_cancels_active_runs_in_creation_order_before_definition_event() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-delete-order", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET provider_options_json = '{\"codex\":{\"apiKey\":\"definition-secret\"}}' \
+             WHERE automation_id = 'auto-delete-order'",
+            [],
+        )
+        .unwrap();
+        insert_active_run(
+            &conn,
+            "run-delete-second",
+            "auto-delete-order",
+            None,
+            "running",
+            "manual",
+            now,
+        );
+        conn.execute(
+            "UPDATE automation_runs SET created_at = '2026-06-16T09:00:02.000Z' \
+             WHERE run_id = 'run-delete-second'",
+            [],
+        )
+        .unwrap();
+        set_run_permission_snapshot_provider_options(&conn, "run-delete-second", now);
+        insert_active_run(
+            &conn,
+            "run-delete-first",
+            "auto-delete-order",
+            None,
+            "pending",
+            "manual",
+            now,
+        );
+        conn.execute(
+            "UPDATE automation_runs \
+             SET created_at = '2026-06-16T09:00:01.000Z', \
+                 deferred_until = '2026-06-16T09:30:00.000Z' \
+             WHERE run_id = 'run-delete-first'",
+            [],
+        )
+        .unwrap();
+        set_run_permission_snapshot_provider_options(&conn, "run-delete-first", now);
+        insert_active_run(
+            &conn,
+            "run-delete-done",
+            "auto-delete-order",
+            None,
+            "succeeded",
+            "manual",
+            "2026-06-16T08:00:00.000Z",
+        );
+        let mut receiver = subscribe_events();
+
+        delete_on(&conn, "auto-delete-order", now).unwrap();
+
+        let first = load_run(&conn, "run-delete-first").unwrap();
+        let second = load_run(&conn, "run-delete-second").unwrap();
+        assert_eq!(first["status"], json!("cancelled"));
+        assert_eq!(first["deferredUntil"], Value::Null);
+        assert_eq!(first["result"], cancelled_run_result());
+        assert_eq!(second["status"], json!("cancelled"));
+        assert_eq!(second["result"], cancelled_run_result());
+        assert_eq!(
+            second["permissionSnapshot"]["providerOptions"]["codex"]["apiKey"],
+            json!("do-not-stream")
+        );
+        let done = load_run(&conn, "run-delete-done").unwrap();
+        assert_eq!(done["status"], json!("succeeded"));
+        assert_eq!(done["result"], Value::Null);
+
+        let events = drain_matching_events(&mut receiver, |event| {
+            (event["type"] == json!("run-upserted")
+                && event["run"]["automationId"] == json!("auto-delete-order"))
+                || (event["type"] == json!("definition-deleted")
+                    && event["automationId"] == json!("auto-delete-order"))
+        });
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events[0],
+            json!({"type": "run-upserted", "run": sanitize_run_for_stream(&first)})
+        );
+        assert_eq!(
+            events[1],
+            json!({"type": "run-upserted", "run": sanitize_run_for_stream(&second)})
+        );
+        assert_eq!(
+            events[2],
+            json!({"type": "definition-deleted", "automationId": "auto-delete-order"})
+        );
+        for event in &events[..2] {
+            assert!(
+                event["run"]["permissionSnapshot"]
+                    .get("providerOptions")
+                    .is_none()
+            );
+        }
+        let stored_provider_options: String = conn
+            .query_row(
+                "SELECT provider_options_json FROM automation_definitions \
+                 WHERE automation_id = 'auto-delete-order'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored_provider_options.contains("definition-secret"));
+    }
+
+    #[test]
+    fn interrupt_command_for_run_matches_upstream_shape() {
+        let now = "2026-06-16T10:00:00.000Z";
+        let with_turn = json!({
+            "id": "run-interrupt-command",
+            "threadId": "thread-interrupt-command",
+            "turnId": "turn-interrupt-command",
+        });
+        assert_eq!(
+            interrupt_command_for_run(&with_turn, now),
+            Some(json!({
+                "type": "thread.turn.interrupt",
+                "commandId": "automation:run-interrupt-command:interrupt",
+                "threadId": "thread-interrupt-command",
+                "turnId": "turn-interrupt-command",
+                "createdAt": now,
+            }))
+        );
+        let without_turn = json!({
+            "id": "run-interrupt-command-2",
+            "threadId": "thread-interrupt-command-2",
+            "turnId": null,
+        });
+        assert_eq!(
+            interrupt_command_for_run(&without_turn, now),
+            Some(json!({
+                "type": "thread.turn.interrupt",
+                "commandId": "automation:run-interrupt-command-2:interrupt",
+                "threadId": "thread-interrupt-command-2",
+                "createdAt": now,
+            }))
+        );
+        assert_eq!(
+            interrupt_command_for_run(
+                &json!({"id": "run-interrupt-command-3", "threadId": null}),
+                now
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn cancel_and_delete_dispatch_thread_turn_interrupt_best_effort() {
+        let state = CancelStateDir::new("interrupt-handoff");
+        let conn = state.conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        conn.execute(
+            "INSERT INTO automation_definitions \
+             (automation_id, project_id, name, prompt, schedule_json, enabled, \
+              model_selection_json, runtime_mode, interaction_mode, worktree_mode, mode, \
+              stop_on_error, minimum_interval_seconds, retry_policy_json, misfire_policy, \
+              acknowledged_risks_json, iteration_count, created_at, updated_at) \
+             VALUES ('auto-interrupt', 'project-1', 'Interrupt', 'check status', \
+                     '{\"type\":\"manual\"}', 1, \
+                     '{\"provider\":\"codex\",\"model\":\"gpt-5-codex\"}', \
+                     'approval-required', 'default', 'local', 'standalone', 1, 60, \
+                     '{\"type\":\"none\"}', 'coalesce', '[]', 0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO automation_runs \
+             (run_id, automation_id, project_id, thread_id, turn_id, trigger_type, status, \
+              scheduled_for, claimed_by, claimed_at, lease_expires_at, started_at, \
+              permission_snapshot_json, created_at, updated_at) \
+             VALUES ('run-interrupt', 'auto-interrupt', 'project-1', 'thread-interrupt', \
+                     'turn-interrupt', 'manual', 'running', ?1, 'worker', ?1, ?2, ?1, \
+                     '{}', ?1, ?1)",
+            params![now, "2026-06-16T10:05:00.000Z"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, created_at, updated_at, runtime_mode, \
+              interaction_mode, model_selection_json, env_mode) \
+             VALUES ('thread-interrupt', 'project-1', 'Interrupt thread', ?1, ?1, \
+                     'approval-required', 'default', \
+                     '{\"provider\":\"codex\",\"model\":\"gpt-5-codex\"}', 'local')",
+            params![now],
+        )
+        .unwrap();
+
+        let cancelled = cancel_run_on(&conn, "run-interrupt", now).unwrap();
+        assert_eq!(cancelled["status"], json!("cancelled"));
+        assert_eq!(cancelled["result"], cancelled_run_result());
+
+        let (stream_id, command_id, payload_json): (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT stream_id, command_id, payload_json FROM orchestration_events \
+                 WHERE event_type = 'thread.turn-interrupt-requested' \
+                   AND stream_id = 'thread-interrupt'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stream_id, "thread-interrupt");
+        assert_eq!(
+            command_id.as_deref(),
+            Some("automation:run-interrupt:interrupt")
+        );
+        let payload: Value = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload["threadId"], json!("thread-interrupt"));
+        assert_eq!(payload["turnId"], json!("turn-interrupt"));
+        assert_eq!(payload["createdAt"], json!(now));
+
+        conn.execute(
+            "INSERT INTO automation_runs \
+             (run_id, automation_id, project_id, thread_id, turn_id, trigger_type, status, \
+              scheduled_for, permission_snapshot_json, created_at, updated_at) \
+             VALUES ('run-interrupt-missing-thread', 'auto-interrupt', 'project-1', \
+                     'missing-interrupt-thread', NULL, 'manual', 'running', ?1, '{}', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let missing_thread = cancel_run_on(&conn, "run-interrupt-missing-thread", now).unwrap();
+        assert_eq!(missing_thread["status"], json!("cancelled"));
+        let interrupt_events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_events \
+                 WHERE event_type = 'thread.turn-interrupt-requested'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(interrupt_events, 1);
+
+        conn.execute(
+            "INSERT INTO automation_definitions \
+             (automation_id, project_id, name, prompt, schedule_json, enabled, \
+              model_selection_json, runtime_mode, interaction_mode, worktree_mode, mode, \
+              stop_on_error, minimum_interval_seconds, retry_policy_json, misfire_policy, \
+              acknowledged_risks_json, iteration_count, created_at, updated_at) \
+             VALUES ('auto-delete-interrupt', 'project-1', 'Delete interrupt', 'check', \
+                     '{\"type\":\"manual\"}', 1, \
+                     '{\"provider\":\"codex\",\"model\":\"gpt-5-codex\"}', \
+                     'approval-required', 'default', 'local', 'standalone', 1, 60, \
+                     '{\"type\":\"none\"}', 'coalesce', '[]', 0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO automation_runs \
+             (run_id, automation_id, project_id, thread_id, turn_id, trigger_type, status, \
+              scheduled_for, permission_snapshot_json, created_at, updated_at) \
+             VALUES ('run-delete-interrupt', 'auto-delete-interrupt', 'project-1', \
+                     'thread-delete-interrupt', NULL, 'manual', 'running', ?1, '{}', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, created_at, updated_at, runtime_mode, \
+              interaction_mode, model_selection_json, env_mode) \
+             VALUES ('thread-delete-interrupt', 'project-1', 'Delete interrupt thread', \
+                     ?1, ?1, 'approval-required', 'default', \
+                     '{\"provider\":\"codex\",\"model\":\"gpt-5-codex\"}', 'local')",
+            params![now],
+        )
+        .unwrap();
+        delete_on(&conn, "auto-delete-interrupt", now).unwrap();
+        let delete_interrupts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_events \
+                 WHERE event_type = 'thread.turn-interrupt-requested' \
+                   AND stream_id = 'thread-delete-interrupt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(delete_interrupts, 1);
     }
 
     #[test]
