@@ -440,7 +440,8 @@ fn prompt_rows(conn: &Connection, from: Option<&str>, to: Option<&str>) -> Vec<V
              FROM projection_thread_messages m \
              JOIN projection_threads t ON t.thread_id = m.thread_id \
              LEFT JOIN projection_projects p ON p.project_id = t.project_id \
-             WHERE m.role = 'user' AND m.source = 'native'{}",
+             WHERE m.role = 'user' AND m.source = 'native' \
+               AND (m.dispatch_origin IS NULL OR m.dispatch_origin = 'user'){}",
             range("m.created_at")
         ),
     );
@@ -458,23 +459,210 @@ fn prompt_rows(conn: &Connection, from: Option<&str>, to: Option<&str>) -> Vec<V
     out
 }
 
-/// `thread.turn-start-requested` events keyed by thread, for the ported
-/// `aggregate_thread_turn_snapshot_rows`.
-fn turn_start_events(conn: &Connection) -> HashMap<String, Vec<Value>> {
-    let mut by_thread: HashMap<String, Vec<Value>> = HashMap::new();
-    for row in query_rows(
-        conn,
-        "SELECT stream_id AS threadId, payload_json AS payloadJson FROM orchestration_events \
-         WHERE event_type = 'thread.turn-start-requested'",
-    ) {
-        if let Some(t) = s(member(&row, "threadId")) {
-            by_thread
-                .entry(t.to_string())
-                .or_default()
-                .push(json!({"payloadJson": member(&row, "payloadJson")}));
+fn coalesce_present(values: &[Option<&Value>]) -> Value {
+    for value in values.iter().flatten() {
+        if !value.is_null() {
+            return (*value).clone();
         }
     }
-    by_thread
+    Value::Null
+}
+
+fn object_field<'a>(
+    object: Option<&'a serde_json::Map<String, Value>>,
+    key: &str,
+) -> Option<&'a Value> {
+    object.and_then(|map| map.get(key))
+}
+
+/// `CASE WHEN json_type(options) = 'array' THEN (SELECT ... json_each ORDER BY
+/// reasoningEffort THEN effort LIMIT 1) ELSE COALESCE(options.reasoningEffort,
+/// options.effort) END` from upstream `queryTurnInsights`.
+fn reasoning_option_value(options: Option<&Value>) -> Value {
+    match options {
+        Some(Value::Array(items)) => {
+            let find = |id: &str| {
+                items.iter().find_map(|entry| {
+                    let Value::Object(map) = entry else {
+                        return None;
+                    };
+                    if map.get("id").and_then(Value::as_str) == Some(id) {
+                        Some(map.get("value").cloned().unwrap_or(Value::Null))
+                    } else {
+                        None
+                    }
+                })
+            };
+            find("reasoningEffort")
+                .or_else(|| find("effort"))
+                .unwrap_or(Value::Null)
+        }
+        Some(Value::Object(map)) => map
+            .get("reasoningEffort")
+            .filter(|value| !value.is_null())
+            .or_else(|| map.get("effort").filter(|value| !value.is_null()))
+            .cloned()
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+struct SessionFallback {
+    provider_name: Value,
+    provider_instance_id: Value,
+}
+
+/// Live `thread.turn-start-requested` turn-insight rows matching upstream
+/// `queryTurnInsights`: inner-joined to projected threads, filtered by the
+/// pending user message's dispatch origin, and attributing provider/instance/
+/// model/reasoning with the upstream payload → thread → session precedence.
+fn turn_insight_rows(conn: &Connection) -> Vec<Value> {
+    let mut threads: HashMap<String, Option<Value>> = HashMap::new();
+    for row in query_rows(
+        conn,
+        "SELECT thread_id AS threadId, model_selection_json AS msj FROM projection_threads",
+    ) {
+        let Some(thread) = s(member(&row, "threadId")).map(str::to_string) else {
+            continue;
+        };
+        let parsed = match member(&row, "msj") {
+            Value::String(text) => serde_json::from_str::<Value>(text).ok(),
+            _ => None,
+        };
+        threads.insert(thread, parsed);
+    }
+
+    let mut sessions: HashMap<String, SessionFallback> = HashMap::new();
+    for row in query_rows(
+        conn,
+        "SELECT thread_id AS threadId, provider_name AS providerName, \
+         provider_instance_id AS providerInstanceId FROM projection_thread_sessions",
+    ) {
+        if let Some(thread) = s(member(&row, "threadId")) {
+            sessions.insert(
+                thread.to_string(),
+                SessionFallback {
+                    provider_name: member(&row, "providerName").clone(),
+                    provider_instance_id: member(&row, "providerInstanceId").clone(),
+                },
+            );
+        }
+    }
+
+    let mut dispatch_origins: HashMap<(String, String), Value> = HashMap::new();
+    for row in query_rows(
+        conn,
+        "SELECT thread_id AS threadId, message_id AS messageId, \
+         dispatch_origin AS dispatchOrigin FROM projection_thread_messages",
+    ) {
+        if let (Some(thread), Some(message)) = (
+            s(member(&row, "threadId")),
+            s(member(&row, "messageId")),
+        ) {
+            dispatch_origins.insert(
+                (thread.to_string(), message.to_string()),
+                member(&row, "dispatchOrigin").clone(),
+            );
+        }
+    }
+
+    let mut out = Vec::new();
+    for row in query_rows(
+        conn,
+        "SELECT stream_id AS streamId, payload_json AS payloadJson FROM orchestration_events \
+         WHERE event_type = 'thread.turn-start-requested'",
+    ) {
+        let payload: Value = s(member(&row, "payloadJson"))
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .unwrap_or(Value::Null);
+        let payload_obj = payload.as_object();
+        let thread = payload_obj
+            .and_then(|map| map.get("threadId"))
+            .and_then(json_scalar_text)
+            .or_else(|| s(member(&row, "streamId")).map(str::to_string));
+        let Some(thread) = thread else {
+            continue;
+        };
+        let Some(thread_selection) = threads.get(&thread) else {
+            continue;
+        };
+        if let Some(message_id) = payload_obj
+            .and_then(|map| map.get("messageId"))
+            .and_then(json_scalar_text)
+            && let Some(origin) = dispatch_origins.get(&(thread.clone(), message_id))
+            && !origin.is_null()
+            && origin.as_str() != Some("user")
+        {
+            continue;
+        }
+
+        let payload_ms = payload_obj
+            .and_then(|map| map.get("modelSelection"))
+            .and_then(Value::as_object);
+        let thread_ms = thread_selection.as_ref().and_then(Value::as_object);
+        let session = sessions.get(&thread);
+        let session_name = session.map(|entry| &entry.provider_name);
+        let session_instance = session.map(|entry| &entry.provider_instance_id);
+        let (provider, instance_id, model, reasoning) = if let Some(ms) = payload_ms {
+            (
+                coalesce_present(&[
+                    object_field(Some(ms), "provider"),
+                    object_field(Some(ms), "instanceId"),
+                    object_field(thread_ms, "provider"),
+                    object_field(thread_ms, "instanceId"),
+                    session_name,
+                ]),
+                coalesce_present(&[
+                    object_field(Some(ms), "instanceId"),
+                    session_instance,
+                    object_field(thread_ms, "instanceId"),
+                    object_field(Some(ms), "provider"),
+                    session_name,
+                ]),
+                object_field(Some(ms), "model")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                reasoning_option_value(object_field(Some(ms), "options")),
+            )
+        } else {
+            (
+                coalesce_present(&[
+                    object_field(thread_ms, "provider"),
+                    object_field(thread_ms, "instanceId"),
+                    session_name,
+                ]),
+                coalesce_present(&[
+                    object_field(thread_ms, "instanceId"),
+                    session_instance,
+                    object_field(thread_ms, "provider"),
+                    session_name,
+                ]),
+                object_field(thread_ms, "model")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                reasoning_option_value(object_field(thread_ms, "options")),
+            )
+        };
+
+        out.push(json!({
+            "provider": provider,
+            "instanceId": instance_id,
+            "model": model,
+            "reasoning": reasoning,
+            "turnCount": 1.0,
+        }));
+    }
+    out
+}
+
+/// Archived turn aggregates (`profile_stats_deleted_turns`) shaped like live
+/// turn-insight rows so both can merge into the same counters.
+fn deleted_turn_rows(conn: &Connection) -> Vec<Value> {
+    query_rows(
+        conn,
+        "SELECT provider, COALESCE(provider_instance_id, provider) AS instanceId, model, reasoning, \
+         turn_count AS turnCount FROM profile_stats_deleted_turns",
+    )
 }
 
 /// `thread_id → model_selection_json` (parsed) for every projected thread.
@@ -1572,30 +1760,9 @@ fn get_profile_stats(payload: &Value) -> Result<Value, WsErr> {
     active_days.sort();
     let (current, longest) = compute_streaks(&active_days, &today);
 
-    // Provider/model usage from turn-start snapshots + deleted aggregates.
-    let events = turn_start_events(conn);
-    let selections = thread_model_selections(conn);
-    let mut turn_rows: Vec<Value> = Vec::new();
-    for (thread, sel) in &selections {
-        let evs = events.get(thread).cloned().unwrap_or_default();
-        if evs.is_empty() {
-            continue;
-        }
-        turn_rows.extend(
-            profilestatsarchive_rs::port::aggregate_thread_turn_snapshot_rows(
-                Value::Array(evs),
-                sel.clone(),
-            )
-            .unwrap_or_default(),
-        );
-    }
-    for row in query_rows(
-        conn,
-        "SELECT provider, COALESCE(provider_instance_id, provider) AS instanceId, model, reasoning, \
-         turn_count AS turnCount FROM profile_stats_deleted_turns",
-    ) {
-        turn_rows.push(row);
-    }
+    // Provider/model usage from live turn-start events + deleted aggregates.
+    let mut turn_rows = turn_insight_rows(conn);
+    turn_rows.extend(deleted_turn_rows(conn));
     struct ProviderModelCount {
         provider: Option<String>,
         instance_id: Option<String>,
@@ -2068,38 +2235,16 @@ fn get_profile_token_stats(payload: &Value) -> Result<Value, WsErr> {
     }
 
     // Providers with turns but no token telemetry are "unavailable".
-    let events = turn_start_events(conn);
     let mut turn_providers: HashSet<String> = HashSet::new();
-    for (thread, sel) in &selections {
-        let evs = events.get(thread).cloned().unwrap_or_default();
-        for row in profilestatsarchive_rs::port::aggregate_thread_turn_snapshot_rows(
-            Value::Array(evs),
-            sel.clone(),
+    for row in turn_insight_rows(conn).into_iter().chain(deleted_turn_rows(conn)) {
+        let p = profilestats_rs::port::normalize_provider_kind(
+            member(&row, "provider").clone(),
+            Some(member(&row, "model").clone()),
         )
-        .unwrap_or_default()
-        {
-            let p = profilestats_rs::port::normalize_provider_kind(
-                member(&row, "provider").clone(),
-                Some(member(&row, "model").clone()),
-            )
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| "unknown".into());
-            if p != "unknown" {
-                turn_providers.insert(p);
-            }
-        }
-    }
-    for row in query_rows(
-        conn,
-        "SELECT DISTINCT provider FROM profile_stats_deleted_turns",
-    ) {
-        if let Some(p) =
-            profilestats_rs::port::normalize_provider_kind(member(&row, "provider").clone(), None)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-            && p != "unknown"
-        {
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".into());
+        if p != "unknown" {
             turn_providers.insert(p);
         }
     }
@@ -2984,6 +3129,28 @@ mod usage_analytics_tests {
                     "modelSelection": {"provider": provider, "model": "claude-sonnet"},
                 })
                 .to_string(),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_turn_start_payload(
+        conn: &rusqlite::Connection,
+        sequence: i64,
+        stream_id: &str,
+        payload: Value,
+    ) {
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json) \
+             VALUES (?1,'thread',?2,?3,'thread.turn-start-requested',?4,NULL,NULL,NULL,'user',?5,'{}')",
+            params![
+                format!("start-{sequence}"),
+                stream_id,
+                sequence,
+                "2026-01-01T00:00:00.000Z",
+                payload.to_string(),
             ],
         )
         .unwrap();
@@ -6427,6 +6594,314 @@ mod usage_analytics_tests {
             stats["mostWorkedProject"],
             Value::Null,
             "an incomplete top project shapes to null instead of falling back: {stats}"
+        );
+    }
+
+    #[test]
+    fn profile_stats_excludes_automation_and_agent_prompt_origins_and_keeps_deleted_tombstones()
+    {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-profile-prompt-origins");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_project_row(&conn, "project-1", "project", "Project", "/repo/project");
+            insert_thread_in_project(&conn, "thread-1", "project-1");
+            insert_user_message(&conn, "m-null", "thread-1", "2026-06-01T09:00:00.000Z");
+            insert_user_message(&conn, "m-user", "thread-1", "2026-06-01T10:00:00.000Z");
+            insert_user_message(&conn, "m-auto", "thread-1", "2026-06-01T11:00:00.000Z");
+            insert_user_message(&conn, "m-agent", "thread-1", "2026-06-01T12:00:00.000Z");
+            conn.execute(
+                "UPDATE projection_thread_messages SET dispatch_origin = 'user' \
+                 WHERE message_id = 'm-user'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE projection_thread_messages SET dispatch_origin = 'automation' \
+                 WHERE message_id = 'm-auto'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE projection_thread_messages SET dispatch_origin = 'agent' \
+                 WHERE message_id = 'm-agent'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO profile_stats_deleted_prompts (thread_id, project_id, created_at) \
+                 VALUES ('purged-thread','project-1','2026-06-01T13:00:00.000Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let stats = profile_stats();
+        assert_eq!(
+            stats["activity"]["totalPromptsSent"],
+            json!(3.0),
+            "only NULL/user origin live prompts plus deleted tombstones count: {stats}"
+        );
+        assert_eq!(
+            stats["mostWorkedProject"],
+            json!({
+                "projectId": "project-1",
+                "title": "Project",
+                "workspaceRoot": "/repo/project",
+                "promptCount": 3.0,
+                "threadCount": 2.0,
+                "activeDays": 1.0,
+                "lastWorkedAt": "2026-06-01T13:00:00.000Z",
+            }),
+            "{stats}"
+        );
+    }
+
+    #[test]
+    fn profile_stats_turn_insights_use_upstream_selection_and_session_precedence() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-profile-turn-precedence");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_project_row(&conn, "project-1", "project", "Project", "/repo/project");
+            insert_thread_in_project(&conn, "thread-ms", "project-1");
+            conn.execute(
+                "UPDATE projection_threads SET model_selection_json = ?1 \
+                 WHERE thread_id = 'thread-ms'",
+                [json!({
+                    "provider": "codex",
+                    "instanceId": "thread-inst",
+                    "model": "thread-model",
+                    "options": {"reasoningEffort": "medium"},
+                })
+                .to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_thread_sessions \
+                 (thread_id, status, provider_name, provider_instance_id, updated_at) \
+                 VALUES ('thread-ms','idle','session-name','session-inst','2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .unwrap();
+            insert_user_message(&conn, "m-user", "thread-ms", "2026-01-01T00:00:00.000Z");
+            insert_user_message(&conn, "m-auto", "thread-ms", "2026-01-01T00:00:00.000Z");
+            conn.execute(
+                "UPDATE projection_thread_messages SET dispatch_origin = 'user' \
+                 WHERE message_id = 'm-user'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE projection_thread_messages SET dispatch_origin = 'automation' \
+                 WHERE message_id = 'm-auto'",
+                [],
+            )
+            .unwrap();
+            insert_turn_start_payload(
+                &conn,
+                1,
+                "stream-alias",
+                json!({
+                    "threadId": "thread-ms",
+                    "turnId": "turn-a",
+                    "messageId": "m-user",
+                    "modelSelection": {
+                        "provider": "claudeAgent",
+                        "instanceId": "payload-inst",
+                        "model": "payload-model",
+                        "options": {"reasoningEffort": "high"},
+                    },
+                }),
+            );
+            insert_turn_start_payload(
+                &conn,
+                2,
+                "stream-alias",
+                json!({"threadId": "thread-ms", "turnId": "turn-b", "modelSelection": {}}),
+            );
+            insert_turn_start_payload(
+                &conn,
+                3,
+                "stream-alias",
+                json!({"threadId": "thread-ms", "turnId": "turn-c"}),
+            );
+            insert_turn_start_payload(
+                &conn,
+                4,
+                "stream-alias",
+                json!({"threadId": "thread-ms", "turnId": "turn-d"}),
+            );
+            insert_turn_start_payload(
+                &conn,
+                5,
+                "stream-alias",
+                json!({
+                    "threadId": "thread-ms",
+                    "turnId": "turn-auto",
+                    "messageId": "m-auto",
+                    "modelSelection": {"provider": "cursor", "model": "auto-model"},
+                }),
+            );
+            insert_deleted_turn(
+                &conn,
+                "t-del",
+                Some("cursor"),
+                None,
+                Some("deleted-model"),
+                None,
+                1,
+            );
+        }
+
+        let stats = profile_stats();
+        let models = stats["providerModels"].as_array().expect("provider models");
+        let count_of = |provider: &str, instance: &str, model: &str| -> Option<f64> {
+            models
+                .iter()
+                .find(|row| {
+                    row["provider"] == provider
+                        && row["instanceId"] == instance
+                        && row["model"] == model
+                })
+                .and_then(|row| row["turnCount"].as_f64())
+        };
+        assert_eq!(
+            count_of("claudeAgent", "payload-inst", "payload-model"),
+            Some(1.0),
+            "payload modelSelection wins and payload.threadId resolves the thread: {stats}"
+        );
+        assert_eq!(
+            count_of("codex", "session-inst", "unknown"),
+            Some(1.0),
+            "empty payload modelSelection keeps thread provider but takes session instance \
+             before thread instance, with no model fallback: {stats}"
+        );
+        assert_eq!(
+            count_of("codex", "thread-inst", "thread-model"),
+            Some(2.0),
+            "missing modelSelection uses thread selection before session: {stats}"
+        );
+        assert_eq!(
+            count_of("cursor", "cursor", "deleted-model"),
+            Some(1.0),
+            "deleted turn tombstones are preserved: {stats}"
+        );
+        assert!(
+            models.iter().all(|row| row["model"] != "auto-model"),
+            "automation-dispatched turn-start events are excluded: {stats}"
+        );
+        assert_eq!(stats["insights"]["topReasoning"], json!("medium"), "{stats}");
+        assert_eq!(
+            stats["insights"]["topReasoningPercent"],
+            json!(66.7),
+            "{stats}"
+        );
+    }
+
+    #[test]
+    fn profile_stats_extracts_canonical_array_reasoning_options() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-profile-array-reasoning");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            insert_project_row(&conn, "project-1", "project", "Project", "/repo/project");
+            insert_thread_in_project(&conn, "thread-array", "project-1");
+            conn.execute(
+                "UPDATE projection_threads SET model_selection_json = ?1 \
+                 WHERE thread_id = 'thread-array'",
+                [json!({
+                    "provider": "codex",
+                    "instanceId": "array-inst",
+                    "model": "gpt-5",
+                    "options": [
+                        {"id": "effort", "value": "minimal"},
+                        {"id": "reasoningEffort", "value": "xhigh"},
+                    ],
+                })
+                .to_string()],
+            )
+            .unwrap();
+            insert_turn_start_payload(
+                &conn,
+                1,
+                "thread-array",
+                json!({"threadId": "thread-array", "turnId": "turn-a"}),
+            );
+            insert_turn_start_payload(
+                &conn,
+                2,
+                "thread-array",
+                json!({
+                    "threadId": "thread-array",
+                    "turnId": "turn-b",
+                    "modelSelection": {
+                        "provider": "codex",
+                        "instanceId": "array-inst",
+                        "model": "gpt-5-array",
+                        "options": [{"id": "reasoningEffort", "value": "high"}],
+                    },
+                }),
+            );
+            insert_turn_start_payload(
+                &conn,
+                3,
+                "thread-array",
+                json!({
+                    "threadId": "thread-array",
+                    "turnId": "turn-c",
+                    "modelSelection": {
+                        "provider": "codex",
+                        "instanceId": "array-inst",
+                        "model": "gpt-5",
+                        "options": [
+                            {"id": "reasoningEffort", "value": null},
+                            {"id": "effort", "value": "low"},
+                        ],
+                    },
+                }),
+            );
+            insert_turn_start_payload(
+                &conn,
+                4,
+                "thread-array",
+                json!({"threadId": "thread-array", "turnId": "turn-d"}),
+            );
+        }
+
+        let stats = profile_stats();
+        let models = stats["providerModels"].as_array().expect("provider models");
+        let count_of = |provider: &str, instance: &str, model: &str| -> Option<f64> {
+            models
+                .iter()
+                .find(|row| {
+                    row["provider"] == provider
+                        && row["instanceId"] == instance
+                        && row["model"] == model
+                })
+                .and_then(|row| row["turnCount"].as_f64())
+        };
+        assert_eq!(count_of("codex", "array-inst", "gpt-5"), Some(3.0), "{stats}");
+        assert_eq!(
+            count_of("codex", "array-inst", "gpt-5-array"),
+            Some(1.0),
+            "{stats}"
+        );
+        assert_eq!(
+            stats["insights"]["topReasoning"],
+            json!("xhigh"),
+            "array reasoningEffort outranks effort in both payload and thread options: {stats}"
+        );
+        assert_eq!(
+            stats["insights"]["topReasoningPercent"],
+            json!(66.7),
+            "a null reasoningEffort entry blocks falling back to effort: {stats}"
         );
     }
 }
