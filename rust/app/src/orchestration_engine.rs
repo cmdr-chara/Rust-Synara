@@ -3397,10 +3397,18 @@ fn thread_archive(command: &Map<String, Value>, archive: bool) -> Result<Value, 
         ));
     }
     let seq = commit_events(&conn, &events, command)?;
+    if archive {
+        cancel_any_provider_turn(&thread_id);
+    }
     for (id, row) in &ids {
         let mut sets: Vec<(&str, Value)> = Vec::new();
         if row.claude_cache_review.is_some() {
             sets.push(("claude_cache_review_json", Value::Null));
+            if let Some(raw) = &row.claude_cache_review {
+                if let Ok(review) = serde_json::from_str::<Value>(raw) {
+                    discard_claude_cache_held_intent(id, &review);
+                }
+            }
         }
         sets.push((
             "archived_at",
@@ -3458,6 +3466,11 @@ fn thread_delete(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let mut sets: Vec<(&str, Value)> = vec![("deleted_at", json!(occurred_at))];
     if row.claude_cache_review.is_some() {
         sets.push(("claude_cache_review_json", Value::Null));
+        if let Some(raw) = &row.claude_cache_review {
+            if let Ok(review) = serde_json::from_str::<Value>(raw) {
+                discard_claude_cache_held_intent(&thread_id, &review);
+            }
+        }
     }
     update_projection(&conn, &thread_id, &sets)?;
     crate::attachments_http::ensure_managed_schema(&conn);
@@ -9233,6 +9246,7 @@ fn conversation_rollback(command: &Map<String, Value>) -> Result<Value, WsErr> {
         json!({"threadId": thread_id, "messageId": message_id, "numTurns": num_turns, "createdAt": created_at}),
     )];
     let seq = commit_events(&conn, &events, command)?;
+    cancel_any_provider_turn(&thread_id);
     Ok(json!({ "sequence": seq }))
 }
 
@@ -9877,6 +9891,7 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
         events.push(requested);
     }
     let seq = commit_events(&conn, &events, command)?;
+    cancel_any_provider_turn(&thread_id);
     // Session projection when we wrote the starting event.
     if events.len() == 2 {
         let provider = events[0]
@@ -9983,6 +9998,11 @@ fn session_stop(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let mut sets: Vec<(&'static str, Value)> = Vec::new();
     if had_review {
         sets.push(("claude_cache_review_json", Value::Null));
+        if let Some(raw) = &thread.claude_cache_review {
+            if let Ok(review) = serde_json::from_str::<Value>(raw) {
+                discard_claude_cache_held_intent(&thread_id, &review);
+            }
+        }
     }
     let mut updated_at_set = false;
     if let Some(fence) = fence.as_ref() {
@@ -11797,6 +11817,23 @@ fn discard_transient_claude_environment(thread_id: &str, review: &Value) {
     }
 }
 
+/// Drop the durable null-turn send intent for a held message that was
+/// cancelled before any provider turn bound it. The user message itself stays
+/// in the transcript.
+fn discard_claude_cache_held_intent(thread_id: &str, review: &Value) {
+    let Some(message_id) = review.get("messageId").and_then(Value::as_str) else {
+        return;
+    };
+    if let Ok(conn) = open_state_rw() {
+        let _ = conn.execute(
+            "DELETE FROM projection_turns \
+             WHERE thread_id = ?1 AND pending_message_id = ?2 \
+               AND turn_id IS NULL AND state = 'pending'",
+            params![thread_id, message_id],
+        );
+    }
+}
+
 fn fail_claude_cache_review(
     thread_id: &str,
     review: &Value,
@@ -12030,7 +12067,12 @@ fn start_held_claude_message(
 /// Clear the hold only when the saved message is bound to a real turn. Until
 /// then a crash is safe: the null-turn intent above proves the provider could
 /// not have received the text, so startup recovery may retry it.
-fn spawn_claude_cache_send_watchdog(thread_id: String, review: Value, message_id: String) {
+fn spawn_claude_cache_send_watchdog(
+    thread_id: String,
+    review: Value,
+    message_id: String,
+    cancellation_fence: Option<i64>,
+) {
     if test_provider_send_capture_active() {
         return;
     }
@@ -12056,6 +12098,19 @@ fn spawn_claude_cache_send_watchdog(thread_id: String, review: Value, message_id
             }
             let Some((turn_id, _state)) = claude_cache_held_turn(&conn, &thread_id, &message_id)
             else {
+                if cancellation_fence
+                    .is_some_and(|since| claude_cache_cancelled_after(&conn, &thread_id, since))
+                {
+                    crate::claude_runner::cancel_turn(&thread_id);
+                    let now = crate::todo::iso_now_ms();
+                    let _ = fail_claude_cache_review(
+                        &thread_id,
+                        &current,
+                        "The saved send was cancelled before delivery.",
+                        &now,
+                    );
+                    return;
+                }
                 continue;
             };
             if turn_id.is_some() {
@@ -12075,6 +12130,19 @@ fn spawn_claude_cache_send_watchdog(thread_id: String, review: Value, message_id
                         continue;
                     }
                 }
+            }
+            if cancellation_fence
+                .is_some_and(|since| claude_cache_cancelled_after(&conn, &thread_id, since))
+            {
+                crate::claude_runner::cancel_turn(&thread_id);
+                let now = crate::todo::iso_now_ms();
+                let _ = fail_claude_cache_review(
+                    &thread_id,
+                    &current,
+                    "The saved send was cancelled before delivery.",
+                    &now,
+                );
+                return;
             }
         }
         let now = crate::todo::iso_now_ms();
@@ -12411,14 +12479,15 @@ fn claude_cache_saved_send_unavailable(conn: &Connection, thread_id: &str, revie
 }
 
 fn claude_cache_thread_unavailable(conn: &Connection, thread_id: &str) -> bool {
-    let archived: bool = conn
+    let unavailable: bool = conn
         .query_row(
-            "SELECT archived_at IS NOT NULL FROM projection_threads WHERE thread_id = ?1",
+            "SELECT archived_at IS NOT NULL OR deleted_at IS NOT NULL \
+             FROM projection_threads WHERE thread_id = ?1",
             params![thread_id],
             |row| row.get(0),
         )
         .unwrap_or(false);
-    archived || sidechat_expired(conn, thread_id)
+    unavailable || sidechat_expired(conn, thread_id)
 }
 
 fn claude_cache_compaction_busy(conn: &Connection, thread_id: &str) -> bool {
@@ -12615,6 +12684,17 @@ fn begin_claude_cache_compaction(
         created_at,
     );
     claude_cache_set(&set_command)?;
+    if let Ok(conn) = open_state_rw() {
+        if claude_cache_compaction_cancelled(&conn, thread_id, &compacting_review) {
+            let _ = fail_claude_cache_review(
+                thread_id,
+                &compacting_review,
+                "Claude compaction preparation was cancelled. Try again.",
+                created_at,
+            );
+            return Ok(());
+        }
+    }
     match start_claude_cache_compaction(
         thread_id,
         &compaction_turn_id,
@@ -12658,6 +12738,7 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
                 && r.get("compactionTurnId").and_then(Value::as_str)
                     == command.get("turnId").and_then(Value::as_str)
                 && thread.archived_at.is_none()
+                && thread.deleted_at.is_none()
         }
         (Some(r), false) => {
             r.get("reviewId").and_then(Value::as_str)
@@ -12675,6 +12756,30 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
         return Err(err("Command produced no events."));
     }
     let review = review.unwrap();
+    if compacted && claude_cache_compaction_cancelled(&conn, &thread_id, &review) {
+        // Cancellation revokes compaction consent even when a late compacted
+        // completion raced the watchdog. Suppress the release and settle the
+        // review failed; the command receipt keeps a replay idempotent.
+        let mut failed = review.clone();
+        failed["status"] = json!("failed");
+        failed["error"] = json!("Claude compaction preparation was cancelled. Try again.");
+        let set_ev = out_event(
+            "thread.claude-cache-set",
+            &thread_id,
+            &created_at,
+            json!({"threadId": thread_id, "review": failed, "updatedAt": created_at}),
+        );
+        let seq = commit_events(&conn, &[set_ev], command)?;
+        update_projection(
+            &conn,
+            &thread_id,
+            &[
+                ("claude_cache_review_json", failed),
+                ("updated_at", json!(created_at)),
+            ],
+        )?;
+        return Ok(json!({ "sequence": seq }));
+    }
     let mut next_review = review.clone();
     next_review["status"] = json!("responding");
     if !compacted {
@@ -12743,6 +12848,7 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
             "cancel" => {
                 clear_claude_cache_review(&thread_id, &review_id, &created_at)?;
                 discard_transient_claude_environment(&thread_id, &original_review);
+                discard_claude_cache_held_intent(&thread_id, &original_review);
             }
             "continue" => {
                 let _ = retry_claude_cache_send(&thread_id, &original_review, Some(seq), &created_at);
@@ -12817,12 +12923,7 @@ fn retry_claude_cache_send(
     let cancellation_fence = review
         .get("compactionResponseEventSequence")
         .and_then(Value::as_i64)
-        .or_else(|| {
-            review
-                .get("compactionTurnId")
-                .and_then(Value::as_str)
-                .and(response_sequence)
-        });
+        .or(response_sequence);
     if cancellation_fence.is_some_and(|since| claude_cache_cancelled_after(&conn, thread_id, since))
     {
         let _ = fail_claude_cache_review(
@@ -12850,7 +12951,12 @@ fn retry_claude_cache_send(
         completion_event_sequence,
     ) {
         Ok(()) => {
-            spawn_claude_cache_send_watchdog(thread_id.to_string(), review.clone(), message_id);
+            spawn_claude_cache_send_watchdog(
+                thread_id.to_string(),
+                review.clone(),
+                message_id,
+                cancellation_fence,
+            );
             true
         }
         Err(_) => {
@@ -12946,6 +13052,7 @@ pub fn recover_claude_cache_reviews() -> usize {
             )
             .is_ok()
             {
+                discard_claude_cache_held_intent(&thread_id, &review);
                 handled += 1;
             }
             continue;
@@ -12966,7 +13073,45 @@ pub fn recover_claude_cache_reviews() -> usize {
         if decision == "cancel" {
             if clear_claude_cache_review(&thread_id, &review_id, &now).is_ok() {
                 discard_transient_claude_environment(&thread_id, &review);
+                discard_claude_cache_held_intent(&thread_id, &review);
                 handled += 1;
+            }
+            continue;
+        }
+        if status == "uncertain" && compaction_turn_id.is_none() {
+            // An uncertain held send is only resolved by a bound turn or a
+            // cancellation fence. It is never auto-resent: the message may
+            // already have reached the provider.
+            let message_id = review
+                .get("messageId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if matches!(
+                claude_cache_held_turn(&conn, &thread_id, message_id),
+                Some((Some(_), _))
+            ) {
+                if let Some((response_sequence, _)) = response.as_ref() {
+                    settle_send_completion_context(&conn, *response_sequence, true);
+                }
+                if clear_claude_cache_review(&thread_id, &review_id, &now).is_ok() {
+                    handled += 1;
+                }
+            } else if response
+                .as_ref()
+                .is_some_and(|(sequence, _)| claude_cache_cancelled_after(&conn, &thread_id, *sequence))
+            {
+                crate::claude_runner::cancel_turn(&thread_id);
+                if fail_claude_cache_review(
+                    &thread_id,
+                    &review,
+                    "The saved send was cancelled before delivery.",
+                    &now,
+                )
+                .is_ok()
+                {
+                    discard_claude_cache_held_intent(&thread_id, &review);
+                    handled += 1;
+                }
             }
             continue;
         }
@@ -13000,7 +13145,11 @@ pub fn recover_claude_cache_reviews() -> usize {
                     |row| row.get(0),
                 )
                 .ok();
-            if claude_cache_compaction_cancelled(&conn, &thread_id, &review) {
+            let compaction_cancelled = claude_cache_compaction_cancelled(&conn, &thread_id, &review)
+                || response.as_ref().is_some_and(|(sequence, _)| {
+                    claude_cache_cancelled_after(&conn, &thread_id, *sequence)
+                });
+            if compaction_cancelled {
                 if matches!(state.as_deref(), Some("pending") | Some("running")) {
                     crate::claude_runner::cancel_turn(&thread_id);
                 }
@@ -13026,12 +13175,23 @@ pub fn recover_claude_cache_reviews() -> usize {
                     }
                 }
                 Some("pending") | Some("running") => {
-                    spawn_claude_cache_compaction_watchdog(
-                        thread_id.clone(),
-                        review.clone(),
-                        turn_id,
-                    );
-                    handled += 1;
+                    if crate::claude_runner::has_running_turn(&thread_id) {
+                        spawn_claude_cache_compaction_watchdog(
+                            thread_id.clone(),
+                            review.clone(),
+                            turn_id,
+                        );
+                        handled += 1;
+                    } else if fail_claude_cache_review(
+                        &thread_id,
+                        &review,
+                        LOST_CLAUDE_COMPACTION_ERROR,
+                        &now,
+                    )
+                    .is_ok()
+                    {
+                        handled += 1;
+                    }
                 }
                 Some("interrupted") | None => {
                     if fail_claude_cache_review(
@@ -19146,7 +19306,7 @@ mod claude_cache_review_assessment_tests {
                thread_id TEXT, turn_id TEXT, pending_message_id TEXT, state TEXT
              );
              CREATE TABLE projection_threads (
-               thread_id TEXT, archived_at TEXT, sidechat_expired_at TEXT
+               thread_id TEXT, archived_at TEXT, sidechat_expired_at TEXT, deleted_at TEXT
              );",
         )
         .unwrap();
@@ -19162,8 +19322,11 @@ mod claude_cache_review_assessment_tests {
         )
         .unwrap();
         assert!(claude_cache_live_turn_blocking_saved_send(&conn, "t", "m"));
-        conn.execute("INSERT INTO projection_threads VALUES ('t',NULL,NULL)", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads VALUES ('t',NULL,NULL,NULL)",
+            [],
+        )
+        .unwrap();
         assert!(!claude_cache_thread_unavailable(&conn, "t"));
         conn.execute(
             "UPDATE projection_threads SET archived_at = '2026-01-01T00:00:00.000Z' WHERE thread_id = 't'",
@@ -20489,6 +20652,640 @@ mod claude_cache_completion_context_tests {
             completion_state(&conn, "child-budget"),
             (1, Some(budget_fresh))
         );
+    }
+
+    fn seed_pending_review(
+        conn: &Connection,
+        thread_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> (Value, i64) {
+        ensure_project(conn, "p");
+        insert_thread(conn, thread_id, "p");
+        insert_user_message(conn, thread_id, message_id, text);
+        let source_seq = append_source_event(
+            conn,
+            thread_id,
+            message_id,
+            text,
+            "user",
+            "queue",
+            None,
+        );
+        let review_id = format!("claude-cache:{thread_id}:{}", uuid_v4());
+        let review = review_value(&review_id, message_id, source_seq, "pending");
+        set_review(conn, thread_id, &review);
+        (review, source_seq)
+    }
+
+    fn seed_responding_review(
+        conn: &Connection,
+        thread_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> (Value, i64) {
+        let (review, _) = seed_pending_review(conn, thread_id, message_id, text);
+        let mut responding = review.clone();
+        responding["status"] = json!("responding");
+        set_review(conn, thread_id, &responding);
+        append_event(
+            conn,
+            thread_id,
+            "thread.claude-cache-set",
+            json!({"threadId": thread_id, "review": responding, "updatedAt": NOW}),
+        );
+        let response_seq = append_event(
+            conn,
+            thread_id,
+            "thread.claude-cache-response-requested",
+            json!({
+                "threadId": thread_id,
+                "review": review,
+                "decision": "continue",
+                "createdAt": NOW,
+            }),
+        );
+        (responding, response_seq)
+    }
+
+    fn seed_uncertain_send_review(
+        conn: &Connection,
+        thread_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> (Value, i64) {
+        let (review, _) = seed_pending_review(conn, thread_id, message_id, text);
+        let response_seq = append_event(
+            conn,
+            thread_id,
+            "thread.claude-cache-response-requested",
+            json!({
+                "threadId": thread_id,
+                "review": review,
+                "decision": "continue",
+                "createdAt": NOW,
+            }),
+        );
+        let mut uncertain = review;
+        uncertain["status"] = json!("uncertain");
+        uncertain["error"] = json!("The send could not be confirmed.");
+        set_review(conn, thread_id, &uncertain);
+        append_event(
+            conn,
+            thread_id,
+            "thread.claude-cache-set",
+            json!({"threadId": thread_id, "review": uncertain, "updatedAt": NOW}),
+        );
+        (uncertain, response_seq)
+    }
+
+    fn insert_pending_turn(conn: &Connection, thread_id: &str, message_id: &str) {
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, assistant_message_id, state, requested_at, checkpoint_files_json) \
+             VALUES (?1, NULL, ?2, NULL, 'pending', ?3, '[]')",
+            params![thread_id, message_id, NOW],
+        )
+        .unwrap();
+    }
+
+    fn pending_turn_intent_count(conn: &Connection, thread_id: &str, message_id: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM projection_turns \
+             WHERE thread_id = ?1 AND pending_message_id = ?2 \
+               AND turn_id IS NULL AND state = 'pending'",
+            params![thread_id, message_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn restart_recovery_never_resends_cancelled_continue() {
+        let state = TestState::new("cancel-continue-recovery");
+        let conn = state.conn();
+        let (_responding, response_seq) =
+            seed_responding_review(&conn, "cancel-continue", "msg-cancel-continue", "Do not resend");
+        append_event(
+            &conn,
+            "cancel-continue",
+            "thread.turn-interrupt-requested",
+            json!({"threadId": "cancel-continue", "createdAt": NOW}),
+        );
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 1);
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        let failed = claude_cache_review_thread(&conn, "cancel-continue").unwrap();
+        assert_eq!(failed["status"], json!("failed"));
+        assert!(failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled before delivery"));
+        assert_eq!(
+            latest_response_sequence(&conn, "cancel-continue"),
+            response_seq
+        );
+        assert_eq!(recover_claude_cache_reviews(), 0);
+        assert!(take_test_provider_sends().is_empty());
+    }
+
+    #[test]
+    fn restart_recovery_uncertain_send_is_preserved_or_cleared_without_resend() {
+        let state = TestState::new("uncertain-send-recovery");
+        let conn = state.conn();
+        seed_uncertain_send_review(
+            &conn,
+            "uncertain-open",
+            "msg-uncertain-open",
+            "Do not resend an uncertain send",
+        );
+        insert_pending_turn(&conn, "uncertain-open", "msg-uncertain-open");
+        seed_uncertain_send_review(
+            &conn,
+            "uncertain-bound",
+            "msg-uncertain-bound",
+            "Accepted send clears review",
+        );
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, assistant_message_id, state, requested_at, checkpoint_files_json) \
+             VALUES ('uncertain-bound', 'bound-turn', 'msg-uncertain-bound', NULL, 'running', ?1, '[]')",
+            params![NOW],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 1);
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        let open = claude_cache_review_thread(&conn, "uncertain-open").unwrap();
+        assert_eq!(open["status"], json!("uncertain"));
+        assert_eq!(
+            pending_turn_intent_count(&conn, "uncertain-open", "msg-uncertain-open"),
+            1
+        );
+        assert!(claude_cache_review_thread(&conn, "uncertain-bound").is_none());
+        assert_eq!(recover_claude_cache_reviews(), 0);
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        assert_eq!(
+            claude_cache_review_thread(&conn, "uncertain-open").unwrap()["status"],
+            json!("uncertain")
+        );
+    }
+
+    #[test]
+    fn restart_recovery_cancelled_uncertain_send_fails_and_drops_intent() {
+        let state = TestState::new("uncertain-cancel-recovery");
+        let conn = state.conn();
+        seed_uncertain_send_review(
+            &conn,
+            "uncertain-cancel",
+            "msg-uncertain-cancel",
+            "Cancelled uncertain send",
+        );
+        insert_pending_turn(&conn, "uncertain-cancel", "msg-uncertain-cancel");
+        append_event(
+            &conn,
+            "uncertain-cancel",
+            "thread.turn-interrupt-requested",
+            json!({"threadId": "uncertain-cancel", "createdAt": NOW}),
+        );
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 1);
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        let failed = claude_cache_review_thread(&conn, "uncertain-cancel").unwrap();
+        assert_eq!(failed["status"], json!("failed"));
+        assert!(failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled before delivery"));
+        assert_eq!(
+            pending_turn_intent_count(&conn, "uncertain-cancel", "msg-uncertain-cancel"),
+            0
+        );
+        assert_eq!(recover_claude_cache_reviews(), 0);
+        assert!(take_test_provider_sends().is_empty());
+    }
+
+    #[test]
+    fn late_compacted_command_after_cancellation_is_suppressed_and_idempotent() {
+        let state = TestState::new("late-compacted-cancel");
+        let conn = state.conn();
+        let (review, response_seq) = seed_compacting_review(
+            &conn,
+            "late-compact",
+            "msg-late-compact",
+            "child-late-compact",
+            "Do not send after late compacted completion",
+            "late child output",
+            "user",
+            "queue",
+            None,
+        );
+        let review_id = review["reviewId"].as_str().unwrap().to_string();
+        append_event(
+            &conn,
+            "late-compact",
+            "thread.turn-interrupt-requested",
+            json!({"threadId": "late-compact", "createdAt": NOW}),
+        );
+        drop(conn);
+
+        let command = json!({
+            "type": "thread.claude-cache.compacted",
+            "commandId": format!("server:claude-cache-compacted:{review_id}:compaction-late-compact"),
+            "threadId": "late-compact",
+            "reviewId": review_id,
+            "turnId": "compaction-late-compact",
+            "createdAt": NOW,
+        });
+        let first = handle("orchestration.dispatchCommand", &command).unwrap();
+        let replay = handle("orchestration.dispatchCommand", &command).unwrap();
+        assert_eq!(replay, first);
+        assert!(take_test_provider_sends().is_empty());
+
+        let conn = state.conn();
+        let failed = claude_cache_review_thread(&conn, "late-compact").unwrap();
+        assert_eq!(failed["status"], json!("failed"));
+        assert!(failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled"));
+        assert_eq!(
+            latest_claude_cache_response(&conn, "late-compact", &review_id),
+            Some((response_seq, "compact".to_string()))
+        );
+        assert_eq!(completion_state(&conn, "child-late-compact"), (0, None));
+        drop(conn);
+
+        let mut distinct = command.clone();
+        distinct["commandId"] = json!("server:claude-cache-compacted:other-command");
+        let error = handle("orchestration.dispatchCommand", &distinct).unwrap_err();
+        assert!(error.0.contains("Command produced no events."));
+        assert!(take_test_provider_sends().is_empty());
+        assert_eq!(recover_claude_cache_reviews(), 0);
+        assert!(take_test_provider_sends().is_empty());
+    }
+
+    #[test]
+    fn restart_recovery_compacting_process_loss_fails_without_release() {
+        let state = TestState::new("compacting-process-loss");
+        let conn = state.conn();
+        let (review, _) = seed_compacting_review(
+            &conn,
+            "loss-compact",
+            "msg-loss-compact",
+            "child-loss-compact",
+            "Do not send after process loss",
+            "lost child output",
+            "user",
+            "queue",
+            None,
+        );
+        let turn_id = review["compactionTurnId"].as_str().unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, assistant_message_id, state, requested_at, checkpoint_files_json) \
+             VALUES ('loss-compact', ?1, NULL, NULL, 'running', ?2, '[]')",
+            params![turn_id, NOW],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 1);
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        let failed = claude_cache_review_thread(&conn, "loss-compact").unwrap();
+        assert_eq!(failed["status"], json!("failed"));
+        assert!(failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("Compaction completion was not recorded"));
+        assert_eq!(completion_state(&conn, "child-loss-compact"), (0, None));
+        assert_eq!(recover_claude_cache_reviews(), 0);
+        assert!(take_test_provider_sends().is_empty());
+    }
+
+    #[test]
+    fn restart_recovery_uncertain_compaction_cancellation_beats_late_success() {
+        let state = TestState::new("uncertain-compaction-cancel");
+        let conn = state.conn();
+        let (review, _) = seed_compacting_review(
+            &conn,
+            "uncertain-cancel-compact",
+            "msg-uncertain-cancel-compact",
+            "child-uncertain-cancel",
+            "Do not send after cancellation",
+            "cancelled compact result",
+            "user",
+            "queue",
+            None,
+        );
+        let mut uncertain = review.clone();
+        uncertain["status"] = json!("uncertain");
+        uncertain["error"] = json!("Compaction could not be confirmed.");
+        set_review(&conn, "uncertain-cancel-compact", &uncertain);
+        let turn_id = review["compactionTurnId"].as_str().unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, assistant_message_id, state, requested_at, checkpoint_files_json) \
+             VALUES ('uncertain-cancel-compact', ?1, NULL, NULL, 'completed', ?2, '[]')",
+            params![turn_id, NOW],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_activities \
+             (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
+             VALUES (?1, 'uncertain-cancel-compact', ?2, 'info', 'context-compaction', \
+                     'Compaction completed', ?3, ?4, 1)",
+            params![
+                format!("activity-{}", uuid_v4()),
+                turn_id,
+                json!({"state": "compacted"}).to_string(),
+                NOW,
+            ],
+        )
+        .unwrap();
+        append_event(
+            &conn,
+            "uncertain-cancel-compact",
+            "thread.turn-interrupt-requested",
+            json!({"threadId": "uncertain-cancel-compact", "createdAt": NOW}),
+        );
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 1);
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        let failed = claude_cache_review_thread(&conn, "uncertain-cancel-compact").unwrap();
+        assert_eq!(failed["status"], json!("failed"));
+        assert!(failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled"));
+        assert_eq!(completion_state(&conn, "child-uncertain-cancel"), (0, None));
+        assert_eq!(recover_claude_cache_reviews(), 0);
+        assert!(take_test_provider_sends().is_empty());
+    }
+
+    #[test]
+    fn restart_recovery_uncertain_verified_compaction_releases_once() {
+        let state = TestState::new("uncertain-compaction-success");
+        let conn = state.conn();
+        let (review, _) = seed_compacting_review(
+            &conn,
+            "uncertain-success",
+            "msg-uncertain-success",
+            "child-uncertain-success",
+            "Continue after uncertain compaction",
+            "verified child result",
+            "user",
+            "queue",
+            None,
+        );
+        let mut uncertain = review.clone();
+        uncertain["status"] = json!("uncertain");
+        set_review(&conn, "uncertain-success", &uncertain);
+        let turn_id = review["compactionTurnId"].as_str().unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, assistant_message_id, state, requested_at, checkpoint_files_json) \
+             VALUES ('uncertain-success', ?1, NULL, NULL, 'completed', ?2, '[]')",
+            params![turn_id, NOW],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_activities \
+             (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
+             VALUES (?1, 'uncertain-success', ?2, 'info', 'context-compaction', \
+                     'Compaction completed', ?3, ?4, 1)",
+            params![
+                format!("activity-{}", uuid_v4()),
+                turn_id,
+                json!({"state": "compacted"}).to_string(),
+                NOW,
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 1);
+        let sends = take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].text.starts_with("Continue after uncertain compaction"));
+        let conn = state.conn();
+        assert_eq!(
+            claude_cache_review_thread(&conn, "uncertain-success").unwrap()["status"],
+            json!("responding")
+        );
+        conn.execute(
+            "UPDATE projection_turns SET turn_id = 'bound-uncertain', state = 'running' \
+             WHERE thread_id = 'uncertain-success' AND pending_message_id = 'msg-uncertain-success'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 1);
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        assert!(claude_cache_review_thread(&conn, "uncertain-success").is_none());
+        assert_eq!(recover_claude_cache_reviews(), 0);
+        assert!(take_test_provider_sends().is_empty());
+    }
+
+    #[test]
+    fn cancellation_and_archive_delete_clear_held_intent_without_send() {
+        let state = TestState::new("cancel-archive-delete");
+        let conn = state.conn();
+        for (thread_id, message_id) in [
+            ("cancel-respond-thread", "msg-cancel-respond"),
+            ("archive-thread", "msg-archive"),
+            ("delete-thread", "msg-delete"),
+            ("stop-thread", "msg-stop"),
+        ] {
+            let (review, _) =
+                seed_pending_review(&conn, thread_id, message_id, "Held message");
+            insert_pending_turn(&conn, thread_id, message_id);
+            let _ = review;
+        }
+        let cancel_review = claude_cache_review_thread(&conn, "cancel-respond-thread").unwrap();
+        drop(conn);
+
+        let cancel_command = respond_command(
+            "cancel-respond-thread",
+            &cancel_review,
+            "cancel",
+            "cmd-cancel-respond",
+        );
+        handle("orchestration.dispatchCommand", &cancel_command).unwrap();
+        handle(
+            "orchestration.dispatchCommand",
+            &json!({
+                "type": "thread.archive",
+                "commandId": "cmd-archive-held",
+                "threadId": "archive-thread",
+            }),
+        )
+        .unwrap();
+        handle(
+            "orchestration.dispatchCommand",
+            &json!({
+                "type": "thread.delete",
+                "commandId": "cmd-delete-held",
+                "threadId": "delete-thread",
+            }),
+        )
+        .unwrap();
+        handle(
+            "orchestration.dispatchCommand",
+            &json!({
+                "type": "thread.session.stop",
+                "commandId": "cmd-stop-held",
+                "threadId": "stop-thread",
+                "createdAt": NOW,
+            }),
+        )
+        .unwrap();
+        assert!(take_test_provider_sends().is_empty());
+
+        let conn = state.conn();
+        for (thread_id, message_id) in [
+            ("cancel-respond-thread", "msg-cancel-respond"),
+            ("archive-thread", "msg-archive"),
+            ("delete-thread", "msg-delete"),
+            ("stop-thread", "msg-stop"),
+        ] {
+            assert!(claude_cache_review_thread(&conn, thread_id).is_none());
+            assert_eq!(pending_turn_intent_count(&conn, thread_id, message_id), 0);
+        }
+
+        seed_responding_review(
+            &conn,
+            "archived-recovery",
+            "msg-archived-recovery",
+            "Archived held message",
+        );
+        insert_pending_turn(&conn, "archived-recovery", "msg-archived-recovery");
+        conn.execute(
+            "UPDATE projection_threads SET archived_at = ?2 WHERE thread_id = ?1",
+            params!["archived-recovery", NOW],
+        )
+        .unwrap();
+        seed_responding_review(
+            &conn,
+            "deleted-recovery",
+            "msg-deleted-recovery",
+            "Deleted held message",
+        );
+        insert_pending_turn(&conn, "deleted-recovery", "msg-deleted-recovery");
+        conn.execute(
+            "UPDATE projection_threads SET deleted_at = ?2 WHERE thread_id = ?1",
+            params!["deleted-recovery", NOW],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 2);
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        for (thread_id, message_id) in [
+            ("archived-recovery", "msg-archived-recovery"),
+            ("deleted-recovery", "msg-deleted-recovery"),
+        ] {
+            let failed = claude_cache_review_thread(&conn, thread_id).unwrap();
+            assert_eq!(failed["status"], json!("failed"));
+            assert!(failed["error"]
+                .as_str()
+                .unwrap()
+                .contains("unavailable"));
+            assert_eq!(pending_turn_intent_count(&conn, thread_id, message_id), 0);
+        }
+        assert_eq!(recover_claude_cache_reviews(), 0);
+    }
+
+    #[test]
+    fn restart_recovery_late_failure_or_missing_boundary_suppresses_release() {
+        let state = TestState::new("compaction-failure-recovery");
+        let conn = state.conn();
+        let (completed_review, _) = seed_compacting_review(
+            &conn,
+            "boundary-missing",
+            "msg-boundary-missing",
+            "child-boundary-missing",
+            "Do not send without a compacted boundary",
+            "boundary child output",
+            "user",
+            "queue",
+            None,
+        );
+        let completed_turn = completed_review["compactionTurnId"].as_str().unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, assistant_message_id, state, requested_at, checkpoint_files_json) \
+             VALUES ('boundary-missing', ?1, NULL, NULL, 'completed', ?2, '[]')",
+            params![completed_turn, NOW],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_activities \
+             (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
+             VALUES (?1, 'boundary-missing', ?2, 'error', 'context-compaction', \
+                     'Context compaction failed', ?3, ?4, 1)",
+            params![
+                format!("activity-{}", uuid_v4()),
+                completed_turn,
+                json!({"state": "failed"}).to_string(),
+                NOW,
+            ],
+        )
+        .unwrap();
+
+        let (interrupted_review, _) = seed_compacting_review(
+            &conn,
+            "compaction-interrupted",
+            "msg-compaction-interrupted",
+            "child-compaction-interrupted",
+            "Do not send after interrupted compaction",
+            "interrupted child output",
+            "user",
+            "queue",
+            None,
+        );
+        let interrupted_turn = interrupted_review["compactionTurnId"].as_str().unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, assistant_message_id, state, requested_at, checkpoint_files_json) \
+             VALUES ('compaction-interrupted', ?1, NULL, NULL, 'interrupted', ?2, '[]')",
+            params![interrupted_turn, NOW],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(recover_claude_cache_reviews(), 2);
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        let boundary = claude_cache_review_thread(&conn, "boundary-missing").unwrap();
+        assert_eq!(boundary["status"], json!("failed"));
+        assert!(boundary["error"]
+            .as_str()
+            .unwrap()
+            .contains("confirmed context boundary"));
+        let lost = claude_cache_review_thread(&conn, "compaction-interrupted").unwrap();
+        assert_eq!(lost["status"], json!("failed"));
+        assert!(lost["error"]
+            .as_str()
+            .unwrap()
+            .contains("Compaction completion was not recorded"));
+        assert_eq!(completion_state(&conn, "child-boundary-missing"), (0, None));
+        assert_eq!(completion_state(&conn, "child-compaction-interrupted"), (0, None));
+        assert_eq!(recover_claude_cache_reviews(), 0);
+        assert!(take_test_provider_sends().is_empty());
     }
 }
 

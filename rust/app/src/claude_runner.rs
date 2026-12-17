@@ -64,6 +64,46 @@ struct RunningTurn {
 static RUNNING: LazyLock<Mutex<HashMap<String, RunningTurn>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Cancellation requested while a turn is still starting (spawning and
+/// initializing the CLI) must be retained until the turn can honor it instead
+/// of being dropped because no `RunningTurn` exists yet.
+static STARTING_CANCEL: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct StartingCancelRegistration {
+    thread_id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for StartingCancelRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut map) = STARTING_CANCEL.lock() {
+            let still_current = map
+                .get(&self.thread_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.cancelled));
+            if still_current {
+                map.remove(&self.thread_id);
+            }
+        }
+    }
+}
+
+fn begin_starting_turn_cancellation(
+    thread_id: &str,
+) -> (Arc<AtomicBool>, StartingCancelRegistration) {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = STARTING_CANCEL.lock() {
+        map.insert(thread_id.to_string(), cancelled.clone());
+    }
+    (
+        cancelled.clone(),
+        StartingCancelRegistration {
+            thread_id: thread_id.to_string(),
+            cancelled,
+        },
+    )
+}
+
 /// Newline-delimited JSON frames from the CLI stdout. A dedicated reader
 /// thread decouples blocking pipe reads from the turn loop so control
 /// requests can observe the SDK's bounded response timeout without wedging
@@ -3712,7 +3752,15 @@ fn discover_live_agents(account_key: &str) -> Option<Vec<Value>> {
 }
 
 pub fn has_running_turn(thread_id: &str) -> bool {
-    RUNNING
+    let running = RUNNING
+        .lock()
+        .ok()
+        .map(|m| m.contains_key(thread_id))
+        .unwrap_or(false);
+    if running {
+        return true;
+    }
+    STARTING_CANCEL
         .lock()
         .ok()
         .map(|m| m.contains_key(thread_id))
@@ -3857,6 +3905,14 @@ fn background_foreground_work(stdin: &Arc<Mutex<ChildStdin>>, tool_use_id: Optio
 /// the runner's stdout loop; cancellation is therefore best-effort and does
 /// not require killing a stateful process.
 pub fn cancel_turn(thread_id: &str) {
+    // Retain cancellation even when the turn is still starting and has not
+    // registered its stdin yet; run_turn shares this flag and checks it before
+    // dispatching the prompt.
+    if let Ok(map) = STARTING_CANCEL.lock() {
+        if let Some(flag) = map.get(thread_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
     let (stdin, flag) = match RUNNING.lock() {
         Ok(m) => match m.get(thread_id) {
             Some(rt) => (rt.stdin.clone(), rt.cancelled.clone()),
@@ -4385,7 +4441,9 @@ pub fn start_turn_with_config(
     overrides: ClaudeTurnOverrides,
 ) {
     let text = crate::bots::provider_prompt_text(&thread_id, &message_id, &text);
+    let (cancelled, registration) = begin_starting_turn_cancellation(&thread_id);
     std::thread::spawn(move || {
+        let _registration = registration;
         if let Err(e) = run_turn(
             &thread_id,
             &message_id,
@@ -4393,6 +4451,7 @@ pub fn start_turn_with_config(
             &cwd,
             explicit_turn_id,
             overrides,
+            cancelled,
         ) {
             eprintln!("claude_runner: turn failed for {thread_id}: {}", e.0);
         }
@@ -7837,6 +7896,7 @@ fn run_turn(
     cwd: &str,
     explicit_turn_id: Option<String>,
     overrides: ClaudeTurnOverrides,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<(), WsErr> {
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
@@ -8187,8 +8247,6 @@ fn run_turn(
     };
     let attachments = crate::provider_attachments::message_attachments(thread_id, message_id)?;
     let content = claude_content_blocks(&prompt_text, &attachments)?;
-    write_line(&stdin, &user_message(content.clone()))?;
-    let cancelled = Arc::new(AtomicBool::new(false));
     let pending_steers = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     {
         let mut map = RUNNING.lock().map_err(|_| err("running map"))?;
@@ -8236,6 +8294,10 @@ fn run_turn(
     let mut compaction_message_id: Option<String> = None;
     let mut streamed_text_in_msg = false;
     let result = (|| -> Result<String, WsErr> {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(err("Claude turn was cancelled before prompt dispatch."));
+        }
+        write_line(&stdin, &user_message(content.clone()))?;
         loop {
             let Some(v) = read_json_line(&reader)? else {
                 return Err(err("claude exited before turn result"));
@@ -12875,6 +12937,7 @@ def user_text(message):
     return ""
 
 ALWAYS_AUTHFAIL = False
+ACTIVE_SLOW = False
 
 def emit_auth_failure():
     emit({
@@ -12903,6 +12966,18 @@ try:
         kind = message.get("type")
         if kind == "control_request":
             request = message.get("request", {})
+            if request.get("subtype") == "interrupt":
+                if ACTIVE_SLOW:
+                    ACTIVE_SLOW = False
+                    emit({
+                        "type": "result",
+                        "subtype": "error_during_execution",
+                        "is_error": True,
+                        "result": "Request interrupted by user",
+                        "errors": ["Request interrupted by user"],
+                        "session_id": "fake-claude-session",
+                    })
+                continue
             if request.get("subtype") == "get_context_usage":
                 response = {}
             else:
@@ -12921,7 +12996,14 @@ try:
         text = user_text(message)
         log_line(PROMPT_LOG, text)
         emit({"type": "system", "subtype": "init", "session_id": "fake-claude-session", "tools": []})
-        if "authfail" in text:
+        if "waitinterrupt" in text:
+            ACTIVE_SLOW = True
+            emit({
+                "type": "assistant",
+                "message": {"id": "msg-waiting", "model": "claude-opus-5", "content": [
+                    {"type": "text", "text": "working"}]},
+            })
+        elif "authfail" in text:
             ALWAYS_AUTHFAIL = True
             emit_auth_failure()
         elif "refreshauth" in text:
@@ -16132,6 +16214,57 @@ finally:
         assert_eq!(
             super::claude_terminal_result_status(&failed, None, false),
             "failed"
+        );
+    }
+
+    #[test]
+    fn starting_turn_cancellation_is_retained_before_running_registration() {
+        let thread_id = format!(
+            "starting-cancel-{}",
+            crate::orchestration_engine::uuid_v4()
+        );
+        let (cancelled, registration) = super::begin_starting_turn_cancellation(&thread_id);
+        assert!(!cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        super::cancel_turn(&thread_id);
+        assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!super::RUNNING
+            .lock()
+            .unwrap()
+            .contains_key(&thread_id));
+        drop(registration);
+        assert!(!super::STARTING_CANCEL
+            .lock()
+            .unwrap()
+            .contains_key(&thread_id));
+    }
+
+    #[test]
+    fn cancel_turn_interrupts_active_compact_process() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-compact-cancel") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+        harness.create_thread("thread-compact-cancel");
+        harness.start_turn(
+            "thread-compact-cancel",
+            "turn-compact-cancel",
+            "/compact waitinterrupt",
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while claude_test_log_lines(&harness.prompt_log) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "active /compact prompt was not dispatched"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        super::cancel_turn("thread-compact-cancel");
+        assert_eq!(
+            harness.wait_turn_state("thread-compact-cancel", "turn-compact-cancel"),
+            "interrupted"
         );
     }
 }
