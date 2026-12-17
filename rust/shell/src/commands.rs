@@ -94,6 +94,21 @@ pub enum ShellCommand {
         name: String,
         icon: String,
     },
+    FetchDevServers,
+    FetchLocalServers,
+    StopDevServer(String),
+    StartProjectDevServer {
+        project_id: String,
+        project_name: String,
+        project_root: String,
+        command: String,
+        cwd: String,
+    },
+    PersistProjectRunScripts(String, Vec<crate::state::ProjectScriptRow>),
+    DiscoverProjectScripts {
+        project_id: String,
+        cwd: String,
+    },
     OpenPathInEditor(String),
     OpenKeybindingsFile(String),
     SubmitFeedback(Value),
@@ -451,7 +466,7 @@ pub fn send(cmd: ShellCommand) {
     }
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
@@ -485,12 +500,199 @@ fn parse_todos(v: serde_json::Value) -> Vec<(String, String, bool, Option<String
 }
 
 fn fetch_todos(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
-    if let Ok(Some(v)) = client.call_result("todo.list", serde_json::Value::Null) {
+    if let Ok(Some(v)) = client.call_result("todo.list", Value::Null) {
         let rows = parse_todos(v);
         handle.update(|s, _tx| {
             s.todos = rows;
         });
     }
+}
+
+fn fetch_dev_servers(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    if let Ok(Some(v)) = client.call_result("projects.listDevServers", json!({})) {
+        handle.update(move |s, _tx| {
+            crate::state::apply_dev_server_snapshot(s, &v);
+        });
+    }
+}
+
+fn fetch_local_servers(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    if let Ok(Some(v)) = client.call_result("server.listLocalServers", json!({})) {
+        handle.update(move |s, _tx| {
+            crate::state::apply_local_servers_snapshot(s, &v);
+        });
+    }
+}
+
+fn stop_dev_server(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: String) {
+    let result = client.call_result("projects.stopDevServer", json!({"projectId": project_id}));
+    if let Err(error) = result {
+        let authoritative = client
+            .call_result("projects.listDevServers", json!({}))
+            .ok()
+            .flatten();
+        let project_id_for_update = project_id.clone();
+        handle.update(move |s, _tx| {
+            if let Some(v) = authoritative {
+                crate::state::apply_dev_server_snapshot(s, &v);
+            } else {
+                s.dev_servers
+                    .retain(|run| run.project_id != project_id_for_update);
+            }
+            let description = if error.trim().is_empty() {
+                "Unable to stop the dev server.".to_string()
+            } else {
+                error.clone()
+            };
+            crate::commands::push_error_toast(s, "Failed to stop run", &description);
+        });
+    }
+    send(ShellCommand::FetchLocalServers);
+}
+
+fn start_project_dev_server(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    project_id: String,
+    project_name: String,
+    project_root: String,
+    command: String,
+    cwd: String,
+) {
+    let payload = json!({
+        "projectId": project_id,
+        "command": command,
+        "cwd": cwd,
+        "env": { "SYNARA_PROJECT_ROOT": project_root },
+    });
+    let outcome = match client.call_result("projects.runDevServer", payload) {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err(String::new()),
+        Err(error) => Err(error),
+    };
+    match outcome {
+        Ok(value) => {
+            let server = value.get("server").cloned();
+            let project_id_for_update = project_id.clone();
+            handle.update(move |s, _tx| {
+                match server
+                    .as_ref()
+                    .and_then(crate::state::parse_dev_server_row)
+                {
+                    Some(row) => crate::state::upsert_dev_server_row(s, row),
+                    None => s
+                        .dev_servers
+                        .retain(|run| run.project_id != project_id_for_update),
+                }
+            });
+            send(ShellCommand::FetchLocalServers);
+        }
+        Err(error) => {
+            let description = if error.trim().is_empty() {
+                "Unable to start the run command.".to_string()
+            } else {
+                error
+            };
+            handle.update(move |s, _tx| {
+                s.dev_servers.retain(|run| run.project_id != project_id);
+                let title = format!("Failed to run \"{project_name}\"");
+                crate::commands::push_error_toast(s, &title, &description);
+            });
+        }
+    }
+}
+
+fn persist_project_run_scripts(
+    client: &Arc<Client>,
+    project_id: &str,
+    scripts: &[crate::state::ProjectScriptRow],
+) {
+    let scripts_json: Vec<Value> = scripts
+        .iter()
+        .map(|script| {
+            json!({
+                "id": script.id,
+                "name": script.name,
+                "command": script.command,
+                "icon": script.icon,
+                "runOnWorktreeCreate": script.run_on_worktree_create,
+            })
+        })
+        .collect();
+    let cmd = json!({
+        "type": "project.meta.update",
+        "commandId": uuid(),
+        "projectId": project_id,
+        "scripts": scripts_json,
+    });
+    let _ = client.call_result("orchestration.dispatchCommand", cmd);
+}
+
+fn primary_discovered_run_command(payload: &Value) -> Option<(String, String)> {
+    let targets = payload.get("targets").and_then(Value::as_array)?;
+    for script_name in ["dev", "start"] {
+        for target in targets {
+            let Some(target_cwd) = target
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|cwd| !cwd.is_empty())
+            else {
+                continue;
+            };
+            let Some(scripts) = target.get("scripts").and_then(Value::as_array) else {
+                continue;
+            };
+            for script in scripts {
+                let is_match = script
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(script_name);
+                if !is_match {
+                    continue;
+                }
+                let Some(command) = script
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|command| !command.is_empty())
+                else {
+                    continue;
+                };
+                return Some((command.to_string(), target_cwd.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn discover_project_scripts(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    project_id: String,
+    cwd: String,
+) {
+    let result = client.call_result(
+        "projects.discoverScripts",
+        json!({ "cwd": cwd, "depth": 2 }),
+    );
+    let Ok(Some(value)) = result else {
+        return;
+    };
+    let Some((command, selected_cwd)) = primary_discovered_run_command(&value) else {
+        return;
+    };
+    handle.update(move |s, _tx| {
+        if s.project_run_dialog_project.as_deref() != Some(project_id.as_str()) {
+            return;
+        }
+        if !s.project_run_dialog_input.text.trim().is_empty() {
+            return;
+        }
+        s.project_run_dialog_input = rune::TextEdit::new(command.clone());
+        s.project_run_dialog_cwd = selected_cwd.clone();
+    });
 }
 
 fn cadence_label(schedule: &serde_json::Value) -> String {
@@ -1604,6 +1806,30 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         }
                     }
                 }
+                ShellCommand::FetchDevServers => fetch_dev_servers(&client, &handle),
+                ShellCommand::FetchLocalServers => fetch_local_servers(&client, &handle),
+                ShellCommand::StopDevServer(project_id) => stop_dev_server(&client, &handle, project_id),
+                ShellCommand::StartProjectDevServer {
+                    project_id,
+                    project_name,
+                    project_root,
+                    command,
+                    cwd,
+                } => start_project_dev_server(
+                    &client,
+                    &handle,
+                    project_id,
+                    project_name,
+                    project_root,
+                    command,
+                    cwd,
+                ),
+                ShellCommand::PersistProjectRunScripts(project_id, scripts) => {
+                    persist_project_run_scripts(&client, &project_id, &scripts)
+                },
+                ShellCommand::DiscoverProjectScripts { project_id, cwd } => {
+                    discover_project_scripts(&client, &handle, project_id, cwd)
+                },
                 ShellCommand::OpenPathInEditor(target) => open_path_in_editor(&client, &handle, target),
                 ShellCommand::OpenKeybindingsFile(target) => open_keybindings_file(&client, &handle, target),
                 ShellCommand::SubmitFeedback(submission) => submit_feedback(&handle, submission),

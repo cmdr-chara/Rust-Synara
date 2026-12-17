@@ -92,6 +92,18 @@ pub(crate) fn iso_now() -> String {
     crate::projects_fileops::iso8601(secs)
 }
 
+fn address_url(host: &str, port: u32) -> Option<String> {
+    if port == 0 || port > 65535 {
+        return None;
+    }
+    let host = host.trim().trim_matches(['[', ']']);
+    match host {
+        "*" | "0.0.0.0" | "::" => Some(format!("http://localhost:{port}")),
+        _ if host.contains(':') => Some(format!("http://[{host}]:{port}")),
+        _ => Some(format!("http://{host}:{port}")),
+    }
+}
+
 pub fn list_local_servers() -> Result<Value, WsErr> {
     let self_pid = std::process::id();
     let mut servers = Vec::new();
@@ -102,16 +114,28 @@ pub fn list_local_servers() -> Result<Value, WsErr> {
         let ppid = ps_field(pid, "ppid").and_then(|s| s.parse::<u32>().ok());
         let args = ps_field(pid, "args").unwrap_or_else(|| proc_.command.clone());
         let cwd = proc_cwd(pid);
-        let ports: Vec<u32> = proc_.addresses.iter().map(|a| a.1).collect();
-        let addresses: Vec<Value> = proc_
-            .addresses
+        let mut raw_addresses = proc_.addresses.clone();
+        raw_addresses.sort_by(|left, right| {
+            left.1
+                .cmp(&right.1)
+                .then_with(|| left.0.cmp(&right.0))
+                .then_with(|| left.2.cmp(right.2))
+        });
+        let mut seen = std::collections::HashSet::new();
+        raw_addresses.retain(|(host, port, family)| {
+            seen.insert((*family, host.clone(), *port))
+        });
+        let mut ports: Vec<u32> = raw_addresses.iter().map(|a| a.1).collect();
+        ports.sort_unstable();
+        ports.dedup();
+        let addresses: Vec<Value> = raw_addresses
             .iter()
             .map(|(host, port, family)| {
                 json!({
                     "host": host,
                     "port": port,
                     "family": family,
-                    "url": null,
+                    "url": address_url(host, *port),
                 })
             })
             .collect();
@@ -177,4 +201,34 @@ pub fn stop_local_server(payload: &Value) -> Result<Value, WsErr> {
         .status()
         .map_err(|e| err(format!("kill failed: {e}")))?;
     Ok(json!({ "pid": pid, "stopped": status.success() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::address_url;
+
+    #[test]
+    fn listener_address_url_matches_upstream_localhost_rules() {
+        assert_eq!(
+            address_url("*", 5173).as_deref(),
+            Some("http://localhost:5173")
+        );
+        assert_eq!(
+            address_url("0.0.0.0", 4173).as_deref(),
+            Some("http://localhost:4173")
+        );
+        assert_eq!(
+            address_url("::", 3000).as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            address_url("127.0.0.1", 8080).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            address_url("::1", 8080).as_deref(),
+            Some("http://[::1]:8080")
+        );
+        assert_eq!(address_url("*", 0), None);
+    }
 }

@@ -1596,6 +1596,36 @@ pub fn start(handle: AppHandle<ShellState>) {
                 let _ = first_thread;
             }
             {
+                std::thread::spawn(|| {
+                    crate::commands::send(crate::commands::ShellCommand::FetchDevServers);
+                    crate::commands::send(crate::commands::ShellCommand::FetchLocalServers);
+                });
+            }
+            {
+                let stream_client = client.clone();
+                let stream_handle = handle.clone();
+                std::thread::spawn(move || {
+                    stream_client.call_stream(
+                        "projects.subscribeDevServerEvents",
+                        json!({}),
+                        move |values| {
+                            for event in &values {
+                                let event = event.clone();
+                                let event_handle = stream_handle.clone();
+                                event_handle.update(move |s, _tx| {
+                                    state::apply_dev_server_event(s, &event);
+                                });
+                            }
+                            if !values.is_empty() {
+                                crate::commands::send(
+                                    crate::commands::ShellCommand::FetchLocalServers,
+                                );
+                            }
+                        },
+                    );
+                });
+            }
+            {
                 // upstream: provider CLI versions are probed in the background so
                 // the settings rows and the update toast reflect reality.
                 std::thread::spawn(|| {

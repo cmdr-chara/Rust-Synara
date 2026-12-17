@@ -1722,6 +1722,12 @@ mod state {
         pub thread_menu_delete_confirm: Option<String>,
         pub project_menu: Option<(String, f32, f32)>,
         pub project_menu_space_open: bool,
+        pub dev_servers: Vec<DevServerRow>,
+        pub local_servers: Vec<LocalServerRow>,
+        pub local_servers_refresh_due_clock: f64,
+        pub project_run_dialog_project: Option<String>,
+        pub project_run_dialog_input: TextEdit,
+        pub project_run_dialog_cwd: String,
         pub space_creator_project: Option<String>,
         pub space_creator_input: TextEdit,
         pub space_creator_error: String,
@@ -2129,6 +2135,46 @@ mod state {
         pub pinned: bool,
         pub space_id: Option<String>,
         pub default_model_selection: Value,
+        pub scripts: Vec<ProjectScriptRow>,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ProjectScriptRow {
+        pub id: String,
+        pub name: String,
+        pub command: String,
+        pub icon: String,
+        pub run_on_worktree_create: bool,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct DevServerRow {
+        pub project_id: String,
+        pub command: String,
+        pub cwd: String,
+        pub pid: u32,
+        pub started_at: String,
+        pub status: String,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct LocalServerAddressRow {
+        pub host: String,
+        pub port: u32,
+        pub family: String,
+        pub url: Option<String>,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct LocalServerRow {
+        pub id: String,
+        pub pid: u32,
+        pub ppid: Option<u32>,
+        pub command: String,
+        pub display_name: String,
+        pub cwd: Option<String>,
+        pub ports: Vec<u32>,
+        pub addresses: Vec<LocalServerAddressRow>,
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2506,6 +2552,12 @@ mod state {
             thread_menu_delete_confirm: None,
             project_menu: None,
             project_menu_space_open: false,
+            dev_servers: Vec::new(),
+            local_servers: Vec::new(),
+            local_servers_refresh_due_clock: 0.0,
+            project_run_dialog_project: None,
+            project_run_dialog_input: TextEdit::default(),
+            project_run_dialog_cwd: String::new(),
             space_creator_project: None,
             space_creator_input: TextEdit::default(),
             space_creator_error: String::new(),
@@ -3259,6 +3311,239 @@ mod state {
         current
     }
 
+    fn parse_project_script_row(row: &Value) -> Option<ProjectScriptRow> {
+        let id = row.get("id").and_then(Value::as_str)?.trim();
+        let command = row.get("command").and_then(Value::as_str)?.trim();
+        if id.is_empty() || command.is_empty() {
+            return None;
+        }
+        let name = row
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let icon = row
+            .get("icon")
+            .and_then(Value::as_str)
+            .filter(|icon| !icon.trim().is_empty())
+            .unwrap_or("play")
+            .to_string();
+        Some(ProjectScriptRow {
+            id: id.to_string(),
+            name,
+            command: command.to_string(),
+            icon,
+            run_on_worktree_create: row
+                .get("runOnWorktreeCreate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    pub fn parse_dev_server_row(row: &Value) -> Option<DevServerRow> {
+        let project_id = row.get("projectId").and_then(Value::as_str)?.trim();
+        if project_id.is_empty() {
+            return None;
+        }
+        Some(DevServerRow {
+            project_id: project_id.to_string(),
+            command: row.get("command").and_then(Value::as_str).unwrap_or("").to_string(),
+            cwd: row.get("cwd").and_then(Value::as_str).unwrap_or("").to_string(),
+            pid: row
+                .get("pid")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(u32::MAX as u64) as u32,
+            started_at: row.get("startedAt").and_then(Value::as_str).unwrap_or("").to_string(),
+            status: row.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
+        })
+    }
+
+    pub fn upsert_dev_server_row(s: &mut ShellState, row: DevServerRow) {
+        if let Some(existing) = s
+            .dev_servers
+            .iter_mut()
+            .find(|existing| existing.project_id == row.project_id)
+        {
+            *existing = row;
+        } else {
+            s.dev_servers.push(row);
+        }
+    }
+
+    pub fn apply_dev_server_snapshot(s: &mut ShellState, payload: &Value) {
+        let Some(servers) = payload.get("servers").and_then(Value::as_array) else {
+            return;
+        };
+        s.dev_servers = servers.iter().filter_map(parse_dev_server_row).collect();
+    }
+
+    pub fn apply_dev_server_event(s: &mut ShellState, event: &Value) {
+        match event.get("type").and_then(Value::as_str) {
+            Some("snapshot") => apply_dev_server_snapshot(s, event),
+            Some("upserted") => {
+                if let Some(row) = event.get("server").and_then(parse_dev_server_row) {
+                    upsert_dev_server_row(s, row);
+                }
+            }
+            Some("removed") => {
+                if let Some(project_id) = event.get("projectId").and_then(Value::as_str) {
+                    s.dev_servers.retain(|row| row.project_id != project_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn local_server_address_url(host: &str, port: u32) -> Option<String> {
+        if port == 0 || port > 65535 {
+            return None;
+        }
+        let host = host.trim().trim_matches(['[', ']']);
+        match host {
+            "" | "*" | "0.0.0.0" | "::" => Some(format!("http://localhost:{port}")),
+            _ if host.contains(':') => Some(format!("http://[{host}]:{port}")),
+            _ => Some(format!("http://{host}:{port}")),
+        }
+    }
+
+    fn url_port(raw: &str) -> Option<u32> {
+        let without_scheme = raw.split("://").nth(1).unwrap_or(raw);
+        let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let port_text = host_port.rsplit(':').next()?;
+        port_text
+            .parse::<u32>()
+            .ok()
+            .filter(|port| *port > 0 && *port <= 65535)
+    }
+
+    fn parse_local_server_address_row(address: &Value) -> Option<LocalServerAddressRow> {
+        let host = address
+            .get("host")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let raw_port = address
+            .get("port")
+            .and_then(Value::as_u64)
+            .filter(|port| *port > 0 && *port <= 65535)
+            .unwrap_or(0) as u32;
+        let family = address
+            .get("family")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let explicit_url = address
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string);
+        let port = if raw_port > 0 {
+            raw_port
+        } else {
+            explicit_url.as_deref().and_then(url_port).unwrap_or(0)
+        };
+        let url = explicit_url.or_else(|| local_server_address_url(&host, port));
+        if host.is_empty() && port == 0 && url.is_none() {
+            return None;
+        }
+        Some(LocalServerAddressRow {
+            host,
+            port,
+            family,
+            url,
+        })
+    }
+
+    pub fn parse_local_server_row(row: &Value) -> Option<LocalServerRow> {
+        let pid = row
+            .get("pid")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| pid.to_string());
+        let command = row
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let display_name = row
+            .get("displayName")
+            .and_then(Value::as_str)
+            .or_else(|| row.get("command").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let cwd = row
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_string);
+        let addresses: Vec<LocalServerAddressRow> = row
+            .get("addresses")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(parse_local_server_address_row)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut ports: Vec<u32> = row
+            .get("ports")
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .filter(|port| *port > 0 && *port <= 65535)
+                    .map(|port| port as u32)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ports.is_empty() {
+            ports = addresses
+                .iter()
+                .map(|address| address.port)
+                .filter(|port| *port > 0)
+                .collect();
+            ports.sort_unstable();
+            ports.dedup();
+        }
+        Some(LocalServerRow {
+            id,
+            pid,
+            ppid: row
+                .get("ppid")
+                .and_then(Value::as_u64)
+                .filter(|ppid| *ppid > 0)
+                .map(|ppid| ppid.min(u32::MAX as u64) as u32),
+            command,
+            display_name,
+            cwd,
+            ports,
+            addresses,
+        })
+    }
+
+    pub fn apply_local_servers_snapshot(s: &mut ShellState, payload: &Value) {
+        let Some(servers) = payload.get("servers").and_then(Value::as_array) else {
+            return;
+        };
+        s.local_servers = servers.iter().filter_map(parse_local_server_row).collect();
+    }
+
     pub fn apply_provider_rows_snapshot(s: &mut ShellState, snap: &Value) {
         s.provider_rows = snap
             .get("providers")
@@ -3392,6 +3677,16 @@ mod state {
                                 .get("defaultModelSelection")
                                 .cloned()
                                 .unwrap_or(Value::Null),
+                            scripts: r
+                                .get("scripts")
+                                .and_then(Value::as_array)
+                                .map(|scripts| {
+                                    scripts
+                                        .iter()
+                                        .filter_map(parse_project_script_row)
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                         })
                     })
                     .collect()
@@ -16029,6 +16324,491 @@ fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
+fn normalize_workspace_root_for_comparison(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let with_forward = trimmed.replace('\\', "/");
+    let bytes = with_forward.as_bytes();
+    let drive_root = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && with_forward[2..].bytes().all(|byte| byte == b'/');
+    let has_unc = with_forward.starts_with("//");
+    let prefix = if has_unc {
+        "//"
+    } else if with_forward.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let mut body = with_forward[prefix.len()..].to_string();
+    while body.contains("//") {
+        body = body.replace("//", "/");
+    }
+    let body = body.trim_end_matches('/');
+    let normalized = if drive_root {
+        format!("{}/", &with_forward[..2])
+    } else if !body.is_empty() {
+        format!("{prefix}{body}")
+    } else {
+        prefix.to_string()
+    };
+    let windows_like = (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || has_unc;
+    if windows_like {
+        normalized.to_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn workspace_root_within(candidate: &str, ancestor_root: &str) -> bool {
+    let candidate_norm = normalize_workspace_root_for_comparison(candidate);
+    let ancestor_norm = normalize_workspace_root_for_comparison(ancestor_root);
+    if candidate_norm.is_empty() || ancestor_norm.is_empty() {
+        return false;
+    }
+    if candidate_norm == ancestor_norm {
+        return true;
+    }
+    let prefix = if ancestor_norm.ends_with('/') {
+        ancestor_norm
+    } else {
+        format!("{ancestor_norm}/")
+    };
+    candidate_norm.starts_with(&prefix)
+}
+
+fn deepest_project_for_cwd<'a>(
+    projects: &'a [state::ProjectRow],
+    target_path: &str,
+) -> Option<&'a state::ProjectRow> {
+    let mut best: Option<&state::ProjectRow> = None;
+    let mut best_len: isize = -1;
+    for project in projects {
+        if !matches!(project.kind.as_str(), "" | "project") {
+            continue;
+        }
+        if !workspace_root_within(target_path, &project.root) {
+            continue;
+        }
+        let root_len = project.root.len() as isize;
+        if root_len > best_len {
+            best = Some(project);
+            best_len = root_len;
+        }
+    }
+    best
+}
+
+fn local_server_matches_dev_run(server: &state::LocalServerRow, run: &state::DevServerRow) -> bool {
+    if run.pid > 0 && (server.pid == run.pid || server.ppid == Some(run.pid)) {
+        return true;
+    }
+    server.cwd.as_deref().is_some_and(|cwd| {
+        !cwd.trim().is_empty() && workspace_root_within(cwd, &run.cwd)
+    })
+}
+
+fn project_menu_local_server<'a>(
+    s: &'a ShellState,
+    project_id: &str,
+) -> Option<&'a state::LocalServerRow> {
+    if let Some(run) = s.dev_servers.iter().find(|run| run.project_id == project_id) {
+        if let Some(server) = s
+            .local_servers
+            .iter()
+            .find(|server| local_server_matches_dev_run(server, run))
+        {
+            return Some(server);
+        }
+    }
+    for server in &s.local_servers {
+        let Some(cwd) = server
+            .cwd
+            .as_deref()
+            .filter(|cwd| !cwd.trim().is_empty())
+        else {
+            continue;
+        };
+        if let Some(project) = deepest_project_for_cwd(&s.projects, cwd) {
+            if project.id == project_id {
+                return Some(server);
+            }
+        }
+    }
+    None
+}
+
+fn local_server_first_url(server: &state::LocalServerRow) -> Option<String> {
+    server.addresses.iter().find_map(|address| {
+        address
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn local_server_address_label(server: &state::LocalServerRow) -> String {
+    let mut ports = server.ports.clone();
+    if ports.is_empty() {
+        if let Some(port) = server
+            .addresses
+            .iter()
+            .map(|address| address.port)
+            .find(|port| *port > 0)
+        {
+            ports.push(port);
+        }
+    }
+    if ports.is_empty() {
+        return "localhost".to_string();
+    }
+    ports
+        .iter()
+        .map(|port| format!("localhost:{port}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn project_saved_primary_run_script(project: &state::ProjectRow) -> Option<&state::ProjectScriptRow> {
+    project
+        .scripts
+        .iter()
+        .find(|script| !script.run_on_worktree_create)
+}
+
+fn open_project_run_dialog(s: &mut ShellState, project_id: &str) {
+    let Some((root, command)) = s
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .map(|project| {
+            let command = project_saved_primary_run_script(project)
+                .map(|script| script.command.clone())
+                .unwrap_or_default();
+            (project.root.clone(), command)
+        })
+    else {
+        return;
+    };
+    s.project_menu = None;
+    s.project_menu_space_open = false;
+    s.project_run_dialog_project = Some(project_id.to_string());
+    s.project_run_dialog_input = TextEdit::new(command.clone());
+    s.project_run_dialog_cwd = root.clone();
+    if command.trim().is_empty() {
+        crate::commands::send(crate::commands::ShellCommand::DiscoverProjectScripts {
+            project_id: project_id.to_string(),
+            cwd: root,
+        });
+    }
+}
+
+fn close_project_run_dialog(s: &mut ShellState) {
+    s.project_run_dialog_project = None;
+    s.project_run_dialog_input = TextEdit::default();
+    s.project_run_dialog_cwd.clear();
+}
+
+fn normalize_project_script_id(value: &str) -> String {
+    let mut cleaned = String::new();
+    let mut pending_separator = false;
+    for ch in value.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            cleaned.push(ch);
+            pending_separator = false;
+        } else if !pending_separator && !cleaned.is_empty() {
+            cleaned.push('-');
+            pending_separator = true;
+        }
+    }
+    let cleaned = cleaned.trim_matches('-');
+    if cleaned.is_empty() {
+        return "script".to_string();
+    }
+    cleaned.chars().take(64).collect::<String>().trim_end_matches('-').to_string()
+}
+
+fn next_project_script_id(name: &str, existing_ids: &[String]) -> String {
+    let base = normalize_project_script_id(name);
+    if !existing_ids.iter().any(|id| id == &base) {
+        return base;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !existing_ids.iter().any(|id| id == &candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn upsert_project_run_command_scripts(
+    scripts: &[state::ProjectScriptRow],
+    command: &str,
+) -> Option<Vec<state::ProjectScriptRow>> {
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    if let Some(existing) = scripts.iter().find(|script| !script.run_on_worktree_create) {
+        if existing.command == command {
+            return None;
+        }
+        return Some(
+            scripts
+                .iter()
+                .map(|script| {
+                    if script.id == existing.id {
+                        state::ProjectScriptRow {
+                            command: command.to_string(),
+                            ..script.clone()
+                        }
+                    } else {
+                        script.clone()
+                    }
+                })
+                .collect(),
+        );
+    }
+    let existing_ids: Vec<String> = scripts.iter().map(|script| script.id.clone()).collect();
+    let id = next_project_script_id("dev", &existing_ids);
+    let mut updated = scripts.to_vec();
+    updated.push(state::ProjectScriptRow {
+        id,
+        name: "dev".to_string(),
+        command: command.to_string(),
+        icon: "play".to_string(),
+        run_on_worktree_create: false,
+    });
+    Some(updated)
+}
+
+fn submit_project_run_dialog(s: &mut ShellState) {
+    let Some(project_id) = s.project_run_dialog_project.clone() else {
+        return;
+    };
+    let command = s.project_run_dialog_input.text.trim().to_string();
+    if command.is_empty() {
+        return;
+    }
+    let dialog_cwd = s.project_run_dialog_cwd.clone();
+    let Some((project_name, project_root, scripts)) = s
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .map(|project| {
+            (
+                project.name.clone(),
+                project.root.clone(),
+                project.scripts.clone(),
+            )
+        })
+    else {
+        close_project_run_dialog(s);
+        return;
+    };
+    let cwd = if dialog_cwd.trim().is_empty() {
+        project_root.clone()
+    } else {
+        dialog_cwd
+    };
+    let existing_run = s
+        .dev_servers
+        .iter()
+        .any(|run| run.project_id == project_id);
+    close_project_run_dialog(s);
+    if let Some(updated) = upsert_project_run_command_scripts(&scripts, &command) {
+        crate::commands::send(crate::commands::ShellCommand::PersistProjectRunScripts(
+            project_id.clone(),
+            updated,
+        ));
+    }
+    if existing_run {
+        return;
+    }
+    let started_at = crate::commands::now_iso();
+    s.dev_servers.push(state::DevServerRow {
+        project_id: project_id.clone(),
+        command: command.clone(),
+        cwd: cwd.clone(),
+        pid: 0,
+        started_at,
+        status: "starting".to_string(),
+    });
+    crate::commands::send(crate::commands::ShellCommand::StartProjectDevServer {
+        project_id,
+        project_name,
+        project_root,
+        command,
+        cwd,
+    });
+}
+
+fn stop_project_dev_server_from_menu(s: &mut ShellState, project_id: &str) {
+    s.project_menu = None;
+    s.project_menu_space_open = false;
+    s.dev_servers.retain(|run| run.project_id != project_id);
+    crate::commands::send(crate::commands::ShellCommand::StopDevServer(
+        project_id.to_string(),
+    ));
+}
+
+fn project_run_dialog_overlay(s: &ShellState, k: &Kit) -> El {
+    let Some(project_id) = s.project_run_dialog_project.as_deref() else {
+        return el().key("project-run-dialog-none").w(0.0).h(0.0).into();
+    };
+    let project_name = s
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .map(|project| project.name.clone())
+        .unwrap_or_else(|| "Project".to_string());
+    let valid = !s.project_run_dialog_input.text.trim().is_empty();
+    let existing_run = s
+        .dev_servers
+        .iter()
+        .any(|run| run.project_id == project_id);
+    let can_submit = valid && !existing_run;
+    let destructive = if s.ui_dark_theme() {
+        crate::theme::c("#f87171")
+    } else {
+        crate::theme::c("#dc2626")
+    };
+    let mut card = motion::dialog_pop_motion(
+        col().key("project-run-dialog")
+            .w(420.0)
+            .radius(12.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .px(16.0)
+            .py(16.0)
+            .gap(12.0),
+    )
+    .child(
+        row().key("project-run-dialog-title-row")
+            .gap(8.0)
+            .items_center()
+            .child(
+                rune::icon(&crate::central_icons::CI_PLAY_FILLED, 16.0)
+                    .color(crate::theme::c("#10b981")),
+            )
+            .child(
+                text("Start dev".to_string())
+                    .font(type_::TITLE)
+                    .color(k.c.text_base),
+            ),
+    )
+    .child(
+        text(project_name)
+            .font(type_::LABEL)
+            .color(k.c.text_muted),
+    )
+    .child(
+        col().key("project-run-dialog-field")
+            .w_full()
+            .gap(4.0)
+            .child(
+                text("Command".to_string())
+                    .font(type_::LABEL)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                row().key("project-run-dialog-input-row")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(7.0)
+                    .border(1.0, k.c.border_base)
+                    .child(
+                        rune::text_input(&s.project_run_dialog_input, rune::TextStyle::new(13.0, 400.0))
+                            .key("project-run-dialog-input")
+                            .grow(1.0)
+                            .color(k.c.text_base)
+                            .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+                            .placeholder("e.g. npm run dev", k.c.text_muted)
+                            .autofocus()
+                            .on_edit(|s: &mut ShellState| &mut s.project_run_dialog_input)
+                            .on_submit(|s: &mut ShellState, _tx| submit_project_run_dialog(s)),
+                    ),
+            ),
+    );
+    if !valid {
+        card = card.child(
+            el().key("project-run-dialog-error").child(
+                text("Enter a command to run.".to_string())
+                    .font(type_::LABEL)
+                    .color(destructive)
+                    .wrap(),
+            ),
+        );
+    }
+    let mut run_button = el().key("project-run-dialog-run")
+        .role("button")
+        .label("Run")
+        .px(12.0)
+        .py(6.0)
+        .radius(7.0)
+        .fill(k.c.text_accent)
+        .disabled(!can_submit)
+        .opacity(if can_submit { 1.0 } else { 0.45 })
+        .child(
+            row().gap(6.0).items_center()
+                .child(
+                    rune::icon(&crate::central_icons::CI_PLAY_FILLED, 12.0)
+                        .color(crate::theme::c("#ffffff")),
+                )
+                .child(
+                    text("Run".to_string())
+                        .font(type_::LABEL)
+                        .color(crate::theme::c("#ffffff")),
+                ),
+        );
+    if can_submit {
+        run_button = run_button.on_press(|s: &mut ShellState| submit_project_run_dialog(s));
+    }
+    card = card.child(
+        row().key("project-run-dialog-buttons")
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(el().key("project-run-dialog-spacer").grow(1.0))
+            .child(
+                el().key("project-run-dialog-cancel")
+                    .role("button")
+                    .label("Cancel")
+                    .px(12.0)
+                    .py(6.0)
+                    .radius(7.0)
+                    .border(1.0, k.c.border_base)
+                    .child(
+                        text("Cancel".to_string())
+                            .font(type_::LABEL)
+                            .color(k.c.text_base),
+                    )
+                    .on_press(close_project_run_dialog),
+            )
+            .child(run_button),
+    );
+    el().key("project-run-dialog-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(
+            el().key("project-run-dialog-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(crate::theme::c("#000000").alpha(0.4))
+                .on_press(close_project_run_dialog),
+        )
+        .child(card)
+        .into()
+}
+
 fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
     let Some((project_id, x, y)) = s.project_menu.clone() else {
         return el().key("project-menu-none");
@@ -16040,6 +16820,15 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
     let pinned = project.pinned;
     let current_space_id = project.space_id.clone();
     let has_archivable_threads = !project_bulk_archive_targets(s, &project_id).is_empty();
+    let dev_running = s
+        .dev_servers
+        .iter()
+        .any(|run| run.project_id == project_id);
+    let open_dev_server = project_menu_local_server(s, &project_id)
+        .and_then(|server| {
+            local_server_first_url(server)
+                .map(|url| (url, local_server_address_label(server)))
+        });
     fn pmenu_row(key: &str, icon: &'static rune::Icon, label: &str, k: &Kit) -> El {
         row().key(format!("project-menu-{key}"))
             .role("button")
@@ -16164,6 +16953,58 @@ fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
         }),
     );
     panel = panel.child(pmenu_sep("sep-space", k));
+    if dev_running {
+        let pid_stop = project_id.clone();
+        panel = panel.child(
+            pmenu_row(
+                "stop-dev",
+                &crate::central_icons::CI_STOP_FILLED,
+                "Stop dev",
+                k,
+            )
+            .on_press(move |s: &mut ShellState| {
+                stop_project_dev_server_from_menu(s, &pid_stop);
+            }),
+        );
+    } else {
+        let pid_start = project_id.clone();
+        panel = panel.child(
+            pmenu_row(
+                "start-dev",
+                &crate::central_icons::CI_PLAY_FILLED,
+                "Start dev",
+                k,
+            )
+            .on_press(move |s: &mut ShellState| {
+                open_project_run_dialog(s, &pid_start);
+            }),
+        );
+    }
+    if let Some((url, label)) = open_dev_server {
+        panel = panel.child(
+            pmenu_row(
+                "open-dev-server",
+                &crate::central_icons::CI_EXTERNAL,
+                "Open dev server",
+                k,
+            )
+            .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                s.project_menu = None;
+                s.project_menu_space_open = false;
+                if let Err(error) = tx.open_url(&url) {
+                    let description = match error {
+                        rune::OpenUrlError::Failed(why) => why,
+                        _ => "Unable to open the local server.".to_string(),
+                    };
+                    crate::commands::push_error_toast(
+                        s,
+                        &format!("Unable to open {label}"),
+                        &description,
+                    );
+                }
+            }),
+        );
+    }
     panel = panel.child(
         pmenu_row(
             "move-to-space",
@@ -20322,6 +21163,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.space_creator_project.is_some() {
         overlays.push(space_creator_overlay(s, &k));
     }
+    if s.project_run_dialog_project.is_some() {
+        overlays.push(project_run_dialog_overlay(s, &k));
+    }
     if s.sidebar_palette_open {
         overlays.push(sidebar_palette_overlay(s, &k, win_w, win_h));
     }
@@ -20652,6 +21496,31 @@ fn effort_bars_ladder_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) ->
     changed
 }
 
+fn project_dev_servers_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
+    if s.dev_servers.is_empty() {
+        if s.local_servers_refresh_due_clock != 0.0 {
+            s.local_servers_refresh_due_clock = 0.0;
+            return true;
+        }
+        return false;
+    }
+    if s.local_servers_refresh_due_clock <= 0.0 {
+        s.local_servers_refresh_due_clock = clock + 10.0;
+        crate::commands::send(crate::commands::ShellCommand::FetchLocalServers);
+        tx.wake_after(std::time::Duration::from_secs_f64(10.0));
+        return false;
+    }
+    if clock >= s.local_servers_refresh_due_clock {
+        s.local_servers_refresh_due_clock = clock + 10.0;
+        crate::commands::send(crate::commands::ShellCommand::FetchLocalServers);
+        tx.wake_after(std::time::Duration::from_secs_f64(10.0));
+    } else {
+        let due = s.local_servers_refresh_due_clock;
+        tx.wake_after(std::time::Duration::from_secs_f64((due - clock).max(0.01)));
+    }
+    false
+}
+
 fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = crate::composer::composer_footer_poll(s, clock, tx);
     changed |= terminal_search_poll(s, clock, tx);
@@ -20660,6 +21529,7 @@ fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= context_meter_tooltip_poll(s, clock, tx);
     changed |= model_chip_tooltip_poll(s, clock, tx);
     changed |= claude_settings_text_poll(s, clock, tx);
+    changed |= project_dev_servers_poll(s, clock, tx);
     changed |= crate::commands::sync_archive_cleanup_timers(s, clock, tx);
     changed
 }
@@ -22981,6 +23851,325 @@ mod project_bulk_archive_entry_tests {
         assert_eq!(s.spaces[1].1, "Personal");
         assert!(!s.spaces[1].0.is_empty());
         assert_eq!(s.projects[0].space_id.as_deref(), Some(s.spaces[1].0.as_str()));
+    }
+
+    #[test]
+    fn project_menu_dev_rows_follow_upstream_order_and_open_run_dialog() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.projects[0].scripts = vec![state::ProjectScriptRow {
+            id: "dev".into(),
+            name: "Dev".into(),
+            command: "bun dev".into(),
+            icon: "play".into(),
+            run_on_worktree_create: false,
+        }];
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented("project-menu-start-dev").is_some());
+        assert!(rt.presented("project-menu-stop-dev").is_none());
+        assert!(rt.presented("project-menu-open-dev-server").is_none());
+
+        let (_, copy_y) = rt.find("project-menu-copy-path").expect("copy path");
+        let (_, sep_y) = rt.find("project-menu-sep-space").expect("separator");
+        let (_, start_y) = rt.find("project-menu-start-dev").expect("start dev");
+        let (_, move_y) = rt.find("project-menu-move-to-space").expect("move to space");
+        assert!(copy_y < sep_y);
+        assert!(sep_y < start_y);
+        assert!(start_y < move_y);
+
+        let (x, y) = rt.find("project-menu-start-dev").expect("start dev");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+        assert!(rt.state.project_menu.is_none());
+        assert_eq!(rt.state.project_run_dialog_project.as_deref(), Some("project-1"));
+        assert_eq!(rt.state.project_run_dialog_input.text.trim(), "bun dev");
+        assert!(rt.presented("project-run-dialog").is_some());
+        assert!(rt.presented("project-run-dialog-input").is_some());
+        assert!(rt.presented("project-run-dialog-run").is_some());
+
+        let (x, y) = rt.find("project-run-dialog-run").expect("run button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.048);
+        assert!(rt.state.project_run_dialog_project.is_none());
+        assert_eq!(rt.state.dev_servers.len(), 1);
+        assert_eq!(rt.state.dev_servers[0].project_id, "project-1");
+        assert_eq!(rt.state.dev_servers[0].command, "bun dev");
+        assert_eq!(rt.state.dev_servers[0].status, "starting");
+    }
+
+    #[test]
+    fn project_menu_running_dev_server_shows_stop_and_open_dev_server() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.dev_servers.push(state::DevServerRow {
+            project_id: "project-1".into(),
+            command: "bun dev".into(),
+            cwd: "/repo".into(),
+            pid: 700,
+            started_at: String::new(),
+            status: "running".into(),
+        });
+        s.local_servers.push(state::LocalServerRow {
+            id: "701:4173".into(),
+            pid: 701,
+            ppid: Some(700),
+            command: "node".into(),
+            display_name: "Vite".into(),
+            cwd: Some("/outside".into()),
+            ports: vec![4173],
+            addresses: vec![state::LocalServerAddressRow {
+                host: "127.0.0.1".into(),
+                port: 4173,
+                family: "tcp4".into(),
+                url: Some("http://localhost:4173".into()),
+            }],
+        });
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented("project-menu-stop-dev").is_some());
+        assert!(rt.presented("project-menu-start-dev").is_none());
+        assert!(rt.presented("project-menu-open-dev-server").is_some());
+
+        let (_, stop_y) = rt.find("project-menu-stop-dev").expect("stop dev");
+        let (_, open_y) = rt.find("project-menu-open-dev-server").expect("open dev");
+        let (_, move_y) = rt.find("project-menu-move-to-space").expect("move to space");
+        assert!(stop_y < open_y);
+        assert!(open_y < move_y);
+
+        let (x, y) = rt.find("project-menu-open-dev-server").expect("open dev server");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+        assert!(rt.state.project_menu.is_none());
+        assert_eq!(rt.take_url_requests(), vec!["http://localhost:4173".to_string()]);
+    }
+
+    #[test]
+    fn project_menu_stop_dev_removes_run_and_closes_menu() {
+        let mut s = state_with_project(vec![thread("thread-a", "project-1")]);
+        s.dev_servers.push(state::DevServerRow {
+            project_id: "project-1".into(),
+            command: "bun dev".into(),
+            cwd: "/repo".into(),
+            pid: 700,
+            started_at: String::new(),
+            status: "running".into(),
+        });
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        s.project_menu = Some(("project-1".into(), 24.0, 24.0));
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let (x, y) = rt.find("project-menu-stop-dev").expect("stop dev");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+        assert!(rt.state.project_menu.is_none());
+        assert!(rt.state.dev_servers.is_empty());
+    }
+
+    #[test]
+    fn project_menu_local_server_attribution_prefers_tracked_pid_then_deepest_cwd() {
+        let mut s = state::ShellState::default();
+        s.projects = vec![
+            state::ProjectRow {
+                id: "root".into(),
+                root: "/repo".into(),
+                kind: "project".into(),
+                ..Default::default()
+            },
+            state::ProjectRow {
+                id: "web".into(),
+                root: "/repo/apps/web".into(),
+                kind: "project".into(),
+                ..Default::default()
+            },
+        ];
+        s.dev_servers.push(state::DevServerRow {
+            project_id: "root".into(),
+            cwd: "/repo".into(),
+            pid: 700,
+            ..Default::default()
+        });
+        s.local_servers = vec![
+            state::LocalServerRow {
+                id: "tracked".into(),
+                pid: 701,
+                ppid: Some(700),
+                cwd: Some("/outside".into()),
+                addresses: vec![state::LocalServerAddressRow {
+                    host: "127.0.0.1".into(),
+                    port: 4173,
+                    family: "tcp4".into(),
+                    url: Some("http://localhost:4173".into()),
+                }],
+                ..Default::default()
+            },
+            state::LocalServerRow {
+                id: "fallback".into(),
+                pid: 800,
+                ppid: Some(1),
+                cwd: Some("/repo/apps/web/src".into()),
+                addresses: vec![state::LocalServerAddressRow {
+                    host: "127.0.0.1".into(),
+                    port: 4174,
+                    family: "tcp4".into(),
+                    url: Some("http://localhost:4174".into()),
+                }],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            project_menu_local_server(&s, "root").map(|server| server.id.as_str()),
+            Some("tracked")
+        );
+        assert_eq!(
+            project_menu_local_server(&s, "web").map(|server| server.id.as_str()),
+            Some("fallback")
+        );
+    }
+
+    #[test]
+    fn snapshot_and_dev_server_events_update_menu_state() {
+        let mut s = state::ShellState::default();
+        state::apply_snapshot(
+            &mut s,
+            &serde_json::json!({
+                "projects": [{
+                    "id": "project-1",
+                    "title": "Synara",
+                    "workspaceRoot": "/repo",
+                    "scripts": [{
+                        "id": "dev",
+                        "name": "Dev",
+                        "command": "bun dev",
+                        "icon": "play",
+                        "runOnWorktreeCreate": false,
+                    }],
+                }],
+            }),
+        );
+        assert_eq!(s.projects[0].scripts.len(), 1);
+        assert_eq!(s.projects[0].scripts[0].command, "bun dev");
+
+        state::apply_dev_server_event(
+            &mut s,
+            &serde_json::json!({
+                "type": "snapshot",
+                "servers": [{
+                    "projectId": "project-1",
+                    "command": "bun dev",
+                    "cwd": "/repo",
+                    "pid": 42,
+                    "startedAt": "2026-12-16T00:00:00.000Z",
+                    "status": "starting",
+                }],
+            }),
+        );
+        assert_eq!(s.dev_servers.len(), 1);
+        assert_eq!(s.dev_servers[0].pid, 42);
+
+        state::apply_dev_server_event(
+            &mut s,
+            &serde_json::json!({
+                "type": "upserted",
+                "server": {
+                    "projectId": "project-1",
+                    "command": "bun dev",
+                    "cwd": "/repo",
+                    "pid": 42,
+                    "startedAt": "2026-12-16T00:00:00.000Z",
+                    "status": "running",
+                },
+            }),
+        );
+        assert_eq!(s.dev_servers.len(), 1);
+        assert_eq!(s.dev_servers[0].status, "running");
+
+        state::apply_local_servers_snapshot(
+            &mut s,
+            &serde_json::json!({
+                "servers": [{
+                    "id": "42:5173",
+                    "pid": 42,
+                    "command": "node",
+                    "displayName": "Vite",
+                    "cwd": "/repo",
+                    "ports": [5173],
+                    "addresses": [{
+                        "host": "*",
+                        "port": 5173,
+                        "family": "tcp4",
+                        "url": null,
+                    }],
+                }],
+            }),
+        );
+        assert_eq!(s.local_servers.len(), 1);
+        assert_eq!(
+            local_server_first_url(&s.local_servers[0]).as_deref(),
+            Some("http://localhost:5173")
+        );
+        assert_eq!(
+            project_menu_local_server(&s, "project-1").map(|server| server.id.as_str()),
+            Some("42:5173")
+        );
+
+        state::apply_dev_server_event(
+            &mut s,
+            &serde_json::json!({
+                "type": "removed",
+                "projectId": "project-1",
+                "reason": "exited",
+            }),
+        );
+        assert!(s.dev_servers.is_empty());
+    }
+
+    #[test]
+    fn project_run_command_scripts_follow_upstream_upsert_rules() {
+        let existing = vec![state::ProjectScriptRow {
+            id: "dev".into(),
+            name: "Dev".into(),
+            command: "bun dev".into(),
+            icon: "play".into(),
+            run_on_worktree_create: false,
+        }];
+        assert!(upsert_project_run_command_scripts(&existing, " bun dev ").is_none());
+        let updated =
+            upsert_project_run_command_scripts(&existing, " bun custom ").expect("updated");
+        assert_eq!(updated[0].command, "bun custom");
+
+        let added = upsert_project_run_command_scripts(&[], "bun custom").expect("added");
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].id, "dev");
+        assert_eq!(added[0].name, "dev");
+        assert_eq!(added[0].icon, "play");
+        assert!(!added[0].run_on_worktree_create);
+
+        let setup = vec![state::ProjectScriptRow {
+            id: "dev".into(),
+            name: "Setup".into(),
+            command: "bun install".into(),
+            icon: "configure".into(),
+            run_on_worktree_create: true,
+        }];
+        let added_after_setup =
+            upsert_project_run_command_scripts(&setup, "bun dev").expect("added");
+        assert_eq!(added_after_setup.len(), 2);
+        assert_eq!(added_after_setup[1].id, "dev-2");
+        assert_eq!(added_after_setup[1].name, "dev");
     }
 }
 
@@ -25485,6 +26674,7 @@ fn main() {
             if s.archive_project_confirm.is_some() { cancel_project_bulk_archive(s); closed = true; }
             if s.rename_thread.is_some() { s.rename_thread = None; closed = true; }
             if s.space_creator_project.is_some() { close_space_creator(s); closed = true; }
+            if s.project_run_dialog_project.is_some() { close_project_run_dialog(s); closed = true; }
             if s.automation_dialog_open { s.automation_dialog_open = false; closed = true; }
             if s.automation_delete_confirm.is_some() { s.automation_delete_confirm = None; closed = true; }
             if s.terminal_close_confirm.is_some() { s.terminal_close_confirm = None; closed = true; }
