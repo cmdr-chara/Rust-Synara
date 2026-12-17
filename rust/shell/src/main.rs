@@ -23809,6 +23809,13 @@ fn terminal_workspace_overlay(s: &ShellState, k: &Kit) -> El {
         let tab_key = format!("workspace-terminal-tab-{id}");
         let close_key = format!("workspace-terminal-tab-close-{id}");
         let text_color = if active { k.c.text_base } else { k.c.text_muted };
+        let storage_key = ShellState::terminal_storage_key(&thread_id, id);
+        let has_running_activity = s.terminal_activity_running.contains(&storage_key);
+        let agent_attention = s
+            .terminal_activity_agent
+            .get(&storage_key)
+            .cloned()
+            .unwrap_or_default();
         let mut tab = row().key(tab_key)
             .items_center()
             .gap(2.0)
@@ -23818,6 +23825,24 @@ fn terminal_workspace_overlay(s: &ShellState, k: &Kit) -> El {
             .radius(7.0);
         if active {
             tab = tab.fill(k.c.layer_02);
+        }
+        if has_running_activity {
+            // upstream TerminalActivityIndicator: a live subprocess shows a small dot on the tab.
+            tab = tab.child(
+                el().key(format!("workspace-terminal-tab-activity-{id}"))
+                    .w(6.0)
+                    .h(6.0)
+                    .radius(3.0)
+                    .fill(crate::theme::c("#10b981")),
+            );
+        } else if !agent_attention.is_empty() {
+            tab = tab.child(
+                el().key(format!("workspace-terminal-tab-agent-{id}"))
+                    .w(6.0)
+                    .h(6.0)
+                    .radius(3.0)
+                    .fill(k.c.text_accent),
+            );
         }
         tab = tab
             .child(
