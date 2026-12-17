@@ -9550,6 +9550,58 @@ mod tests {
     }
 
     #[test]
+    fn omp_command_discovery_timeout_error_releases_shared_lock() {
+        let instance = resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({}),
+            Vec::new(),
+            false,
+        );
+        let unique = crate::orchestration_engine::uuid_v4();
+        let payload = json!({
+            "provider": "omp",
+            "cwd": std::env::temp_dir()
+                .join(format!("rune-omp-command-timeout-{unique}"))
+                .to_string_lossy()
+                .to_string(),
+            "binaryPath": format!("omp-command-timeout-{unique}"),
+        });
+        let cache = std::sync::Mutex::new(OmpDiscoveryCache::default());
+        let error = omp_command_discovery_result_with_cache(
+            &cache,
+            &payload,
+            &instance,
+            |_, _, _, _| Err(err("Timed out while discovering Omp commands over ACP.")),
+        )
+        .expect_err("timeout must surface");
+        assert_eq!(error.0, "Timed out while discovering Omp commands over ACP.");
+
+        let cache = std::sync::Arc::new(std::sync::Mutex::new(OmpDiscoveryCache::default()));
+        let instance = std::sync::Arc::new(instance);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let payload = payload.clone();
+        std::thread::spawn(move || {
+            let result = omp_command_discovery_result_with_cache(
+                cache.as_ref(),
+                &payload,
+                instance.as_ref(),
+                |_, _, _, _| Ok(vec![json!({"name": "help", "description": "Show help"})]),
+            );
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("shared OMP discovery lock must be released after a timeout error");
+        let result = result.unwrap();
+        assert_eq!(
+            result["commands"],
+            json!([{"name": "help", "description": "Show help"}])
+        );
+    }
+
+    #[test]
     fn resolve_acp_session_cwd_prefers_input_then_session_then_server_then_home() {
         let root = std::env::temp_dir();
         let explicit = root.join("rune-explicit-cwd").to_string_lossy().to_string();

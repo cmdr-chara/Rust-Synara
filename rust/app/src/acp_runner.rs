@@ -5909,6 +5909,18 @@ const ACP_COMMAND_DISCOVERY_POLL_TIMEOUT: std::time::Duration =
 const ACP_COMMAND_DISCOVERY_POLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(25);
 
+/// Upstream `OmpAdapter.listCommands` bounds the whole command discovery effect
+/// with `OMP_MODEL_DISCOVERY_TIMEOUT_MS` (30s), including ACP startup and the
+/// available-commands poll, and maps the timeout to this exact detail string.
+const OMP_ACP_COMMAND_DISCOVERY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(30_000);
+const OMP_ACP_COMMAND_DISCOVERY_TIMEOUT_MESSAGE: &str =
+    "Timed out while discovering Omp commands over ACP.";
+
+fn acp_command_discovery_timeout(provider: &str) -> Option<std::time::Duration> {
+    (provider == "omp").then_some(OMP_ACP_COMMAND_DISCOVERY_TIMEOUT)
+}
+
 fn normalize_available_commands(commands: &[Value]) -> Vec<Value> {
     commands
         .iter()
@@ -6045,6 +6057,27 @@ pub(crate) fn discover_acp_commands_with_overrides(
     binary_override: Option<&str>,
     extra_environment: &[(String, String)],
 ) -> Result<Vec<Value>, WsErr> {
+    discover_acp_commands_with_overrides_and_timeout(
+        provider,
+        cwd,
+        session_cwd,
+        instance_id,
+        binary_override,
+        extra_environment,
+        acp_command_discovery_timeout(provider),
+    )
+}
+
+fn discover_acp_commands_with_overrides_and_timeout(
+    provider: &str,
+    cwd: &str,
+    session_cwd: Option<&str>,
+    instance_id: Option<&str>,
+    binary_override: Option<&str>,
+    extra_environment: &[(String, String)],
+    timeout: Option<std::time::Duration>,
+) -> Result<Vec<Value>, WsErr> {
+    let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
     let session_cwd = session_cwd
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -6091,68 +6124,111 @@ pub(crate) fn discover_acp_commands_with_overrides(
     let result = (|| -> Result<Vec<Value>, WsErr> {
         let stdin = child.stdin.take().ok_or_else(|| err("acp stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| err("acp stdout"))?;
-        let mut rpc = Rpc {
+        let rpc = Rpc {
             stdin: Arc::new(Mutex::new(stdin)),
             reader: BufReader::new(stdout),
             next_id: 1,
             pending: Vec::new(),
             approval_ctx: None,
         };
-        let initialize_result = rpc.call(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},
-                "clientInfo": {"name":"synara","version":"1.0.0"},
-            }),
-        )?;
-        let auth_methods = initialize_result
-            .get("authMethods")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let setup = |rpc: &mut Rpc| {
-            rpc.call(
-                "session/new",
-                json!({"cwd": if session_cwd.is_empty() { "." } else { session_cwd }, "mcpServers": []}),
-            )
+        let Some(deadline) = deadline else {
+            return discover_acp_commands_over_rpc(rpc, provider, session_cwd);
         };
-        // non-interactive discovery must not authenticate (see antigravity note)
-        let setup_result = match setup(&mut rpc) {
-            Ok(result) => result,
-            Err(e) => return Err(e),
-        };
-        let _ = &auth_methods;
-        let mut commands = available_commands_from_setup_result(&setup_result);
-        if commands.is_empty() {
-            // Notifications received while waiting for the session/new response
-            // are queued in `pending`; the last available_commands_update wins,
-            // matching upstream's shared availableCommands ref.
-            for message in std::mem::take(&mut rpc.pending) {
-                if let Some(updated) = available_commands_from_update_notification(&message) {
-                    commands = updated;
-                }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            crate::process_command::terminate_process_tree_id(child.id());
+            let _ = child.kill();
+            return Err(err(OMP_ACP_COMMAND_DISCOVERY_TIMEOUT_MESSAGE));
+        }
+        let provider_owned = provider.to_string();
+        let session_cwd_owned = session_cwd.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = discover_acp_commands_over_rpc(
+                rpc,
+                &provider_owned,
+                &session_cwd_owned,
+            );
+            let _ = tx.send(result);
+        });
+        match rx.recv_timeout(remaining) {
+            Ok(result) => {
+                let _ = worker.join();
+                result
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                crate::process_command::terminate_process_tree_id(child.id());
+                let _ = child.kill();
+                let _ = worker.join();
+                Err(err(OMP_ACP_COMMAND_DISCOVERY_TIMEOUT_MESSAGE))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = worker.join();
+                Err(err(format!(
+                    "could not complete ACP command discovery for {provider}"
+                )))
             }
         }
-        if commands.is_empty()
-            && matches!(provider, "omp" | "devin" | "droid")
-        {
-            let Rpc {
-                stdin: _stdin,
-                reader,
-                ..
-            } = rpc;
-            commands = poll_available_commands_from_reader(
-                reader,
-                ACP_COMMAND_DISCOVERY_POLL_TIMEOUT,
-                ACP_COMMAND_DISCOVERY_POLL_INTERVAL,
-            );
-        }
-        Ok(commands)
     })();
     let _ = child.kill();
     let _ = child.wait();
     result
+}
+
+fn discover_acp_commands_over_rpc(
+    mut rpc: Rpc,
+    provider: &str,
+    session_cwd: &str,
+) -> Result<Vec<Value>, WsErr> {
+    let initialize_result = rpc.call(
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},
+            "clientInfo": {"name":"synara","version":"1.0.0"},
+        }),
+    )?;
+    let auth_methods = initialize_result
+        .get("authMethods")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let setup = |rpc: &mut Rpc| {
+        rpc.call(
+            "session/new",
+            json!({"cwd": if session_cwd.is_empty() { "." } else { session_cwd }, "mcpServers": []}),
+        )
+    };
+    // non-interactive discovery must not authenticate (see antigravity note)
+    let setup_result = match setup(&mut rpc) {
+        Ok(result) => result,
+        Err(e) => return Err(e),
+    };
+    let _ = &auth_methods;
+    let mut commands = available_commands_from_setup_result(&setup_result);
+    if commands.is_empty() {
+        // Notifications received while waiting for the session/new response
+        // are queued in `pending`; the last available_commands_update wins,
+        // matching upstream's shared availableCommands ref.
+        for message in std::mem::take(&mut rpc.pending) {
+            if let Some(updated) = available_commands_from_update_notification(&message) {
+                commands = updated;
+            }
+        }
+    }
+    if commands.is_empty() && matches!(provider, "omp" | "devin" | "droid") {
+        let Rpc {
+            stdin: _stdin,
+            reader,
+            ..
+        } = rpc;
+        commands = poll_available_commands_from_reader(
+            reader,
+            ACP_COMMAND_DISCOVERY_POLL_TIMEOUT,
+            ACP_COMMAND_DISCOVERY_POLL_INTERVAL,
+        );
+    }
+    Ok(commands)
 }
 
 pub(crate) fn discover_generic_acp_models(cwd: &str, instance_id: Option<&str>) -> Result<Value, WsErr> {
@@ -9323,6 +9399,75 @@ mod tests {
             started.elapsed() < std::time::Duration::from_millis(100),
             "non-empty initial commands must not wait for the poll window"
         );
+    }
+
+    #[test]
+    fn acp_command_discovery_timeout_only_applies_to_omp() {
+        assert_eq!(
+            acp_command_discovery_timeout("omp"),
+            Some(std::time::Duration::from_millis(30_000))
+        );
+        assert_eq!(acp_command_discovery_timeout("devin"), None);
+        assert_eq!(acp_command_discovery_timeout("droid"), None);
+    }
+
+    #[cfg(windows)]
+    fn hanging_acp_script(marker: &std::path::Path) -> std::path::PathBuf {
+        let script = marker.with_extension("cmd");
+        let body = format!(
+            "@echo off\r\nping -n 2 127.0.0.1 >nul\r\necho late>\"{}\"\r\n",
+            marker.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        script
+    }
+
+    #[cfg(not(windows))]
+    fn hanging_acp_script(marker: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = marker.with_extension("sh");
+        let body = format!("#!/bin/sh\nsleep 1\necho late > '{}'\n", marker.display());
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[test]
+    fn omp_acp_command_discovery_timeout_returns_upstream_error_and_kills_child() {
+        let unique = crate::orchestration_engine::uuid_v4();
+        let dir = std::env::temp_dir().join(format!("rune-omp-acp-timeout-{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("late-marker.txt");
+        let script = hanging_acp_script(&marker);
+        let cwd = dir.to_string_lossy().to_string();
+        let binary = script.to_string_lossy().to_string();
+        let started = std::time::Instant::now();
+        let error = discover_acp_commands_with_overrides_and_timeout(
+            "omp",
+            &cwd,
+            None,
+            None,
+            Some(&binary),
+            &[],
+            Some(std::time::Duration::from_millis(150)),
+        )
+        .expect_err("hanging omp ACP child must time out");
+        assert_eq!(
+            error.0,
+            "Timed out while discovering Omp commands over ACP."
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "timeout must not block on the hanging ACP child"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(
+            !marker.exists(),
+            "the timed-out OMP ACP child must be killed before it writes the marker"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
