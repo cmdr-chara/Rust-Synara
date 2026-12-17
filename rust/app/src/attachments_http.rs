@@ -2869,6 +2869,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[tokio::test]
+    async fn serve_streams_large_ranges_past_legacy_preview_cap() {
+        use futures_util::StreamExt;
+        use std::io::{Seek, SeekFrom, Write as _};
+
+        let root = temp_attachments_root("serve-large");
+        let path = root.join("big-report.pdf");
+        let size: u64 = 256 * 1024 * 1024 + 4096;
+        let marker = b"TAILMARKER123456";
+        let tail_start = size - marker.len() as u64;
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.set_len(size).unwrap();
+            file.seek(SeekFrom::Start(tail_start)).unwrap();
+            file.write_all(marker).unwrap();
+            file.sync_all().unwrap();
+        }
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=-16".parse().unwrap());
+        let response = serve_from_root(&root, "big-report.pdf", None, &headers);
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_text(&response, "content-range"),
+            Some(format!("bytes {tail_start}-{}/{size}", size - 1).as_str())
+        );
+        assert_eq!(header_text(&response, "content-length"), Some("16"));
+        assert_eq!(
+            header_text(&response, "content-type"),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            header_text(&response, "cache-control"),
+            Some("private, no-store")
+        );
+        assert_eq!(header_text(&response, "pragma"), Some("no-cache"));
+        assert_eq!(header_text(&response, "accept-ranges"), Some("bytes"));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), marker);
+
+        let response =
+            serve_from_root(&root, "big-report.pdf", None, &axum::http::HeaderMap::new());
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header_text(&response, "content-length"),
+            Some(size.to_string().as_str())
+        );
+        assert_eq!(header_text(&response, "content-range"), None);
+        let mut frames = response.into_body().into_data_stream();
+        let first = frames.next().await.unwrap().unwrap();
+        assert!(
+            first.len() < size as usize,
+            "complete file arrived in one allocation"
+        );
+        drop(frames);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn client_supplied_remote_device_header_is_not_trusted() {
         let mut headers = axum::http::HeaderMap::new();

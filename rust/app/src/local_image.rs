@@ -9,11 +9,15 @@
 //! those roots remain image-only as upstream requires.
 
 use axum::{
+    body::Body,
     extract::RawQuery,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::stream;
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 
 const IMAGE_EXTENSIONS: &[&str] = &[
     ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".tiff",
@@ -21,9 +25,10 @@ const IMAGE_EXTENSIONS: &[&str] = &[
 ];
 const VIDEO_EXTENSIONS: &[&str] = &[".mp4", ".webm", ".mov", ".m4v"];
 const PDF_EXTENSIONS: &[&str] = &[".pdf"];
-/// Preview responses are capped so a hostile or corrupted huge file cannot
-/// turn the route into a memory sink; upstream streams, the lean slice reads.
-const MAX_PREVIEW_BYTES: u64 = 256 * 1024 * 1024;
+/// Chunk size for streamed file responses. Per-request memory stays bounded
+/// regardless of file size, matching upstream's file stream instead of loading
+/// the whole file into a single buffer.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 fn lower_extension(path: &str) -> Option<String> {
     let dot = path.rfind('.')?;
@@ -64,11 +69,12 @@ fn mime_for(path: &str) -> &'static str {
     }
 }
 
-/// Range-aware file response shared by `/api/local-image` and `/attachments`.
-/// Semantics match upstream streamedFileResponse exactly: `bytes=a-b`,
+/// Range-aware streamed file response shared by `/api/local-image` and
+/// `/attachments`. Semantics match upstream streamedFileResponse: `bytes=a-b`,
 /// `bytes=a-`, `bytes=-suffix`, any unsatisfiable/malformed range answers 416
 /// with `Content-Range: bytes */size`, a satisfiable Range always answers 206
-/// with `Content-Range`, and `Accept-Ranges: bytes` is on every response.
+/// with `Content-Range`, `Accept-Ranges: bytes` is on every response, and the
+/// body is streamed from disk in bounded chunks without a size cap.
 pub(crate) fn file_response_with_range(
     path: &Path,
     range_header: Option<&str>,
@@ -79,9 +85,6 @@ pub(crate) fn file_response_with_range(
         Ok(m) => m.len(),
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
-    if size > MAX_PREVIEW_BYTES {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-    }
     let mut start: u64 = 0;
     let mut end: u64 = size.saturating_sub(1);
     if let Some(range) = range_header {
@@ -96,22 +99,22 @@ pub(crate) fn file_response_with_range(
         }
     }
     let length = if size == 0 { 0 } else { end - start + 1 };
-    let data = match std::fs::read(path) {
-        Ok(bytes) => {
-            let s = (start as usize).min(bytes.len());
-            let e = ((end as usize) + 1).min(bytes.len());
-            if s >= e {
-                Vec::new()
-            } else {
-                bytes[s..e].to_vec()
-            }
-        }
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
     let status = if range_header.is_some() {
         StatusCode::PARTIAL_CONTENT
     } else {
         StatusCode::OK
+    };
+    let body = if length == 0 {
+        Body::empty()
+    } else {
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        };
+        if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Body::from_stream(stream_file_range(tokio::fs::File::from_std(file), length))
     };
     let mut response = axum::response::Response::builder()
         .status(status)
@@ -123,8 +126,42 @@ pub(crate) fn file_response_with_range(
         response = response.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
     }
     response
-        .body(axum::body::Body::from(data))
+        .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Streams exactly `length` bytes in chunks; a read error aborts the response
+/// stream like upstream's file stream, and EOF ends it early.
+fn stream_file_range(
+    file: tokio::fs::File,
+    length: u64,
+) -> impl stream::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
+    stream::unfold((file, length), |(mut file, remaining)| async move {
+        if remaining == 0 {
+            return None;
+        }
+        let want = remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
+        let mut buffer = vec![0u8; want];
+        match file.read(&mut buffer).await {
+            Ok(0) => None,
+            Ok(read) => {
+                buffer.truncate(read);
+                let next_remaining = remaining - read as u64;
+                Some((
+                    Ok(axum::body::Bytes::from(buffer)),
+                    (
+                        file,
+                        if next_remaining == 0 {
+                            0
+                        } else {
+                            next_remaining
+                        },
+                    ),
+                ))
+            }
+            Err(error) => Some((Err(error), (file, 0))),
+        }
+    })
 }
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -317,7 +354,7 @@ fn resolve_allowed_with_grant(
         return None;
     }
     let meta = std::fs::metadata(&real).ok()?;
-    if !meta.is_file() || meta.len() > MAX_PREVIEW_BYTES {
+    if !meta.is_file() {
         return None;
     }
     let real_str = real.to_str()?;
@@ -422,6 +459,21 @@ pub async fn local_image(RawQuery(query): RawQuery, headers: axum::http::HeaderM
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
+
+    fn temp_preview_path(label: &str, extension: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "synara-local-image-{label}-{}.{extension}",
+            crate::orchestration_engine::uuid_v4()
+        ))
+    }
+
+    fn header_text<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    }
 
     #[test]
     fn rejects_unsupported_extension() {
@@ -443,5 +495,215 @@ mod tests {
         assert!(is_supported_preview("/x/d.pdf"));
         assert!(!is_supported_preview("/x/e.txt"));
         assert!(!is_supported_preview("/x/f"));
+    }
+
+    #[tokio::test]
+    async fn streams_file_in_bounded_chunks_without_full_file_buffer() {
+        let path = temp_preview_path("chunked", "png");
+        let size = STREAM_CHUNK_BYTES * 5 + 123;
+        let bytes: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let response = file_response_with_range(&path, None, "image/png", "private, max-age=60");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header_text(&response, "content-length"),
+            Some(size.to_string().as_str())
+        );
+        assert_eq!(header_text(&response, "content-type"), Some("image/png"));
+        assert_eq!(
+            header_text(&response, "cache-control"),
+            Some("private, max-age=60")
+        );
+        assert_eq!(header_text(&response, "accept-ranges"), Some("bytes"));
+        assert_eq!(header_text(&response, "content-range"), None);
+
+        let mut frames = response.into_body().into_data_stream();
+        let mut frame_count = 0usize;
+        let mut assembled = Vec::with_capacity(size);
+        while let Some(frame) = frames.next().await {
+            let chunk = frame.unwrap();
+            assert!(
+                chunk.len() <= STREAM_CHUNK_BYTES,
+                "chunk of {} bytes exceeds stream chunk budget",
+                chunk.len()
+            );
+            assert!(
+                chunk.len() < size,
+                "complete file arrived in one allocation"
+            );
+            frame_count += 1;
+            assembled.extend_from_slice(&chunk);
+        }
+        assert!(frame_count > 1, "expected a multi-chunk stream");
+        assert_eq!(assembled, bytes);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn serves_files_past_legacy_preview_cap_with_exact_ranges() {
+        use std::io::Write as _;
+
+        let path = temp_preview_path("large-range", "pdf");
+        let size: u64 = 256 * 1024 * 1024 + 4096;
+        let marker = b"TAILMARKER123456";
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.set_len(size).unwrap();
+            file.seek(SeekFrom::Start(size - marker.len() as u64))
+                .unwrap();
+            file.write_all(marker).unwrap();
+            file.sync_all().unwrap();
+        }
+        let tail_start = size - marker.len() as u64;
+
+        // Resolver no longer rejects oversized previews (upstream relies on streaming).
+        let parent = path.parent().unwrap().to_str().unwrap().to_string();
+        assert!(resolve_allowed_with_grant(path.to_str().unwrap(), Some(&parent), None).is_some());
+
+        // Full response headers without draining the whole body.
+        let full = file_response_with_range(&path, None, "application/pdf", "private, no-store");
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(
+            header_text(&full, "content-length"),
+            Some(size.to_string().as_str())
+        );
+        assert_eq!(header_text(&full, "content-type"), Some("application/pdf"));
+        assert_eq!(header_text(&full, "accept-ranges"), Some("bytes"));
+        assert_eq!(header_text(&full, "content-range"), None);
+        let mut full_frames = full.into_body().into_data_stream();
+        let first = full_frames.next().await.unwrap().unwrap();
+        assert_eq!(first.len(), STREAM_CHUNK_BYTES);
+        assert!(first.iter().all(|byte| *byte == 0));
+        drop(full_frames);
+
+        // Open-ended range at the tail of a file larger than the legacy 256 MiB cap.
+        let open_ended = format!("bytes={tail_start}-");
+        let response = file_response_with_range(
+            &path,
+            Some(&open_ended),
+            "application/pdf",
+            "private, no-store",
+        );
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_text(&response, "content-range"),
+            Some(format!("bytes {tail_start}-{}/{size}", size - 1).as_str())
+        );
+        assert_eq!(
+            header_text(&response, "content-length"),
+            Some(marker.len().to_string().as_str())
+        );
+        assert_eq!(
+            header_text(&response, "content-type"),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            header_text(&response, "cache-control"),
+            Some("private, no-store")
+        );
+        assert_eq!(header_text(&response, "accept-ranges"), Some("bytes"));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), marker);
+
+        // Suffix range maps to the same tail bytes.
+        let suffix = file_response_with_range(
+            &path,
+            Some(&format!("bytes=-{}", marker.len())),
+            "application/pdf",
+            "private, no-store",
+        );
+        assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_text(&suffix, "content-range"),
+            Some(format!("bytes {tail_start}-{}/{size}", size - 1).as_str())
+        );
+        assert_eq!(
+            header_text(&suffix, "content-length"),
+            Some(marker.len().to_string().as_str())
+        );
+        let body = axum::body::to_bytes(suffix.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), marker);
+
+        // Explicit range crossing the end of the file.
+        let explicit = format!("bytes={}-{}", tail_start, size);
+        let clamped = file_response_with_range(
+            &path,
+            Some(&explicit),
+            "application/pdf",
+            "private, no-store",
+        );
+        assert_eq!(clamped.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_text(&clamped, "content-range"),
+            Some(format!("bytes {tail_start}-{}/{size}", size - 1).as_str())
+        );
+        assert_eq!(
+            header_text(&clamped, "content-length"),
+            Some(marker.len().to_string().as_str())
+        );
+        let body = axum::body::to_bytes(clamped.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), marker);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn empty_file_and_range_semantics_match_upstream() {
+        let path = temp_preview_path("empty", "png");
+        std::fs::write(&path, b"").unwrap();
+
+        let response = file_response_with_range(&path, None, "image/png", "private, max-age=60");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(header_text(&response, "content-length"), Some("0"));
+        assert_eq!(header_text(&response, "content-type"), Some("image/png"));
+        assert_eq!(
+            header_text(&response, "cache-control"),
+            Some("private, max-age=60")
+        );
+        assert_eq!(header_text(&response, "accept-ranges"), Some("bytes"));
+        assert_eq!(header_text(&response, "content-range"), None);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body.is_empty());
+
+        for range in ["bytes=0-", "bytes=-1", "bytes=-0", "bytes=0-0", "bytes=1-"] {
+            let response =
+                file_response_with_range(&path, Some(range), "image/png", "private, max-age=60");
+            assert_eq!(
+                response.status(),
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "{range}"
+            );
+            assert_eq!(
+                header_text(&response, "content-range"),
+                Some("bytes */0"),
+                "{range}"
+            );
+            assert_eq!(header_text(&response, "accept-ranges"), Some("bytes"));
+            assert_eq!(
+                header_text(&response, "cache-control"),
+                Some("private, max-age=60")
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(body.is_empty(), "{range}");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn missing_file_returns_not_found() {
+        let path = temp_preview_path("missing", "png");
+        let response = file_response_with_range(&path, None, "image/png", "private, no-store");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }
