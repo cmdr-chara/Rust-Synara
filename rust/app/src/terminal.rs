@@ -36,6 +36,9 @@ const OUTPUT_ACK_RESUME_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTPUT_BATCH_MAX_BYTES: usize = 131_072;
 const OUTPUT_BATCH_MAX_LATENCY: Duration = Duration::from_millis(16);
 const OUTPUT_BUFFER_HIGH_WATERMARK: usize = 1_048_576;
+const PROVIDER_INPUT_ACTIVITY_GRACE_MS: u64 = 120_000;
+const PROVIDER_OUTPUT_ACTIVITY_GRACE_MS: u64 = 30_000;
+const SYNARA_TERMINAL_CLI_KIND_ENV_KEY: &str = "SYNARA_TERMINAL_CLI_KIND";
 const TERMINAL_ENV_BLOCKLIST: &[&str] = &[
     "PORT",
     "ELECTRON_RENDERER_PORT",
@@ -221,6 +224,16 @@ fn register_start_failure(
         stream_output,
         initial_history,
     );
+    *session
+        .detected_cli_kind
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    session
+        .provider_descendant_observed
+        .store(false, Ordering::Relaxed);
+    session
+        .has_running_subprocess
+        .store(false, Ordering::Relaxed);
     store_session(Arc::clone(&session));
     emit_start_error(thread_id, terminal_id, error);
     session
@@ -347,7 +360,13 @@ pub struct Session {
     terminal_mirror: Mutex<vt100::Parser>,
     mode_replay_tracker: Mutex<ModeReplayTracker>,
     has_running_subprocess: AtomicBool,
+    activity_lock: Mutex<()>,
+    pending_input_buffer: Mutex<String>,
+    detected_cli_kind: Mutex<Option<&'static str>>,
+    provider_descendant_observed: AtomicBool,
     last_input_ms: AtomicU64,
+    last_output_ms: AtomicU64,
+    last_output_signature: Mutex<String>,
     updated_at: Mutex<String>,
     last_opened_at: Mutex<String>,
 }
@@ -402,7 +421,13 @@ impl Session {
             terminal_mirror: Mutex::new(terminal_mirror(cols, rows)),
             mode_replay_tracker: Mutex::new(ModeReplayTracker::default()),
             has_running_subprocess: AtomicBool::new(false),
+            activity_lock: Mutex::new(()),
+            pending_input_buffer: Mutex::new(String::new()),
+            detected_cli_kind: Mutex::new(terminal_cli_kind_from_runtime_env(env)),
+            provider_descendant_observed: AtomicBool::new(false),
             last_input_ms: AtomicU64::new(0),
+            last_output_ms: AtomicU64::new(0),
+            last_output_signature: Mutex::new(String::new()),
             updated_at: Mutex::new(now_iso()),
             last_opened_at: Mutex::new(crate::todo::iso_now_ms()),
         })
@@ -667,6 +692,21 @@ fn normalized_runtime_env(mut env: Vec<(String, String)>) -> Vec<(String, String
 
 fn terminal_runtime_env(payload: &Value) -> Vec<(String, String)> {
     normalized_runtime_env(env_pairs(payload))
+}
+
+fn terminal_cli_kind_from_value(value: &str) -> Option<&'static str> {
+    match value.trim().to_lowercase().as_str() {
+        "codex" => Some("codex"),
+        "claude" => Some("claude"),
+        "antigravity" => Some("antigravity"),
+        _ => None,
+    }
+}
+
+fn terminal_cli_kind_from_runtime_env(env: &[(String, String)]) -> Option<&'static str> {
+    env.iter()
+        .find(|(key, _)| key == SYNARA_TERMINAL_CLI_KIND_ENV_KEY)
+        .and_then(|(_, value)| terminal_cli_kind_from_value(value))
 }
 
 fn should_exclude_terminal_env_key(key: &str) -> bool {
@@ -1291,15 +1331,18 @@ fn derive_terminal_command_identity(command: &str) -> Option<(Option<&'static st
         .then(|| (None, utf16_truncate(&generic_title, MAX_TERMINAL_TITLE_UTF16)))
 }
 
-fn consume_terminal_title_input(buffer: &str, data: &str) -> (String, Option<String>) {
+fn consume_terminal_identity_input(
+    buffer: &str,
+    data: &str,
+) -> (String, Option<(Option<&'static str>, String)>) {
     if data.contains('\u{1b}') {
         return (buffer.to_string(), None);
     }
     let mut next_buffer = buffer.to_string();
-    let mut next_title = None;
+    let mut next_identity = None;
     for ch in data.chars() {
         if ch == '\r' || ch == '\n' {
-            next_title = derive_terminal_command_identity(&next_buffer).map(|(_, title)| title);
+            next_identity = derive_terminal_command_identity(&next_buffer);
             next_buffer.clear();
             continue;
         }
@@ -1319,7 +1362,12 @@ fn consume_terminal_title_input(buffer: &str, data: &str) -> (String, Option<Str
             next_buffer.push(ch);
         }
     }
-    (utf16_tail(&next_buffer, MAX_TERMINAL_INPUT_BUFFER_UTF16), next_title)
+    (utf16_tail(&next_buffer, MAX_TERMINAL_INPUT_BUFFER_UTF16), next_identity)
+}
+
+fn consume_terminal_title_input(buffer: &str, data: &str) -> (String, Option<String>) {
+    let (buffer, identity) = consume_terminal_identity_input(buffer, data);
+    (buffer, identity.map(|(_, title)| title))
 }
 
 fn terminal_title_buffer_key(thread_id: &str, terminal_id: &str) -> String {
@@ -1406,6 +1454,8 @@ pub(crate) fn maybe_auto_rename_terminal_thread(thread_id: &str, terminal_id: &s
 struct SubprocessActivity {
     cli_kind: Option<&'static str>,
     has_running_subprocess: bool,
+    has_provider_descendant: bool,
+    has_non_provider_subprocess: bool,
 }
 
 fn include_child_activity(
@@ -1418,6 +1468,12 @@ fn include_child_activity(
     if activity.cli_kind.is_none() {
         activity.cli_kind = child_cli_kind.or(nested.cli_kind);
     }
+    activity.has_provider_descendant = activity.has_provider_descendant
+        || child_cli_kind.is_some()
+        || nested.has_provider_descendant;
+    activity.has_non_provider_subprocess = activity.has_non_provider_subprocess
+        || (child_cli_kind.is_none() && !shell_like)
+        || nested.has_non_provider_subprocess;
     activity.has_running_subprocess =
         activity.has_running_subprocess || !shell_like || nested.has_running_subprocess;
 }
@@ -1431,6 +1487,8 @@ fn inspect_subprocess_activity(
             return SubprocessActivity {
                 cli_kind: None,
                 has_running_subprocess: true,
+                has_provider_descendant: false,
+                has_non_provider_subprocess: true,
             };
         }
         let mut activity = SubprocessActivity::default();
@@ -1541,21 +1599,151 @@ fn session_recent_input_active(session: &Session, inspection_started_ms: u64) ->
     last_input > 0 && last_input >= inspection_started_ms.saturating_sub(1_000)
 }
 
-fn emit_activity_if_changed(session: &Arc<Session>, activity: &SubprocessActivity) {
-    let running = activity.has_running_subprocess;
-    if session
-        .has_running_subprocess
-        .swap(running, Ordering::Relaxed)
-        == running
-    {
-        return;
-    }
+fn emit_activity_event(session: &Arc<Session>) {
+    let running = session.has_running_subprocess.load(Ordering::Relaxed);
+    let cli_kind = *session
+        .detected_cli_kind
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let agent_state = if running && cli_kind.is_some() {
+        Value::String("running".to_string())
+    } else {
+        Value::Null
+    };
     session.emit(json!({
         "type": "activity",
         "hasRunningSubprocess": running,
-        "cliKind": activity.cli_kind.map(Value::from).unwrap_or(Value::Null),
-        "agentState": Value::Null,
+        "cliKind": cli_kind.map(Value::from).unwrap_or(Value::Null),
+        "agentState": agent_state,
     }));
+}
+
+fn update_activity_state(
+    session: &Arc<Session>,
+    running: bool,
+    detected_cli_kind: Option<&'static str>,
+    provider_descendant_observed: bool,
+) {
+    let running_changed = session
+        .has_running_subprocess
+        .swap(running, Ordering::Relaxed)
+        != running;
+    let detected_changed = {
+        let mut detected = session
+            .detected_cli_kind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let changed = *detected != detected_cli_kind;
+        *detected = detected_cli_kind;
+        changed
+    };
+    let observed_changed = session
+        .provider_descendant_observed
+        .swap(provider_descendant_observed, Ordering::Relaxed)
+        != provider_descendant_observed;
+    if running_changed || detected_changed || observed_changed {
+        *session
+            .updated_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = now_iso();
+        emit_activity_event(session);
+    }
+}
+
+fn consume_session_input_identity(session: &Arc<Session>, data: &str) {
+    let identity = {
+        let mut pending = session
+            .pending_input_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (next_buffer, identity) = consume_terminal_identity_input(&pending, data);
+        *pending = next_buffer;
+        identity
+    };
+    if let Some((identity_cli_kind, _)) = identity {
+        let current_cli_kind = *session
+            .detected_cli_kind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if identity_cli_kind != current_cli_kind {
+            update_activity_state(
+                session,
+                session.has_running_subprocess.load(Ordering::Relaxed),
+                identity_cli_kind,
+                false,
+            );
+        }
+    }
+    let submitted_prompt = data.contains('\r') || data.contains('\n');
+    if submitted_prompt
+        && session
+            .detected_cli_kind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        && !session.has_running_subprocess.load(Ordering::Relaxed)
+    {
+        let detected_cli_kind = *session
+            .detected_cli_kind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        update_activity_state(
+            session,
+            true,
+            detected_cli_kind,
+            session.provider_descendant_observed.load(Ordering::Relaxed),
+        );
+    }
+}
+
+fn evaluate_polled_activity(
+    session: &Session,
+    activity: &SubprocessActivity,
+    now: u64,
+) -> (bool, Option<&'static str>, bool) {
+    let detected_cli_kind = *session
+        .detected_cli_kind
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let provider_descendant_observed = session
+        .provider_descendant_observed
+        .load(Ordering::Relaxed)
+        || (detected_cli_kind.is_some() && activity.has_provider_descendant);
+    let provider_busy = is_provider_session_busy(session, now);
+    let should_clear_detected = detected_cli_kind.is_some()
+        && !activity.has_provider_descendant
+        && (provider_descendant_observed || !provider_busy);
+    let has_running_subprocess = if activity.has_provider_descendant {
+        activity.has_non_provider_subprocess || provider_busy
+    } else {
+        activity.has_running_subprocess
+    };
+    let next_detected_cli_kind = if should_clear_detected {
+        None
+    } else {
+        detected_cli_kind
+    };
+    let next_provider_descendant_observed = next_detected_cli_kind
+        .map(|_| provider_descendant_observed)
+        .unwrap_or(false);
+    (
+        has_running_subprocess,
+        next_detected_cli_kind,
+        next_provider_descendant_observed,
+    )
+}
+
+fn is_provider_session_busy(session: &Session, now: u64) -> bool {
+    let last_input = session.last_input_ms.load(Ordering::Relaxed);
+    let last_output = session.last_output_ms.load(Ordering::Relaxed);
+    if last_input == 0 && last_output == 0 {
+        return false;
+    }
+    if last_output >= last_input {
+        now.saturating_sub(last_output) <= PROVIDER_OUTPUT_ACTIVITY_GRACE_MS
+    } else {
+        now.saturating_sub(last_input) <= PROVIDER_INPUT_ACTIVITY_GRACE_MS
+    }
 }
 
 static ACTIVITY_WAKE: LazyLock<(Mutex<()>, Condvar)> =
@@ -1615,11 +1803,23 @@ fn ensure_activity_polling() {
                 if !still_running {
                     continue;
                 }
-                let mut activity = inspect_subprocess_activity(session.pid, &children);
-                activity.has_running_subprocess = activity.has_running_subprocess
-                    || session_recent_input_active(&session, inspection_started);
-                any_busy |= activity.has_running_subprocess;
-                emit_activity_if_changed(&session, &activity);
+                let activity = inspect_subprocess_activity(session.pid, &children);
+                let has_running_subprocess = {
+                    let _activity_guard = session
+                        .activity_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let (has_running_subprocess, next_detected_cli_kind, next_provider_descendant_observed) =
+                        evaluate_polled_activity(&session, &activity, inspection_started);
+                    update_activity_state(
+                        &session,
+                        has_running_subprocess,
+                        next_detected_cli_kind,
+                        next_provider_descendant_observed,
+                    );
+                    has_running_subprocess
+                };
+                any_busy |= has_running_subprocess;
             }
             wait_activity_poll(any_busy);
         }
@@ -2775,6 +2975,29 @@ fn delete_all_persisted_history_for_thread(thread_id: &str) {
     }
 }
 
+fn normalize_provider_output_signature(visible_text: &str) -> String {
+    static CSI_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("valid CSI pattern")
+    });
+    static OSC_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").expect("valid OSC pattern")
+    });
+    static DCS_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\x1b[P^_].*?(?:\x1b\\|\x07|\x9c)").expect("valid DCS pattern")
+    });
+    static CONTROL_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"[\x00-\x1f\x7f]").expect("valid control pattern")
+    });
+    static WHITESPACE_PATTERN: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\s+").expect("valid whitespace pattern"));
+    let without_csi = CSI_PATTERN.replace_all(visible_text, "");
+    let without_osc = OSC_PATTERN.replace_all(&without_csi, "");
+    let without_dcs = DCS_PATTERN.replace_all(&without_osc, "");
+    let without_controls = CONTROL_PATTERN.replace_all(&without_dcs, "");
+    let normalized = WHITESPACE_PATTERN.replace_all(&without_controls, " ");
+    utf16_tail(normalized.trim(), 256)
+}
+
 fn append_output_history(session: &Arc<Session>, data: &str) {
     let pending = session
         .pending_history_control_sequence
@@ -2794,6 +3017,29 @@ fn append_output_history(session: &Arc<Session>, data: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .append(&sanitized.visible_text);
+    let normalized_signature = normalize_provider_output_signature(&sanitized.visible_text);
+    if !normalized_signature.is_empty() {
+        let _activity_guard = session
+            .activity_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let signature_changed = {
+            let mut last_signature = session
+                .last_output_signature
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *last_signature == normalized_signature {
+                false
+            } else {
+                *last_signature = normalized_signature;
+                true
+            }
+        };
+        if signature_changed {
+            session.last_output_ms.store(now_ms(), Ordering::Relaxed);
+            wake_activity_polling();
+        }
+    }
     queue_history_persist(session);
 }
 
@@ -3098,7 +3344,13 @@ fn spawn(
         terminal_mirror: Mutex::new(terminal_mirror(cols, rows)),
         mode_replay_tracker: Mutex::new(ModeReplayTracker::default()),
         has_running_subprocess: AtomicBool::new(false),
+        activity_lock: Mutex::new(()),
+        pending_input_buffer: Mutex::new(String::new()),
+        detected_cli_kind: Mutex::new(terminal_cli_kind_from_runtime_env(env)),
+        provider_descendant_observed: AtomicBool::new(false),
         last_input_ms: AtomicU64::new(0),
+        last_output_ms: AtomicU64::new(0),
+        last_output_signature: Mutex::new(String::new()),
         updated_at: Mutex::new(now_iso()),
         last_opened_at: Mutex::new(crate::todo::iso_now_ms()),
     });
@@ -3185,6 +3437,29 @@ fn spawn(
         }
         if watch.retired.load(Ordering::Relaxed) {
             return;
+        }
+        {
+            let _activity_guard = watch
+                .activity_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            watch
+                .has_running_subprocess
+                .store(false, Ordering::Relaxed);
+            *watch
+                .detected_cli_kind
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            watch
+                .provider_descendant_observed
+                .store(false, Ordering::Relaxed);
+            watch.last_input_ms.store(0, Ordering::Relaxed);
+            watch.last_output_ms.store(0, Ordering::Relaxed);
+            watch
+                .last_output_signature
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
         *watch.exit.lock().unwrap_or_else(|e| e.into_inner()) = (code, None);
         *watch.status.lock().unwrap_or_else(|e| e.into_inner()) = "exited";
@@ -3340,6 +3615,14 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             ) {
                 Ok(session) => {
                     session.emit(json!({"type": "started", "snapshot": session.snapshot()}));
+                    if session
+                        .detected_cli_kind
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some()
+                    {
+                        emit_activity_event(&session);
+                    }
                     Ok(Some(session.snapshot()))
                 }
                 // Upstream `startSession` keeps the failed session registered
@@ -3386,6 +3669,14 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             match spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream, "") {
                 Ok(fresh) => {
                     fresh.emit(json!({"type": "restarted", "snapshot": fresh.snapshot()}));
+                    if fresh
+                        .detected_cli_kind
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some()
+                    {
+                        emit_activity_event(&fresh);
+                    }
                     Ok(Some(fresh.snapshot()))
                 }
                 Err(error) => Ok(Some(
@@ -3448,9 +3739,16 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             let Some(w) = w.as_mut() else {
                 return Err(terminal_not_running(&session));
             };
+            {
+                let _activity_guard = session
+                    .activity_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                consume_session_input_identity(&session, data);
+                session.last_input_ms.store(now_ms(), Ordering::Relaxed);
+            }
             gated_input_write(&mut **w, &session.startup_input, data.as_bytes())
                 .map_err(|_| terminal_error())?;
-            session.last_input_ms.store(now_ms(), Ordering::Relaxed);
             wake_activity_polling();
             Ok(None)
         }
@@ -3535,6 +3833,13 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .pending_history_control_sequence
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = String::new();
+            *session
+                .pending_input_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = String::new();
+            session
+                .provider_descendant_observed
+                .store(false, Ordering::Relaxed);
             if let Ok(mut mirror) = session.terminal_mirror.lock() {
                 mirror.process(b"[H[2J[3J");
             }
@@ -3890,6 +4195,152 @@ mod tests {
         assert_eq!(activity.cli_kind, Some("codex"));
     }
 
+
+    #[test]
+    fn subprocess_activity_separates_provider_and_nonprovider_processes() {
+        let children = ProcessChildrenMap::from([(
+            10,
+            vec![
+                ProcessNode {
+                    pid: 11,
+                    command: r"C:\Users\me\AppData\Roaming\npm\codex.cmd".into(),
+                },
+                ProcessNode {
+                    pid: 12,
+                    command: "node.exe build.js".into(),
+                },
+            ],
+        )]);
+        let activity = inspect_subprocess_activity(10, &children);
+        assert_eq!(activity.cli_kind, Some("codex"));
+        assert!(activity.has_provider_descendant);
+        assert!(activity.has_non_provider_subprocess);
+        assert!(activity.has_running_subprocess);
+
+        let provider_only = ProcessChildrenMap::from([(
+            10,
+            vec![ProcessNode {
+                pid: 11,
+                command: "codex".into(),
+            }],
+        )]);
+        let activity = inspect_subprocess_activity(10, &provider_only);
+        assert!(activity.has_provider_descendant);
+        assert!(!activity.has_non_provider_subprocess);
+    }
+
+    #[test]
+    fn runtime_env_and_submitted_input_drive_detected_cli_kind() {
+        let thread_id = unique_thread_id("terminal-activity-input");
+        let env = vec![
+            (SYNARA_TERMINAL_CLI_KIND_ENV_KEY.to_string(), "codex".to_string()),
+        ];
+        let session = Session::errored(
+            &thread_id,
+            "default",
+            &std::env::temp_dir().to_string_lossy(),
+            120,
+            30,
+            &env,
+            false,
+            "",
+        );
+        assert_eq!(
+            *session
+                .detected_cli_kind
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            Some("codex")
+        );
+
+        consume_session_input_identity(&session, "git push origin main\r");
+        assert_eq!(
+            *session
+                .detected_cli_kind
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            None
+        );
+        assert!(!session.has_running_subprocess.load(Ordering::Relaxed));
+
+        consume_session_input_identity(&session, "codex --model gpt-5.4\r");
+        assert_eq!(
+            *session
+                .detected_cli_kind
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            Some("codex")
+        );
+        assert!(session.has_running_subprocess.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn provider_input_output_activity_grace_matches_upstream() {
+        let thread_id = unique_thread_id("terminal-provider-grace");
+        let session = Session::errored(
+            &thread_id,
+            "default",
+            &std::env::temp_dir().to_string_lossy(),
+            120,
+            30,
+            &[],
+            false,
+            "",
+        );
+        session.last_input_ms.store(1_000, Ordering::Relaxed);
+        assert!(is_provider_session_busy(&session, 120_999));
+        assert!(!is_provider_session_busy(&session, 121_001));
+        session
+            .last_output_ms
+            .store(100_000, Ordering::Relaxed);
+        assert!(is_provider_session_busy(&session, 129_999));
+        assert!(!is_provider_session_busy(&session, 130_001));
+    }
+
+    #[test]
+    fn polled_provider_activity_follows_process_and_output_lifecycle() {
+        let thread_id = unique_thread_id("terminal-provider-poll");
+        let session = Session::errored(
+            &thread_id,
+            "default",
+            &std::env::temp_dir().to_string_lossy(),
+            120,
+            30,
+            &[],
+            false,
+            "",
+        );
+        consume_session_input_identity(&session, "codex\r");
+        let now = now_ms();
+        session.last_input_ms.store(now - 31_000, Ordering::Relaxed);
+        session.last_output_ms.store(now - 1_000, Ordering::Relaxed);
+        let provider_activity = SubprocessActivity {
+            cli_kind: Some("codex"),
+            has_running_subprocess: true,
+            has_provider_descendant: true,
+            has_non_provider_subprocess: false,
+        };
+        let first = evaluate_polled_activity(&session, &provider_activity, now);
+        assert_eq!(first, (true, Some("codex"), true));
+        update_activity_state(&session, first.0, first.1, first.2);
+
+        let idle_activity = SubprocessActivity::default();
+        let later = now + 31_000;
+        let second = evaluate_polled_activity(&session, &idle_activity, later);
+        assert_eq!(second, (false, None, false));
+    }
+
+    #[test]
+    fn provider_output_signature_ignores_controls_and_repeat_redraws() {
+        assert_eq!(
+            normalize_provider_output_signature("\u{1b}[31m  provider   working \u{1b}[0m\n"),
+            "provider working"
+        );
+        assert_eq!(
+            normalize_provider_output_signature("\u{1b}]0;title\u{7}visible"),
+            "visible"
+        );
+    }
 
     #[test]
     fn utf8_stream_decoder_preserves_split_multibyte_characters() {
