@@ -94,6 +94,39 @@ fn retire_session(session: &Session, delete_history: bool) {
     }
 }
 
+/// Insert a session under its key, retiring whatever occupied it first. The map
+/// guard is dropped before the old session's locks are touched.
+fn store_session(session: Arc<Session>) {
+    let old = STORE
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session.key(), Arc::clone(&session));
+    if let Some(old) = old {
+        retire_session(&old, false);
+    }
+}
+
+/// Upstream `startSession` swallows a spawn failure: the session stays
+/// registered with `status: "error"`, no pid and no process, and an `error`
+/// event is published. Registration lands before the event so a subscriber that
+/// receives it already observes the error snapshot.
+fn register_start_failure(
+    thread_id: &str,
+    terminal_id: &str,
+    cwd: &str,
+    cols: u16,
+    rows: u16,
+    env: &[(String, String)],
+    stream_output: bool,
+    error: &WsErr,
+) -> Arc<Session> {
+    let session = Session::errored(thread_id, terminal_id, cwd, cols, rows, env, stream_output);
+    store_session(Arc::clone(&session));
+    emit_start_error(thread_id, terminal_id, error);
+    session
+}
+
 /// Upstream `closeThreadSessions`: close every session for the thread. The
 /// explicit-id form stays a single-session operation; this one is the
 /// no-`terminalId` shape and has no idle guard (the caller validates that).
@@ -190,16 +223,28 @@ fn now_iso() -> String {
     format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
+fn terminal_mirror(cols: u16, rows: u16) -> vt100::Parser {
+    vt100::Parser::new(
+        std::num::NonZeroU16::new(rows).unwrap_or(std::num::NonZeroU16::MIN),
+        std::num::NonZeroU16::new(cols).unwrap_or(std::num::NonZeroU16::MIN),
+        5_000,
+    )
+}
+
 pub struct Session {
     thread_id: String,
     terminal_id: String,
     cwd: Mutex<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     env: Mutex<Vec<(String, String)>>,
     cols: Mutex<u16>,
     rows: Mutex<u16>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
-    child: Mutex<Box<dyn portable_pty::Child + Send>>,
+    // A session that never spawned keeps these empty. Upstream registers such a
+    // session with `status: "error"` so snapshots, close and restart all keep
+    // working; only a live PTY has a master, writer and child.
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    child: Mutex<Option<Box<dyn portable_pty::Child + Send>>>,
     startup_input: Mutex<StartupInputGate>,
     pid: u32,
     history: Mutex<String>,
@@ -224,6 +269,50 @@ pub struct Session {
 impl Session {
     fn key(&self) -> String {
         format!("{}:{}", self.thread_id, self.terminal_id)
+    }
+
+    /// A registered session whose initial (or restarting) spawn failed. Upstream
+    /// keeps the entry in the manager with `status: "error"`, a null pid and no
+    /// process so a later open/restart can retry it and close can retire it.
+    fn errored(
+        thread_id: &str,
+        terminal_id: &str,
+        cwd: &str,
+        cols: u16,
+        rows: u16,
+        env: &[(String, String)],
+        stream_output: bool,
+    ) -> Arc<Session> {
+        Arc::new(Session {
+            thread_id: thread_id.to_string(),
+            terminal_id: terminal_id.to_string(),
+            cwd: Mutex::new(cwd.to_string()),
+            env: Mutex::new(env.to_vec()),
+            cols: Mutex::new(cols),
+            rows: Mutex::new(rows),
+            master: Mutex::new(None),
+            writer: Mutex::new(None),
+            child: Mutex::new(None),
+            startup_input: Mutex::new(StartupInputGate::default()),
+            pid: 0,
+            history: Mutex::new(String::new()),
+            status: Mutex::new("error"),
+            exit: Mutex::new((None, None)),
+            stream_output: AtomicBool::new(stream_output),
+            retired: AtomicBool::new(false),
+            output_unacked_bytes: AtomicU64::new(0),
+            output_ack_paused: AtomicBool::new(false),
+            output_ack_sync: (Mutex::new(()), Condvar::new()),
+            output_batch: (Mutex::new(OutputBatch::default()), Condvar::new()),
+            output_seq: AtomicU64::new(0),
+            output_reader_closed: AtomicBool::new(true),
+            output_batcher_done: AtomicBool::new(true),
+            terminal_mirror: Mutex::new(terminal_mirror(cols, rows)),
+            has_running_subprocess: AtomicBool::new(false),
+            last_input_ms: AtomicU64::new(0),
+            updated_at: Mutex::new(now_iso()),
+            last_opened_at: Mutex::new(crate::todo::iso_now_ms()),
+        })
     }
 
     fn snapshot(&self) -> Value {
@@ -844,11 +933,15 @@ fn descendant_pids(root_pid: u32, children: &ProcessChildrenMap) -> Vec<u32> {
 fn terminate_process_tree(session: &Session) {
     let pid = session.pid;
     if pid == 0 {
-        let _ = session
+        // A session that never spawned (or whose spawn failed) has no child.
+        if let Some(child) = session
             .child
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .kill();
+            .as_mut()
+        {
+            let _ = child.kill();
+        }
         return;
     }
     #[cfg(target_os = "windows")]
@@ -861,11 +954,14 @@ fn terminate_process_tree(session: &Session) {
             .creation_flags(CREATE_NO_WINDOW)
             .status();
         if graceful.is_err() {
-            let _ = session
+            if let Some(child) = session
                 .child
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .kill();
+                .as_mut()
+            {
+                let _ = child.kill();
+            }
         }
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(1_000));
@@ -1308,9 +1404,9 @@ fn spawn(
         env: Mutex::new(env.to_vec()),
         cols: Mutex::new(cols),
         rows: Mutex::new(rows),
-        master: Mutex::new(pair.master),
-        writer: Mutex::new(writer),
-        child: Mutex::new(child),
+        master: Mutex::new(Some(pair.master)),
+        writer: Mutex::new(Some(writer)),
+        child: Mutex::new(Some(child)),
         startup_input: Mutex::new(StartupInputGate {
             awaiting_cursor_handshake: startup_gate_required,
             pending: Vec::new(),
@@ -1328,11 +1424,7 @@ fn spawn(
         output_seq: AtomicU64::new(0),
         output_reader_closed: AtomicBool::new(false),
         output_batcher_done: AtomicBool::new(false),
-        terminal_mirror: Mutex::new(vt100::Parser::new(
-            std::num::NonZeroU16::new(rows).unwrap_or(std::num::NonZeroU16::MIN),
-            std::num::NonZeroU16::new(cols).unwrap_or(std::num::NonZeroU16::MIN),
-            5_000,
-        )),
+        terminal_mirror: Mutex::new(terminal_mirror(cols, rows)),
         has_running_subprocess: AtomicBool::new(false),
         last_input_ms: AtomicU64::new(0),
         updated_at: Mutex::new(now_iso()),
@@ -1368,12 +1460,14 @@ fn spawn(
                             .map(|mirror| mirror.screen().cursor_position())
                             .unwrap_or((0, 0));
                         if let Ok(mut writer) = drain.writer.lock() {
-                            let response = format!("\x1b[{};{}R", row + 1, col + 1);
-                            let _ = complete_cursor_handshake_write(
-                                &mut **writer,
-                                &drain.startup_input,
-                                response.as_bytes(),
-                            );
+                            if let Some(writer) = writer.as_mut() {
+                                let response = format!("\x1b[{};{}R", row + 1, col + 1);
+                                let _ = complete_cursor_handshake_write(
+                                    &mut **writer,
+                                    &drain.startup_input,
+                                    response.as_bytes(),
+                                );
+                            }
                         }
                     }
                     cpr_tail = query_tail(&cpr_tail, bytes);
@@ -1395,9 +1489,11 @@ fn spawn(
         let code = loop {
             {
                 let mut child = watch.child.lock().unwrap_or_else(|e| e.into_inner());
-                match child.try_wait() {
-                    Ok(Some(status)) => break Some(status.exit_code() as i64),
-                    _ => {}
+                let Some(child) = child.as_mut() else {
+                    break None;
+                };
+                if let Ok(Some(status)) = child.try_wait() {
+                    break Some(status.exit_code() as i64);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1422,17 +1518,7 @@ fn spawn(
         watch.emit(json!({"type": "exited", "exitCode": code.map(Value::from).unwrap_or(Value::Null), "exitSignal": Value::Null}));
     });
     // Retire any session already occupying this key before replacing it.
-    // Drop the map guard before touching the old session's locks.
-    let old = {
-        STORE
-            .sessions
-            .lock()
-            .unwrap()
-            .insert(session.key(), Arc::clone(&session))
-    };
-    if let Some(old) = old {
-        retire_session(&old, false);
-    }
+    store_session(Arc::clone(&session));
     ensure_activity_polling();
     Ok(session)
 }
@@ -1444,6 +1530,15 @@ fn terminal_error() -> WsErr {
     )
 }
 
+/// Upstream `write`/`resize` reject a session that has no live process. A
+/// registered spawn failure keeps its snapshot but cannot accept input.
+fn terminal_not_running(session: &Session) -> WsErr {
+    WsErr(
+        format!("Terminal is not running: {}", session.key()),
+        Some("TERMINAL_NOT_RUNNING"),
+    )
+}
+
 pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
     match tag {
         "terminal.open" => {
@@ -1452,10 +1547,6 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             let cols = dim(payload, "cols", MIN_COLS, MAX_COLS, 80)?;
             let rows = dim(payload, "rows", MIN_ROWS, MAX_ROWS, 24)?;
             let env = terminal_runtime_env(payload);
-            let stream = payload
-                .get("streamOutput")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
             let key = format!("{thread_id}:{terminal_id}");
             let existing = STORE
                 .sessions
@@ -1463,6 +1554,17 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&key)
                 .cloned();
+            // Retrying a non-running session keeps its previous headless mode
+            // unless the caller explicitly overrides it, like upstream `open`.
+            let stream = payload
+                .get("streamOutput")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    existing
+                        .as_ref()
+                        .map(|session| session.stream_output.load(Ordering::Relaxed))
+                        .unwrap_or(true)
+                });
             if let Some(existing) = existing {
                 let running = *existing.status.lock().unwrap_or_else(|e| e.into_inner()) == "running";
                 if running {
@@ -1490,17 +1592,20 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                         *existing.rows.lock().unwrap_or_else(|e| e.into_inner()),
                     );
                     if current != (target_cols, target_rows) {
-                        existing
-                            .master
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .resize(PtySize {
-                                rows: target_rows,
-                                cols: target_cols,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            })
-                            .map_err(|_| terminal_error())?;
+                        {
+                            let mut master =
+                                existing.master.lock().unwrap_or_else(|e| e.into_inner());
+                            master
+                                .as_mut()
+                                .ok_or_else(terminal_error)?
+                                .resize(PtySize {
+                                    rows: target_rows,
+                                    cols: target_cols,
+                                    pixel_width: 0,
+                                    pixel_height: 0,
+                                })
+                                .map_err(|_| terminal_error())?;
+                        }
                         *existing.cols.lock().unwrap_or_else(|e| e.into_inner()) = target_cols;
                         *existing.rows.lock().unwrap_or_else(|e| e.into_inner()) = target_rows;
                         if let Ok(mut mirror) = existing.terminal_mirror.lock() {
@@ -1518,50 +1623,65 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                     return Ok(Some(existing.snapshot()));
                 }
             }
-            let session = match spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream) {
-                Ok(session) => session,
-                Err(error) => {
-                    emit_start_error(&thread_id, &terminal_id, &error);
-                    return Err(error);
+            match spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream) {
+                Ok(session) => {
+                    session.emit(json!({"type": "started", "snapshot": session.snapshot()}));
+                    Ok(Some(session.snapshot()))
                 }
-            };
-            session.emit(json!({"type": "started", "snapshot": session.snapshot()}));
-            Ok(Some(session.snapshot()))
+                // Upstream `startSession` keeps the failed session registered
+                // with `status: "error"` and still resolves `open` with its
+                // snapshot; the error event is the failure signal.
+                Err(error) => Ok(Some(
+                    register_start_failure(
+                        &thread_id,
+                        &terminal_id,
+                        &cwd,
+                        cols,
+                        rows,
+                        &env,
+                        stream,
+                        &error,
+                    )
+                    .snapshot(),
+                )),
+            }
         }
         "terminal.restart" => {
-            let session = find_session(payload)?;
+            let (thread_id, terminal_id) = session_key(payload)?;
             let cwd = string_field(payload, "cwd")?.to_string();
             let cols = dim(payload, "cols", MIN_COLS, MAX_COLS, 80)?;
             let rows = dim(payload, "rows", MIN_ROWS, MAX_ROWS, 24)?;
             let env = terminal_runtime_env(payload);
-            *session.env.lock().unwrap_or_else(|e| e.into_inner()) = env.clone();
-            retire_session(&session, false);
-            let fresh = match spawn(
-                &session.thread_id,
-                &session.terminal_id,
-                &cwd,
-                cols,
-                rows,
-                &env,
-                session.stream_output.load(Ordering::Relaxed),
-            ) {
-                Ok(fresh) => fresh,
-                Err(error) => {
-                    *session.status.lock().unwrap_or_else(|e| e.into_inner()) = "error";
-                    *session.exit.lock().unwrap_or_else(|e| e.into_inner()) = (None, None);
-                    *session.updated_at.lock().unwrap_or_else(|e| e.into_inner()) = now_iso();
-                    emit_start_error(&session.thread_id, &session.terminal_id, &error);
-                    return Err(error);
-                }
-            };
-            // Replace the stored session wholesale; the key is identical.
-            STORE
+            let key = format!("{thread_id}:{terminal_id}");
+            // Upstream `restart` creates and starts a missing session instead of
+            // rejecting it, and a fresh restart streams like a normal open while
+            // an existing session keeps the mode it was opened with.
+            let stream = STORE
                 .sessions
                 .lock()
-                .unwrap()
-                .insert(fresh.key(), Arc::clone(&fresh));
-            fresh.emit(json!({"type": "restarted", "snapshot": fresh.snapshot()}));
-            Ok(Some(fresh.snapshot()))
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .map(|session| session.stream_output.load(Ordering::Relaxed))
+                .unwrap_or(true);
+            match spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream) {
+                Ok(fresh) => {
+                    fresh.emit(json!({"type": "restarted", "snapshot": fresh.snapshot()}));
+                    Ok(Some(fresh.snapshot()))
+                }
+                Err(error) => Ok(Some(
+                    register_start_failure(
+                        &thread_id,
+                        &terminal_id,
+                        &cwd,
+                        cols,
+                        rows,
+                        &env,
+                        stream,
+                        &error,
+                    )
+                    .snapshot(),
+                )),
+            }
         }
         "terminal.write" => {
             let session = find_session(payload)?;
@@ -1587,6 +1707,9 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 return Err(WsErr("terminal is busy".to_string(), Some("TERMINAL_BUSY")));
             }
             let mut w = session.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(w) = w.as_mut() else {
+                return Err(terminal_not_running(&session));
+            };
             gated_input_write(&mut **w, &session.startup_input, data.as_bytes())
                 .map_err(|_| terminal_error())?;
             session.last_input_ms.store(now_ms(), Ordering::Relaxed);
@@ -1630,17 +1753,19 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             let session = find_session(payload)?;
             let cols = dim(payload, "cols", MIN_COLS, MAX_COLS, 80)?;
             let rows = dim(payload, "rows", MIN_ROWS, MAX_ROWS, 24)?;
-            session
-                .master
-                .lock()
-                .unwrap()
-                .resize(PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .map_err(|_| terminal_error())?;
+            {
+                let mut master = session.master.lock().unwrap_or_else(|e| e.into_inner());
+                master
+                    .as_mut()
+                    .ok_or_else(|| terminal_not_running(&session))?
+                    .resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    })
+                    .map_err(|_| terminal_error())?;
+            }
             *session.cols.lock().unwrap_or_else(|e| e.into_inner()) = cols;
             *session.rows.lock().unwrap_or_else(|e| e.into_inner()) = rows;
             if let Ok(mut mirror) = session.terminal_mirror.lock() {
@@ -1985,47 +2110,356 @@ mod tests {
         assert!(test_session_probe(&thread_id, "kept").is_none());
     }
 
-    #[test]
-    fn spawn_failure_emits_error_event_without_registering_a_session() {
-        let thread_id = unique_thread_id("terminal-open-error");
-        let mut rx = subscribe();
+    fn drain_terminal_events(rx: &mut broadcast::Receiver<Value>) -> Vec<Value> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
 
-        let error = with_forced_spawn_failure(|| {
+    fn process_present(pid: u32) -> bool {
+        let mut system = System::new();
+        system.refresh_processes();
+        system.process(sysinfo::Pid::from_u32(pid)).is_some()
+    }
+
+    fn wait_for_process_state(pid: u32, present: bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if process_present(pid) == present {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn open_error_snapshot(thread_id: &str) -> Value {
+        with_forced_spawn_failure(|| {
             handle(
                 "terminal.open",
                 &json!({
                     "threadId": thread_id,
                     "terminalId": "default",
                     "cwd": std::env::temp_dir().to_string_lossy(),
+                    "cols": 80,
+                    "rows": 24,
                     "streamOutput": false,
                 }),
             )
         })
-        .expect_err("spawn failure must fail terminal.open");
-        assert_eq!(error.1.as_deref(), Some("TERMINAL_OPEN_FAILED"));
-        assert!(test_session_probe(&thread_id, "default").is_none());
-
-        let event = wait_for_terminal_event(&mut rx, Duration::from_secs(2), |event| {
-            event["type"].as_str() == Some("error")
-                && event["threadId"].as_str() == Some(thread_id.as_str())
-        })
-        .expect("spawn failure must publish the error event the dev-server reaper observes");
-        assert_eq!(event["terminalId"], "default");
-        assert!(!event["message"].as_str().unwrap_or("").trim().is_empty());
-        assert!(
-            event["createdAt"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty())
-        );
+        .expect("a spawn failure still resolves terminal.open with a snapshot")
+        .expect("error snapshot")
     }
 
     #[test]
-    fn restart_spawn_failure_emits_error_and_marks_session_error() {
-        let thread_id = unique_thread_id("terminal-restart-error");
-        open_test_session(&thread_id, "default");
+    fn open_spawn_failure_registers_error_state_and_emits_error() {
+        let thread_id = unique_thread_id("terminal-open-error");
+        let mut rx = subscribe();
+        let snapshot = open_error_snapshot(&thread_id);
+
+        assert_eq!(snapshot["threadId"], thread_id);
+        assert_eq!(snapshot["terminalId"], "default");
+        assert_eq!(snapshot["status"], "error");
+        assert!(snapshot["pid"].is_null());
+        assert_eq!(snapshot["history"], "");
+        assert!(snapshot["exitCode"].is_null());
+        assert!(snapshot["exitSignal"].is_null());
+
+        let probe = test_session_probe(&thread_id, "default")
+            .expect("upstream keeps a failed initial open registered with error state");
+        assert_eq!(probe["status"], "error");
+        assert!(probe["pid"].is_null());
+        assert_eq!(
+            probe["cwd"].as_str(),
+            Some(std::env::temp_dir().to_string_lossy().as_ref())
+        );
+        assert_eq!(probe["streamOutput"], false);
+
+        // Registration lands before the event, and a failed open publishes no
+        // started event: the error is the only lifecycle event.
+        let events = drain_terminal_events(&mut rx);
+        let error = events
+            .iter()
+            .find(|event| {
+                event["type"].as_str() == Some("error")
+                    && event["threadId"].as_str() == Some(thread_id.as_str())
+            })
+            .expect("spawn failure must publish the error event the dev-server reaper observes");
+        assert_eq!(error["terminalId"], "default");
+        assert!(!error["message"].as_str().unwrap_or("").trim().is_empty());
+        assert!(
+            error["createdAt"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert!(
+            !events.iter().any(|event| {
+                event["type"].as_str() == Some("started")
+                    && event["threadId"].as_str() == Some(thread_id.as_str())
+            }),
+            "a failed open must not publish a started event"
+        );
+
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "deleteHistory": true}),
+        )
+        .expect("close errored session");
+        assert!(test_session_probe(&thread_id, "default").is_none());
+    }
+
+    #[test]
+    fn errored_session_rejects_input_but_allows_clear_and_close() {
+        let thread_id = unique_thread_id("terminal-open-error-ops");
+        open_error_snapshot(&thread_id);
+
+        let err = handle(
+            "terminal.write",
+            &json!({"threadId": thread_id, "terminalId": "default", "data": "echo hi\r"}),
+        )
+        .expect_err("writing to a process-less session fails like upstream");
+        assert_eq!(err.1, Some("TERMINAL_NOT_RUNNING"));
+
+        let err = handle(
+            "terminal.resize",
+            &json!({"threadId": thread_id, "terminalId": "default", "cols": 100, "rows": 30}),
+        )
+        .expect_err("resizing a process-less session fails like upstream");
+        assert_eq!(err.1, Some("TERMINAL_NOT_RUNNING"));
+
+        handle(
+            "terminal.clear",
+            &json!({"threadId": thread_id, "terminalId": "default"}),
+        )
+        .expect("clear works on a registered errored session");
+
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "terminalId": "default", "onlyIfIdle": true}),
+        )
+        .expect("an idle-only close of a process-less session proceeds");
+        assert!(test_session_probe(&thread_id, "default").is_none());
+
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "terminalId": "default"}),
+        )
+        .expect("closing it again is a silent no-op");
+    }
+
+    #[test]
+    fn open_retry_after_spawn_failure_starts_the_session() {
+        let thread_id = unique_thread_id("terminal-open-error-retry");
+        assert_eq!(open_error_snapshot(&thread_id)["status"], "error");
+
+        let mut rx = subscribe();
+        let retried = handle(
+            "terminal.open",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cols": 80,
+                "rows": 24,
+                "streamOutput": false,
+            }),
+        )
+        .expect("retrying a registered errored session opens")
+        .expect("snapshot");
+        assert_eq!(retried["status"], "running");
+        assert!(retried["pid"].as_u64().is_some_and(|pid| pid > 0));
+
+        let event = wait_for_terminal_event(&mut rx, Duration::from_secs(2), |event| {
+            event["type"].as_str() == Some("started")
+                && event["threadId"].as_str() == Some(thread_id.as_str())
+        })
+        .expect("a successful retry publishes the started event");
+        assert_eq!(event["snapshot"]["status"], "running");
+
+        // The retry preserved the errored session's headless mode.
+        let probe = test_session_probe(&thread_id, "default").expect("running session");
+        assert_eq!(probe["status"], "running");
+        assert_eq!(probe["streamOutput"], false);
+
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "deleteHistory": true}),
+        )
+        .expect("close retried session");
+        assert!(test_session_probe(&thread_id, "default").is_none());
+    }
+
+    #[test]
+    fn restart_retries_an_errored_session() {
+        let thread_id = unique_thread_id("terminal-restart-error-retry");
+        open_error_snapshot(&thread_id);
+
+        let mut rx = subscribe();
+        let restarted = handle(
+            "terminal.restart",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .expect("restarting an errored session opens")
+        .expect("snapshot");
+        assert_eq!(restarted["status"], "running");
+        assert!(restarted["pid"].as_u64().is_some_and(|pid| pid > 0));
+
+        let event = wait_for_terminal_event(&mut rx, Duration::from_secs(2), |event| {
+            event["type"].as_str() == Some("restarted")
+                && event["threadId"].as_str() == Some(thread_id.as_str())
+        })
+        .expect("restart publishes a restarted event");
+        assert_eq!(event["snapshot"]["status"], "running");
+
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "deleteHistory": true}),
+        )
+        .expect("close restarted session");
+        assert!(test_session_probe(&thread_id, "default").is_none());
+    }
+
+    #[test]
+    fn restart_creates_a_missing_session_with_a_restarted_event() {
+        let thread_id = unique_thread_id("terminal-restart-missing");
         let mut rx = subscribe();
 
-        let error = with_forced_spawn_failure(|| {
+        let snapshot = handle(
+            "terminal.restart",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .expect("upstream restart creates a missing session instead of rejecting it")
+        .expect("snapshot");
+        assert_eq!(snapshot["status"], "running");
+        assert!(snapshot["pid"].as_u64().is_some_and(|pid| pid > 0));
+
+        let probe = test_session_probe(&thread_id, "default")
+            .expect("restart registers the session it created");
+        assert_eq!(probe["status"], "running");
+        assert_eq!(probe["streamOutput"], true);
+
+        let events = drain_terminal_events(&mut rx);
+        let restarted = events
+            .iter()
+            .find(|event| {
+                event["type"].as_str() == Some("restarted")
+                    && event["threadId"].as_str() == Some(thread_id.as_str())
+            })
+            .expect("a created-on-restart session publishes restarted");
+        assert_eq!(restarted["snapshot"]["status"], "running");
+        assert!(
+            !events.iter().any(|event| {
+                event["type"].as_str() == Some("started")
+                    && event["threadId"].as_str() == Some(thread_id.as_str())
+            }),
+            "restart must publish restarted, never started"
+        );
+
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "deleteHistory": true}),
+        )
+        .expect("close created session");
+        assert!(test_session_probe(&thread_id, "default").is_none());
+    }
+
+    #[test]
+    fn restart_missing_session_spawn_failure_registers_error_state() {
+        let thread_id = unique_thread_id("terminal-restart-missing-error");
+        let mut rx = subscribe();
+
+        let snapshot = with_forced_spawn_failure(|| {
+            handle(
+                "terminal.restart",
+                &json!({
+                    "threadId": thread_id,
+                    "terminalId": "default",
+                    "cwd": std::env::temp_dir().to_string_lossy(),
+                    "cols": 80,
+                    "rows": 24,
+                    "env": {"MARKER": "restart-value"},
+                }),
+            )
+        })
+        .expect("a failed restart still resolves with the error snapshot")
+        .expect("snapshot");
+        assert_eq!(snapshot["status"], "error");
+        assert!(snapshot["pid"].is_null());
+        assert_eq!(
+            snapshot["cwd"].as_str(),
+            Some(std::env::temp_dir().to_string_lossy().as_ref())
+        );
+
+        let probe = test_session_probe(&thread_id, "default")
+            .expect("a failed restart of a missing session registers error state");
+        assert_eq!(probe["status"], "error");
+        assert!(probe["pid"].is_null());
+        assert_eq!(
+            test_session_env_probe(&thread_id, "default"),
+            Some(vec![("MARKER".to_string(), "restart-value".to_string())])
+        );
+
+        let events = drain_terminal_events(&mut rx);
+        assert!(events.iter().any(|event| {
+            event["type"].as_str() == Some("error")
+                && event["threadId"].as_str() == Some(thread_id.as_str())
+                && event["terminalId"].as_str() == Some("default")
+        }));
+        assert!(
+            !events.iter().any(|event| {
+                event["type"].as_str() == Some("restarted")
+                    && event["threadId"].as_str() == Some(thread_id.as_str())
+            }),
+            "a failed restart must not publish a restarted event"
+        );
+
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "deleteHistory": true}),
+        )
+        .expect("close errored restart session");
+        assert!(test_session_probe(&thread_id, "default").is_none());
+    }
+
+    #[test]
+    fn failed_restart_terminates_the_previous_pty_child() {
+        let thread_id = unique_thread_id("terminal-restart-no-leak");
+        let snapshot = handle(
+            "terminal.open",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cols": 80,
+                "rows": 24,
+                "streamOutput": false,
+            }),
+        )
+        .expect("open live session")
+        .expect("snapshot");
+        let pid = snapshot["pid"].as_u64().expect("live pid") as u32;
+        assert!(
+            wait_for_process_state(pid, true, Duration::from_secs(5)),
+            "the opened shell must be running"
+        );
+
+        let failed = with_forced_spawn_failure(|| {
             handle(
                 "terminal.restart",
                 &json!({
@@ -2037,27 +2471,20 @@ mod tests {
                 }),
             )
         })
-        .expect_err("spawn failure must fail terminal.restart");
-        assert_eq!(error.1.as_deref(), Some("TERMINAL_OPEN_FAILED"));
+        .expect("failed restart resolves with the error snapshot")
+        .expect("snapshot");
+        assert_eq!(failed["status"], "error");
 
-        let probe =
-            test_session_probe(&thread_id, "default").expect("failed restart keeps session state");
-        assert_eq!(probe["status"], "error");
-        assert!(probe["pid"].is_null());
-
-        let event = wait_for_terminal_event(&mut rx, Duration::from_secs(2), |event| {
-            event["type"].as_str() == Some("error")
-                && event["threadId"].as_str() == Some(thread_id.as_str())
-                && event["terminalId"].as_str() == Some("default")
-        })
-        .expect("restart spawn failure must publish an error event");
-        assert!(!event["message"].as_str().unwrap_or("").trim().is_empty());
+        assert!(
+            wait_for_process_state(pid, false, Duration::from_secs(10)),
+            "restart must not leak the previous PTY child process"
+        );
 
         handle(
             "terminal.close",
             &json!({"threadId": thread_id, "deleteHistory": true}),
         )
-        .expect("close failed restart session");
+        .expect("close errored session");
         assert!(test_session_probe(&thread_id, "default").is_none());
     }
 
@@ -2281,8 +2708,10 @@ mod tests {
                 }),
             )
         })
-        .expect_err("forced restart failure");
-        assert_eq!(error.1.as_deref(), Some("TERMINAL_OPEN_FAILED"));
+        .expect("forced restart failure resolves with the error snapshot")
+        .expect("snapshot");
+        assert_eq!(error["status"], "error");
+        assert!(error["pid"].is_null());
         assert_eq!(
             test_session_env_probe(&thread_id, "default"),
             Some(vec![("MARKER".to_string(), "restart-value".to_string())]),
@@ -2301,8 +2730,10 @@ mod tests {
                 }),
             )
         })
-        .expect_err("forced restart failure without env");
-        assert_eq!(error.1.as_deref(), Some("TERMINAL_OPEN_FAILED"));
+        .expect("forced restart failure without env resolves with the error snapshot")
+        .expect("snapshot");
+        assert_eq!(error["status"], "error");
+        assert!(error["pid"].is_null());
         assert_eq!(
             test_session_env_probe(&thread_id, "default"),
             Some(Vec::new()),

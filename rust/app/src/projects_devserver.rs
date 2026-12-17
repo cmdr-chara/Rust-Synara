@@ -799,7 +799,7 @@ mod tests {
         }
         let mut dev_events = subscribe();
 
-        let error = crate::terminal::with_forced_spawn_failure(|| {
+        let snapshot = crate::terminal::with_forced_spawn_failure(|| {
             crate::terminal::handle(
                 "terminal.open",
                 &json!({
@@ -810,8 +810,10 @@ mod tests {
                 }),
             )
         })
-        .expect_err("spawn failure must fail the replacement terminal open");
-        assert_eq!(error.1.as_deref(), Some("TERMINAL_OPEN_FAILED"));
+        .expect("spawn failure still resolves terminal.open with an error snapshot")
+        .expect("snapshot");
+        assert_eq!(snapshot["status"], "error");
+        assert!(snapshot["pid"].is_null());
 
         let mut events = Vec::new();
         assert!(
@@ -829,6 +831,21 @@ mod tests {
             stop_dev_server(&json!({"projectId": project_id})).expect("stop after reap")["stopped"],
             false
         );
+        assert_eq!(
+            crate::terminal::test_session_probe(&thread_id, DEV_SERVER_TERMINAL_ID)
+                .expect("a failed open keeps the error-state session registered")["status"],
+            "error"
+        );
+        crate::terminal::handle(
+            "terminal.close",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": DEV_SERVER_TERMINAL_ID,
+                "deleteHistory": true,
+            }),
+        )
+        .expect("close errored dev-server session");
+        assert!(crate::terminal::test_session_probe(&thread_id, DEV_SERVER_TERMINAL_ID).is_none());
     }
 
     #[test]
