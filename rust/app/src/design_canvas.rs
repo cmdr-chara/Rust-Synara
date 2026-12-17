@@ -8,17 +8,22 @@
 //! attributes (including the inline `style`) and child IDs; text layers
 //! carry their text. HTML/CSS import lives in `design_canvas_html`.
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::acp_runner::err;
-use crate::todo::{WsErr, iso_now_ms};
+use crate::todo::{WsErr, iso_from_ms};
 
 pub const DESIGN_CANVAS_MAX_FRAMES: usize = 48;
 pub const DESIGN_CANVAS_MAX_SOURCE_BYTES: usize = 192 * 1024;
 pub const DESIGN_CANVAS_MAX_ASSETS: usize = 192;
+pub const DESIGN_CANVAS_MAX_ASSET_BYTES: usize = 2_097_152;
+pub const DESIGN_CANVAS_MAX_WORK_BYTES: usize = 8 * 1024 * 1024;
 pub const DESIGN_CANVAS_MAX_LAYERS: usize = 3000;
 pub const DESIGN_CANVAS_MAX_DEPTH: usize = 64;
 pub const DESIGN_CANVAS_MAX_SVG_LAYERS: usize = 1000;
@@ -30,14 +35,329 @@ pub const DESIGN_CANVAS_MAX_ZOOM: f64 = 8.0;
 const FRAME_STYLE_MAX_BYTES: usize = 16 * 1024;
 const TAG_MAX_LEN: usize = 32;
 const TITLE_MAX_LEN: usize = 120;
+const ASSET_DATA_MAX_LEN: usize = 2_796_204;
+const FONT_UNICODE_RANGE_MAX_LEN: usize = 2000;
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 80
         && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn valid_asset_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn valid_asset_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "font/woff2"
+    )
+}
+
+fn valid_font_weight(weight: &str) -> bool {
+    let b = weight.as_bytes();
+    if b.len() == 3 {
+        return b.iter().all(u8::is_ascii_digit);
+    }
+    b.len() == 7
+        && b[3] == b' '
+        && b[..3].iter().all(u8::is_ascii_digit)
+        && b[4..].iter().all(u8::is_ascii_digit)
+}
+
+fn asset_int(value: &Value, label: &str) -> Result<i64, WsErr> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .ok_or_else(|| err(format!("canvas asset {label} out of bounds"))),
+        _ => Err(err(format!("canvas asset {label} out of bounds"))),
+    }
+}
+
+fn canonical_font_descriptor(font: &Value) -> Result<Value, WsErr> {
+    let obj = font
+        .as_object()
+        .ok_or_else(|| err("canvas asset font out of bounds"))?;
+    let raw_family = obj
+        .get("family")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("canvas asset font missing family"))?;
+    let family = raw_family.trim();
+    if family.is_empty() || family.encode_utf16().count() > TITLE_MAX_LEN {
+        return Err(err("canvas asset font family out of bounds"));
+    }
+    let weight = obj
+        .get("weight")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("canvas asset font missing weight"))?;
+    if !valid_font_weight(weight) {
+        return Err(err("canvas asset font weight out of bounds"));
+    }
+    let style = obj
+        .get("style")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("canvas asset font missing style"))?;
+    if style != "normal" && style != "italic" {
+        return Err(err("canvas asset font style out of bounds"));
+    }
+    let mut out = Map::new();
+    out.insert("family".to_string(), json!(family));
+    out.insert("weight".to_string(), json!(weight));
+    out.insert("style".to_string(), json!(style));
+    if let Some(range) = obj.get("unicodeRange") {
+        let range = range
+            .as_str()
+            .ok_or_else(|| err("canvas asset font unicodeRange out of bounds"))?;
+        if range.encode_utf16().count() > FONT_UNICODE_RANGE_MAX_LEN {
+            return Err(err("canvas asset font unicodeRange out of bounds"));
+        }
+        out.insert("unicodeRange".to_string(), json!(range));
+    }
+    Ok(Value::Object(out))
+}
+
+pub(crate) fn decode_asset_data(data: &str) -> Result<Vec<u8>, WsErr> {
+    if data.is_empty() || data.len() > ASSET_DATA_MAX_LEN {
+        return Err(err("asset data out of bounds"));
+    }
+    let bytes = data.as_bytes();
+    let mut end = bytes.len();
+    let mut pad = 0usize;
+    while end > 0 && bytes[end - 1] == b'=' {
+        pad += 1;
+        end -= 1;
+        if pad > 2 {
+            return Err(err("asset data is not base64"));
+        }
+    }
+    if end == 0
+        || !bytes[..end]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+    {
+        return Err(err("asset data is not base64"));
+    }
+    let engine = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    engine
+        .decode(data)
+        .map_err(|e| err(format!("asset data decode: {e}")))
+}
+
+pub struct PreparedAssetUpload {
+    pub metadata: Value,
+    pub bytes: Vec<u8>,
+    pub hash: String,
+}
+
+pub fn prepare_asset_upload(upload: &Value) -> Result<PreparedAssetUpload, WsErr> {
+    let obj = upload
+        .as_object()
+        .ok_or_else(|| err("asset upload must be an object"))?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("asset upload missing id"))?;
+    if !valid_id(id) {
+        return Err(err("asset upload id out of bounds"));
+    }
+    let raw_name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("asset upload missing name"))?;
+    let name = raw_name.trim();
+    if name.is_empty() || name.encode_utf16().count() > TITLE_MAX_LEN {
+        return Err(err("asset name out of bounds"));
+    }
+    let mime = obj
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("asset upload missing mimeType"))?;
+    if !valid_asset_mime(mime) {
+        return Err(err("asset mimeType out of bounds"));
+    }
+    let data = obj
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("asset upload missing data"))?;
+    let bytes = decode_asset_data(data)?;
+    if bytes.is_empty() || bytes.len() > DESIGN_CANVAS_MAX_ASSET_BYTES {
+        return Err(err("Canvas assets must be at most 2 MiB."));
+    }
+    let hash = sha256_hex(&bytes);
+    let mut metadata = Map::new();
+    metadata.insert("id".to_string(), json!(id));
+    metadata.insert("name".to_string(), json!(name));
+    metadata.insert("mimeType".to_string(), json!(mime));
+    metadata.insert("sizeBytes".to_string(), json!(bytes.len()));
+    metadata.insert("sha256".to_string(), json!(hash));
+    if let Some(width) = obj.get("width") {
+        metadata.insert("width".to_string(), json!(asset_int(width, "width")?));
+    }
+    if let Some(height) = obj.get("height") {
+        metadata.insert("height".to_string(), json!(asset_int(height, "height")?));
+    }
+    if let Some(font) = obj.get("font") {
+        metadata.insert("font".to_string(), canonical_font_descriptor(font)?);
+    }
+    Ok(PreparedAssetUpload {
+        metadata: Value::Object(metadata),
+        bytes,
+        hash,
+    })
+}
+
+pub fn validate_asset_metadata(asset: &Value) -> Result<(), WsErr> {
+    let obj = asset
+        .as_object()
+        .ok_or_else(|| err("canvas asset metadata must be an object"))?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("canvas asset missing id"))?;
+    if !valid_id(id) {
+        return Err(err("canvas asset id out of bounds"));
+    }
+    let raw_name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("canvas asset missing name"))?;
+    let name = raw_name.trim();
+    if name.is_empty() || name.encode_utf16().count() > TITLE_MAX_LEN {
+        return Err(err("canvas asset name out of bounds"));
+    }
+    let mime = obj
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("canvas asset missing mimeType"))?;
+    if !valid_asset_mime(mime) {
+        return Err(err("canvas asset mimeType out of bounds"));
+    }
+    let size = obj
+        .get("sizeBytes")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| err("canvas asset sizeBytes out of bounds"))?;
+    if size < 1 || size as usize > DESIGN_CANVAS_MAX_ASSET_BYTES {
+        return Err(err("canvas asset sizeBytes out of bounds"));
+    }
+    let hash = obj
+        .get("sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("canvas asset missing sha256"))?;
+    if !valid_asset_hash(hash) {
+        return Err(err("canvas asset sha256 out of bounds"));
+    }
+    if let Some(width) = obj.get("width") {
+        asset_int(width, "width")?;
+    }
+    if let Some(height) = obj.get("height") {
+        asset_int(height, "height")?;
+    }
+    if let Some(font) = obj.get("font") {
+        canonical_font_descriptor(font)?;
+    }
+    Ok(())
+}
+
+fn validate_work_assets(work: &DesignWork) -> Result<(), WsErr> {
+    if work.assets.len() > DESIGN_CANVAS_MAX_ASSETS {
+        return Err(err("A canvas holds at most 192 assets."));
+    }
+    let mut ids: HashSet<&str> = HashSet::new();
+    for asset in &work.assets {
+        validate_asset_metadata(asset)?;
+        let id = asset.get("id").and_then(Value::as_str).unwrap_or("");
+        if !ids.insert(id) {
+            return Err(err("Duplicate canvas asset ID."));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_work_storage(work: &DesignWork) -> Result<(), WsErr> {
+    let compact = serde_json::to_string(work).map_err(|e| err(e.to_string()))?;
+    let asset_bytes: u64 = work
+        .assets
+        .iter()
+        .filter_map(|asset| asset.get("sizeBytes").and_then(Value::as_u64))
+        .sum();
+    if (compact.len() as u64).saturating_add(asset_bytes) > DESIGN_CANVAS_MAX_WORK_BYTES as u64 {
+        return Err(err("Canvas exceeds its 8 MiB storage limit."));
+    }
+    Ok(())
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_iso_ms(value: &str) -> Option<i64> {
+    if value.len() != 24 || !value.ends_with('Z') {
+        return None;
+    }
+    let year: i64 = value.get(0..4)?.parse().ok()?;
+    let month: u32 = value.get(5..7)?.parse().ok()?;
+    let day: u32 = value.get(8..10)?.parse().ok()?;
+    let hour: i64 = value.get(11..13)?.parse().ok()?;
+    let minute: i64 = value.get(14..16)?.parse().ok()?;
+    let second: i64 = value.get(17..19)?.parse().ok()?;
+    let millis: i64 = value.get(20..23)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1000 + millis)
+}
+
+/// Upstream `now()`: timestamps never go backwards, so clients can order work
+/// events by `updatedAt` even across rapid writes or a restarted server.
+fn next_clock_ms(after: Option<&str>) -> i64 {
+    static LAST: OnceLock<Mutex<i64>> = OnceLock::new();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut last = LAST
+        .get_or_init(|| Mutex::new(0))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let floor = after
+        .and_then(parse_iso_ms)
+        .and_then(|ms| ms.checked_add(1))
+        .unwrap_or(i64::MIN);
+    let next = now_ms.max(last.saturating_add(1)).max(floor);
+    *last = next;
+    next
+}
+
+pub(crate) fn canvas_now() -> String {
+    iso_from_ms(next_clock_ms(None))
+}
+
+fn canvas_now_after(previous: Option<&str>) -> String {
+    iso_from_ms(next_clock_ms(previous))
 }
 
 fn valid_coordinate(v: f64) -> bool {
@@ -316,19 +636,138 @@ fn work_path(id: &str) -> PathBuf {
     library_dir().join(format!("{}.json", sha256_hex(id.as_bytes())))
 }
 
+fn validate_loaded_work(work: &DesignWork) -> Result<(), WsErr> {
+    let mut page_ids: HashSet<&str> = HashSet::new();
+    for page in &work.pages {
+        if !page_ids.insert(page.id.as_str()) {
+            return Err(err("Duplicate canvas page ID."));
+        }
+        if page.frames.len() > DESIGN_CANVAS_MAX_FRAMES {
+            return Err(err("A canvas page holds at most 48 views."));
+        }
+        let mut frame_ids: HashSet<&str> = HashSet::new();
+        for frame in &page.frames {
+            if !frame_ids.insert(frame.id.as_str()) {
+                return Err(err("Duplicate canvas object ID."));
+            }
+            validate_frame(frame)?;
+        }
+        let mut comment_ids: HashSet<&str> = HashSet::new();
+        for thread in &page.comment_threads {
+            if !comment_ids.insert(thread.id.as_str()) {
+                return Err(err("Duplicate canvas object ID."));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn legacy_inline_asset_bytes(value: &Value) -> Result<HashMap<String, Vec<u8>>, WsErr> {
+    let mut map = HashMap::new();
+    let Some(assets) = value.get("assets").and_then(Value::as_array) else {
+        return Ok(map);
+    };
+    if assets.len() > DESIGN_CANVAS_MAX_ASSETS {
+        return Err(err("A canvas holds at most 192 assets."));
+    }
+    for asset in assets {
+        let prepared = prepare_asset_upload(asset)?;
+        map.insert(prepared.hash, prepared.bytes);
+    }
+    Ok(map)
+}
+
+fn upgrade_legacy_work(
+    value: &Value,
+    id: &str,
+    inline: &mut HashMap<String, Vec<u8>>,
+) -> Result<DesignWork, WsErr> {
+    let legacy_assets = value
+        .get("assets")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if legacy_assets.len() > DESIGN_CANVAS_MAX_ASSETS {
+        return Err(err("A canvas holds at most 192 assets."));
+    }
+    let mut metadata = Vec::with_capacity(legacy_assets.len());
+    for asset in &legacy_assets {
+        let prepared = prepare_asset_upload(asset)
+            .map_err(|e| err(format!("canvas work {id} corrupt: {}", e.0)))?;
+        inline.insert(prepared.hash.clone(), prepared.bytes);
+        metadata.push(prepared.metadata);
+    }
+    let mut upgraded = value.clone();
+    if let Some(obj) = upgraded.as_object_mut() {
+        obj.insert("version".to_string(), json!(3));
+        if metadata.is_empty() {
+            obj.remove("assets");
+        } else {
+            obj.insert("assets".to_string(), Value::Array(metadata));
+        }
+    }
+    serde_json::from_value(upgraded).map_err(|e| err(format!("canvas work {id} corrupt: {e}")))
+}
+
+fn is_legacy_work(value: &Value) -> bool {
+    value.get("version").and_then(Value::as_i64) == Some(2)
+        && value
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_none_or(|kind| kind == "work")
+}
+
+/// Load a work and any inline version-2 asset bytes, which have not reached
+/// the content-addressed store yet.
+pub fn load_work_with_assets(id: &str) -> Result<(DesignWork, HashMap<String, Vec<u8>>), WsErr> {
+    let path = work_path(id);
+    let metadata =
+        std::fs::metadata(&path).map_err(|e| err(format!("canvas work {id} unreadable: {e}")))?;
+    if !metadata.is_file() || metadata.len() as usize > DESIGN_CANVAS_MAX_WORK_BYTES {
+        return Err(err("Canvas exceeds its 8 MiB storage limit."));
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| err(format!("canvas work {id} unreadable: {e}")))?;
+    let value: Value =
+        serde_json::from_str(&raw).map_err(|e| err(format!("canvas work {id} corrupt: {e}")))?;
+    if value.get("kind").and_then(Value::as_str) == Some("folder") {
+        return Err(err("This resource is a folder, not a canvas."));
+    }
+    let mut inline = HashMap::new();
+    let work = if is_legacy_work(&value) {
+        upgrade_legacy_work(&value, id, &mut inline)?
+    } else {
+        serde_json::from_value::<DesignWork>(value)
+            .map_err(|e| err(format!("canvas work {id} corrupt: {e}")))?
+    };
+    if work.id != id {
+        return Err(err("Canvas identity mismatch."));
+    }
+    validate_work_assets(&work)?;
+    validate_loaded_work(&work)?;
+    Ok((work, inline))
+}
+
 /// Load a work by id; missing file is a hard error (callers that list use
 /// `list_works`).
 pub fn load_work(id: &str) -> Result<DesignWork, WsErr> {
-    let path = work_path(id);
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| err(format!("canvas work {id} unreadable: {e}")))?;
-    serde_json::from_str(&raw).map_err(|e| err(format!("canvas work {id} corrupt: {e}")))
+    load_work_with_assets(id).map(|(work, _)| work)
 }
 
 /// Persist a work, moving any inline base64 asset bytes into the
 /// content-addressed asset store (the version-2 to version-3 migration
-/// upstream performs on the next write).
+/// upstream performs on the next write). Asset bytes reach their files
+/// before the document that names them is replaced.
 pub fn save_work(work: &mut DesignWork) -> Result<(), WsErr> {
+    commit_work(work, None)
+}
+
+/// Commit a work and name the changed page/frame in its `changed` event.
+pub fn save_work_with_detail(work: &mut DesignWork, detail: Value) -> Result<(), WsErr> {
+    commit_work(work, Some(detail))
+}
+
+fn commit_work(work: &mut DesignWork, detail: Option<Value>) -> Result<(), WsErr> {
     for frame_page in &work.pages {
         if frame_page.frames.len() > DESIGN_CANVAS_MAX_FRAMES {
             return Err(err(format!(
@@ -339,18 +778,38 @@ pub fn save_work(work: &mut DesignWork) -> Result<(), WsErr> {
             validate_frame(frame)?;
         }
     }
+    validate_work_assets(work)?;
+    let path = work_path(&work.id);
     let previous_updated_at = work.updated_at.clone();
     work.version = 3;
-    work.updated_at = iso_now_ms();
+    work.updated_at = canvas_now_after(Some(&previous_updated_at));
+    validate_work_storage(work)?;
+    let legacy_bytes = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(is_legacy_work)
+        .map(|value| legacy_inline_asset_bytes(&value))
+        .transpose()?;
+    if let Some(inline) = legacy_bytes {
+        let needed: HashSet<&str> = work
+            .assets
+            .iter()
+            .filter_map(|asset| asset.get("sha256").and_then(Value::as_str))
+            .collect();
+        for (hash, bytes) in inline {
+            if needed.contains(hash.as_str()) {
+                put_asset(&bytes)?;
+            }
+        }
+    }
     let dir = library_dir();
     std::fs::create_dir_all(&dir).map_err(|e| err(format!("canvas library dir: {e}")))?;
-    let body = serde_json::to_string_pretty(work).map_err(|e| err(e.to_string()))?;
-    let path = work_path(&work.id);
+    let body = serde_json::to_string(work).map_err(|e| err(e.to_string()))?;
     // Atomic write: the library file must never be half-written.
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, body).map_err(|e| err(format!("canvas work write: {e}")))?;
     std::fs::rename(&tmp, &path).map_err(|e| err(format!("canvas work rename: {e}")))?;
-    publish_work_changed(work, Some(&previous_updated_at));
+    publish_work_changed_with_detail(work, Some(&previous_updated_at), detail.as_ref());
     Ok(())
 }
 
@@ -440,28 +899,63 @@ pub fn delete_work(id: &str) -> Result<(), WsErr> {
     Ok(())
 }
 
-/// Store asset bytes content-addressed, returning the sha256 hex key.
-pub fn put_asset(bytes: &[u8]) -> Result<String, WsErr> {
-    let key = sha256_hex(bytes);
+fn write_asset_file(key: &str, bytes: &[u8]) -> Result<(), WsErr> {
     let dir = assets_dir();
     std::fs::create_dir_all(&dir).map_err(|e| err(format!("canvas assets dir: {e}")))?;
-    let path = dir.join(&key);
-    if !path.exists() {
-        std::fs::write(&path, bytes).map_err(|e| err(format!("canvas asset write: {e}")))?;
+    let path = dir.join(key);
+    if let Ok(existing) = std::fs::read(&path) {
+        if sha256_hex(&existing) == key {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&path);
     }
+    let tmp = dir.join(format!(".{key}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| err(format!("canvas asset write: {e}")))?;
+    match std::fs::rename(&tmp, &path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&tmp);
+            if let Ok(existing) = std::fs::read(&path) {
+                if sha256_hex(&existing) == key {
+                    return Ok(());
+                }
+            }
+            Err(err(format!("canvas asset write: {error}")))
+        }
+    }
+}
+
+/// Store asset bytes content-addressed, returning the sha256 hex key.
+pub fn put_asset(bytes: &[u8]) -> Result<String, WsErr> {
+    if bytes.len() > DESIGN_CANVAS_MAX_ASSET_BYTES {
+        return Err(err("Canvas assets must be at most 2 MiB."));
+    }
+    let key = sha256_hex(bytes);
+    write_asset_file(&key, bytes)?;
     Ok(key)
+}
+
+/// Store bytes under their expected hash, refusing a mismatch.
+pub fn store_asset_bytes(hash: &str, bytes: &[u8]) -> Result<(), WsErr> {
+    if !valid_asset_hash(hash) || sha256_hex(bytes) != hash {
+        return Err(err("Canvas asset mismatch."));
+    }
+    if bytes.len() > DESIGN_CANVAS_MAX_ASSET_BYTES {
+        return Err(err("Canvas assets must be at most 2 MiB."));
+    }
+    write_asset_file(hash, bytes)
 }
 
 /// Read asset bytes, verifying the hash matches the key (upstream reads
 /// with `readAuthorizedFileBytes` and checks the hash).
 pub fn get_asset(key: &str) -> Result<Vec<u8>, WsErr> {
-    if key.len() != 64 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !valid_asset_hash(key) {
         return Err(err("invalid asset key"));
     }
     let path = assets_dir().join(key);
-    let bytes = std::fs::read(&path).map_err(|e| err(format!("canvas asset unreadable: {e}")))?;
-    if sha256_hex(&bytes) != key {
-        return Err(err("canvas asset hash mismatch"));
+    let bytes = std::fs::read(&path).map_err(|_| err("Canvas asset is unavailable."))?;
+    if bytes.len() > DESIGN_CANVAS_MAX_ASSET_BYTES || sha256_hex(&bytes) != key {
+        return Err(err("Canvas asset is unavailable."));
     }
     Ok(bytes)
 }
@@ -482,6 +976,14 @@ pub fn canvas_events() -> tokio::sync::broadcast::Sender<Value> {
 }
 
 pub fn publish_work_changed(work: &DesignWork, previous_updated_at: Option<&str>) {
+    publish_work_changed_with_detail(work, previous_updated_at, None);
+}
+
+pub fn publish_work_changed_with_detail(
+    work: &DesignWork,
+    previous_updated_at: Option<&str>,
+    detail: Option<&Value>,
+) {
     let mut event = serde_json::json!({
         "type": "changed",
         "scope": "work",
@@ -490,6 +992,13 @@ pub fn publish_work_changed(work: &DesignWork, previous_updated_at: Option<&str>
     });
     if let Some(previous) = previous_updated_at {
         event["previousUpdatedAt"] = serde_json::json!(previous);
+    }
+    if let Some(detail) = detail.and_then(Value::as_object) {
+        if let Some(obj) = event.as_object_mut() {
+            for (key, value) in detail {
+                obj.insert(key.clone(), value.clone());
+            }
+        }
     }
     let _ = canvas_events().send(event);
 }
@@ -502,7 +1011,7 @@ pub fn publish_library_changed() {
 }
 
 pub fn empty_work(id: &str, title: &str) -> DesignWork {
-    let now = iso_now_ms();
+    let now = canvas_now();
     DesignWork {
         version: 3,
         id: id.to_string(),
@@ -698,5 +1207,146 @@ mod tests {
         delete_work("work-1").unwrap();
         assert!(list_works().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn with_test_home<F: FnOnce(std::path::PathBuf)>(f: F) {
+        let _guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "synara-canvas-model-test-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+            {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+        ));
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+        }
+        f(home.clone());
+        unsafe {
+            std::env::remove_var("SYNARA_HOME");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn asset_store_deduplicates_and_repairs_damage() {
+        with_test_home(|home| {
+            let bytes = b"same-content-bytes";
+            let key = put_asset(bytes).unwrap();
+            assert_eq!(put_asset(bytes).unwrap(), key, "same bytes share one key");
+            let path = home
+                .join("userdata")
+                .join("design-canvases")
+                .join("assets")
+                .join(&key);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+            std::fs::write(&path, b"damaged").unwrap();
+            assert!(get_asset(&key).is_err(), "hash mismatch is unavailable");
+            assert_eq!(put_asset(bytes).unwrap(), key);
+            assert_eq!(get_asset(&key).unwrap(), bytes, "damaged file is repaired");
+        });
+    }
+
+    #[test]
+    fn legacy_v2_work_upgrades_assets_on_read_and_migrates_on_write() {
+        with_test_home(|_home| {
+            use base64::Engine as _;
+            let bytes = b"legacy-png-bytes";
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let hash = sha256_hex(bytes);
+            let legacy = json!({
+                "version": 2,
+                "kind": "work",
+                "id": "legacy",
+                "title": "Legacy",
+                "folderId": null,
+                "projectId": null,
+                "createdAt": "2026-11-01T00:00:00.000Z",
+                "updatedAt": "2026-11-01T00:00:00.000Z",
+                "archivedAt": null,
+                "assets": [{
+                    "id": "logo",
+                    "name": "logo.png",
+                    "mimeType": "image/png",
+                    "sizeBytes": 4096,
+                    "data": data,
+                    "width": 1,
+                    "height": 1,
+                }],
+                "pages": [{
+                    "id": "page-main",
+                    "title": "Page 1",
+                    "viewport": {"x": 0, "y": 0, "zoom": 1},
+                    "frames": [],
+                    "comments": [],
+                }],
+                "chats": [],
+            });
+            std::fs::create_dir_all(library_dir()).unwrap();
+            let path = work_path("legacy");
+            std::fs::write(&path, legacy.to_string()).unwrap();
+
+            let (work, inline) = load_work_with_assets("legacy").unwrap();
+            assert_eq!(work.version, 3, "legacy work reads as version 3");
+            assert_eq!(work.assets.len(), 1);
+            assert_eq!(work.assets[0]["id"], json!("logo"));
+            assert_eq!(work.assets[0]["sizeBytes"], json!(bytes.len()));
+            assert_eq!(work.assets[0]["sha256"], json!(hash));
+            assert_eq!(work.assets[0]["width"], json!(1));
+            assert!(work.assets[0].get("data").is_none());
+            assert_eq!(inline.get(&hash).map(Vec::as_slice), Some(bytes.as_slice()));
+            assert!(
+                get_asset(&hash).is_err(),
+                "reading does not write asset files"
+            );
+            let on_disk: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(on_disk["version"], json!(2), "disk stays v2 until a write");
+
+            let mut work = work;
+            work.title = "Migrated".to_string();
+            save_work(&mut work).unwrap();
+            assert_eq!(get_asset(&hash).unwrap(), bytes);
+            let on_disk: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(on_disk["version"], json!(3));
+            assert!(on_disk["assets"][0].get("data").is_none());
+            let reopened = load_work("legacy").unwrap();
+            assert_eq!(reopened.title, "Migrated");
+            assert_eq!(reopened.assets.len(), 1);
+            assert!(
+                load_work_with_assets("legacy").unwrap().1.is_empty(),
+                "upgraded work has no inline bytes left"
+            );
+        });
+    }
+
+    #[test]
+    fn work_storage_limit_counts_document_plus_asset_bytes() {
+        with_test_home(|_home| {
+            let mut work = empty_work("big", "Big");
+            let hash = sha256_hex(b"x");
+            for index in 0..5 {
+                work.assets.push(json!({
+                    "id": format!("asset-{index}"),
+                    "name": "big.png",
+                    "mimeType": "image/png",
+                    "sizeBytes": DESIGN_CANVAS_MAX_ASSET_BYTES,
+                    "sha256": hash,
+                }));
+            }
+            let error = save_work(&mut work).unwrap_err();
+            assert!(error.0.contains("8 MiB"));
+            assert!(!work_path("big").exists());
+        });
     }
 }
