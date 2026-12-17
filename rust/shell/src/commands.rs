@@ -5620,6 +5620,11 @@ fn terminal_open(
             .get("outputSeq")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let replay_preamble = snap
+            .get("replayPreamble")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let session_cwd = snap
             .get("cwd")
             .and_then(Value::as_str)
@@ -5651,7 +5656,13 @@ fn terminal_open(
                     emulator.pending_backend_size = None;
                 }
             }
-            s.set_terminal_output_for(&state_thread, &state_terminal, history.clone(), output_seq);
+            s.set_terminal_output_with_replay_for(
+                &state_thread,
+                &state_terminal,
+                history.clone(),
+                output_seq,
+                &replay_preamble,
+            );
         });
     } else {
         handle.update(move |s, _tx| {

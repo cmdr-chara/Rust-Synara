@@ -344,6 +344,7 @@ pub struct Session {
     output_reader_closed: AtomicBool,
     output_batcher_done: AtomicBool,
     terminal_mirror: Mutex<vt100::Parser>,
+    mode_replay_tracker: Mutex<ModeReplayTracker>,
     has_running_subprocess: AtomicBool,
     last_input_ms: AtomicU64,
     updated_at: Mutex<String>,
@@ -398,6 +399,7 @@ impl Session {
             output_reader_closed: AtomicBool::new(true),
             output_batcher_done: AtomicBool::new(true),
             terminal_mirror: Mutex::new(terminal_mirror(cols, rows)),
+            mode_replay_tracker: Mutex::new(ModeReplayTracker::default()),
             has_running_subprocess: AtomicBool::new(false),
             last_input_ms: AtomicU64::new(0),
             updated_at: Mutex::new(now_iso()),
@@ -416,7 +418,7 @@ impl Session {
             let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
             history.to_string()
         };
-        json!({
+        let mut snapshot = json!({
             "threadId": self.thread_id,
             "terminalId": self.terminal_id,
             "cwd": self.cwd.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -427,7 +429,18 @@ impl Session {
             "exitCode": code.map(Value::from).unwrap_or(Value::Null),
             "exitSignal": signal.map(Value::from).unwrap_or(Value::Null),
             "updatedAt": self.updated_at.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        })
+        });
+        if status == "running" {
+            let replay_preamble = self
+                .mode_replay_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .build_preamble();
+            if !replay_preamble.is_empty() {
+                snapshot["replayPreamble"] = Value::String(replay_preamble);
+            }
+        }
+        snapshot
     }
 
     fn emit(&self, event: Value) {
@@ -1265,6 +1278,249 @@ impl Utf8StreamDecoder {
             }
         }
         output
+    }
+}
+
+#[derive(Default)]
+enum ModeReplayParseState {
+    #[default]
+    Ground,
+    Escape,
+    Csi { sequence: String, overflow: bool },
+    Osc { after_escape: bool },
+}
+
+struct ModeReplayTracker {
+    parse_state: ModeReplayParseState,
+    application_cursor_keys: bool,
+    application_keypad: bool,
+    bracketed_paste: bool,
+    insert_mode: bool,
+    origin_mode: bool,
+    reverse_wraparound: bool,
+    send_focus: bool,
+    wraparound: bool,
+    cursor_hidden: bool,
+    kitty_flags: usize,
+    kitty_stack: Vec<usize>,
+}
+
+impl Default for ModeReplayTracker {
+    fn default() -> Self {
+        Self {
+            parse_state: ModeReplayParseState::Ground,
+            application_cursor_keys: false,
+            application_keypad: false,
+            bracketed_paste: false,
+            insert_mode: false,
+            origin_mode: false,
+            reverse_wraparound: false,
+            send_focus: false,
+            wraparound: true,
+            cursor_hidden: false,
+            kitty_flags: 0,
+            kitty_stack: Vec::new(),
+        }
+    }
+}
+
+impl ModeReplayTracker {
+    fn reset_modes(&mut self) {
+        self.application_cursor_keys = false;
+        self.application_keypad = false;
+        self.bracketed_paste = false;
+        self.insert_mode = false;
+        self.origin_mode = false;
+        self.reverse_wraparound = false;
+        self.send_focus = false;
+        self.wraparound = true;
+        self.cursor_hidden = false;
+    }
+
+    fn feed(&mut self, data: &str) {
+        for ch in data.chars() {
+            let state = std::mem::replace(&mut self.parse_state, ModeReplayParseState::Ground);
+            self.parse_state = match state {
+                ModeReplayParseState::Ground => match ch {
+                    '\u{1b}' => ModeReplayParseState::Escape,
+                    '\u{9b}' => ModeReplayParseState::Csi {
+                        sequence: String::new(),
+                        overflow: false,
+                    },
+                    '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
+                        ModeReplayParseState::Osc {
+                            after_escape: false,
+                        }
+                    }
+                    _ => ModeReplayParseState::Ground,
+                },
+                ModeReplayParseState::Escape => match ch {
+                    '[' => ModeReplayParseState::Csi {
+                        sequence: String::new(),
+                        overflow: false,
+                    },
+                    ']' | 'P' | 'X' | '^' | '_' => ModeReplayParseState::Osc {
+                        after_escape: false,
+                    },
+                    '=' => {
+                        self.application_keypad = true;
+                        ModeReplayParseState::Ground
+                    }
+                    '>' => {
+                        self.application_keypad = false;
+                        ModeReplayParseState::Ground
+                    }
+                    'c' => {
+                        self.reset_modes();
+                        ModeReplayParseState::Ground
+                    }
+                    '\u{1b}' => ModeReplayParseState::Escape,
+                    _ => ModeReplayParseState::Ground,
+                },
+                ModeReplayParseState::Csi {
+                    mut sequence,
+                    mut overflow,
+                } => {
+                    if ('\x40'..='\x7e').contains(&ch) {
+                        if !overflow {
+                            self.handle_csi(&sequence, ch);
+                        }
+                        ModeReplayParseState::Ground
+                    } else if ch == '\u{1b}' {
+                        ModeReplayParseState::Escape
+                    } else {
+                        if sequence.len() < 128 {
+                            sequence.push(ch);
+                        } else {
+                            overflow = true;
+                        }
+                        ModeReplayParseState::Csi {
+                            sequence,
+                            overflow,
+                        }
+                    }
+                }
+                ModeReplayParseState::Osc { after_escape } => {
+                    if ch == '\u{7}' || ch == '\u{9c}' || (after_escape && ch == '\\') {
+                        ModeReplayParseState::Ground
+                    } else {
+                        ModeReplayParseState::Osc {
+                            after_escape: ch == '\u{1b}',
+                        }
+                    }
+                }
+            };
+        }
+    }
+
+    fn handle_csi(&mut self, sequence: &str, final_byte: char) {
+        if final_byte == 'u' {
+            self.handle_kitty_keyboard(sequence);
+            return;
+        }
+        if final_byte != 'h' && final_byte != 'l' {
+            return;
+        }
+        let enabled = final_byte == 'h';
+        let (private, parameters) = if let Some(rest) = sequence.strip_prefix('?') {
+            (true, rest)
+        } else {
+            (false, sequence)
+        };
+        for parameter in parameters.split(';') {
+            let Ok(mode) = parameter.parse::<u32>() else {
+                continue;
+            };
+            if private {
+                match mode {
+                    1 => self.application_cursor_keys = enabled,
+                    6 => self.origin_mode = enabled,
+                    7 => self.wraparound = enabled,
+                    25 => self.cursor_hidden = !enabled,
+                    45 => self.reverse_wraparound = enabled,
+                    66 => self.application_keypad = enabled,
+                    1004 => self.send_focus = enabled,
+                    2004 => self.bracketed_paste = enabled,
+                    _ => {}
+                }
+            } else if mode == 4 {
+                self.insert_mode = enabled;
+            }
+        }
+    }
+
+    fn handle_kitty_keyboard(&mut self, sequence: &str) {
+        let Some(command) = sequence.chars().next() else {
+            return;
+        };
+        if !matches!(command, '<' | '>' | '=') {
+            return;
+        }
+        let parameters = &sequence[command.len_utf8()..];
+        if !parameters
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ch == ';')
+        {
+            return;
+        }
+        let flags = parameters
+            .split(';')
+            .next()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        match command {
+            '>' => {
+                self.kitty_stack.push(self.kitty_flags);
+                self.kitty_flags = flags;
+            }
+            '<' => {
+                self.kitty_flags = self.kitty_stack.pop().unwrap_or(0);
+            }
+            '=' => {
+                self.kitty_flags = flags;
+                self.kitty_stack.clear();
+            }
+            _ => {}
+        }
+    }
+
+    fn resize(&mut self, _cols: u16, _rows: u16) {}
+
+    fn build_preamble(&self) -> String {
+        let mut parts = String::new();
+        if self.application_cursor_keys {
+            parts.push_str("\u{1b}[?1h");
+        }
+        if self.application_keypad {
+            parts.push_str("\u{1b}[?66h");
+        }
+        if self.bracketed_paste {
+            parts.push_str("\u{1b}[?2004h");
+        }
+        if self.insert_mode {
+            parts.push_str("\u{1b}[4h");
+        }
+        if self.origin_mode {
+            parts.push_str("\u{1b}[?6h");
+        }
+        if self.reverse_wraparound {
+            parts.push_str("\u{1b}[?45h");
+        }
+        if self.send_focus {
+            parts.push_str("\u{1b}[?1004h");
+        }
+        if !self.wraparound {
+            parts.push_str("\u{1b}[?7l");
+        }
+        if self.cursor_hidden {
+            parts.push_str("\u{1b}[?25l");
+        }
+        // Do not replay mouse tracking modes: the TUI that enabled them may be
+        // gone after renderer reattach.
+        if self.kitty_flags > 0 {
+            parts.push_str(&format!("\u{1b}[={};1u", self.kitty_flags));
+        }
+        parts
     }
 }
 
@@ -2122,6 +2378,11 @@ fn process_output_batch(session: &Arc<Session>, batch: &mut OutputBatch, emit_ev
         return;
     }
     byte_len += std::mem::take(&mut batch.deferred_decode_bytes);
+    session
+        .mode_replay_tracker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .feed(&data);
     append_output_history(session, &data);
     let sequence = session.output_seq.fetch_add(1, Ordering::Relaxed) + 1;
     if emit_events
@@ -2394,6 +2655,7 @@ fn spawn(
         output_reader_closed: AtomicBool::new(false),
         output_batcher_done: AtomicBool::new(false),
         terminal_mirror: Mutex::new(terminal_mirror(cols, rows)),
+        mode_replay_tracker: Mutex::new(ModeReplayTracker::default()),
         has_running_subprocess: AtomicBool::new(false),
         last_input_ms: AtomicU64::new(0),
         updated_at: Mutex::new(now_iso()),
@@ -2489,6 +2751,10 @@ fn spawn(
             .pending_history_control_sequence
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = String::new();
+        *watch
+            .mode_replay_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ModeReplayTracker::default();
         // Upstream drops the process handle when the PTY exits. Keeping a dead
         // writer/master alive made later writes and resizes look acceptable and
         // could make a close target a recycled pid.
@@ -2599,6 +2865,11 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                                 std::num::NonZeroU16::new(target_cols).unwrap_or(std::num::NonZeroU16::MIN),
                             );
                         }
+                        existing
+                            .mode_replay_tracker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .resize(target_cols, target_rows);
                     }
                     *existing.updated_at.lock().unwrap_or_else(|e| e.into_inner()) = now_iso();
                     *existing
@@ -2803,6 +3074,11 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                     std::num::NonZeroU16::new(cols).unwrap_or(std::num::NonZeroU16::MIN),
                 );
             }
+            session
+                .mode_replay_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resize(cols, rows);
             Ok(None)
         }
         "terminal.clear" => {
@@ -2884,6 +3160,82 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_replay_tracks_kitty_keyboard_across_large_output_and_split_feeds() {
+        let mut tracker = ModeReplayTracker::default();
+        assert_eq!(tracker.build_preamble(), "");
+        tracker.feed("\u{1b}[");
+        tracker.feed(">7");
+        tracker.feed("u");
+        tracker.resize(80, 24);
+        tracker.resize(160, 48);
+        for _ in 0..100 {
+            tracker.feed(&"x".repeat(2048));
+        }
+        assert_eq!(tracker.build_preamble(), "\u{1b}[=7;1u");
+        tracker.feed("\u{1b}[<u");
+        assert_eq!(tracker.build_preamble(), "");
+        tracker.feed("\u{1b}[>7u");
+        tracker.feed("\u{1b}[=0;1u");
+        assert_eq!(tracker.build_preamble(), "");
+    }
+
+    #[test]
+    fn mode_replay_tracks_input_modes_and_omits_mouse_modes() {
+        let mut tracker = ModeReplayTracker::default();
+        tracker.feed("\u{1b}[?2004h\u{1b}[?1004h\u{1b}[?1002h\u{1b}[?25l");
+        let preamble = tracker.build_preamble();
+        assert!(preamble.contains("\u{1b}[?2004h"));
+        assert!(preamble.contains("\u{1b}[?1004h"));
+        assert!(preamble.contains("\u{1b}[?25l"));
+        tracker.feed("\u{1b}[?2004l");
+        assert!(!tracker.build_preamble().contains("?2004"));
+        tracker.feed("\u{1b}[?2004h");
+        tracker.feed("\u{1b}c");
+        assert_eq!(tracker.build_preamble(), "");
+
+        let mut tracker = ModeReplayTracker::default();
+        tracker.feed("\u{1b}[?9h\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1003h");
+        let preamble = tracker.build_preamble();
+        assert!(!preamble.contains("?9h"));
+        assert!(!preamble.contains("?1000h"));
+        assert!(!preamble.contains("?1002h"));
+        assert!(!preamble.contains("?1003h"));
+    }
+
+    #[test]
+    fn mode_replay_preamble_matches_upstream_order_and_private_modes() {
+        let mut tracker = ModeReplayTracker::default();
+        tracker.feed("\u{1b}[?1h\u{1b}[?66h\u{1b}[?2004h\u{1b}[4h\u{1b}[?6h\u{1b}[?45h\u{1b}[?1004h\u{1b}[?7l\u{1b}[?25l\u{1b}[>7u");
+        assert_eq!(
+            tracker.build_preamble(),
+            "\u{1b}[?1h\u{1b}[?66h\u{1b}[?2004h\u{1b}[4h\u{1b}[?6h\u{1b}[?45h\u{1b}[?1004h\u{1b}[?7l\u{1b}[?25l\u{1b}[=7;1u"
+        );
+    }
+
+    #[test]
+    fn output_batches_feed_mode_replay_before_snapshots() {
+        let session = Session::errored(
+            "terminal-mode-replay-snapshot",
+            "default",
+            &std::env::temp_dir().to_string_lossy(),
+            120,
+            30,
+            &[],
+            false,
+            "",
+        );
+        *session.status.lock().unwrap_or_else(|e| e.into_inner()) = "running";
+        let mut batch = OutputBatch::default();
+        batch.pending.extend_from_slice("\u{1b}[>7u".as_bytes());
+        process_output_batch(&session, &mut batch, false);
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot["replayPreamble"], json!("\u{1b}[=7;1u"));
+        *session.status.lock().unwrap_or_else(|e| e.into_inner()) = "exited";
+        let snapshot = session.snapshot();
+        assert!(snapshot.get("replayPreamble").is_none());
+    }
 
     #[test]
     fn windows_shell_candidates_match_upstream_fallback_order() {

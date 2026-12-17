@@ -1777,6 +1777,12 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     .and_then(|sn| sn.get("outputSeq"))
                                     .and_then(serde_json::Value::as_u64)
                                     .unwrap_or(0);
+                                let replay_preamble = ev
+                                    .get("snapshot")
+                                    .and_then(|sn| sn.get("replayPreamble"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
                                 term_handle.update(move |s, _tx| {
                                     let key = crate::state::ShellState::terminal_storage_key(
                                         &thread_id,
@@ -1790,11 +1796,12 @@ pub fn start(handle: AppHandle<ShellState>) {
                                         s.terminal_workspace_mut(&thread_id).has_session = true;
                                         crate::persist_terminal_workspaces(s);
                                     }
-                                    s.set_terminal_output_for(
+                                    s.set_terminal_output_with_replay_for(
                                         &thread_id,
                                         &terminal_id,
                                         history.clone(),
                                         output_seq,
+                                        &replay_preamble,
                                     );
                                 });
                             } else if kind == "cleared" {

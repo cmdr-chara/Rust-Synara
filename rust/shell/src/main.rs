@@ -3259,9 +3259,26 @@ mod state {
             next: String,
             output_seq: u64,
         ) {
+            self.set_terminal_output_with_replay_for(thread_id, terminal_id, next, output_seq, "");
+        }
+
+        pub fn set_terminal_output_with_replay_for(
+            &mut self,
+            thread_id: &str,
+            terminal_id: &str,
+            next: String,
+            output_seq: u64,
+            replay_preamble: &str,
+        ) {
             let key = Self::terminal_storage_key(thread_id, terminal_id);
             let emulator = self.terminal_emulator_mut(&key);
             emulator.reset();
+            if !replay_preamble.is_empty() {
+                // xterm.js accepts DEC private mode 66 for application keypad;
+                // vt100 expects the equivalent DECKPAM escape form.
+                let emulator_preamble = replay_preamble.replace("\u{1b}[?66h", "\u{1b}=");
+                emulator.process(&emulator_preamble);
+            }
             emulator.process(&next);
             self.terminal_output_seqs.insert(key.clone(), output_seq);
             self.terminal_outputs.insert(key, next);
@@ -25695,6 +25712,25 @@ mod terminal_workspace_state_tests {
         assert!(!s.append_terminal_output_for("thread-a", "default", "late", Some(2)));
         assert!(s.append_terminal_output_for("thread-a", "default", "live", Some(3)));
         assert_eq!(s.terminal_output_for("thread-a", "default"), "alphalive");
+    }
+
+    #[test]
+    fn terminal_snapshot_replay_applies_preamble_before_history() {
+        let mut s = ShellState::default();
+        s.set_terminal_output_with_replay_for(
+            "thread-a",
+            "default",
+            "alpha".into(),
+            2,
+            "\u{1b}[?1h\u{1b}[?66h\u{1b}[?2004h",
+        );
+        assert_eq!(s.terminal_output_for("thread-a", "default"), "alpha");
+        let emulator = s
+            .terminal_emulator_for("thread-a", "default")
+            .expect("terminal emulator");
+        assert!(emulator.application_cursor());
+        assert!(emulator.screen().application_keypad());
+        assert!(emulator.bracketed_paste());
     }
 
     #[test]
