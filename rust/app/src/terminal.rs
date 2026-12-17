@@ -117,6 +117,7 @@ fn retire_session(session: &Arc<Session>, delete_history: bool) {
         };
         let _ = persist_history_now(&session.thread_id, &session.terminal_id, history);
     }
+    release_persisted_history_cache(&session.thread_id, &session.terminal_id);
 }
 
 const MAX_RETAINED_INACTIVE_SESSIONS: usize = 128;
@@ -1995,6 +1996,16 @@ enum HistoryPersistMessage {
         thread_id: String,
         ack: mpsc::Sender<()>,
     },
+    NotePersisted {
+        key: TerminalHistoryKey,
+        history: String,
+    },
+    Release {
+        key: TerminalHistoryKey,
+    },
+    ReleaseThread {
+        thread_id: String,
+    },
 }
 
 fn terminal_logs_dir() -> PathBuf {
@@ -2077,7 +2088,32 @@ fn write_terminal_history_file(path: &PathBuf, history: &str) -> Result<(), Stri
     }
 }
 
-fn write_pending_history(key: &TerminalHistoryKey, session: &Session) {
+fn write_cached_history(
+    persisted: &mut HashMap<TerminalHistoryKey, String>,
+    key: &TerminalHistoryKey,
+    history: &str,
+) {
+    if persisted.get(key).is_some_and(|persisted| persisted == history) {
+        return;
+    }
+    match write_terminal_history_file(&terminal_history_path(&key.0, &key.1), history) {
+        Ok(()) => {
+            persisted.insert(key.clone(), history.to_string());
+        }
+        Err(error) => {
+            eprintln!(
+                "failed to persist terminal history for thread {} terminal {}: {error}",
+                key.0, key.1
+            );
+        }
+    }
+}
+
+fn write_pending_history(
+    persisted: &mut HashMap<TerminalHistoryKey, String>,
+    key: &TerminalHistoryKey,
+    session: &Session,
+) {
     let history = {
         let mut history = session
             .history
@@ -2085,35 +2121,23 @@ fn write_pending_history(key: &TerminalHistoryKey, session: &Session) {
             .unwrap_or_else(|e| e.into_inner());
         history.to_string()
     };
-    if let Err(error) = write_terminal_history_file(&terminal_history_path(&key.0, &key.1), &history)
-    {
-        eprintln!(
-            "failed to persist terminal history for thread {} terminal {}: {error}",
-            key.0, key.1
-        );
-    }
+    write_cached_history(persisted, key, &history);
 }
 
 fn handle_history_flush(
     pending: &mut HashMap<TerminalHistoryKey, PendingHistoryWrite>,
+    persisted: &mut HashMap<TerminalHistoryKey, String>,
     key: TerminalHistoryKey,
     payload: HistoryFlushPayload,
 ) {
     match payload {
         HistoryFlushPayload::History(history) => {
             pending.remove(&key);
-            if let Err(error) =
-                write_terminal_history_file(&terminal_history_path(&key.0, &key.1), &history)
-            {
-                eprintln!(
-                    "failed to persist terminal history for thread {} terminal {}: {error}",
-                    key.0, key.1
-                );
-            }
+            write_cached_history(persisted, &key, &history);
         }
         HistoryFlushPayload::None => {
             if let Some(write) = pending.remove(&key) {
-                write_pending_history(&key, &write.session);
+                write_pending_history(persisted, &key, &write.session);
             }
         }
     }
@@ -2121,6 +2145,7 @@ fn handle_history_flush(
 
 fn handle_history_persist_message(
     pending: &mut HashMap<TerminalHistoryKey, PendingHistoryWrite>,
+    persisted: &mut HashMap<TerminalHistoryKey, String>,
     message: HistoryPersistMessage,
 ) {
     match message {
@@ -2132,7 +2157,7 @@ fn handle_history_persist_message(
             pending.insert(key, PendingHistoryWrite { session, dirty_at });
         }
         HistoryPersistMessage::Flush { key, payload, ack } => {
-            handle_history_flush(pending, key, payload);
+            handle_history_flush(pending, persisted, key, payload);
             let _ = ack.send(());
         }
         HistoryPersistMessage::FlushThread { thread_id, ack } => {
@@ -2143,16 +2168,26 @@ fn handle_history_persist_message(
                 .collect();
             for key in keys {
                 if let Some(write) = pending.remove(&key) {
-                    write_pending_history(&key, &write.session);
+                    write_pending_history(persisted, &key, &write.session);
                 }
             }
             let _ = ack.send(());
+        }
+        HistoryPersistMessage::NotePersisted { key, history } => {
+            persisted.insert(key, history);
+        }
+        HistoryPersistMessage::Release { key } => {
+            persisted.remove(&key);
+        }
+        HistoryPersistMessage::ReleaseThread { thread_id } => {
+            persisted.retain(|key, _| key.0 != thread_id);
         }
     }
 }
 
 fn terminal_history_persist_actor(rx: mpsc::Receiver<HistoryPersistMessage>) {
     let mut pending: HashMap<TerminalHistoryKey, PendingHistoryWrite> = HashMap::new();
+    let mut persisted: HashMap<TerminalHistoryKey, String> = HashMap::new();
     loop {
         let now = Instant::now();
         let next_wait = pending
@@ -2168,9 +2203,9 @@ fn terminal_history_persist_actor(rx: mpsc::Receiver<HistoryPersistMessage>) {
             .unwrap_or(Duration::from_millis(250));
         match rx.recv_timeout(next_wait) {
             Ok(first) => {
-                handle_history_persist_message(&mut pending, first);
+                handle_history_persist_message(&mut pending, &mut persisted, first);
                 while let Ok(message) = rx.try_recv() {
-                    handle_history_persist_message(&mut pending, message);
+                    handle_history_persist_message(&mut pending, &mut persisted, message);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -2190,7 +2225,7 @@ fn terminal_history_persist_actor(rx: mpsc::Receiver<HistoryPersistMessage>) {
             .collect();
         for key in due {
             if let Some(write) = pending.remove(&key) {
-                write_pending_history(&key, &write.session);
+                write_pending_history(&mut persisted, &key, &write.session);
             }
         }
     }
@@ -2207,6 +2242,25 @@ fn queue_history_persist(session: &Arc<Session>) {
         key: (session.thread_id.clone(), session.terminal_id.clone()),
         session: Arc::clone(session),
         dirty_at: Instant::now(),
+    });
+}
+
+fn note_persisted_history(thread_id: &str, terminal_id: &str, history: &str) {
+    let _ = HISTORY_PERSIST_TX.send(HistoryPersistMessage::NotePersisted {
+        key: (thread_id.to_string(), terminal_id.to_string()),
+        history: history.to_string(),
+    });
+}
+
+fn release_persisted_history_cache(thread_id: &str, terminal_id: &str) {
+    let _ = HISTORY_PERSIST_TX.send(HistoryPersistMessage::Release {
+        key: (thread_id.to_string(), terminal_id.to_string()),
+    });
+}
+
+fn release_thread_history_cache(thread_id: &str) {
+    let _ = HISTORY_PERSIST_TX.send(HistoryPersistMessage::ReleaseThread {
+        thread_id: thread_id.to_string(),
     });
 }
 
@@ -2288,6 +2342,7 @@ fn read_persisted_history(thread_id: &str, terminal_id: &str) -> Result<String, 
     flush_history_key(thread_id, terminal_id, HistoryFlushPayload::None)?;
     let path = terminal_history_path(thread_id, terminal_id);
     if let Some(history) = read_history_file_capped(&path)? {
+        note_persisted_history(thread_id, terminal_id, &history);
         return Ok(history);
     }
     if terminal_id != DEFAULT_TERMINAL_ID {
@@ -2295,6 +2350,7 @@ fn read_persisted_history(thread_id: &str, terminal_id: &str) -> Result<String, 
     }
     let legacy_path = legacy_terminal_history_path(thread_id);
     let Some(history) = read_history_file_capped(&legacy_path)? else {
+        note_persisted_history(thread_id, terminal_id, "");
         return Ok(String::new());
     };
     write_terminal_history_file(&path, &history).map_err(|error| {
@@ -2304,11 +2360,13 @@ fn read_persisted_history(thread_id: &str, terminal_id: &str) -> Result<String, 
         )
     })?;
     let _ = std::fs::remove_file(&legacy_path);
+    note_persisted_history(thread_id, terminal_id, &history);
     Ok(history)
 }
 
 fn delete_persisted_history(thread_id: &str, terminal_id: &str) {
     let _ = flush_history_key(thread_id, terminal_id, HistoryFlushPayload::None);
+    release_persisted_history_cache(thread_id, terminal_id);
     let _ = std::fs::remove_file(terminal_history_path(thread_id, terminal_id));
     if terminal_id == DEFAULT_TERMINAL_ID {
         let _ = std::fs::remove_file(legacy_terminal_history_path(thread_id));
@@ -2317,6 +2375,7 @@ fn delete_persisted_history(thread_id: &str, terminal_id: &str) {
 
 fn delete_all_persisted_history_for_thread(thread_id: &str) {
     let _ = flush_thread_history(thread_id);
+    release_thread_history_cache(thread_id);
     let thread_part = safe_thread_history_id(thread_id);
     let default_name = format!("{thread_part}.log");
     let legacy_name = format!("{}.log", legacy_safe_thread_history_id(thread_id));
@@ -3574,6 +3633,51 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         false
+    }
+
+    #[test]
+    fn terminal_history_write_cache_skips_identical_rewrites() {
+        let thread_id = unique_thread_id("terminal-history-cache");
+        let key = (thread_id, "default".to_string());
+        let path = terminal_history_path(&key.0, &key.1);
+        let _ = std::fs::remove_file(&path);
+        let mut persisted = HashMap::new();
+        write_cached_history(&mut persisted, &key, "same");
+        let first = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .expect("first history write");
+        std::thread::sleep(Duration::from_millis(100));
+        write_cached_history(&mut persisted, &key, "same");
+        let second = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .expect("cached history write");
+        assert_eq!(first, second, "identical history must not be rewritten");
+        write_cached_history(&mut persisted, &key, "changed");
+        let third = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .expect("changed history write");
+        assert_ne!(second, third, "changed history must be rewritten");
+
+        let thread_id = unique_thread_id("terminal-history-cache-read");
+        let path = terminal_history_path(&thread_id, "default");
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(terminal_logs_dir()).expect("create terminal logs dir");
+        std::fs::write(&path, "cached").expect("seed cached history");
+        let first = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .expect("seeded history metadata");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            read_persisted_history(&thread_id, "default").expect("read cached history"),
+            "cached"
+        );
+        persist_history_now(&thread_id, "default", "cached".to_string())
+            .expect("flush identical history");
+        let second = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .expect("deduped history metadata");
+        assert_eq!(first, second, "read cache must dedupe an identical flush");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
