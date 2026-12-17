@@ -379,6 +379,85 @@ fn token_accounting_version_is_one(payload: &Value) -> bool {
         == Some(1.0)
 }
 
+/// Request cache-read totals per `(thread, turn)` from Claude context-window
+/// observations (`claudeCache.lastRequest.cacheReadInputTokens`). Later rows
+/// repeat a response's request, so each response counts once in the turn its
+/// first observation appeared (upstream `claude_turn_requests`).
+fn claude_request_cache_reads(conn: &Connection) -> HashMap<String, f64> {
+    struct Observation {
+        thread: String,
+        turn: Option<String>,
+        created_at: Option<String>,
+        message_id: String,
+        cache_read: f64,
+        order: usize,
+    }
+    let mut observations: Vec<Observation> = Vec::new();
+    for row in query_rows(
+        conn,
+        "SELECT thread_id AS threadId, turn_id AS turnId, activity_id AS activityId, \
+         created_at AS createdAt, payload_json FROM projection_thread_activities \
+         WHERE kind = 'context-window.updated'",
+    ) {
+        let Some(thread) = s(member(&row, "threadId")) else {
+            continue;
+        };
+        let Some(payload) = s(member(&row, "payload_json"))
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        else {
+            continue;
+        };
+        let cache = member(&payload, "claudeCache");
+        if !cache.is_object() {
+            continue;
+        }
+        let last_request = member(cache, "lastRequest");
+        let message_id = match member(last_request, "messageId") {
+            Value::Null => s(member(&row, "activityId")).unwrap_or("").to_string(),
+            Value::String(value) => value.clone(),
+            other => other.to_string(),
+        };
+        let cache_read =
+            non_negative_counter(member(last_request, "cacheReadInputTokens")).unwrap_or(0.0);
+        observations.push(Observation {
+            thread: thread.to_string(),
+            turn: s(member(&row, "turnId")).map(str::to_string),
+            created_at: s(member(&row, "createdAt")).map(str::to_string),
+            message_id,
+            cache_read,
+            order: observations.len(),
+        });
+    }
+    let mut first_response: HashMap<(String, String), (Option<String>, usize)> = HashMap::new();
+    for observation in &observations {
+        let key = (observation.thread.clone(), observation.message_id.clone());
+        let order_key = (observation.created_at.clone(), observation.order);
+        if first_response
+            .get(&key)
+            .is_none_or(|existing| order_key < *existing)
+        {
+            first_response.insert(key, order_key);
+        }
+    }
+    let mut totals: HashMap<String, f64> = HashMap::new();
+    for observation in &observations {
+        let Some(turn) = observation.turn.as_deref() else {
+            continue;
+        };
+        let response_key = (observation.thread.clone(), observation.message_id.clone());
+        let Some((_, winner)) = first_response.get(&response_key) else {
+            continue;
+        };
+        if *winner != observation.order {
+            continue;
+        }
+        *totals
+            .entry(format!("{}\u{0}{turn}", observation.thread))
+            .or_default() += observation.cache_read;
+    }
+    totals
+}
+
 fn resolve_pm(row: &Value, fb: &Value) -> (Option<String>, Option<String>, Option<String>) {
     let stamped = str_field(row, "provider");
     let fb_provider = str_field(fb, "provider");
@@ -1375,6 +1454,7 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
             );
         }
     }
+    let request_cache_reads = claude_request_cache_reads(conn);
 
     // Token rows: quarter-hour buckets over all-origins deltas + Claude usage.
     let mut token_rows: Vec<Value> = Vec::new();
@@ -1403,9 +1483,22 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
     }
     let mut cost_rows: Vec<Value> = Vec::new();
     let mut latest_cumulative_cost: HashMap<(String, String), f64> = HashMap::new();
+    struct CompletedRow {
+        thread: String,
+        turn: String,
+        activity_id: String,
+        sequence: Option<i64>,
+        created_at: Value,
+        payload: Value,
+        ms: Value,
+        fb: Value,
+        provider: String,
+    }
+    let mut completed_rows: Vec<CompletedRow> = Vec::new();
     for row in query_rows(
         conn,
-        "SELECT thread_id AS threadId, turn_id AS turnId, created_at AS createdAt, payload_json \
+        "SELECT thread_id AS threadId, turn_id AS turnId, activity_id AS activityId, \
+         created_at AS createdAt, sequence, payload_json \
          FROM projection_thread_activities WHERE kind = 'turn.completed' \
          ORDER BY thread_id, sequence, created_at, activity_id",
     ) {
@@ -1417,25 +1510,79 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
         else {
             continue;
         };
-        let created_at = member(&row, "createdAt").clone();
-        let (pid, title) = project_of(&thread);
-        let key = format!("{}\u{0}{}", thread, s(member(&row, "turnId")).unwrap_or(""));
+        let turn = s(member(&row, "turnId")).unwrap_or("").to_string();
+        let key = format!("{thread}\u{0}{turn}");
         let ms = turn_sel.get(&key).cloned().unwrap_or(Value::Null);
-        let fb = selections
-            .get(&thread)
-            .cloned()
-            .unwrap_or(Value::Null);
+        let fb = selections.get(&thread).cloned().unwrap_or(Value::Null);
+        let provider = match member(&payload, "provider") {
+            Value::Null => None,
+            Value::String(provider) => Some(provider.clone()),
+            _ => Some(String::new()),
+        }
+        .or_else(|| str_field(&ms, "provider"))
+        .or_else(|| str_field(&fb, "provider"))
+        .unwrap_or_else(|| "unknown".into());
+        completed_rows.push(CompletedRow {
+            thread,
+            turn,
+            activity_id: s(member(&row, "activityId")).unwrap_or("").to_string(),
+            sequence: member(&row, "sequence").as_i64(),
+            created_at: member(&row, "createdAt").clone(),
+            payload,
+            ms,
+            fb,
+            provider,
+        });
+    }
+    // `claude_completed_ranked`: repeated turn.completed rows for a Claude turn
+    // count once, with the latest row by upstream ordering winning.
+    let mut claude_winner: HashMap<String, ((Option<i64>, Option<String>, String), String)> =
+        HashMap::new();
+    for row in &completed_rows {
+        if row.provider != "claudeAgent" {
+            continue;
+        }
+        let key = format!("{}\u{0}{}", row.thread, row.turn);
+        let order = (
+            row.sequence,
+            row.created_at.as_str().map(str::to_string),
+            row.activity_id.clone(),
+        );
+        if claude_winner
+            .get(&key)
+            .is_none_or(|(existing, _)| &order > existing)
+        {
+            claude_winner.insert(key, (order, row.activity_id.clone()));
+        }
+    }
+    for row in completed_rows {
+        if row.provider == "claudeAgent" {
+            let key = format!("{}\u{0}{}", row.thread, row.turn);
+            if claude_winner
+                .get(&key)
+                .is_some_and(|(_, winner)| winner != &row.activity_id)
+            {
+                continue;
+            }
+        }
+        let CompletedRow {
+            thread,
+            turn,
+            created_at,
+            payload,
+            ms,
+            fb,
+            provider,
+            ..
+        } = row;
+        let (pid, title) = project_of(&thread);
+        let key = format!("{thread}\u{0}{turn}");
         let payload_provider = match member(&payload, "provider") {
             Value::Null => None,
             Value::String(provider) => Some(provider.clone()),
             _ => Some(String::new()),
         };
         let provider_column = str_field(&ms, "provider")
-            .or_else(|| str_field(&fb, "provider"))
-            .unwrap_or_else(|| "unknown".into());
-        let provider = payload_provider
-            .clone()
-            .or_else(|| str_field(&ms, "provider"))
             .or_else(|| str_field(&fb, "provider"))
             .unwrap_or_else(|| "unknown".into());
         let payload_provider_key = payload_provider.clone().unwrap_or_default();
@@ -1548,10 +1695,11 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
                         let main_cache = if version_one {
                             non_negative_counter(member(&payload, "mainLoopCacheReadTokens"))
                                 .map(|tokens| tokens.trunc())
-                                .unwrap_or(0.0)
                         } else {
-                            0.0
-                        };
+                            None
+                        }
+                        .or_else(|| request_cache_reads.get(&key).copied())
+                        .unwrap_or(0.0);
                         token_rows.push(json!({
                             "hour": hour,
                             "provider": "claudeAgent",
@@ -1560,7 +1708,7 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
                             "title": title,
                             "origin": origin,
                             "tokens": main_tokens,
-                            "cacheTokens": main_cache.min(main_tokens).max(0.0),
+                            "cacheTokens": main_cache.min(main_tokens).max(0.0).trunc(),
                             "splitTokens": 0,
                             "splitCacheTokens": 0,
                             "cacheWriteTokens": 0,
@@ -2025,12 +2173,66 @@ mod usage_analytics_tests {
         created_at: &str,
         payload: Value,
     ) {
+        insert_completed_activity(
+            conn,
+            &format!("completed-{sequence}"),
+            sequence,
+            thread,
+            turn,
+            created_at,
+            payload,
+        );
+    }
+
+    fn insert_completed_activity(
+        conn: &rusqlite::Connection,
+        activity_id: &str,
+        sequence: i64,
+        thread: &str,
+        turn: &str,
+        created_at: &str,
+        payload: Value,
+    ) {
         conn.execute(
             "INSERT INTO projection_thread_activities \
              (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
              VALUES (?1,?2,?3,'info','turn.completed','turn completed',?4,?5,?6)",
             params![
-                format!("completed-{sequence}"),
+                activity_id,
+                thread,
+                turn,
+                payload.to_string(),
+                created_at,
+                sequence,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_context_window(
+        conn: &rusqlite::Connection,
+        activity_id: &str,
+        sequence: i64,
+        thread: &str,
+        turn: &str,
+        created_at: &str,
+        message_id: &str,
+        cache_read_tokens: i64,
+    ) {
+        let payload = json!({
+            "claudeCache": {
+                "lastRequest": {
+                    "messageId": message_id,
+                    "cacheReadInputTokens": cache_read_tokens,
+                }
+            }
+        });
+        conn.execute(
+            "INSERT INTO projection_thread_activities \
+             (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
+             VALUES (?1,?2,?3,'info','context-window.updated','context window',?4,?5,?6)",
+            params![
+                activity_id,
                 thread,
                 turn,
                 payload.to_string(),
@@ -2201,6 +2403,298 @@ mod usage_analytics_tests {
             .sum();
         assert_eq!(claude_cost, 0.5, "unversioned/newer/cumulative Claude costs excluded: {costs:?}");
         assert_eq!(cursor_cost, 1.5, "non-Claude costs still count: {costs:?}");
+    }
+
+    #[test]
+    fn claude_duplicate_completions_rank_latest_row_for_tokens_and_costs() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-usage-duplicates");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            conn.execute(
+                "INSERT INTO projection_projects \
+                 (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+                 VALUES ('project-1','project','Project','/repo/project','[]','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_threads \
+                 (thread_id, project_id, title, created_at, updated_at, model_selection_json) \
+                 VALUES ('thread-1','project-1','Thread','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',?1)",
+                [json!({"provider":"claudeAgent","model":"claude-sonnet"}).to_string()],
+            )
+            .unwrap();
+            for (index, turn) in ["turn-seq", "turn-created", "turn-activity"]
+                .iter()
+                .enumerate()
+            {
+                insert_turn_start(&conn, index as i64 + 1, "thread-1", turn, "claudeAgent");
+            }
+            let completed = |tokens: i64, cost: f64| {
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "totalCostUsd": cost,
+                    "modelUsage": {"claude-sonnet": {"inputTokens": tokens}}
+                })
+            };
+            // Sequence DESC wins even when the older row has a later timestamp.
+            insert_completed_activity(
+                &conn,
+                "comp-seq-old",
+                1,
+                "thread-1",
+                "turn-seq",
+                "2026-01-01T00:01:00.000Z",
+                completed(999, 9.0),
+            );
+            insert_completed_activity(
+                &conn,
+                "comp-seq-new",
+                2,
+                "thread-1",
+                "turn-seq",
+                "2026-01-01T00:00:00.000Z",
+                completed(20, 0.25),
+            );
+            // Same sequence: created_at DESC wins.
+            insert_completed_activity(
+                &conn,
+                "comp-created-old",
+                3,
+                "thread-1",
+                "turn-created",
+                "2026-01-01T00:10:00.000Z",
+                completed(888, 8.0),
+            );
+            insert_completed_activity(
+                &conn,
+                "comp-created-new",
+                3,
+                "thread-1",
+                "turn-created",
+                "2026-01-01T00:11:00.000Z",
+                completed(30, 0.5),
+            );
+            // Same sequence and timestamp: activity_id DESC wins.
+            insert_completed_activity(
+                &conn,
+                "comp-id-a",
+                4,
+                "thread-1",
+                "turn-activity",
+                "2026-01-01T00:12:00.000Z",
+                completed(777, 7.0),
+            );
+            insert_completed_activity(
+                &conn,
+                "comp-id-z",
+                4,
+                "thread-1",
+                "turn-activity",
+                "2026-01-01T00:12:00.000Z",
+                completed(40, 0.75),
+            );
+        }
+
+        let out = get_usage_analytics(&json!({
+            "from": "2026-01-01T00:00:00.000Z",
+            "to": "2026-01-01T01:00:00.000Z",
+        }))
+        .expect("usage analytics");
+        let tokens = out["tokens"].as_array().expect("token rows");
+        let claude_tokens: Vec<&Value> = tokens
+            .iter()
+            .filter(|row| row["provider"] == "claudeAgent")
+            .collect();
+        assert_eq!(claude_tokens.len(), 1, "duplicates count once: {tokens:?}");
+        assert_eq!(claude_tokens[0]["tokens"], json!(90));
+        let costs = out["costs"].as_array().expect("cost rows");
+        let claude_cost: f64 = costs
+            .iter()
+            .filter(|row| row["provider"] == "claudeAgent")
+            .map(|row| row["costUsd"].as_f64().unwrap_or(0.0))
+            .sum();
+        assert_eq!(claude_cost, 1.5, "only winning completion costs: {costs:?}");
+        assert!(
+            tokens
+                .iter()
+                .all(|row| !matches!(row["tokens"].as_f64(), Some(777.0 | 888.0 | 999.0))),
+            "superseded completions are ignored: {tokens:?}"
+        );
+    }
+
+    #[test]
+    fn claude_main_loop_cache_read_falls_back_to_request_cache_reads() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeGuard::new("synara-usage-cache-reads");
+        {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            conn.execute(
+                "INSERT INTO projection_projects \
+                 (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+                 VALUES ('project-1','project','Project','/repo/project','[]','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_threads \
+                 (thread_id, project_id, title, created_at, updated_at, model_selection_json) \
+                 VALUES ('thread-1','project-1','Thread','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',?1)",
+                [json!({"provider":"claudeAgent","model":"claude-sonnet"}).to_string()],
+            )
+            .unwrap();
+            for (index, turn) in ["turn-a", "turn-b", "turn-c", "turn-d"].iter().enumerate() {
+                insert_turn_start(&conn, index as i64 + 1, "thread-1", turn, "claudeAgent");
+            }
+            insert_completed(
+                &conn,
+                1,
+                "thread-1",
+                "turn-a",
+                "2026-01-01T00:01:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "mainLoopTokens": 70
+                }),
+            );
+            insert_completed(
+                &conn,
+                2,
+                "thread-1",
+                "turn-b",
+                "2026-01-01T00:16:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "mainLoopTokens": 60,
+                    "mainLoopCacheReadTokens": 5
+                }),
+            );
+            insert_completed(
+                &conn,
+                3,
+                "thread-1",
+                "turn-c",
+                "2026-01-01T00:31:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "mainLoopTokens": 30,
+                    "mainLoopCacheReadTokens": 0
+                }),
+            );
+            insert_completed(
+                &conn,
+                4,
+                "thread-1",
+                "turn-d",
+                "2026-01-01T00:46:00.000Z",
+                json!({
+                    "provider": "claudeAgent",
+                    "tokenAccountingVersion": 1,
+                    "mainLoopTokens": 20
+                }),
+            );
+            // turn-a: response a1 repeats; only its first observation counts (25 + 10).
+            insert_context_window(
+                &conn,
+                "ctx-a1",
+                1,
+                "thread-1",
+                "turn-a",
+                "2026-01-01T00:00:10.000Z",
+                "resp-a1",
+                25,
+            );
+            insert_context_window(
+                &conn,
+                "ctx-a1-repeat",
+                2,
+                "thread-1",
+                "turn-a",
+                "2026-01-01T00:00:20.000Z",
+                "resp-a1",
+                999,
+            );
+            insert_context_window(
+                &conn,
+                "ctx-a2",
+                3,
+                "thread-1",
+                "turn-a",
+                "2026-01-01T00:00:30.000Z",
+                "resp-a2",
+                10,
+            );
+            // turn-b: mainLoopCacheReadTokens is present, so request reads do not apply.
+            insert_context_window(
+                &conn,
+                "ctx-b1",
+                4,
+                "thread-1",
+                "turn-b",
+                "2026-01-01T00:15:10.000Z",
+                "resp-b1",
+                50,
+            );
+            // turn-c: an explicit zero is still present and blocks the fallback.
+            insert_context_window(
+                &conn,
+                "ctx-c1",
+                5,
+                "thread-1",
+                "turn-c",
+                "2026-01-01T00:30:10.000Z",
+                "resp-c1",
+                20,
+            );
+            // turn-d: the fallback is clamped to main tokens.
+            insert_context_window(
+                &conn,
+                "ctx-d1",
+                6,
+                "thread-1",
+                "turn-d",
+                "2026-01-01T00:45:10.000Z",
+                "resp-d1",
+                50,
+            );
+        }
+
+        let out = get_usage_analytics(&json!({
+            "from": "2026-01-01T00:00:00.000Z",
+            "to": "2026-01-01T01:00:00.000Z",
+        }))
+        .expect("usage analytics");
+        let tokens = out["tokens"].as_array().expect("token rows");
+        let mut rows: Vec<(String, f64, f64)> = tokens
+            .iter()
+            .map(|row| {
+                (
+                    row["hour"].as_str().unwrap_or("").to_string(),
+                    row["tokens"].as_f64().unwrap_or(-1.0),
+                    row["cacheReadTokens"].as_f64().unwrap_or(-1.0),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            rows,
+            vec![
+                ("2026-01-01T00:00:00.000Z".to_string(), 70.0, 35.0),
+                ("2026-01-01T00:15:00.000Z".to_string(), 60.0, 5.0),
+                ("2026-01-01T00:30:00.000Z".to_string(), 30.0, 0.0),
+                ("2026-01-01T00:45:00.000Z".to_string(), 20.0, 20.0),
+            ],
+            "request cache reads fill in only when mainLoopCacheReadTokens is absent: {tokens:?}"
+        );
     }
 }
 

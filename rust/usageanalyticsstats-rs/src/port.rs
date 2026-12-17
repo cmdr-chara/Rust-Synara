@@ -310,28 +310,34 @@ fn js_min(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         return f64::NAN;
     }
-    if a == b {
-        return if a.is_sign_negative() || b.is_sign_negative() {
-            -0.0
-        } else {
-            0.0
-        };
+    if a < b {
+        return a;
     }
-    if a < b { a } else { b }
+    if b < a {
+        return b;
+    }
+    if a == 0.0 && (a.is_sign_negative() || b.is_sign_negative()) {
+        -0.0
+    } else {
+        a
+    }
 }
 
 fn js_max(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         return f64::NAN;
     }
-    if a == b {
-        return if a.is_sign_positive() || b.is_sign_positive() {
-            0.0
-        } else {
-            -0.0
-        };
+    if a > b {
+        return a;
     }
-    if a > b { a } else { b }
+    if b > a {
+        return b;
+    }
+    if a == 0.0 && (a.is_sign_positive() || b.is_sign_positive()) {
+        0.0
+    } else {
+        a
+    }
 }
 
 /// `a === b` (strict): NaN never equals.
