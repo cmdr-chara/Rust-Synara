@@ -105,9 +105,11 @@ pub(crate) fn authorize_http_request(
     if request_host_is_loopback(headers) && !crate::ws_relay::websocket_auth_required() {
         return Ok(None);
     }
-    crate::auth_http::authenticate(headers)
-        .map(Some)
-        .ok_or_else(json_unauthorized)
+    match crate::auth_http::authenticate_http(headers) {
+        Ok(Some(session)) => Ok(Some(session)),
+        Ok(None) => Err(json_unauthorized()),
+        Err(response) => Err(response),
+    }
 }
 
 #[cfg(test)]
@@ -143,5 +145,116 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, "".parse().unwrap());
         assert!(request_host(&headers).is_none());
+    }
+
+    struct HomeGuard {
+        previous: Option<String>,
+        dir: std::path::PathBuf,
+    }
+
+    impl HomeGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}-{}",
+                crate::orchestration_engine::uuid_v4()
+            ));
+            std::fs::create_dir_all(dir.join("userdata")).unwrap();
+            let previous = std::env::var("SYNARA_HOME").ok();
+            unsafe {
+                std::env::set_var("SYNARA_HOME", &dir);
+            }
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            crate::migrations::run_pending(&conn).unwrap();
+            Self { previous, dir }
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => unsafe { std::env::set_var("SYNARA_HOME", value) },
+                None => unsafe { std::env::remove_var("SYNARA_HOME") },
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_request_authorization_surfaces_remote_admission_503_for_non_local_sessions() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-http-security-admission");
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        crate::remote_sessions::set_remote_billing_enforced(true);
+
+        let lease =
+            crate::auth_http::issue_remote_lease("remote-user", 60_000, "Remote lease")
+                .expect("lease");
+        let local_token = {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            conn.execute(
+                "INSERT INTO auth_sessions (session_id, subject, role, method, client_user_agent, issued_at, expires_at, access_origin) VALUES (?1,'local-user','owner','browser-session-cookie',NULL,'2026-01-01T00:00:00.000Z','2099-01-01T00:00:00.000Z','local')",
+                rusqlite::params!["local-http-security-session"],
+            )
+            .unwrap();
+            drop(conn);
+            crate::auth_sessions::issue_session_token(
+                "local-http-security-session",
+                "local-user",
+                "owner",
+                "browser-session-cookie",
+            )
+            .expect("local token")
+        };
+
+        let mut remote_headers = HeaderMap::new();
+        remote_headers.insert(header::HOST, "machine.tailnet.ts.net".parse().unwrap());
+        remote_headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", lease.token).parse().unwrap(),
+        );
+        let response = match authorize_http_request(&remote_headers) {
+            Err(response) => response,
+            Ok(_) => panic!("remote session refused without admission guard"),
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            parsed["error"],
+            crate::remote_sessions::REMOTE_AUTHORIZATION_UNAVAILABLE_MESSAGE
+        );
+
+        let mut local_headers = HeaderMap::new();
+        local_headers.insert(header::HOST, "machine.tailnet.ts.net".parse().unwrap());
+        local_headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {local_token}").parse().unwrap(),
+        );
+        let local = authorize_http_request(&local_headers)
+            .expect("local issuance bypasses remote admission")
+            .expect("local session present");
+        assert_eq!(local.access_origin.as_deref(), Some("local"));
+
+        let mut unauthenticated_headers = HeaderMap::new();
+        unauthenticated_headers.insert(header::HOST, "machine.tailnet.ts.net".parse().unwrap());
+        let response = match authorize_http_request(&unauthenticated_headers) {
+            Err(response) => response,
+            Ok(_) => panic!("unauthenticated request rejected"),
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let release_guard = crate::remote_sessions::register_admission_guard(
+            crate::remote_sessions::AdmissionGuard::new("https://account.example", || true),
+        );
+        let admitted = authorize_http_request(&remote_headers)
+            .expect("admitted remote session")
+            .expect("remote session present");
+        assert_eq!(admitted.access_origin.as_deref(), Some("remote"));
+        drop(release_guard);
     }
 }

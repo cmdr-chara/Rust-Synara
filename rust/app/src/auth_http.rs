@@ -141,6 +141,43 @@ fn json_response(status: StatusCode, body: Value) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
+pub(crate) fn remote_authorization_unavailable_response() -> Response {
+    json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error": crate::remote_sessions::REMOTE_AUTHORIZATION_UNAVAILABLE_MESSAGE}),
+    )
+}
+
+/// Upstream `authenticateHttpRequest`: token verification followed by remote
+/// session admission for every verified non-local session. `Ok(None)` leaves
+/// unauthenticated behavior to the caller; `Err` carries the upstream 503.
+pub(crate) fn authenticate_http(
+    headers: &HeaderMap,
+) -> Result<Option<AuthenticatedSession>, Response> {
+    let Some(session) = authenticate(headers) else {
+        return Ok(None);
+    };
+    if crate::remote_sessions::require_remote_session_admission(
+        session.access_origin.as_deref(),
+    )
+    .is_err()
+    {
+        return Err(remote_authorization_unavailable_response());
+    }
+    Ok(Some(session))
+}
+
+fn authenticate_http_required(headers: &HeaderMap) -> Result<AuthenticatedSession, Response> {
+    match authenticate_http(headers) {
+        Ok(Some(session)) => Ok(session),
+        Ok(None) => Err(json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "authentication required"}),
+        )),
+        Err(response) => Err(response),
+    }
+}
+
 fn create_session_row(
     subject: &str,
     role: &str,
@@ -346,11 +383,9 @@ fn iso_from_millis(ms: u64) -> String {
 }
 
 pub async fn ws_token(headers: HeaderMap) -> Response {
-    let Some(session) = authenticate(&headers) else {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"error": "authentication required"}),
-        );
+    let session = match authenticate_http_required(&headers) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     let session_expires_at_ms = open_state_rw()
         .ok()
@@ -402,11 +437,9 @@ pub async fn ws_token(headers: HeaderMap) -> Response {
 }
 
 pub async fn pairing_token(headers: HeaderMap, body: Bytes) -> Response {
-    let Some(session) = authenticate(&headers) else {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"error": "authentication required"}),
-        );
+    let session = match authenticate_http_required(&headers) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     if session.role != "owner" {
         return json_response(
@@ -455,8 +488,10 @@ pub async fn pairing_token(headers: HeaderMap, body: Bytes) -> Response {
 }
 
 pub async fn logout(headers: HeaderMap) -> Response {
-    let Some(session) = authenticate(&headers) else {
-        return json_response(StatusCode::OK, json!({ "revoked": false }));
+    let session = match authenticate_http(&headers) {
+        Ok(Some(session)) => session,
+        Ok(None) => return json_response(StatusCode::OK, json!({ "revoked": false })),
+        Err(response) => return response,
     };
     if let Ok(conn) = open_state_rw() {
         let _ = conn.execute(
@@ -470,11 +505,9 @@ pub async fn logout(headers: HeaderMap) -> Response {
 }
 
 pub async fn clients(headers: HeaderMap) -> Response {
-    let Some(session) = authenticate(&headers) else {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"error": "authentication required"}),
-        );
+    let session = match authenticate_http_required(&headers) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     let Ok(conn) = open_state_rw() else {
         return json_response(
@@ -524,11 +557,9 @@ pub async fn clients(headers: HeaderMap) -> Response {
 }
 
 pub async fn clients_revoke(headers: HeaderMap, body: Bytes) -> Response {
-    let Some(session) = authenticate(&headers) else {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"error": "authentication required"}),
-        );
+    let session = match authenticate_http_required(&headers) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     if session.role != "owner" {
         return json_response(
@@ -630,11 +661,9 @@ pub async fn bootstrap_bearer(headers: HeaderMap, body: Bytes) -> Response {
 }
 
 pub async fn pairing_links(headers: HeaderMap) -> Response {
-    let Some(session) = authenticate(&headers) else {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"error": "authentication required"}),
-        );
+    let session = match authenticate_http_required(&headers) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     if session.role != "owner" {
         return json_response(
@@ -671,11 +700,9 @@ pub async fn pairing_links(headers: HeaderMap) -> Response {
 }
 
 pub async fn pairing_links_revoke(headers: HeaderMap, body: Bytes) -> Response {
-    let Some(session) = authenticate(&headers) else {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"error": "authentication required"}),
-        );
+    let session = match authenticate_http_required(&headers) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     if session.role != "owner" {
         return json_response(
@@ -698,11 +725,9 @@ pub async fn pairing_links_revoke(headers: HeaderMap, body: Bytes) -> Response {
 }
 
 pub async fn clients_revoke_others(headers: HeaderMap) -> Response {
-    let Some(session) = authenticate(&headers) else {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"error": "authentication required"}),
-        );
+    let session = match authenticate_http_required(&headers) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     if let Ok(conn) = open_state_rw() {
         let stmt = conn.prepare(
@@ -886,5 +911,88 @@ mod tests {
             .to_string();
         let paired = authenticate(&bearer_headers(&session_token)).expect("paired auth");
         assert_eq!(paired.access_origin.as_deref(), Some("remote"));
+    }
+
+    #[tokio::test]
+    async fn http_authentication_requires_remote_admission_for_non_local_sessions() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-http-admission");
+        let _guard = crate::remote_sessions::test_lock();
+        let _state = crate::remote_sessions::RemoteAdmissionResetGuard::new();
+        crate::remote_sessions::set_remote_billing_enforced(true);
+
+        let lease = issue_remote_lease("remote-user", 60_000, "Remote lease").expect("lease");
+        let (local_token, unknown_token) = {
+            let conn = open_state_rw().unwrap();
+            conn.execute(
+                "INSERT INTO auth_sessions (session_id, subject, role, method, client_user_agent, issued_at, expires_at, access_origin) VALUES (?1,'local-user','owner','browser-session-cookie',NULL,'2026-01-01T00:00:00.000Z','2099-01-01T00:00:00.000Z','local')",
+                params!["local-http-session"],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO auth_sessions (session_id, subject, role, method, client_user_agent, issued_at, expires_at, access_origin) VALUES (?1,'unknown-user','owner','browser-session-cookie',NULL,'2026-01-01T00:00:00.000Z','2099-01-01T00:00:00.000Z',NULL)",
+                params!["unknown-http-session"],
+            )
+            .unwrap();
+            drop(conn);
+            let local_token = auth_sessions::issue_session_token(
+                "local-http-session",
+                "local-user",
+                "owner",
+                "browser-session-cookie",
+            )
+            .expect("local token");
+            let unknown_token = auth_sessions::issue_session_token(
+                "unknown-http-session",
+                "unknown-user",
+                "owner",
+                "browser-session-cookie",
+            )
+            .expect("unknown token");
+            (local_token, unknown_token)
+        };
+
+        for token in [&lease.token, &unknown_token] {
+            let response = clients(bearer_headers(token)).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                parsed["error"],
+                crate::remote_sessions::REMOTE_AUTHORIZATION_UNAVAILABLE_MESSAGE
+            );
+        }
+
+        let response = session_state(bearer_headers(&lease.token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["authenticated"], true);
+
+        let response = clients(bearer_headers(&local_token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = clients(HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"], "authentication required");
+
+        let release_guard = crate::remote_sessions::register_admission_guard(
+            crate::remote_sessions::AdmissionGuard::new("https://account.example", || true),
+        );
+        for token in [&lease.token, &unknown_token] {
+            let response = clients(bearer_headers(token)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        drop(release_guard);
     }
 }

@@ -17,8 +17,10 @@ pub async fn browser_frame(headers: axum::http::HeaderMap, RawQuery(query): RawQ
     // Screenshots of the embedded browser contents: the server binds beyond
     // loopback, so an unauthenticated frame endpoint would hand live screen
     // captures of possibly signed-in pages to anyone on the network.
-    if crate::auth_http::authenticate(&headers).is_none() {
-        return StatusCode::UNAUTHORIZED.into_response();
+    match crate::auth_http::authenticate_http(&headers) {
+        Ok(Some(_)) => {}
+        Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(response) => return response,
     }
     // Thread ids are URL-safe, so plain query splitting needs no decoding.
     let thread = query
