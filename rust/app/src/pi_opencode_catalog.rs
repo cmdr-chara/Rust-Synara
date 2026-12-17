@@ -5007,6 +5007,9 @@ mod tests {
         }
         assert_eq!(first, auth_file_revision(&auth_path).unwrap());
 
+        // NTFS can flush last-write timestamps lazily; let the clock advance so
+        // the same-length rewrite still produces a distinguishable revision.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::write(
             &auth_path,
             r#"{"opencode":{"type":"api_key","key":"second"}}"#,

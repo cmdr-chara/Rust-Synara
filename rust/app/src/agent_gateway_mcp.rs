@@ -5424,6 +5424,8 @@ mod attach_tests {
         std::fs::write(base.join("sub/b.txt"), "beta").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(base.join("a.txt"), base.join("link.txt")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(base.join("a.txt"), base.join("link.txt")).unwrap();
         base
     }
 

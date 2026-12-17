@@ -290,17 +290,22 @@ fn inspect_backup_migration_lineage(
     backup: &std::path::Path,
 ) -> Result<(u32, &'static str), String> {
     let parent = backup.parent().ok_or("migration backup has no parent")?;
-    let basename = backup
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("backup.sqlite");
     let temporary = parent.join(format!(
-        ".{basename}.{}.partial",
+        ".restore-inspect-{}.partial",
         crate::orchestration_engine::uuid_v4()
     ));
     copy_restore_backup(backup, &temporary)?;
+    // Generated backup names push deep data homes past the legacy Windows
+    // MAX_PATH limit; sqlite only opens them through an extended-length path,
+    // which canonicalize yields on Windows.
+    #[cfg(windows)]
+    let open_path = temporary
+        .canonicalize()
+        .unwrap_or_else(|_| temporary.clone());
+    #[cfg(not(windows))]
+    let open_path = temporary.clone();
     let result = (|| {
-        let conn = Connection::open(&temporary).map_err(|e| format!("backup sqlite open: {e}"))?;
+        let conn = Connection::open(&open_path).map_err(|e| format!("backup sqlite open: {e}"))?;
         if !table_exists(&conn, "effect_sql_migrations") {
             return Ok((0, "canonical"));
         }
@@ -384,10 +389,11 @@ fn schema_too_new_recovery(
     }
     let backup = match validate_restore_backup_path(db, &provenance) {
         Ok(path) => path,
-        Err(_) => return unavailable("invalid-backup"),
+        Err(error) => return unavailable(&format!("invalid-backup: {error}")),
     };
-    let Ok((backup_migration_id, lineage)) = inspect_backup_migration_lineage(&backup) else {
-        return unavailable("invalid-backup");
+    let (backup_migration_id, lineage) = match inspect_backup_migration_lineage(&backup) {
+        Ok(pair) => pair,
+        Err(error) => return unavailable(&format!("invalid-backup: {error}")),
     };
     if lineage == "incompatible"
         || (lineage == "canonical" && backup_migration_id > latest_supported)
@@ -1854,7 +1860,7 @@ mod tests {
         let rows = tracker_rows(&conn).map_err(|e| e.0).unwrap();
         let error = inspect_lineage(&conn, &rows, Some(&db)).unwrap_err().0;
         assert!(error.contains("SYNARA_MIGRATION_SCHEMA_TOO_NEW="));
-        assert!(error.contains("restore-available"));
+        assert!(error.contains("restore-available"), "{error}");
         assert!(error.contains("backupMigrationId"));
         drop(conn);
         let _ = std::fs::remove_dir_all(root);

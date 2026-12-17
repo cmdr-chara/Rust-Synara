@@ -103,7 +103,10 @@ fn devin_plan_file_path_from_session_meta(session_setup: &Value) -> Option<Strin
         .trim();
     let candidate = std::path::Path::new(path);
     let name = candidate.file_name()?.to_str()?;
-    if candidate.is_absolute() && name.starts_with("plan-") && name.ends_with(".md") {
+    if (candidate.is_absolute() || path.starts_with('/'))
+        && name.starts_with("plan-")
+        && name.ends_with(".md")
+    {
         Some(path.to_string())
     } else {
         None
@@ -10312,8 +10315,18 @@ mod tests {
 
     #[test]
     fn devin_model_selection_resolves_discovered_runtime_variants() {
-        let script =
-            std::env::temp_dir().join(format!("synara-devin-models-test-{}", std::process::id()));
+        let script = if cfg!(windows) {
+            std::env::temp_dir().join(format!("synara-devin-models-test-{}.cmd", std::process::id()))
+        } else {
+            std::env::temp_dir().join(format!("synara-devin-models-test-{}", std::process::id()))
+        };
+        #[cfg(windows)]
+        std::fs::write(
+            &script,
+            "@echo off\r\necho {\"models\":[{\"family_uid\":\"swe-2\",\"variants\":[{\"model_uid\":\"swe-2-medium\",\"label\":\"Medium\"},{\"model_uid\":\"swe-2-high\",\"label\":\"High\"},{\"model_uid\":\"swe-2-lightning\",\"label\":\"Lightning\"}]},{\"family_uid\":\"swe-2-1\",\"variants\":[{\"model_uid\":\"swe-2-1-max\",\"label\":\"Max\"}]}]}\r\n",
+        )
+        .unwrap();
+        #[cfg(not(windows))]
         std::fs::write(
             &script,
             "#!/bin/sh\nprintf '%s' '{\"models\":[{\"family_uid\":\"swe-2\",\"variants\":[{\"model_uid\":\"swe-2-medium\",\"label\":\"Medium\"},{\"model_uid\":\"swe-2-high\",\"label\":\"High\"},{\"model_uid\":\"swe-2-lightning\",\"label\":\"Lightning\"}]},{\"family_uid\":\"swe-2-1\",\"variants\":[{\"model_uid\":\"swe-2-1-max\",\"label\":\"Max\"}]}]}'\n",

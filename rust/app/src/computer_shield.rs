@@ -572,6 +572,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn engage_waits_for_confirmation_and_release_all_counts_live() {
         let (directory, helper) = fake_helper(
@@ -584,6 +585,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    #[cfg(unix)]
     #[test]
     fn refused_engagement_surfaces_helper_reason() {
         let (directory, helper) = fake_helper(
@@ -599,6 +601,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    #[cfg(unix)]
     #[test]
     fn helper_exit_fails_pending_engagement() {
         let (directory, helper) = fake_helper("#!/bin/sh\nexit 0\n");
