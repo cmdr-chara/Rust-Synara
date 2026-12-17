@@ -4554,6 +4554,129 @@ fn assess_claude_cache(observation: &Value, now_ms: i64) -> (String, Option<i64>
     (state, idle_seconds, requires_confirmation)
 }
 
+fn projected_turn_state(state: &str) -> &'static str {
+    match state {
+        "error" => "error",
+        "interrupted" => "interrupted",
+        "completed" => "completed",
+        _ => "running",
+    }
+}
+
+fn projected_latest_turn_for_thread(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<Option<(String, String)>, WsErr> {
+    let row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT turn_id, state FROM projection_turns \
+             WHERE thread_id = ?1 AND turn_id IS NOT NULL AND turn_id <> '' \
+             ORDER BY requested_at DESC, turn_id DESC LIMIT 1",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| err(format!("read latest turn: {e}")))?;
+    Ok(row.and_then(|(turn_id, state)| {
+        turn_id.map(|id| (id, projected_turn_state(&state).to_string()))
+    }))
+}
+
+fn gateway_thread_has_in_flight(conn: &Connection, thread_id: &str) -> Result<bool, WsErr> {
+    let session: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT status, active_turn_id FROM projection_thread_sessions \
+             WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| err(format!("read thread session: {e}")))?;
+    if let Some((status, active_turn)) = session {
+        let status = status.unwrap_or_default();
+        if status == "starting" || status == "running" {
+            return Ok(true);
+        }
+        if status != "error" && active_turn.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(projected_latest_turn_for_thread(conn, thread_id)?
+        .is_some_and(|(_, state)| state == "running"))
+}
+
+fn gateway_completion_precondition_violation(
+    conn: &Connection,
+    thread_id: &str,
+    row: &ThreadRow,
+    precondition: &Value,
+) -> Result<bool, WsErr> {
+    let source_turn_id = precondition
+        .get("sourceTurnId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let provider = precondition.get("provider").and_then(Value::as_str);
+    let instance_id = precondition.get("instanceId").and_then(Value::as_str);
+    let runtime_mode = precondition.get("runtimeMode").and_then(Value::as_str);
+    let latest_user_message_at = precondition
+        .get("latestUserMessageAt")
+        .and_then(Value::as_str);
+    let model_selection = row
+        .model_selection_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .map(|value| {
+            crate::migrations::model_selection_compat::normalize_persisted_model_selection(&value)
+        });
+    let model_provider = model_selection
+        .as_ref()
+        .and_then(|value| value.get("provider"))
+        .and_then(Value::as_str);
+    let model_instance_id = model_selection
+        .as_ref()
+        .and_then(|value| value.get("instanceId"))
+        .and_then(Value::as_str);
+    let cancelled_turn_id: Option<String> = conn
+        .query_row(
+            "SELECT usage_limit_recovery_cancelled_turn_id FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| err(format!("read cancelled turn: {e}")))?
+        .flatten();
+    let claude_review = row.claude_cache_review.as_deref().is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && trimmed != "null"
+    });
+    let (pending_approvals, pending_user_inputs): (i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(pending_approval_count, 0), COALESCE(pending_user_input_count, 0) \
+             FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| err(format!("read pending interaction counts: {e}")))?
+        .unwrap_or((0, 0));
+    let latest_turn = projected_latest_turn_for_thread(conn, thread_id)?;
+    let violation = row.deleted_at.is_some()
+        || row.archived_at.is_some()
+        || row.snoozed_until.is_some()
+        || cancelled_turn_id.as_deref() == Some(source_turn_id)
+        || claude_review
+        || pending_approvals > 0
+        || pending_user_inputs > 0
+        || gateway_thread_has_in_flight(conn, thread_id)?
+        || latest_turn.as_ref().map(|(_, state)| state.as_str()) != Some("completed")
+        || latest_turn.as_ref().map(|(turn_id, _)| turn_id.as_str()) != Some(source_turn_id)
+        || model_provider != provider
+        || model_instance_id != instance_id
+        || Some(row.runtime_mode.as_str()) != runtime_mode
+        || row.latest_user_message_at.as_deref() != latest_user_message_at;
+    Ok(violation)
+}
+
 fn claude_cache_observation_for_thread(conn: &Connection, thread_id: &str) -> Option<Value> {
     if let Some(observation) = crate::claude_runner::cache_observation(thread_id) {
         return Some(observation);
@@ -4656,6 +4779,16 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
     let row = require_thread(&conn, &thread_id)?;
+    if let Some(precondition) = command
+        .get("gatewayCompletionPrecondition")
+        .filter(|value| value.is_object())
+    {
+        if gateway_completion_precondition_violation(&conn, &thread_id, &row, precondition)? {
+            let detail = "The delegated wave no longer owns an idle creator thread.";
+            insert_invariant_rejected_receipt(&conn, command, detail);
+            return Err(err(detail));
+        }
+    }
     let normalized_attachments = match normalize_command_attachments(&conn, command, &thread_id) {
         Ok(value) => value,
         Err(error) => return Err(reject_attachment_invariant_with_receipt(&conn, command, error)),

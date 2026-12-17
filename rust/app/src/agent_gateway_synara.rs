@@ -6621,7 +6621,481 @@ fn render_delegated_results(result_jsons: &[String], max_chars: usize) -> Vec<St
     blocks
 }
 
-#[allow(dead_code)]
+fn gateway_wake_command_id(operation_id: &str) -> String {
+    format!("{GATEWAY_WAKE_PREFIX}{operation_id}")
+}
+
+fn gateway_wake_message_id(operation_id: &str) -> String {
+    format!(
+        "{}{}",
+        gateway_wake_command_id(operation_id),
+        GATEWAY_WAKE_MESSAGE_SUFFIX
+    )
+}
+
+fn gateway_wake_text(child_thread_ids: &[String]) -> String {
+    format!(
+        "The delegated wave reached a terminal state. Its initial results follow as reference data; read any that are missing or truncated with synara_read_thread, then continue the original task: {}.",
+        child_thread_ids.join(", ")
+    )
+}
+
+fn gateway_wake_command(
+    wake: &GatewayCompletionWake,
+    child_thread_ids: &[String],
+    pin_source_turn_id: &str,
+    pin_latest_user_message_at: Option<&str>,
+    pin_created_at: &str,
+) -> Value {
+    let mut precondition = serde_json::Map::new();
+    precondition.insert("sourceTurnId".into(), json!(pin_source_turn_id));
+    precondition.insert(
+        "provider".into(),
+        wake.provider
+            .as_ref()
+            .map(|value| json!(value))
+            .unwrap_or(Value::Null),
+    );
+    if let Some(instance_id) = &wake.instance_id {
+        precondition.insert("instanceId".into(), json!(instance_id));
+    }
+    precondition.insert(
+        "runtimeMode".into(),
+        wake.runtime_mode
+            .as_ref()
+            .map(|value| json!(value))
+            .unwrap_or(Value::Null),
+    );
+    precondition.insert(
+        "latestUserMessageAt".into(),
+        pin_latest_user_message_at
+            .map(|value| json!(value))
+            .unwrap_or(Value::Null),
+    );
+    json!({
+        "type": "thread.turn.start",
+        "commandId": gateway_wake_command_id(&wake.operation_id),
+        "threadId": wake.thread_id.clone(),
+        "dispatchOrigin": "agent",
+        "dispatchMode": "queue",
+        "runtimeMode": wake.runtime_mode
+            .as_ref()
+            .map(|value| json!(value))
+            .unwrap_or(Value::Null),
+        "interactionMode": "default",
+        "gatewayCompletionPrecondition": Value::Object(precondition),
+        "message": {
+            "messageId": gateway_wake_message_id(&wake.operation_id),
+            "role": "user",
+            "text": gateway_wake_text(child_thread_ids),
+            "attachments": [],
+        },
+        "createdAt": pin_created_at,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct WakeThreadShell {
+    archived_at: Option<String>,
+    snoozed_until: Option<String>,
+    runtime_mode: Option<String>,
+    provider: Option<String>,
+    instance_id: Option<String>,
+    latest_user_message_at: Option<String>,
+    claude_cache_review: bool,
+    has_pending_approvals: bool,
+    has_pending_user_input: bool,
+    session_status: Option<String>,
+    session_active_turn_id: Option<String>,
+    usage_limit_recovery_cancelled_turn_id: Option<String>,
+    latest_turn_id: Option<String>,
+    latest_turn_state: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct WakeTurnRow {
+    turn_id: Option<String>,
+    pending_message_id: Option<String>,
+    state: String,
+}
+
+fn load_projected_latest_turn(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Result<Option<(String, String)>, String> {
+    let row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT turn_id, state FROM projection_turns \
+             WHERE thread_id = ?1 AND turn_id IS NOT NULL AND turn_id <> '' \
+             ORDER BY requested_at DESC, turn_id DESC LIMIT 1",
+            [thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(row.and_then(|(turn_id, state)| {
+        let projected = match state.as_str() {
+            "error" => "error",
+            "interrupted" => "interrupted",
+            "completed" => "completed",
+            _ => "running",
+        };
+        turn_id.map(|id| (id, projected.to_string()))
+    }))
+}
+
+fn load_wake_thread_shell(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Result<Option<WakeThreadShell>, String> {
+    let thread_row: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+    )> = conn
+        .query_row(
+            "SELECT archived_at, snoozed_until, runtime_mode, model_selection_json, \
+                    latest_user_message_at, COALESCE(pending_approval_count, 0), \
+                    COALESCE(pending_user_input_count, 0), claude_cache_review_json, \
+                    usage_limit_recovery_cancelled_turn_id \
+             FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL LIMIT 1",
+            [thread_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some((
+        archived_at,
+        snoozed_until,
+        runtime_mode,
+        model_raw,
+        latest_user_message_at,
+        pending_approvals,
+        pending_user_inputs,
+        claude_cache_review_raw,
+        usage_limit_recovery_cancelled_turn_id,
+    )) = thread_row
+    else {
+        return Ok(None);
+    };
+    let selection = model_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .map(|value| {
+            crate::migrations::model_selection_compat::normalize_persisted_model_selection(&value)
+        });
+    let provider = selection
+        .as_ref()
+        .and_then(|value| value.get("provider"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let instance_id = selection
+        .as_ref()
+        .and_then(|value| value.get("instanceId"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let claude_cache_review = claude_cache_review_raw.as_deref().is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && trimmed != "null"
+    });
+    let latest = load_projected_latest_turn(conn, thread_id)?;
+    let session: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT status, active_turn_id FROM projection_thread_sessions \
+             WHERE thread_id = ?1",
+            [thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let (session_status, session_active_turn_id) = session.unwrap_or((None, None));
+    Ok(Some(WakeThreadShell {
+        archived_at,
+        snoozed_until,
+        runtime_mode,
+        provider,
+        instance_id,
+        latest_user_message_at,
+        claude_cache_review,
+        has_pending_approvals: pending_approvals > 0,
+        has_pending_user_input: pending_user_inputs > 0,
+        session_status,
+        session_active_turn_id,
+        usage_limit_recovery_cancelled_turn_id,
+        latest_turn_id: latest.as_ref().map(|(turn_id, _)| turn_id.clone()),
+        latest_turn_state: latest.map(|(_, state)| state),
+    }))
+}
+
+fn wake_shell_has_in_flight(shell: &WakeThreadShell) -> bool {
+    let status = shell.session_status.as_deref().unwrap_or("");
+    (status != "error" && shell.session_active_turn_id.is_some())
+        || status == "starting"
+        || status == "running"
+        || shell.latest_turn_state.as_deref() == Some("running")
+}
+
+fn list_wake_turns(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Result<Vec<WakeTurnRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT turn_id, pending_message_id, state FROM projection_turns \
+             WHERE thread_id = ?1 \
+             ORDER BY CASE WHEN checkpoint_turn_count IS NULL THEN 1 ELSE 0 END ASC, \
+               checkpoint_turn_count ASC, requested_at ASC, turn_id ASC",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map([thread_id], |row| {
+            Ok(WakeTurnRow {
+                turn_id: row.get(0)?,
+                pending_message_id: row.get(1)?,
+                state: row.get(2)?,
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+fn parse_wake_id_array(raw: &str) -> Result<Vec<String>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: Value =
+        serde_json::from_str(raw).map_err(|error| format!("wake id array: {error}"))?;
+    Ok(value
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn waves_by_creator_turn(
+    wakes: Vec<GatewayCompletionWake>,
+) -> Vec<Vec<GatewayCompletionWake>> {
+    let mut waves: Vec<Vec<GatewayCompletionWake>> = Vec::new();
+    let mut keys: Vec<(String, Option<String>)> = Vec::new();
+    for wake in wakes {
+        let key = (wake.thread_id.clone(), wake.caller_turn_id.clone());
+        if let Some(index) = keys.iter().position(|existing| existing == &key) {
+            waves[index].push(wake);
+        } else {
+            keys.push(key);
+            waves.push(vec![wake]);
+        }
+    }
+    waves
+}
+
+fn finish_wake_wave(
+    conn: &rusqlite::Connection,
+    operation_ids: &[String],
+) -> Result<(), String> {
+    for operation_id in operation_ids {
+        finish_wake(conn, operation_id)?;
+    }
+    Ok(())
+}
+
+fn wake_dispatch_is_terminal(
+    conn: &rusqlite::Connection,
+    command_id: &str,
+    error: &str,
+) -> Result<bool, String> {
+    if error.contains("already bound to different command content")
+        || error.contains("predates verifiable command fingerprints")
+        || error == "The delegated wave no longer owns an idle creator thread."
+        || (error.starts_with("thread ") && error.ends_with(" not found"))
+    {
+        return Ok(true);
+    }
+    let receipt_status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM orchestration_command_receipts WHERE command_id = ?1",
+            [command_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(receipt_status.as_deref() == Some("rejected"))
+}
+
+fn resume_wake_wave(
+    conn: &rusqlite::Connection,
+    wave: &[GatewayCompletionWake],
+    now_iso: &str,
+) -> Result<(), String> {
+    let Some(wake) = wave.first() else {
+        return Ok(());
+    };
+    let wave_ids: Vec<String> = wave
+        .iter()
+        .map(|entry| entry.operation_id.clone())
+        .collect();
+    let Some(creator) = load_wake_thread_shell(conn, &wake.thread_id)? else {
+        finish_wake_wave(conn, &wave_ids)?;
+        return Ok(());
+    };
+    let latest_turn = match (&creator.latest_turn_id, &creator.latest_turn_state) {
+        (Some(turn_id), Some(state)) => Some((turn_id.clone(), state.clone())),
+        _ => None,
+    };
+    let all_consumed = wave.iter().all(|entry| entry.all_consumed == 1);
+    let stopped = creator
+        .usage_limit_recovery_cancelled_turn_id
+        .as_deref()
+        == Some(wake.source_turn_id.as_str());
+    if all_consumed
+        || latest_turn.is_none()
+        || creator.archived_at.is_some()
+        || creator.snoozed_until.is_some()
+        || stopped
+        || latest_turn
+            .as_ref()
+            .is_some_and(|(_, state)| matches!(state.as_str(), "interrupted" | "error"))
+        || creator.provider.as_deref() != wake.provider.as_deref()
+        || creator.instance_id.as_deref() != wake.instance_id.as_deref()
+        || creator.runtime_mode.as_deref() != wake.runtime_mode.as_deref()
+    {
+        finish_wake_wave(conn, &wave_ids)?;
+        return Ok(());
+    }
+    let (latest_turn_id, latest_turn_state) = latest_turn.expect("latest turn checked above");
+    let mut sibling_ids: Vec<String> = Vec::new();
+    for entry in wave {
+        for child_id in parse_wake_id_array(&entry.unfinished_sibling_child_ids_json)? {
+            if !sibling_ids.contains(&child_id) {
+                sibling_ids.push(child_id);
+            }
+        }
+    }
+    let mut siblings_working = false;
+    for child_id in sibling_ids {
+        let sibling = load_wake_thread_shell(conn, &child_id)?;
+        let blocked = sibling
+            .as_ref()
+            .is_some_and(|shell| shell.has_pending_approvals || shell.has_pending_user_input);
+        siblings_working = !blocked;
+        if siblings_working {
+            break;
+        }
+    }
+    if siblings_working
+        || latest_turn_state != "completed"
+        || creator.claude_cache_review
+        || creator.has_pending_approvals
+        || creator.has_pending_user_input
+        || wake_shell_has_in_flight(&creator)
+    {
+        return Ok(());
+    }
+    let mut pin_source_turn_id = wake.source_turn_id.clone();
+    let mut pin_latest_user_message_at = wake.latest_user_message_at.clone();
+    let mut pin_created_at = wake.created_at.clone();
+    if latest_turn_id != pin_source_turn_id
+        || creator.latest_user_message_at != pin_latest_user_message_at
+    {
+        let turns = list_wake_turns(conn, &wake.thread_id)?;
+        let wake_message_id = gateway_wake_message_id(&wake.operation_id);
+        let wake_already_ran = turns
+            .iter()
+            .any(|turn| turn.pending_message_id.as_deref() == Some(wake_message_id.as_str()));
+        let followed_failed = turns
+            .iter()
+            .find(|turn| turn.turn_id.as_deref() == Some(pin_source_turn_id.as_str()))
+            .is_some_and(|turn| matches!(turn.state.as_str(), "interrupted" | "error"));
+        if wake_already_ran || followed_failed {
+            finish_wake_wave(conn, &wave_ids)?;
+            return Ok(());
+        }
+        pin_source_turn_id = latest_turn_id;
+        pin_latest_user_message_at = creator.latest_user_message_at.clone();
+        pin_created_at = now_iso.to_string();
+        repin_wake(
+            conn,
+            &wake.operation_id,
+            &pin_source_turn_id,
+            pin_latest_user_message_at.as_deref(),
+            &pin_created_at,
+        )?;
+    }
+    let mut child_thread_ids: Vec<String> = Vec::new();
+    for entry in wave {
+        child_thread_ids.extend(parse_wake_id_array(&entry.child_thread_ids_json)?);
+    }
+    child_thread_ids.sort();
+    if wave_ids.len() > 1 {
+        finish_wake_wave(conn, &wave_ids[1..])?;
+    }
+    let command_id = gateway_wake_command_id(&wake.operation_id);
+    let command = gateway_wake_command(
+        wake,
+        &child_thread_ids,
+        &pin_source_turn_id,
+        pin_latest_user_message_at.as_deref(),
+        &pin_created_at,
+    );
+    match dispatch_command(command) {
+        Ok(_) => {
+            finish_wake(conn, &wake.operation_id)?;
+        }
+        Err(error) => {
+            if wake_dispatch_is_terminal(conn, &command_id, &error)? {
+                finish_wake(conn, &wake.operation_id)?;
+            } else {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resume_creators_on(
+    conn: &rusqlite::Connection,
+    now_iso: &str,
+) -> Result<bool, String> {
+    let pending = pending_wakes(conn)?;
+    let had_pending = !pending.is_empty();
+    for wave in waves_by_creator_turn(pending) {
+        let operation_id = wave
+            .first()
+            .map(|entry| entry.operation_id.clone())
+            .unwrap_or_default();
+        if let Err(error) = resume_wake_wave(conn, &wave, now_iso) {
+            eprintln!(
+                "gateway follow-up will retry: operation={operation_id} error={error}"
+            );
+        }
+    }
+    Ok(had_pending)
+}
+
 fn pending_wakes(
     conn: &rusqlite::Connection,
 ) -> Result<Vec<GatewayCompletionWake>, String> {
@@ -6686,7 +7160,6 @@ fn pending_wakes(
     Ok(rows)
 }
 
-#[allow(dead_code)]
 fn finish_wake(conn: &rusqlite::Connection, operation_id: &str) -> Result<(), String> {
     conn.execute(
         "UPDATE agent_gateway_operations SET resume_context_json = NULL \
@@ -6697,7 +7170,6 @@ fn finish_wake(conn: &rusqlite::Connection, operation_id: &str) -> Result<(), St
     .map_err(|error| error.to_string())
 }
 
-#[allow(dead_code)]
 fn repin_wake(
     conn: &rusqlite::Connection,
     operation_id: &str,
@@ -7144,7 +7616,10 @@ pub(crate) fn deliver_gateway_completions() -> Result<bool, String> {
     let conn = crate::orchestration_engine::open_state_rw().map_err(|error| error.0)?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|error| error.to_string())?;
-    record_completions_on(&conn, &crate::todo::iso_now_ms())
+    let now_iso = crate::todo::iso_now_ms();
+    let had_pending_completions = record_completions_on(&conn, &now_iso)?;
+    let had_pending_wakes = resume_creators_on(&conn, &now_iso)?;
+    Ok(had_pending_completions || had_pending_wakes)
 }
 
 pub(crate) fn spawn_completion_delivery_loop() {
@@ -13627,6 +14102,620 @@ mod gateway_command_parity_tests {
         save_result(&conn, "read", &json!({"summary": "read result"}).to_string()).unwrap();
         mark_read_by_creator(&conn, "creator", &["read".to_string()], true).unwrap();
         assert_eq!(consumed("read"), 1);
+    }
+
+    fn insert_wave_operation_children(
+        conn: &rusqlite::Connection,
+        operation_id: &str,
+        creator: &str,
+        caller_turn: &str,
+        children: &[(&str, bool)],
+        resume_context: Option<&Value>,
+        created_at: &str,
+    ) {
+        let plan_json = Value::Array(
+            children
+                .iter()
+                .map(|(child, _)| {
+                    json!({
+                        "notifyCreatorOnComplete": true,
+                        "ids": {
+                            "threadId": child,
+                            "messageId": format!("{child}:initial"),
+                        },
+                    })
+                })
+                .collect(),
+        )
+        .to_string();
+        conn.execute(
+            "INSERT INTO agent_gateway_operations \
+             (operation_id, caller_thread_id, caller_turn_id, operation_kind, request_id, \
+              fingerprint, requested_count, plan_json, status, result_json, resume_context_json, \
+              created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'create_threads', ?1, ?1, ?4, ?5, 'completed', '{}', ?6, ?7, ?7)",
+            params![
+                operation_id,
+                creator,
+                caller_turn,
+                children.len() as i64,
+                plan_json,
+                resume_context.map(Value::to_string),
+                created_at,
+            ],
+        )
+        .unwrap();
+        for (child, finished) in children {
+            insert_completion_row(conn, child, creator, &format!("{child}:initial"), created_at);
+            if *finished {
+                save_result(
+                    conn,
+                    child,
+                    &json!({"completedAt": created_at, "summary": format!("result of {child}")})
+                        .to_string(),
+                )
+                .unwrap();
+                mark_delivered(conn, child, true).unwrap();
+            }
+        }
+    }
+
+    fn wake_resume_context(
+        provider: &str,
+        runtime_mode: &str,
+        latest_user_message_at: &str,
+    ) -> Value {
+        json!({
+            "provider": provider,
+            "runtimeMode": runtime_mode,
+            "latestUserMessageAt": latest_user_message_at,
+        })
+    }
+
+    fn insert_wake_creator(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        runtime_mode: &str,
+        provider: &str,
+        latest_user_message_at: &str,
+    ) {
+        insert_thread(conn, thread_id, "missing-project", runtime_mode, "default");
+        conn.execute(
+            "UPDATE projection_threads SET latest_user_message_at = ?2, \
+             model_selection_json = ?3 WHERE thread_id = ?1",
+            params![
+                thread_id,
+                latest_user_message_at,
+                json!({"provider": provider, "model": "fixture-model"}).to_string(),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_wake_turn(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        turn_id: &str,
+        pending_message_id: Option<&str>,
+        state: &str,
+        requested_at: &str,
+    ) {
+        let completed_at = (state != "running").then_some(requested_at);
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, state, requested_at, completed_at, \
+              checkpoint_files_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]')",
+            params![
+                thread_id,
+                turn_id,
+                pending_message_id,
+                state,
+                requested_at,
+                completed_at,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn sample_wake(operation_id: &str, thread_id: &str, caller_turn_id: &str) -> GatewayCompletionWake {
+        GatewayCompletionWake {
+            operation_id: operation_id.to_string(),
+            thread_id: thread_id.to_string(),
+            source_turn_id: caller_turn_id.to_string(),
+            provider: Some("codex".into()),
+            instance_id: None,
+            runtime_mode: Some("approval-required".into()),
+            latest_user_message_at: Some("2026-09-20T10:00:00.000Z".into()),
+            child_thread_ids_json: "[]".into(),
+            created_at: "2026-09-20T10:00:00.000Z".into(),
+            all_consumed: 0,
+            caller_turn_id: Some(caller_turn_id.to_string()),
+            unfinished_sibling_child_ids_json: "[]".into(),
+        }
+    }
+
+    fn wake_messages(events: &[(String, Value, String, Option<String>)]) -> Vec<&(String, Value, String, Option<String>)> {
+        events
+            .iter()
+            .filter(|(event_type, payload, _, _)| {
+                event_type == "thread.message-sent"
+                    && payload.get("role").and_then(Value::as_str) == Some("user")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gateway_wake_treats_invariant_rejected_and_collision_as_terminal() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_command_receipts (command_id TEXT, status TEXT);",
+        )
+        .unwrap();
+        assert!(wake_dispatch_is_terminal(
+            &conn,
+            "cmd-invariant",
+            "The delegated wave no longer owns an idle creator thread."
+        )
+        .unwrap());
+        assert!(wake_dispatch_is_terminal(
+            &conn,
+            "cmd-collision",
+            "The command ID is already bound to different command content."
+        )
+        .unwrap());
+        assert!(wake_dispatch_is_terminal(
+            &conn,
+            "cmd-legacy",
+            "The stored receipt predates verifiable command fingerprints; retry with a new command ID."
+        )
+        .unwrap());
+        assert!(
+            !wake_dispatch_is_terminal(&conn, "cmd-invariant", "transient database error").unwrap()
+        );
+        conn.execute(
+            "INSERT INTO orchestration_command_receipts VALUES ('cmd-rejected', 'rejected')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            wake_dispatch_is_terminal(&conn, "cmd-rejected", "stored rejection detail").unwrap()
+        );
+        assert!(
+            wake_dispatch_is_terminal(&conn, "cmd-other", "stored rejection detail").unwrap() == false
+        );
+    }
+
+    #[test]
+    fn gateway_wake_waves_group_by_creator_turn_and_dispatch_one_command() {
+        let waves = waves_by_creator_turn(vec![
+            sample_wake("wave-1", "creator", "turn-1"),
+            sample_wake("wave-2", "creator", "turn-1"),
+            sample_wake("wave-3", "creator", "turn-2"),
+            sample_wake("wave-4", "other", "turn-1"),
+        ]);
+        assert_eq!(waves.len(), 3);
+        assert_eq!(
+            waves[0]
+                .iter()
+                .map(|wake| wake.operation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wave-1", "wave-2"]
+        );
+        assert_eq!(waves[1][0].operation_id, "wave-3");
+        assert_eq!(waves[2][0].operation_id, "wave-4");
+
+        let state = TestState::new("wake-grouping");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        insert_wake_creator(&conn, "creator", "approval-required", "codex", now);
+        insert_wake_turn(&conn, "creator", "source-turn", Some("human-message"), "completed", now);
+        let context = wake_resume_context("codex", "approval-required", now);
+        insert_wave_operation_children(
+            &conn,
+            "wave-b",
+            "creator",
+            "source-turn",
+            &[("child-b", true)],
+            Some(&context),
+            now,
+        );
+        insert_wave_operation_children(
+            &conn,
+            "wave-a",
+            "creator",
+            "source-turn",
+            &[("child-a", true)],
+            Some(&context),
+            now,
+        );
+
+        assert!(resume_creators_on(&conn, "2026-09-20T10:01:00.000Z").unwrap());
+        assert!(pending_wakes(&conn).unwrap().is_empty());
+        let events = thread_events(&conn, "creator");
+        let messages = wake_messages(&events);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].1["messageId"], json!("gateway-wake:wave-a:message"));
+        assert_eq!(
+            messages[0].1["text"],
+            json!(
+                "The delegated wave reached a terminal state. Its initial results follow as reference data; read any that are missing or truncated with synara_read_thread, then continue the original task: child-a, child-b."
+            )
+        );
+        assert_eq!(messages[0].1["dispatchOrigin"], json!("agent"));
+        assert_eq!(messages[0].1["dispatchMode"], json!("queue"));
+        let turn_requests = events
+            .iter()
+            .filter(|(event_type, _, _, _)| event_type == "thread.turn-start-requested")
+            .count();
+        assert_eq!(turn_requests, 1);
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM orchestration_command_receipts WHERE command_id = ?1",
+                ["gateway-wake:wave-a"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "accepted");
+        assert!(pending_wakes(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn gateway_wake_command_matches_upstream_shape() {
+        let mut wake = sample_wake("wave-shape", "creator", "source-turn");
+        wake.instance_id = Some("codex_work".into());
+        let command = gateway_wake_command(
+            &wake,
+            &["child-a".to_string(), "child-b".to_string()],
+            "newer-turn",
+            Some("2026-09-20T10:05:00.000Z"),
+            "2026-09-20T10:06:00.000Z",
+        );
+        assert_eq!(command["type"], json!("thread.turn.start"));
+        assert_eq!(command["commandId"], json!("gateway-wake:wave-shape"));
+        assert_eq!(command["dispatchOrigin"], json!("agent"));
+        assert_eq!(command["dispatchMode"], json!("queue"));
+        assert_eq!(command["runtimeMode"], json!("approval-required"));
+        assert_eq!(command["interactionMode"], json!("default"));
+        assert_eq!(command["createdAt"], json!("2026-09-20T10:06:00.000Z"));
+        assert_eq!(
+            command["gatewayCompletionPrecondition"],
+            json!({
+                "sourceTurnId": "newer-turn",
+                "provider": "codex",
+                "instanceId": "codex_work",
+                "runtimeMode": "approval-required",
+                "latestUserMessageAt": "2026-09-20T10:05:00.000Z",
+            })
+        );
+        assert_eq!(command["message"]["messageId"], json!("gateway-wake:wave-shape:message"));
+        assert_eq!(command["message"]["role"], json!("user"));
+        assert_eq!(command["message"]["attachments"], json!([]));
+        assert_eq!(
+            command["message"]["text"],
+            json!(
+                "The delegated wave reached a terminal state. Its initial results follow as reference data; read any that are missing or truncated with synara_read_thread, then continue the original task: child-a, child-b."
+            )
+        );
+
+        let mut no_instance = wake.clone();
+        no_instance.instance_id = None;
+        let plain = gateway_wake_command(
+            &no_instance,
+            &["child-a".to_string()],
+            "source-turn",
+            None,
+            "2026-09-20T10:00:00.000Z",
+        );
+        assert!(plain["gatewayCompletionPrecondition"]
+            .get("instanceId")
+            .is_none());
+        assert_eq!(
+            plain["gatewayCompletionPrecondition"]["latestUserMessageAt"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn gateway_wake_finishes_consumed_and_mismatched_waves_without_resuming() {
+        let state = TestState::new("wake-finish-conditions");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        let cases: Vec<(&str, &str, &str, Value, bool)> = vec![
+            (
+                "consumed",
+                "codex",
+                "approval-required",
+                wake_resume_context("codex", "approval-required", now),
+                true,
+            ),
+            (
+                "provider",
+                "codex",
+                "approval-required",
+                wake_resume_context("claudeAgent", "approval-required", now),
+                false,
+            ),
+            (
+                "runtime",
+                "codex",
+                "approval-required",
+                wake_resume_context("codex", "full-access", now),
+                false,
+            ),
+            (
+                "instance",
+                "codex",
+                "approval-required",
+                {
+                    let mut context = wake_resume_context("codex", "approval-required", now);
+                    context["instanceId"] = json!("other-instance");
+                    context
+                },
+                false,
+            ),
+        ];
+        for (label, provider, runtime_mode, context, consumed) in cases {
+            let creator = format!("creator-{label}");
+            let wave = format!("wave-{label}");
+            let child = format!("child-{label}");
+            insert_wake_creator(&conn, &creator, runtime_mode, provider, now);
+            insert_wake_turn(
+                &conn,
+                &creator,
+                &format!("{label}-turn"),
+                Some("human"),
+                "completed",
+                now,
+            );
+            insert_wave_operation_children(
+                &conn,
+                &wave,
+                &creator,
+                &format!("{label}-turn"),
+                &[(&child, true)],
+                Some(&context),
+                now,
+            );
+            if consumed {
+                mark_read_by_creator(&conn, &creator, &[child], true).unwrap();
+            }
+            assert!(resume_creators_on(&conn, "2026-09-20T10:01:00.000Z").unwrap());
+            assert!(wake_messages(&thread_events(&conn, &creator)).is_empty());
+            let context: Option<String> = conn
+                .query_row(
+                    "SELECT resume_context_json FROM agent_gateway_operations WHERE operation_id = ?1",
+                    [&wave],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(context.is_none(), "case {label} should finish the wake");
+        }
+        assert!(pending_wakes(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn gateway_wake_waits_for_working_sibling_but_not_blocked_sibling() {
+        let state = TestState::new("wake-siblings");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        insert_wake_creator(&conn, "creator", "approval-required", "codex", now);
+        insert_wake_turn(&conn, "creator", "source-turn", Some("human"), "completed", now);
+        let context = wake_resume_context("codex", "approval-required", now);
+        insert_wave_operation_children(
+            &conn,
+            "wave-a",
+            "creator",
+            "source-turn",
+            &[("child-a", true)],
+            Some(&context),
+            now,
+        );
+        insert_wave_operation_children(
+            &conn,
+            "wave-b",
+            "creator",
+            "source-turn",
+            &[("child-b", false)],
+            Some(&context),
+            now,
+        );
+        insert_wake_creator(&conn, "child-b", "approval-required", "codex", now);
+
+        assert!(resume_creators_on(&conn, now).unwrap());
+        assert!(pending_wakes(&conn)
+            .unwrap()
+            .iter()
+            .any(|wake| wake.operation_id == "wave-a"));
+        assert!(thread_events(&conn, "creator")
+            .iter()
+            .all(|(event_type, _, _, _)| event_type != "thread.turn-start-requested"));
+
+        conn.execute(
+            "UPDATE projection_threads SET pending_approval_count = 1 WHERE thread_id = 'child-b'",
+            [],
+        )
+        .unwrap();
+        assert!(resume_creators_on(&conn, now).unwrap());
+        let events = thread_events(&conn, "creator");
+        let messages = wake_messages(&events);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].1["messageId"], json!("gateway-wake:wave-a:message"));
+        assert!(messages[0].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("child-a"));
+        assert!(!messages[0].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("child-b"));
+
+        save_result(
+            &conn,
+            "child-b",
+            &json!({"completedAt": now, "summary": "late result"}).to_string(),
+        )
+        .unwrap();
+        mark_delivered(&conn, "child-b", true).unwrap();
+        conn.execute(
+            "UPDATE projection_thread_sessions SET status = 'stopped', active_turn_id = NULL \
+             WHERE thread_id = 'creator'",
+            [],
+        )
+        .unwrap();
+        assert!(resume_creators_on(&conn, "2026-09-20T10:02:00.000Z").unwrap());
+        let events = thread_events(&conn, "creator");
+        let messages = wake_messages(&events);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].1["messageId"], json!("gateway-wake:wave-b:message"));
+        assert!(messages[1].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("child-b"));
+        assert_ne!(messages[0].1["messageId"], messages[1].1["messageId"]);
+        assert!(pending_wakes(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn gateway_wake_repins_to_newer_turn_and_replays_once() {
+        let state = TestState::new("wake-repin");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        let newer_message_at = "2026-09-20T10:05:00.000Z";
+        let pin_at = "2026-09-20T10:06:00.000Z";
+        insert_wake_creator(&conn, "creator", "approval-required", "codex", newer_message_at);
+        insert_wake_turn(&conn, "creator", "source-turn", Some("human-first"), "completed", now);
+        insert_wake_turn(
+            &conn,
+            "creator",
+            "newer-turn",
+            Some("human-second"),
+            "completed",
+            newer_message_at,
+        );
+        let context = wake_resume_context("codex", "approval-required", now);
+        insert_wave_operation_children(
+            &conn,
+            "wave-repin",
+            "creator",
+            "source-turn",
+            &[("child-1", true)],
+            Some(&context),
+            now,
+        );
+        conn.execute_batch(
+            "CREATE TRIGGER crash_before_finish \
+             BEFORE UPDATE OF resume_context_json ON agent_gateway_operations \
+             WHEN NEW.resume_context_json IS NULL AND OLD.resume_context_json IS NOT NULL \
+             BEGIN SELECT RAISE(ABORT, 'crash before finish'); END;",
+        )
+        .unwrap();
+
+        assert!(resume_creators_on(&conn, pin_at).unwrap());
+        assert_eq!(pending_wakes(&conn).unwrap().len(), 1);
+        let stored_context: String = conn
+            .query_row(
+                "SELECT resume_context_json FROM agent_gateway_operations WHERE operation_id = 'wave-repin'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stored: Value = serde_json::from_str(&stored_context).unwrap();
+        assert_eq!(stored["sourceTurnId"], json!("newer-turn"));
+        assert_eq!(stored["latestUserMessageAt"], json!(newer_message_at));
+        assert_eq!(stored["createdAt"], json!(pin_at));
+
+        let events = thread_events(&conn, "creator");
+        let messages = wake_messages(&events);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].1["messageId"], json!("gateway-wake:wave-repin:message"));
+        assert_eq!(messages[0].1["createdAt"], json!(pin_at));
+        let turn = turn_event(&events);
+        assert_eq!(turn.1["createdAt"], json!(pin_at));
+        assert_eq!(turn.0, "thread.turn-start-requested");
+
+        conn.execute(
+            "UPDATE projection_thread_sessions SET status = 'stopped', active_turn_id = NULL \
+             WHERE thread_id = 'creator'",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("DROP TRIGGER crash_before_finish;").unwrap();
+        assert!(resume_creators_on(&conn, "2026-09-20T10:07:00.000Z").unwrap());
+        assert!(pending_wakes(&conn).unwrap().is_empty());
+        let events_after = thread_events(&conn, "creator");
+        assert_eq!(wake_messages(&events_after).len(), 1);
+        assert_eq!(
+            events_after
+                .iter()
+                .filter(|(event_type, _, _, _)| event_type == "thread.turn-start-requested")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn completion_scan_records_completion_then_resumes_creator() {
+        let state = TestState::new("wake-scan");
+        let conn = state.conn();
+        let now = "2026-09-20T10:00:00.000Z";
+        insert_wake_creator(&conn, "creator", "approval-required", "codex", now);
+        insert_wake_turn(&conn, "creator", "source-turn", Some("human"), "completed", now);
+        insert_wake_creator(&conn, "child-1", "approval-required", "codex", now);
+        let context = wake_resume_context("codex", "approval-required", now);
+        insert_wave_operation_children(
+            &conn,
+            "wave-scan",
+            "creator",
+            "source-turn",
+            &[("child-1", false)],
+            Some(&context),
+            now,
+        );
+        insert_wake_turn(
+            &conn,
+            "child-1",
+            "initial-run",
+            Some("child-1:initial"),
+            "completed",
+            now,
+        );
+        insert_runtime_event(
+            &conn,
+            "evt-scan",
+            "child-1",
+            Some("initial-run"),
+            "turn.completed",
+            r#"{"payload":{"state":"completed"}}"#,
+            now,
+        );
+        ack_runtime_events(&conn);
+        drop(conn);
+
+        assert!(deliver_gateway_completions().unwrap());
+
+        let conn = state.conn();
+        let events = thread_events(&conn, "creator");
+        assert!(events.iter().any(|(_, payload, _, _)| {
+            payload
+                .get("activity")
+                .and_then(|activity| activity.get("kind"))
+                .and_then(Value::as_str)
+                == Some("synara.task.completed")
+        }));
+        let messages = wake_messages(&events);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].1["messageId"], json!("gateway-wake:wave-scan:message"));
+        assert!(messages[0].1["text"].as_str().unwrap().contains("child-1"));
+        assert!(pending_wakes(&conn).unwrap().is_empty());
+        let delivery_state: String = conn
+            .query_row(
+                "SELECT delivery_state FROM agent_gateway_completions WHERE child_thread_id = 'child-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(delivery_state, "delivered");
     }
 
 }
