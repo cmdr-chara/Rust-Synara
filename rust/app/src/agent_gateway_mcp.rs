@@ -3143,6 +3143,111 @@ async fn condition_element_present(
     Ok(condition_element_present_in(&state, condition))
 }
 
+/// Step types one `computer_run` step may name, in upstream `RUN_STEP_FIELDS`
+/// order for the shared types. Upstream refuses an unknown kind whole before
+/// step zero dispatches; Rune only lists the kinds its batch can dispatch.
+const BATCH_STEP_TYPES: &[&str] = &[
+    "click",
+    "move_cursor",
+    "drag",
+    "scroll",
+    "type_text",
+    "press_key",
+    "wait",
+    "activate_window",
+    "launch_app",
+    "write_clipboard",
+    "paste",
+    "set_window_frame",
+    "invoke_menu",
+    "kill_app",
+    "set_window_minimized",
+    "set_app_visibility",
+    "get_state",
+    "verify_state",
+    "zoom",
+    "get_accessibility_tree",
+];
+
+fn batch_step_tool_name(step_type: &str) -> Option<&'static str> {
+    Some(match step_type {
+        "click" => "computer_click",
+        "move_cursor" => "computer_move_cursor",
+        "drag" => "computer_drag",
+        "scroll" => "computer_scroll",
+        "type_text" => "computer_type_text",
+        "press_key" => "computer_press_key",
+        "wait" => "computer_wait",
+        "activate_window" => "computer_activate_window",
+        "launch_app" => "computer_launch_app",
+        "write_clipboard" => "computer_write_clipboard",
+        "paste" => "computer_paste",
+        "set_window_frame" => "computer_set_window_frame",
+        "invoke_menu" => "computer_invoke_menu",
+        "kill_app" => "computer_kill_app",
+        "set_window_minimized" => "computer_set_window_minimized",
+        "set_app_visibility" => "computer_set_app_visibility",
+        "get_state" => "computer_get_state",
+        "verify_state" => "computer_verify_state",
+        "zoom" => "computer_zoom",
+        "get_accessibility_tree" => "computer_get_accessibility_tree",
+        _ => return None,
+    })
+}
+
+/// Upstream `readBooleanArg` over one prepared step.
+fn read_step_bool(step: &Value, name: &str) -> Result<Option<bool>, String> {
+    match step.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("Argument \"{name}\" must be a boolean.")),
+    }
+}
+
+/// Upstream `runStepError`: a failed step reports structured batch data, not a
+/// bare string. Only diagnostics the Rust port already carries are forwarded;
+/// nothing is fabricated for fields the native error does not have.
+fn run_step_error(error: &str) -> Value {
+    if let Ok(parsed) = serde_json::from_str::<Value>(error) {
+        if let Some(object) = parsed.as_object() {
+            if let Some(embedded) = object.get("error").and_then(Value::as_object) {
+                if embedded.contains_key("code") {
+                    let mut out = embedded.clone();
+                    if !out.contains_key("message") {
+                        out.insert("message".to_string(), json!(error));
+                    }
+                    return Value::Object(out);
+                }
+            }
+            if let Some(code) = object.get("error").and_then(Value::as_str) {
+                let mut out = serde_json::Map::new();
+                out.insert("code".to_string(), json!(code));
+                // The port's foreground refusal is a never-dispatched action.
+                if code == "foreground_not_requested" {
+                    out.insert("effect".to_string(), json!("not-dispatched"));
+                }
+                let message = object
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or(error);
+                out.insert("message".to_string(), json!(message));
+                return Value::Object(out);
+            }
+        }
+    }
+    json!({"code": "step_failed", "message": error})
+}
+
+struct PreparedBatchStep {
+    index: usize,
+    step_type: String,
+    tool_name: &'static str,
+    continue_on_error: bool,
+    require_satisfied: bool,
+    if_element: Option<StepCondition>,
+    unless_element: Option<StepCondition>,
+}
+
 async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, String> {
     let steps = args
         .get("steps")
@@ -3154,36 +3259,21 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
     if steps.len() > 100 {
         return Err("a computer batch is limited to 100 steps".into());
     }
-    let continue_on_error = args
+    // The batch-global flag stays honored because the advertised tool schema
+    // still documents it; a step's own continue_on_error wins when present.
+    let global_continue = args
         .get("continue_on_error")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if let Some(thread_id) = thread {
         let needs_foreground = steps.iter().any(|step| {
-            let step_type = step.get("type").and_then(Value::as_str).unwrap_or("");
-            let tool_name = match step_type {
-                "set_app_visibility" => "computer_set_app_visibility",
-                "write_clipboard" => "computer_write_clipboard",
-                "paste" => "computer_paste",
-                "activate_window" => "computer_activate_window",
-                "zoom" => "computer_zoom",
-                "get_accessibility_tree" => "computer_get_accessibility_tree",
-                "invoke_menu" => "computer_invoke_menu",
-                "set_window_minimized" => "computer_set_window_minimized",
-                "set_window_frame" => "computer_set_window_frame",
-                "kill_app" => "computer_kill_app",
-                "verify_state" => "computer_verify_state",
-                "get_state" => "computer_get_state",
-                "move_cursor" => "computer_move_cursor",
-                "drag" => "computer_drag",
-                "click" => "computer_click",
-                "type_text" => "computer_type_text",
-                "press_key" => "computer_press_key",
-                "scroll" => "computer_scroll",
-                "launch_app" => "computer_launch_app",
-                _ => return false,
-            };
-            computer_tool_requires_foreground(tool_name, step)
+            let step_type = step
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            batch_step_tool_name(step_type)
+                .is_some_and(|tool_name| computer_tool_requires_foreground(tool_name, step))
         });
         if needs_foreground {
             let consent =
@@ -3193,28 +3283,82 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
             }
         }
     }
-    // Guards parse before anything dispatches, so a malformed condition is
-    // refused whole rather than after earlier steps already ran.
-    let conditions: Vec<(Option<StepCondition>, Option<StepCondition>)> = steps
-        .iter()
-        .enumerate()
-        .map(|(index, step)| {
-            Ok((
-                step_condition(step, "if_element", index)?,
-                step_condition(step, "unless_element", index)?,
-            ))
-        })
-        .collect::<Result<_, String>>()?;
+    // Whole-batch validation before anything dispatches: a malformed step kind,
+    // condition, or verification constraint is refused rather than run partly.
+    let mut prepared = Vec::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        let Some(object) = step.as_object() else {
+            return Err(format!(
+                "Step {index} must be an object with a \"type\" field."
+            ));
+        };
+        let raw_type = object.get("type");
+        let step_type = match raw_type {
+            None | Some(Value::Null) => {
+                return Err(format!(
+                    "Step {index}: \"type\" must be one of {}.",
+                    BATCH_STEP_TYPES.join(", ")
+                ));
+            }
+            Some(Value::String(text)) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Err("Argument \"type\" must be a non-empty string.".to_string());
+                }
+                trimmed.to_string()
+            }
+            Some(_) => {
+                return Err("Argument \"type\" must be a non-empty string.".to_string());
+            }
+        };
+        let Some(tool_name) = batch_step_tool_name(&step_type) else {
+            return Err(format!(
+                "Step {index}: \"type\" must be one of {}.",
+                BATCH_STEP_TYPES.join(", ")
+            ));
+        };
+        if step_type != "verify_state" && object.contains_key("require_satisfied") {
+            return Err(format!(
+                "Step {index} ({step_type}): unknown field \"require_satisfied\"."
+            ));
+        }
+        let step_continue = read_step_bool(step, "continue_on_error")?;
+        let continue_on_error = step_continue.unwrap_or(global_continue);
+        let require_satisfied = read_step_bool(step, "require_satisfied")?.unwrap_or(false);
+        if require_satisfied
+            && (object.get("if_element").is_some_and(|value| !value.is_null())
+                || object
+                    .get("unless_element")
+                    .is_some_and(|value| !value.is_null())
+                || continue_on_error)
+        {
+            return Err(format!(
+                "Step {index}: require_satisfied needs an unconditional verify_state step that stops on error. Omit if_element, unless_element and continue_on_error:true."
+            ));
+        }
+        let if_element = step_condition(step, "if_element", index)?;
+        let unless_element = step_condition(step, "unless_element", index)?;
+        prepared.push(PreparedBatchStep {
+            index,
+            step_type,
+            tool_name,
+            continue_on_error,
+            require_satisfied,
+            if_element,
+            unless_element,
+        });
+    }
     let mut results = Vec::new();
     let mut stopped = false;
     let mut stopped_reason: Option<&str> = None;
-    for (index, step) in steps.iter().enumerate() {
-        let step_type = step.get("type").and_then(Value::as_str).unwrap_or("");
+    for prepared_step in &prepared {
+        let index = prepared_step.index;
+        let step = &steps[index];
+        let step_type = prepared_step.step_type.as_str();
         // Element conditions evaluate against live state at the moment the
         // step would run. A skipped step satisfied its condition check, not
         // its action, so it reports ok without dispatching anything.
-        let (if_element, unless_element) = &conditions[index];
-        if let Some(condition) = if_element {
+        if let Some(condition) = &prepared_step.if_element {
             if !condition_element_present(condition, thread).await? {
                 results.push(json!({
                     "step": index,
@@ -3226,7 +3370,7 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
                 continue;
             }
         }
-        if let Some(condition) = unless_element {
+        if let Some(condition) = &prepared_step.unless_element {
             if condition_element_present(condition, thread).await? {
                 results.push(json!({
                     "step": index,
@@ -3238,48 +3382,17 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
                 continue;
             }
         }
-        let tool_name = match step_type {
-            "set_app_visibility" => "computer_set_app_visibility",
-            "write_clipboard" => "computer_write_clipboard",
-            "paste" => "computer_paste",
-            "activate_window" => "computer_activate_window",
-            "zoom" => "computer_zoom",
-            "get_accessibility_tree" => "computer_get_accessibility_tree",
-            "invoke_menu" => "computer_invoke_menu",
-            "set_window_minimized" => "computer_set_window_minimized",
-            "set_window_frame" => "computer_set_window_frame",
-            "kill_app" => "computer_kill_app",
-            "verify_state" => "computer_verify_state",
-            "get_state" => "computer_get_state",
-            "move_cursor" => "computer_move_cursor",
-            "drag" => "computer_drag",
-            "click" => "computer_click",
-            "type_text" => "computer_type_text",
-            "press_key" => "computer_press_key",
-            "scroll" => "computer_scroll",
-            "launch_app" => "computer_launch_app",
-            "wait" => "computer_wait",
-            _ => {
-                if continue_on_error {
-                    results.push(json!({"step":index,"type":step_type,"ok":false,"error":"unknown step type"}));
-                    continue;
-                }
-                stopped = true;
-                break;
-            }
-        };
         let mut arguments = step.clone();
         if let Some(object) = arguments.as_object_mut() {
             object.remove("type");
         }
-        match call_simple_tool(tool_name, &arguments, thread).await {
+        match call_simple_tool(prepared_step.tool_name, &arguments, thread).await {
             Ok(value) => {
                 let barrier = (step_type == "wait")
                     .then(|| readiness_failure(&value))
                     .flatten();
-                let require_satisfied =
-                    step.get("require_satisfied").and_then(Value::as_bool) == Some(true);
-                let verification_failed = require_satisfied && !verification_satisfied(&value);
+                let verification_failed =
+                    prepared_step.require_satisfied && !verification_satisfied(&value);
                 let launch_without_window = step_type == "launch_app"
                     && value.get("windowStatus").and_then(Value::as_str)
                         == Some("no_usable_window");
@@ -3317,9 +3430,9 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
                     "step": index,
                     "type": step_type,
                     "ok": false,
-                    "error": error,
+                    "error": run_step_error(&error),
                 }));
-                if step_type == "wait" || !continue_on_error {
+                if !prepared_step.continue_on_error {
                     stopped = true;
                     break;
                 }
@@ -5345,7 +5458,10 @@ mod computer_tool_guidance_tests {
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0]["step"], json!(0));
         assert_eq!(steps[0]["ok"], json!(false));
-        assert_eq!(steps[0]["error"], json!("key delivery failed"));
+        assert_eq!(
+            steps[0]["error"],
+            json!({"code": "step_failed", "message": "key delivery failed"})
+        );
         assert_eq!(steps[1]["step"], json!(1));
         assert_eq!(steps[1]["ok"], json!(true));
     }
@@ -5580,5 +5696,235 @@ mod computer_tool_guidance_tests {
         .unwrap_err();
         assert!(error.contains("if_element"), "unexpected error: {error}");
         assert!(error.contains("label"), "unexpected error: {error}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_rejects_unknown_step_kinds_before_dispatch() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response("computer.pressKey", Err("should not dispatch".into()));
+        let error = computer_batch(
+            &json!({
+                "steps": [
+                    {"type": "press_key", "key": "enter"},
+                    {"type": "levitate"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Step 1"), "unexpected error: {error}");
+        assert!(
+            error.contains("\"type\" must be one of"),
+            "unexpected error: {error}"
+        );
+        assert!(error.contains("click"), "unexpected error: {error}");
+        assert!(!error.contains("should not dispatch"), "a step dispatched: {error}");
+
+        let non_object = computer_batch(&json!({"steps": [42]}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            non_object,
+            "Step 0 must be an object with a \"type\" field."
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_continue_on_error_is_per_step() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response("computer.pressKey", Err("key delivery failed".into()));
+        set_native_test_response(
+            "computer.launchApp",
+            Ok(json!({
+                "computerId": "desktop",
+                "app": "Helium",
+                "windowStatus": "ready",
+                "window": {"id": "cua:1:2"}
+            })),
+        );
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {"type": "press_key", "key": "enter", "continue_on_error": true},
+                    {"type": "launch_app", "app": "Helium"},
+                    {"type": "press_key", "key": "tab"},
+                    {"type": "launch_app", "app": "Helium"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Step 0's per-step flag continues; step 2 has no flag and stops the run.
+        assert_eq!(batch["stopped"], json!(true));
+        assert_eq!(batch["completed"], json!(1));
+        assert!(batch.get("stoppedReason").is_none());
+        let steps = batch["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["step"], json!(0));
+        assert_eq!(steps[0]["ok"], json!(false));
+        assert_eq!(steps[1]["step"], json!(1));
+        assert_eq!(steps[1]["ok"], json!(true));
+        assert_eq!(steps[2]["step"], json!(2));
+        assert_eq!(steps[2]["ok"], json!(false));
+
+        // An explicit per-step false wins over the legacy batch-global flag.
+        let overridden = computer_batch(
+            &json!({
+                "continue_on_error": true,
+                "steps": [
+                    {"type": "press_key", "key": "enter", "continue_on_error": false},
+                    {"type": "launch_app", "app": "Helium"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(overridden["stopped"], json!(true));
+        assert_eq!(overridden["steps"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_maps_step_errors_to_structured_objects() {
+        let _guard = NativeMockGuard::new();
+        let expired = json!({
+            "error": {
+                "code": "approval_expired",
+                "effect": "not-dispatched",
+                "retryable": true,
+                "message": "The approval expired before it was answered."
+            }
+        });
+        set_native_test_response("computer.pressKey", Err(expired.to_string()));
+        let batch = computer_batch(
+            &json!({"steps": [{"type": "press_key", "key": "enter"}]}),
+            None,
+        )
+        .await
+        .unwrap();
+        let steps = batch["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(
+            steps[0]["error"],
+            json!({
+                "code": "approval_expired",
+                "effect": "not-dispatched",
+                "retryable": true,
+                "message": "The approval expired before it was answered."
+            })
+        );
+
+        let foreground = run_step_error(
+            &json!({
+                "error": "foreground_not_requested",
+                "message": "Showing windows on screen was declined."
+            })
+            .to_string(),
+        );
+        assert_eq!(foreground["code"], json!("foreground_not_requested"));
+        assert_eq!(foreground["effect"], json!("not-dispatched"));
+        assert_eq!(
+            foreground["message"],
+            json!("Showing windows on screen was declined.")
+        );
+
+        assert_eq!(
+            run_step_error("plain native failure"),
+            json!({"code": "step_failed", "message": "plain native failure"})
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_enforces_verification_constraints_before_dispatch() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response("computer.pressKey", Err("should not dispatch".into()));
+        let verify = json!({
+            "type": "verify_state",
+            "window_id": "w1",
+            "expect": [{"element": {"selector": {"label_contains": "Ready"}, "exists": true}}],
+            "require_satisfied": true
+        });
+        let cases = vec![
+            (
+                json!([
+                    {"type": "press_key", "key": "enter"},
+                    {"type": "click", "require_satisfied": true}
+                ]),
+                "Step 1 (click): unknown field \"require_satisfied\".",
+            ),
+            (
+                json!([
+                    {"type": "press_key", "key": "enter"},
+                    {
+                        "type": "verify_state",
+                        "window_id": "w1",
+                        "expect": [{"element": {"selector": {"label_contains": "Ready"}, "exists": true}}],
+                        "require_satisfied": true,
+                        "if_element": {"label": "Ready"}
+                    }
+                ]),
+                "Step 1: require_satisfied needs an unconditional verify_state step that stops on error. Omit if_element, unless_element and continue_on_error:true.",
+            ),
+            (
+                json!([
+                    {"type": "press_key", "key": "enter"},
+                    {
+                        "type": "verify_state",
+                        "window_id": "w1",
+                        "expect": [{"element": {"selector": {"label_contains": "Ready"}, "exists": true}}],
+                        "require_satisfied": true,
+                        "unless_element": {"label": "Ready"}
+                    }
+                ]),
+                "Step 1: require_satisfied needs an unconditional verify_state step that stops on error. Omit if_element, unless_element and continue_on_error:true.",
+            ),
+            (
+                json!([
+                    {"type": "press_key", "key": "enter"},
+                    {
+                        "type": "verify_state",
+                        "window_id": "w1",
+                        "expect": [{"element": {"selector": {"label_contains": "Ready"}, "exists": true}}],
+                        "require_satisfied": true,
+                        "continue_on_error": true
+                    }
+                ]),
+                "Step 1: require_satisfied needs an unconditional verify_state step that stops on error. Omit if_element, unless_element and continue_on_error:true.",
+            ),
+            (
+                json!([
+                    {"type": "press_key", "key": "enter"},
+                    { "type": "verify_state", "require_satisfied": "true" }
+                ]),
+                "Argument \"require_satisfied\" must be a boolean.",
+            ),
+            (
+                json!([
+                    {"type": "press_key", "key": "enter"},
+                    { "type": "press_key", "key": "tab", "continue_on_error": "yes" }
+                ]),
+                "Argument \"continue_on_error\" must be a boolean.",
+            ),
+        ];
+        for (steps, expected) in cases {
+            let error = computer_batch(&json!({"steps": steps}), None)
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+            assert!(!error.contains("should not dispatch"));
+        }
+
+        // The legacy global flag also makes a required verification non-stopping,
+        // so it is refused before any step runs.
+        let global_error = computer_batch(
+            &json!({"continue_on_error": true, "steps": [verify]}),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(global_error.starts_with("Step 0: require_satisfied needs"), "unexpected error: {global_error}");
     }
 }
