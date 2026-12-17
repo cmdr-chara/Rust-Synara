@@ -3238,6 +3238,561 @@ fn run_step_error(error: &str) -> Value {
     json!({"code": "step_failed", "message": error})
 }
 
+/// Roles that can be acted on semantically, in the same two desktop
+/// vocabularies upstream lists. Static text is absent on purpose.
+const ACTIONABLE_ROLES: &[&str] = &[
+    "AXButton",
+    "AXCheckBox",
+    "AXRadioButton",
+    "AXPopUpButton",
+    "AXComboBox",
+    "AXTextField",
+    "AXTextArea",
+    "AXSearchField",
+    "AXSecureTextField",
+    "AXLink",
+    "AXMenuBarItem",
+    "AXMenuItem",
+    "AXSlider",
+    "AXIncrementor",
+    "AXTab",
+    "AXSwitch",
+    "push button",
+    "button",
+    "toggle button",
+    "entry",
+    "text field",
+    "text-field",
+    "search field",
+    "check box",
+    "radio button",
+    "combo box",
+    "list box",
+    "switch",
+    "slider",
+    "spin button",
+    "link",
+    "page tab",
+    "menu item",
+    "check menu item",
+    "radio menu item",
+];
+
+/// Longest element list one digest carries, and the longest wire text fields.
+const ELEMENT_DIGEST_MAX_LENGTH: usize = 60;
+const ELEMENT_LABEL_MAX_LENGTH: usize = 80;
+const ELEMENT_VALUE_MAX_LENGTH: usize = 40;
+const MAX_ELEMENT_REFS: usize = 512;
+const MAX_ELEMENT_DIGESTS: usize = 64;
+
+#[derive(Clone)]
+struct ActionableElementRef {
+    label: String,
+    role: String,
+    window_id: String,
+    ordinal: usize,
+}
+
+#[derive(Clone)]
+struct ActionableElements {
+    items: Vec<Value>,
+    ref_index: Vec<ActionableElementRef>,
+    complete: bool,
+    source_incomplete: bool,
+    omitted: usize,
+}
+
+#[derive(Default)]
+struct ElementRefTable {
+    next: u64,
+    by_key: HashMap<String, u64>,
+    entries: HashMap<u64, ActionableElementRef>,
+}
+
+struct ElementDigestEntry {
+    key: String,
+    elements: ActionableElements,
+}
+
+struct ComputerElementState {
+    tables: HashMap<String, ElementRefTable>,
+    digests: Vec<ElementDigestEntry>,
+}
+
+fn computer_element_state() -> &'static std::sync::Mutex<ComputerElementState> {
+    static STATE: OnceLock<std::sync::Mutex<ComputerElementState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::Mutex::new(ComputerElementState {
+            tables: HashMap::new(),
+            digests: Vec::new(),
+        })
+    })
+}
+
+thread_local! {
+    static ANONYMOUS_ELEMENT_SCOPE: std::cell::RefCell<Option<String>> =
+        std::cell::RefCell::new(None);
+}
+
+fn next_anonymous_scope() -> u64 {
+    static NEXT: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+    NEXT.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Element refs are thread-scoped upstream. Callers without a thread share a
+/// per-OS-thread scope so tests stay isolated while one call sequence stays
+/// stable.
+fn element_scope_key(thread: Option<&str>) -> String {
+    match thread {
+        Some(thread_id) => format!("thread:{thread_id}"),
+        None => ANONYMOUS_ELEMENT_SCOPE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            slot.get_or_insert_with(|| format!("anon:{}", next_anonymous_scope()))
+                .clone()
+        }),
+    }
+}
+
+fn digest_scope_key(scope_key: &str, window_id: Option<&str>, label_contains: Option<&str>) -> String {
+    serde_json::to_string(&json!([scope_key, window_id, label_contains])).unwrap_or_default()
+}
+
+fn element_ref_key(id: &ActionableElementRef) -> String {
+    serde_json::to_string(&json!([
+        id.window_id,
+        id.role,
+        id.label,
+        ["ordinal", id.ordinal]
+    ]))
+    .unwrap_or_default()
+}
+
+fn clamp_text_to_length(text: &str, max_length: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() <= max_length {
+        return text.to_string();
+    }
+    let marker = "…";
+    let marker_len = marker.encode_utf16().count();
+    let mut cut = max_length.saturating_sub(marker_len);
+    if cut > 0 && (0xd800..=0xdbff).contains(&units[cut - 1]) {
+        cut -= 1;
+    }
+    let kept = String::from_utf16_lossy(&units[..cut.min(units.len())]);
+    format!("{kept}{marker}")
+}
+
+fn actionable_elements(root: &Value, window_id: Option<&str>) -> ActionableElements {
+    fn walk(
+        node: &Value,
+        window_id: Option<&str>,
+        ordinals: &mut HashMap<String, usize>,
+        items: &mut Vec<Value>,
+        ref_index: &mut Vec<ActionableElementRef>,
+        omitted: &mut usize,
+        source_incomplete: &mut bool,
+    ) {
+        if node.get("truncated").and_then(Value::as_bool) == Some(true) {
+            *source_incomplete = true;
+        }
+        let role = node.get("role").and_then(Value::as_str).unwrap_or("");
+        let label = condition_node_label(node);
+        let node_window = node.get("windowId").and_then(Value::as_str);
+        let on_screen = node.get("onScreen").and_then(Value::as_bool) == Some(true);
+        let collectible = ACTIONABLE_ROLES.contains(&role)
+            && on_screen
+            && node_window.is_some()
+            && !label.is_empty()
+            && window_id.is_none_or(|wanted| node_window == Some(wanted));
+        if collectible {
+            let node_window = node_window.unwrap_or_default();
+            let identity = serde_json::to_string(&json!([
+                node_window,
+                role,
+                normalize_label_spaces(label)
+            ]))
+            .unwrap_or_default();
+            let ordinal = *ordinals.get(&identity).unwrap_or(&0);
+            ordinals.insert(identity, ordinal + 1);
+            if items.len() < ELEMENT_DIGEST_MAX_LENGTH {
+                ref_index.push(ActionableElementRef {
+                    label: label.to_string(),
+                    role: role.to_string(),
+                    window_id: node_window.to_string(),
+                    ordinal,
+                });
+                let mut item = serde_json::Map::new();
+                item.insert("ref".into(), json!(items.len()));
+                item.insert("role".into(), json!(role));
+                item.insert(
+                    "label".into(),
+                    json!(clamp_text_to_length(label, ELEMENT_LABEL_MAX_LENGTH)),
+                );
+                if let Some(value) = node.get("value").and_then(Value::as_str) {
+                    item.insert(
+                        "value".into(),
+                        json!(clamp_text_to_length(value, ELEMENT_VALUE_MAX_LENGTH)),
+                    );
+                }
+                item.insert("windowId".into(), json!(node_window));
+                items.push(Value::Object(item));
+            } else {
+                *omitted += 1;
+            }
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                walk(
+                    child,
+                    window_id,
+                    ordinals,
+                    items,
+                    ref_index,
+                    omitted,
+                    source_incomplete,
+                );
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut ref_index = Vec::new();
+    let mut ordinals = HashMap::new();
+    let mut omitted = 0;
+    let mut source_incomplete = false;
+    walk(
+        root,
+        window_id,
+        &mut ordinals,
+        &mut items,
+        &mut ref_index,
+        &mut omitted,
+        &mut source_incomplete,
+    );
+    let complete = omitted == 0 && !source_incomplete;
+    ActionableElements {
+        items,
+        ref_index,
+        complete,
+        source_incomplete,
+        omitted,
+    }
+}
+
+fn sync_element_refs(scope_key: &str, mut elements: ActionableElements) -> ActionableElements {
+    let mut state = computer_element_state()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let table = state.tables.entry(scope_key.to_string()).or_default();
+    // Clear before stamping so every ref in the returned listing resolves.
+    // next stays monotonic across bounded eviction: old refs then miss loudly
+    // rather than retargeting a new element.
+    if table.entries.len() + elements.items.len() > MAX_ELEMENT_REFS {
+        table.by_key.clear();
+        table.entries.clear();
+    }
+    for index in 0..elements.items.len() {
+        let Some(id) = elements.ref_index.get(index).cloned() else {
+            continue;
+        };
+        let key = element_ref_key(&id);
+        let reference = match table.by_key.get(&key) {
+            Some(existing) => *existing,
+            None => {
+                let minted = table.next;
+                table.next += 1;
+                table.by_key.insert(key, minted);
+                table.entries.insert(minted, id);
+                minted
+            }
+        };
+        if let Some(object) = elements.items[index].as_object_mut() {
+            object.insert("ref".into(), json!(reference));
+        }
+    }
+    elements
+}
+
+fn remember_element_digest(
+    scope_key: &str,
+    digest_key: String,
+    elements: ActionableElements,
+) -> ActionableElements {
+    let stable = sync_element_refs(scope_key, elements);
+    let mut state = computer_element_state()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(index) = state
+        .digests
+        .iter()
+        .position(|entry| entry.key == digest_key)
+    {
+        state.digests.remove(index);
+    }
+    state.digests.push(ElementDigestEntry {
+        key: digest_key,
+        elements: stable.clone(),
+    });
+    while state.digests.len() > MAX_ELEMENT_DIGESTS {
+        state.digests.remove(0);
+    }
+    stable
+}
+
+fn stored_element_digest(digest_key: &str) -> Option<ActionableElements> {
+    let state = computer_element_state()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state
+        .digests
+        .iter()
+        .rev()
+        .find(|entry| entry.key == digest_key)
+        .map(|entry| entry.elements.clone())
+}
+
+#[cfg(test)]
+fn reset_anonymous_computer_element_scope() {
+    let previous = ANONYMOUS_ELEMENT_SCOPE.with(|slot| slot.borrow_mut().take());
+    let Some(scope_key) = previous else {
+        return;
+    };
+    let mut state = computer_element_state()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.tables.remove(&scope_key);
+    state
+        .digests
+        .retain(|entry| !entry.key.contains(&format!("\"{scope_key}\"")));
+}
+
+fn uniform_element_window_id(items: &[&Value]) -> Option<String> {
+    let first = items.first()?.get("windowId").and_then(Value::as_str)?;
+    items
+        .iter()
+        .all(|item| item.get("windowId").and_then(Value::as_str) == Some(first))
+        .then(|| first.to_string())
+}
+
+fn hoist_element_window_id(items: Vec<Value>) -> (Vec<Value>, Option<String>) {
+    let refs: Vec<&Value> = items.iter().collect();
+    let Some(window_id) = uniform_element_window_id(&refs) else {
+        return (items, None);
+    };
+    let stripped = items
+        .into_iter()
+        .map(|mut item| {
+            if let Some(object) = item.as_object_mut() {
+                object.remove("windowId");
+            }
+            item
+        })
+        .collect();
+    (stripped, Some(window_id))
+}
+
+fn group_actionable(items: &[Value]) -> Vec<(String, Vec<Value>)> {
+    let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+    for item in items {
+        let key = serde_json::to_string(&json!([
+            item.get("windowId").cloned().unwrap_or(Value::Null),
+            item.get("role").cloned().unwrap_or(Value::Null),
+            item.get("label").cloned().unwrap_or(Value::Null),
+        ]))
+        .unwrap_or_default();
+        if let Some((_, bucket)) = groups.iter_mut().find(|(existing, _)| *existing == key) {
+            bucket.push(item.clone());
+        } else {
+            groups.push((key, vec![item.clone()]));
+        }
+    }
+    groups
+}
+
+fn diff_actionable_elements(
+    before: &[Value],
+    after: &[Value],
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let old_groups = group_actionable(before);
+    let mut new_groups = group_actionable(after);
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut changed = Vec::new();
+    for (key, previous) in old_groups {
+        let Some(position) = new_groups
+            .iter()
+            .position(|(existing, _)| *existing == key)
+        else {
+            removed.extend(previous);
+            continue;
+        };
+        let (_, current) = new_groups.remove(position);
+        let overlap = previous.len().min(current.len());
+        for index in 0..overlap {
+            let previous_item = &previous[index];
+            let current_item = &current[index];
+            let previous_value = previous_item.get("value");
+            let current_value = current_item.get("value");
+            if previous_value != current_value {
+                let mut entry = serde_json::Map::new();
+                entry.insert(
+                    "ref".into(),
+                    current_item.get("ref").cloned().unwrap_or(Value::Null),
+                );
+                entry.insert(
+                    "role".into(),
+                    current_item.get("role").cloned().unwrap_or(Value::Null),
+                );
+                entry.insert(
+                    "label".into(),
+                    current_item.get("label").cloned().unwrap_or(Value::Null),
+                );
+                entry.insert(
+                    "windowId".into(),
+                    current_item
+                        .get("windowId")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+                if let Some(was) = previous_value {
+                    entry.insert("was".into(), was.clone());
+                }
+                if let Some(value) = current_value {
+                    entry.insert("value".into(), value.clone());
+                }
+                changed.push(Value::Object(entry));
+            }
+        }
+        removed.extend(previous.into_iter().skip(overlap));
+        added.extend(current.into_iter().skip(overlap));
+    }
+    for (_, current) in new_groups {
+        added.extend(current);
+    }
+    (added, removed, changed)
+}
+
+fn strip_element_key(items: Vec<Value>, key: &str) -> Vec<Value> {
+    items
+        .into_iter()
+        .map(|mut item| {
+            if let Some(object) = item.as_object_mut() {
+                object.remove(key);
+            }
+            item
+        })
+        .collect()
+}
+
+fn element_change_fields(
+    before: &ActionableElements,
+    stable: &ActionableElements,
+    limit: usize,
+) -> serde_json::Map<String, Value> {
+    let (added, removed, changed) =
+        diff_actionable_elements(&before.items, &stable.items);
+    let mut remaining = limit;
+    let take = |items: Vec<Value>, remaining: &mut usize| {
+        let count = (*remaining).min(items.len());
+        *remaining -= count;
+        items.into_iter().take(count).collect::<Vec<_>>()
+    };
+    let added_taken = take(added.clone(), &mut remaining);
+    let removed_taken = strip_element_key(take(removed.clone(), &mut remaining), "ref");
+    let changed_taken = take(changed.clone(), &mut remaining);
+    let omitted = added.len() + removed.len() + changed.len()
+        - added_taken.len()
+        - removed_taken.len()
+        - changed_taken.len();
+    let mut all_changes: Vec<&Value> = Vec::new();
+    all_changes.extend(added.iter());
+    all_changes.extend(changed.iter());
+    all_changes.extend(removed.iter());
+    let element_window_id = uniform_element_window_id(&all_changes);
+    let (added_wire, removed_wire, changed_wire) = match &element_window_id {
+        Some(_) => (
+            strip_element_key(added_taken, "windowId"),
+            strip_element_key(removed_taken, "windowId"),
+            strip_element_key(changed_taken, "windowId"),
+        ),
+        None => (added_taken, removed_taken, changed_taken),
+    };
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "elementChanges".into(),
+        json!({
+            "added": added_wire,
+            "removed": removed_wire,
+            "changed": changed_wire,
+        }),
+    );
+    if omitted > 0 {
+        fields.insert("elementChangesOmitted".into(), json!(omitted));
+    }
+    if let Some(window_id) = element_window_id {
+        fields.insert("elementWindowId".into(), json!(window_id));
+    }
+    if !before.complete || !stable.complete {
+        fields.insert("elementChangesIncomplete".into(), json!(true));
+    }
+    fields
+}
+
+async fn closing_state_fields(
+    thread: Option<&str>,
+    last_window_id: Option<&str>,
+) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    let state = match read_state(last_window_id, thread).await {
+        Ok(state) => state,
+        Err(error) => {
+            fields.insert("stateError".into(), json!(error));
+            return fields;
+        }
+    };
+    let root = state
+        .get("root")
+        .filter(|value| !value.is_null())
+        .cloned();
+    let mut rest = state.as_object().cloned().unwrap_or_default();
+    rest.remove("text");
+    rest.remove("root");
+    rest.remove("screenshot");
+    let scope_key = element_scope_key(thread);
+    let digest_key = digest_scope_key(&scope_key, last_window_id, None);
+    let elements = root.map(|root| actionable_elements(&root, last_window_id));
+    let before = if last_window_id.is_some() && elements.is_some() {
+        stored_element_digest(&digest_key)
+    } else {
+        None
+    };
+    let stable = elements.map(|elements| remember_element_digest(&scope_key, digest_key, elements));
+    if let Some(stable) = &stable {
+        if last_window_id.is_some()
+            && let Some(before) = &before
+        {
+            for (key, value) in element_change_fields(before, stable, 40) {
+                fields.insert(key, value);
+            }
+        }
+        let (wire_items, wire_window_id) = hoist_element_window_id(stable.items.clone());
+        rest.insert("elements".into(), json!(wire_items));
+        if let Some(window_id) = wire_window_id {
+            rest.insert("elementWindowId".into(), json!(window_id));
+        }
+        if stable.source_incomplete {
+            rest.insert("elementsSourceIncomplete".into(), json!(true));
+        }
+        if !stable.complete {
+            rest.insert("elementsTruncated".into(), json!(true));
+            rest.insert("elementsOmitted".into(), json!(stable.omitted));
+        }
+    }
+    fields.insert("state".into(), Value::Object(rest));
+    fields
+}
+
 struct PreparedBatchStep {
     index: usize,
     step_type: String,
@@ -3351,6 +3906,7 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
     let mut results = Vec::new();
     let mut stopped = false;
     let mut stopped_reason: Option<&str> = None;
+    let mut last_window_id: Option<String> = None;
     for prepared_step in &prepared {
         let index = prepared_step.index;
         let step = &steps[index];
@@ -3388,6 +3944,11 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
         }
         match call_simple_tool(prepared_step.tool_name, &arguments, thread).await {
             Ok(value) => {
+                // The window the last successful step touched scopes the
+                // closing state read.
+                if let Some(window_id) = value.get("windowId").and_then(Value::as_str) {
+                    last_window_id = Some(window_id.to_string());
+                }
                 let barrier = (step_type == "wait")
                     .then(|| readiness_failure(&value))
                     .flatten();
@@ -3439,6 +4000,7 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
             }
         }
     }
+    let closing_fields = closing_state_fields(thread, last_window_id.as_deref()).await;
     let completed = results
         .iter()
         .filter(|entry| {
@@ -3451,6 +4013,7 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
         .filter(|entry| entry.get("skipped").and_then(Value::as_bool) == Some(true))
         .count();
     let mut payload = json!({
+        "computerId": crate::computer_native::COMPUTER_ID,
         "steps": results,
         "completed": completed,
         "stopped": stopped,
@@ -3460,6 +4023,11 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
     }
     if let Some(reason) = stopped_reason {
         payload["stoppedReason"] = json!(reason);
+    }
+    if let Value::Object(map) = &mut payload {
+        for (key, value) in closing_fields {
+            map.insert(key, value);
+        }
     }
     Ok(payload)
 }
@@ -3637,11 +4205,15 @@ fn computer_help(args: &Value) -> Result<Value, String> {
 }
 
 async fn read_state(window_id: Option<&str>, thread: Option<&str>) -> Result<Value, String> {
-    native_call_scoped(
-        "computer.getState",
-        &json!({"windowId": window_id, "includeText": false, "includeScreenshot": false}),
-        thread,
-    )
+    let mut payload = json!({
+        "includeTree": true,
+        "includeText": false,
+        "includeScreenshot": false,
+    });
+    if let Some(window_id) = window_id {
+        payload["windowId"] = json!(window_id);
+    }
+    native_call_scoped("computer.getState", &payload, thread)
 }
 
 fn truncated_branch(node: &Value) -> bool {
@@ -5131,12 +5703,14 @@ mod computer_tool_guidance_tests {
     impl NativeMockGuard {
         fn new() -> Self {
             clear_native_test_responses();
+            reset_anonymous_computer_element_scope();
             Self
         }
     }
     impl Drop for NativeMockGuard {
         fn drop(&mut self) {
             clear_native_test_responses();
+            reset_anonymous_computer_element_scope();
         }
     }
 
@@ -5926,5 +6500,472 @@ mod computer_tool_guidance_tests {
         .await
         .unwrap_err();
         assert!(global_error.starts_with("Step 0: require_satisfied needs"), "unexpected error: {global_error}");
+    }
+
+    fn closing_state_tree() -> Value {
+        json!({
+            "computerId": "desktop",
+            "windows": [{"id": "w1"}, {"id": "w2"}],
+            "screenSize": {"width": 1440, "height": 900},
+            "availability": {"kind": "available", "backend": "cua"},
+            "capturedAt": "2026-12-17T00:00:00.000Z",
+            "text": "closing state text",
+            "screenshot": {"computerId": "desktop", "windowId": "w1"},
+            "root": {
+                "role": "AXWindow",
+                "windowId": "w1",
+                "onScreen": true,
+                "children": [
+                    {
+                        "role": "AXButton",
+                        "label": "Calculate",
+                        "value": "0",
+                        "windowId": "w1",
+                        "onScreen": true,
+                        "children": []
+                    },
+                    {
+                        "role": "AXButton",
+                        "label": "Display",
+                        "windowId": "w1",
+                        "onScreen": true,
+                        "children": []
+                    },
+                    {
+                        "role": "AXStaticText",
+                        "label": "Total",
+                        "windowId": "w1",
+                        "onScreen": true,
+                        "children": []
+                    },
+                    {
+                        "role": "AXButton",
+                        "label": "Offscreen",
+                        "windowId": "w1",
+                        "onScreen": false,
+                        "children": []
+                    },
+                    {
+                        "role": "AXButton",
+                        "label": "Other window",
+                        "windowId": "w2",
+                        "onScreen": true,
+                        "children": []
+                    },
+                    {
+                        "role": "AXButton",
+                        "windowId": "w1",
+                        "onScreen": true,
+                        "children": []
+                    }
+                ]
+            }
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_closing_state_lists_refs_in_upstream_shape() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response(
+            "computer.pressKey",
+            Ok(json!({"computerId": "desktop", "windowId": "w1", "ok": true})),
+        );
+        set_native_test_response("computer.getState", Ok(closing_state_tree()));
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {"type": "press_key", "key": "enter", "window_id": "w1"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(batch["computerId"], json!("desktop"));
+        assert_eq!(batch["completed"], json!(1));
+        assert!(batch.get("stateError").is_none());
+        let state = &batch["state"];
+        // The state receipt omits the tree and media fields, keeping the rest.
+        assert!(state.get("root").is_none());
+        assert!(state.get("text").is_none());
+        assert!(state.get("screenshot").is_none());
+        assert_eq!(state["windows"], json!([{"id": "w1"}, {"id": "w2"}]));
+        assert_eq!(state["screenSize"], json!({"width": 1440, "height": 900}));
+        assert_eq!(state["availability"]["kind"], json!("available"));
+
+        // Scoped to the last window the run touched, so the one-window listing
+        // hoists its id and drops it from each entry.
+        assert_eq!(state["elementWindowId"], json!("w1"));
+        let elements = state["elements"].as_array().unwrap();
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0]["ref"], json!(0));
+        assert_eq!(elements[0]["role"], json!("AXButton"));
+        assert_eq!(elements[0]["label"], json!("Calculate"));
+        assert_eq!(elements[0]["value"], json!("0"));
+        assert!(elements[0].get("windowId").is_none());
+        assert_eq!(elements[1]["ref"], json!(1));
+        assert_eq!(elements[1]["label"], json!("Display"));
+        assert!(elements[1].get("value").is_none());
+        assert!(elements[1].get("windowId").is_none());
+        assert!(state.get("elementsTruncated").is_none());
+        assert!(state.get("elementsOmitted").is_none());
+        assert!(state.get("elementsSourceIncomplete").is_none());
+        assert!(batch.get("elementChanges").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_closing_state_clamps_and_caps_elements() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response(
+            "computer.pressKey",
+            Ok(json!({"computerId": "desktop", "windowId": "w1", "ok": true})),
+        );
+        let mut children = vec![json!({
+            "role": "AXTextField",
+            "label": "L".repeat(100),
+            "value": "V".repeat(60),
+            "windowId": "w1",
+            "onScreen": true,
+            "children": []
+        })];
+        for index in 1..65 {
+            children.push(json!({
+                "role": "AXButton",
+                "label": format!("Button {index}"),
+                "windowId": "w1",
+                "onScreen": true,
+                "children": []
+            }));
+        }
+        set_native_test_response(
+            "computer.getState",
+            Ok(json!({
+                "windows": [{"id": "w1"}],
+                "root": {
+                    "role": "AXWindow",
+                    "windowId": "w1",
+                    "onScreen": true,
+                    "children": children
+                }
+            })),
+        );
+        let batch = computer_batch(
+            &json!({"steps": [{"type": "press_key", "key": "enter", "window_id": "w1"}]}),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let state = &batch["state"];
+        let elements = state["elements"].as_array().unwrap();
+        assert_eq!(elements.len(), 60);
+        assert_eq!(elements[59]["ref"], json!(59));
+        // The cut keeps one final character and marks truncation; the wire
+        // limit is 80 for labels and 40 for editable values.
+        let label = elements[0]["label"].as_str().unwrap();
+        assert_eq!(label.chars().count(), 80);
+        assert!(label.ends_with('…'));
+        assert_eq!(label.chars().take(79).collect::<String>(), "L".repeat(79));
+        let value = elements[0]["value"].as_str().unwrap();
+        assert_eq!(value.chars().count(), 40);
+        assert!(value.ends_with('…'));
+        assert_eq!(state["elementsTruncated"], json!(true));
+        assert_eq!(state["elementsOmitted"], json!(5));
+
+        // A truncated tree is incomplete even when nothing was dropped.
+        set_native_test_response(
+            "computer.getState",
+            Ok(json!({
+                "root": {
+                    "role": "AXWindow",
+                    "windowId": "w1",
+                    "onScreen": true,
+                    "truncated": true,
+                    "children": [{
+                        "role": "AXButton",
+                        "label": "Only",
+                        "windowId": "w1",
+                        "onScreen": true,
+                        "children": []
+                    }]
+                }
+            })),
+        );
+        let truncated = computer_batch(
+            &json!({"steps": [{"type": "press_key", "key": "enter", "window_id": "w1"}]}),
+            None,
+        )
+        .await
+        .unwrap();
+        let state = &truncated["state"];
+        assert_eq!(state["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(state["elementsSourceIncomplete"], json!(true));
+        assert_eq!(state["elementsTruncated"], json!(true));
+        assert_eq!(state["elementsOmitted"], json!(0));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_closing_state_reports_unavailable_and_failed_reads() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response(
+            "computer.pressKey",
+            Ok(json!({"computerId": "desktop", "windowId": "w1", "ok": true})),
+        );
+
+        // A failed closing read is reported beside the finished steps, never
+        // as an error for the whole batch.
+        set_native_test_response("computer.getState", Err("tree unavailable".into()));
+        let failed = computer_batch(
+            &json!({"steps": [{"type": "press_key", "key": "enter"}]}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed["completed"], json!(1));
+        assert_eq!(failed["stateError"], json!("tree unavailable"));
+        assert!(failed.get("state").is_none());
+        assert_eq!(failed["steps"].as_array().unwrap().len(), 1);
+
+        // An unreadable accessibility tree is a readable state, not an error:
+        // it carries no element listing and keeps the status.
+        set_native_test_response(
+            "computer.getState",
+            Ok(json!({
+                "computerId": "desktop",
+                "windows": [{"id": "w1"}],
+                "availability": {"kind": "permission-required", "missing": ["accessibility"]},
+                "accessibility": {"status": "unavailable", "unavailableWindowIds": ["w1"]},
+                "text": "hidden",
+                "screenshot": {"computerId": "desktop"}
+            })),
+        );
+        let unavailable = computer_batch(
+            &json!({"steps": [{"type": "press_key", "key": "enter"}]}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(unavailable.get("stateError").is_none());
+        let state = &unavailable["state"];
+        assert_eq!(state["accessibility"]["status"], json!("unavailable"));
+        assert_eq!(
+            state["availability"],
+            json!({"kind": "permission-required", "missing": ["accessibility"]})
+        );
+        assert!(state.get("elements").is_none());
+        assert!(state.get("elementWindowId").is_none());
+        assert!(state.get("root").is_none());
+        assert!(state.get("text").is_none());
+        assert!(state.get("screenshot").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_closing_state_collects_after_stopped_batches() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response(
+            "computer.moveCursor",
+            Ok(json!({"computerId": "desktop", "windowId": "w1"})),
+        );
+        set_native_test_response("computer.pressKey", Err("key delivery failed".into()));
+        set_native_test_response("computer.getState", Ok(closing_state_tree()));
+        let stopped = computer_batch(
+            &json!({
+                "steps": [
+                    {"type": "move_cursor", "x": 10, "y": 10},
+                    {"type": "press_key", "key": "enter"},
+                    {"type": "press_key", "key": "tab"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped["stopped"], json!(true));
+        assert_eq!(stopped["completed"], json!(1));
+        let steps = stopped["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[1]["ok"], json!(false));
+        let state = &stopped["state"];
+        assert_eq!(state["elementWindowId"], json!("w1"));
+        assert_eq!(state["elements"].as_array().unwrap().len(), 2);
+
+        // A no-usable-window launch stop still closes with fresh state scoped
+        // to the window the launch reported.
+        set_native_test_response(
+            "computer.launchApp",
+            Ok(json!({
+                "computerId": "desktop",
+                "windowId": "w1",
+                "app": "Calc",
+                "windowStatus": "no_usable_window"
+            })),
+        );
+        set_native_test_response("computer.pressKey", Err("must not dispatch".into()));
+        let launched = computer_batch(
+            &json!({
+                "steps": [
+                    {"type": "launch_app", "app": "Calc"},
+                    {"type": "press_key", "key": "enter"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(launched["stopped"], json!(true));
+        assert_eq!(launched["stoppedReason"], json!("no_usable_window"));
+        assert_eq!(launched["steps"].as_array().unwrap().len(), 1);
+        assert!(launched.get("stateError").is_none());
+        assert_eq!(launched["state"]["elementWindowId"], json!("w1"));
+        assert_eq!(
+            launched["state"]["elements"][0]["label"],
+            json!("Calculate")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_closing_state_refs_are_stable_and_bounded() {
+        let _guard = NativeMockGuard::new();
+        let thread = "thread-closing-ref-stability";
+        let tree = |first: &str, second: &str| {
+            json!({
+                "windowId": "w1",
+                "root": {
+                    "role": "AXWindow",
+                    "windowId": "w1",
+                    "onScreen": true,
+                    "children": [
+                        {"role": "AXButton", "label": first, "windowId": "w1", "onScreen": true, "children": []},
+                        {"role": "AXButton", "label": second, "windowId": "w1", "onScreen": true, "children": []}
+                    ]
+                }
+            })
+        };
+        let steps = json!([{"type": "get_state", "window_id": "w1"}]);
+        set_native_test_response("computer.getState", Ok(tree("Save", "Cancel")));
+        let first = computer_batch(&json!({"steps": steps}), Some(thread))
+            .await
+            .unwrap();
+        let first_elements = first["state"]["elements"].as_array().unwrap();
+        assert_eq!(first_elements[0]["label"], json!("Save"));
+        assert_eq!(first_elements[0]["ref"], json!(0));
+        assert_eq!(first_elements[1]["label"], json!("Cancel"));
+        assert_eq!(first_elements[1]["ref"], json!(1));
+
+        set_native_test_response("computer.getState", Ok(tree("Cancel", "Save")));
+        let second = computer_batch(&json!({"steps": steps}), Some(thread))
+            .await
+            .unwrap();
+        let second_elements = second["state"]["elements"].as_array().unwrap();
+        // Reordering the tree does not renumber the handles the thread holds.
+        assert_eq!(second_elements[0]["label"], json!("Cancel"));
+        assert_eq!(second_elements[0]["ref"], json!(1));
+        assert_eq!(second_elements[1]["label"], json!("Save"));
+        assert_eq!(second_elements[1]["ref"], json!(0));
+        // Same identities and values: the closing baseline diffs clean.
+        assert_eq!(
+            second["elementChanges"],
+            json!({"added": [], "removed": [], "changed": []})
+        );
+
+        // The ref table is bounded without recycling numbers: clearing a full
+        // table leaves next monotonic so old handles cannot retarget.
+        let scope = "thread-closing-ref-eviction";
+        let make_listing = |generation: usize| {
+            let mut items = Vec::new();
+            let mut ref_index = Vec::new();
+            for index in 0..ELEMENT_DIGEST_MAX_LENGTH {
+                items.push(json!({
+                    "ref": index,
+                    "role": "AXButton",
+                    "label": format!("E{generation}-{index}"),
+                    "windowId": "w1"
+                }));
+                ref_index.push(ActionableElementRef {
+                    label: format!("E{generation}-{index}"),
+                    role: "AXButton".to_string(),
+                    window_id: "w1".to_string(),
+                    ordinal: 0,
+                });
+            }
+            ActionableElements {
+                items,
+                ref_index,
+                complete: true,
+                source_incomplete: false,
+                omitted: 0,
+            }
+        };
+        for generation in 0..(MAX_ELEMENT_REFS / ELEMENT_DIGEST_MAX_LENGTH) {
+            let stable = sync_element_refs(scope, make_listing(generation));
+            assert_eq!(stable.items[0]["ref"], json!(generation * 60));
+        }
+        let evicted = sync_element_refs(scope, make_listing(8));
+        assert_eq!(evicted.items[0]["ref"], json!(8 * 60));
+        assert_eq!(evicted.items[59]["ref"], json!(8 * 60 + 59));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_closing_state_diffs_against_prior_scope_without_dead_refs() {
+        let _guard = NativeMockGuard::new();
+        let thread = "thread-closing-diff";
+        let tree = |children: Vec<Value>| {
+            json!({
+                "windowId": "w1",
+                "root": {
+                    "role": "AXWindow",
+                    "windowId": "w1",
+                    "onScreen": true,
+                    "children": children
+                }
+            })
+        };
+        let field = |label: &str, value: Option<&str>| {
+            let mut node = json!({
+                "role": "AXTextField",
+                "label": label,
+                "windowId": "w1",
+                "onScreen": true,
+                "children": []
+            });
+            if let Some(value) = value {
+                node["value"] = json!(value);
+            }
+            node
+        };
+        let steps = json!([{"type": "get_state", "window_id": "w1"}]);
+        set_native_test_response(
+            "computer.getState",
+            Ok(tree(vec![field("Display", Some("0")), field("Old", None)])),
+        );
+        let baseline = computer_batch(&json!({"steps": steps}), Some(thread))
+            .await
+            .unwrap();
+        assert!(baseline.get("elementChanges").is_none());
+
+        let mut changed = field("Display", Some("42"));
+        changed["label"] = json!("Display");
+        set_native_test_response(
+            "computer.getState",
+            Ok(tree(vec![changed, field("New", None)])),
+        );
+        let diff = computer_batch(&json!({"steps": steps}), Some(thread))
+            .await
+            .unwrap();
+        assert_eq!(diff["elementWindowId"], json!("w1"));
+        let changes = &diff["elementChanges"];
+        assert_eq!(changes["removed"].as_array().unwrap().len(), 1);
+        assert_eq!(changes["removed"][0]["label"], json!("Old"));
+        assert!(changes["removed"][0].get("ref").is_none());
+        assert!(changes["removed"][0].get("windowId").is_none());
+        assert_eq!(changes["added"].as_array().unwrap().len(), 1);
+        assert_eq!(changes["added"][0]["label"], json!("New"));
+        assert!(changes["added"][0].get("windowId").is_none());
+        assert_eq!(changes["changed"].as_array().unwrap().len(), 1);
+        assert_eq!(changes["changed"][0]["label"], json!("Display"));
+        assert_eq!(changes["changed"][0]["was"], json!("0"));
+        assert_eq!(changes["changed"][0]["value"], json!("42"));
+        assert!(changes["changed"][0].get("windowId").is_none());
     }
 }
