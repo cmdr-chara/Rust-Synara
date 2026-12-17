@@ -766,7 +766,7 @@ fn tool_definitions() -> Vec<Value> {
                         "items":{
                             "type":"object",
                             "properties":{
-                                "type":{"type":"string","enum":["get_state","click","type_text","press_key","scroll","wait","launch_app"]},
+                                "type":{"type":"string","enum":["get_state","click","type_text","press_key","scroll","wait","launch_app","set_value","perform_action","select_text"]},
                             },
                             "required":["type"],
                             "additionalProperties":true,
@@ -808,32 +808,184 @@ fn tool_definitions() -> Vec<Value> {
     definitions
 }
 
-fn semantic_target(args: &Value) -> Option<Value> {
-    let mut target = serde_json::Map::new();
-    if let Some(window_id) = string_arg(args, "window_id") {
-        target.insert("windowId".into(), json!(window_id));
+/// A target as upstream `readScreenshotTarget` reads it: validated argument
+/// shapes with camelCase aliases mapped exactly as upstream's readers do.
+struct ScreenshotTarget {
+    x: Option<f64>,
+    y: Option<f64>,
+    screenshot_id: Option<String>,
+    label: Option<String>,
+    role: Option<String>,
+    window_id: Option<String>,
+    reference: Option<i64>,
+    ref_ordinal: Option<i64>,
+}
+
+fn read_optional_string_arg(args: &Value, name: &str) -> Result<Option<String>, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(format!("Argument \"{name}\" must be a non-empty string."));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => Err(format!("Argument \"{name}\" must be a non-empty string.")),
     }
-    if let Some(role) = string_arg(args, "role") {
-        target.insert("role".into(), json!(role));
+}
+
+fn read_optional_verbatim_string_arg(args: &Value, name: &str) -> Result<Option<String>, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            if text.trim().is_empty() {
+                return Err(format!("Argument \"{name}\" must be a non-empty string."));
+            }
+            Ok(Some(text.clone()))
+        }
+        Some(_) => Err(format!("Argument \"{name}\" must be a non-empty string.")),
     }
-    if let Some(label) = string_arg(args, "label") {
-        target.insert("label".into(), json!(label));
+}
+
+fn read_optional_number_arg(args: &Value, name: &str) -> Result<Option<f64>, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => match value.as_f64().filter(|number| number.is_finite()) {
+            Some(number) => Ok(Some(number)),
+            None => Err(format!("Argument \"{name}\" must be a number.")),
+        },
     }
-    if let Some(node_path) = args.get("node_path").and_then(Value::as_array) {
-        target.insert("nodePath".into(), Value::Array(node_path.clone()));
+}
+
+/// Upstream `readWindowIdArg` (`window_id` then `windowId`), preserving the
+/// first present spelling and its error message.
+fn read_window_id_arg(args: &Value) -> Result<Option<String>, String> {
+    if let Some(window_id) = read_optional_string_arg(args, "window_id")? {
+        return Ok(Some(window_id));
     }
-    if let Some(reference) = args.get("ref").and_then(Value::as_i64) {
-        target.insert("ref".into(), json!(reference));
+    read_optional_string_arg(args, "windowId")
+}
+
+fn read_screenshot_id_arg(args: &Value) -> Result<Option<String>, String> {
+    if let Some(screenshot_id) = read_optional_string_arg(args, "screenshot_id")? {
+        return Ok(Some(screenshot_id));
     }
-    if let Some(ordinal) = args.get("ref_ordinal").and_then(Value::as_i64) {
-        target.insert("refOrdinal".into(), json!(ordinal));
+    read_optional_string_arg(args, "screenshotId")
+}
+
+fn read_non_negative_safe_integer(
+    args: &Value,
+    aliases: &[&str],
+    message_name: &str,
+) -> Result<Option<i64>, String> {
+    let mut parsed = None;
+    for alias in aliases {
+        if let Some(value) = read_optional_number_arg(args, alias)? {
+            parsed = Some(value);
+            break;
+        }
     }
-    let semantic = target.contains_key("nodePath")
-        || target.contains_key("ref")
-        || target.contains_key("refOrdinal")
-        || target.contains_key("role")
-        || target.contains_key("label");
-    semantic.then(|| Value::Object(target))
+    let Some(value) = parsed else {
+        return Ok(None);
+    };
+    if value < 0.0 || value.fract() != 0.0 || value > 9_007_199_254_740_991.0 {
+        return Err(format!(
+            "Argument \"{message_name}\" must be a non-negative integer."
+        ));
+    }
+    Ok(Some(value as i64))
+}
+
+/// Upstream `readScreenshotTarget` over one argument object, validating every
+/// target field shape in the same order. Numeric ref identity binding is the
+/// caller's next step, matching upstream `resolveTarget`.
+fn read_screenshot_target(args: &Value) -> Result<ScreenshotTarget, String> {
+    let x = read_optional_number_arg(args, "x")?;
+    let y = read_optional_number_arg(args, "y")?;
+    let screenshot_id = read_screenshot_id_arg(args)?;
+    let label = read_optional_verbatim_string_arg(args, "label")?;
+    let role = read_optional_string_arg(args, "role")?;
+    let window_id = read_window_id_arg(args)?;
+    let reference = read_non_negative_safe_integer(args, &["ref"], "ref")?;
+    let ref_ordinal =
+        read_non_negative_safe_integer(args, &["ref_ordinal", "refOrdinal"], "ref_ordinal")?;
+    Ok(ScreenshotTarget {
+        x,
+        y,
+        screenshot_id,
+        label,
+        role,
+        window_id,
+        reference,
+        ref_ordinal,
+    })
+}
+
+/// Upstream `readSelectTextTarget`: semantic-only, rejecting pixel targets.
+fn read_select_text_target(args: &Value) -> Result<ScreenshotTarget, String> {
+    let target = read_screenshot_target(args)?;
+    if target.x.is_some() || target.y.is_some() || target.screenshot_id.is_some() {
+        return Err(
+            "computer_select_text targets a text element by label, role and window_id, not by x/y."
+                .into(),
+        );
+    }
+    Ok(target)
+}
+
+/// The canonical semantic target map for the materialized target fields. A
+/// window alone names no control, so it never makes a target semantic.
+fn semantic_target_from(
+    args: &Value,
+    target: &ScreenshotTarget,
+) -> Option<Value> {
+    let node_path = args.get("node_path").and_then(Value::as_array);
+    let semantic = node_path.is_some()
+        || target.reference.is_some()
+        || target.ref_ordinal.is_some()
+        || target.role.is_some()
+        || target.label.is_some();
+    if !semantic {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(window_id) = target.window_id.as_deref() {
+        out.insert("windowId".into(), json!(window_id));
+    }
+    if let Some(role) = target.role.as_deref() {
+        out.insert("role".into(), json!(role));
+    }
+    if let Some(label) = target.label.as_deref() {
+        out.insert("label".into(), json!(label));
+    }
+    if let Some(node_path) = node_path {
+        out.insert("nodePath".into(), Value::Array(node_path.clone()));
+    }
+    if let Some(reference) = target.reference {
+        out.insert("ref".into(), json!(reference));
+    }
+    if let Some(ordinal) = target.ref_ordinal {
+        out.insert("refOrdinal".into(), json!(ordinal));
+    }
+    Some(Value::Object(out))
+}
+
+/// Non-fallible semantic-target presence for routing decisions such as
+/// `computer_tool_requires_foreground`; it accepts both camel spellings.
+fn semantic_target_present(args: &Value) -> bool {
+    let has_string = |name: &str| {
+        args.get(name)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+    };
+    let has_number = |name: &str| args.get(name).and_then(Value::as_f64).is_some();
+    args.get("node_path").and_then(Value::as_array).is_some()
+        || has_string("label")
+        || has_string("role")
+        || has_number("ref")
+        || has_number("ref_ordinal")
+        || has_number("refOrdinal")
 }
 
 /// Upstream `resolveTarget`'s ref branch. A ref is a stable handle the thread's
@@ -919,22 +1071,31 @@ fn resolve_element_ref_target(
 /// Upstream `readTarget`/`resolveTarget`: the semantic target an action names,
 /// with a numeric ref exchanged for the identity the thread's listing minted.
 /// A ref and x/y disagree about how the target is named, so mixing them is
-/// refused instead of silently preferring one.
-fn semantic_action_target(args: &Value, thread: Option<&str>) -> Result<Option<Value>, String> {
-    let Some(target) = semantic_target(args) else {
+/// refused instead of silently preferring one. Batch preparation calls this
+/// before step zero and then carries the bound identity forward; standalone
+/// semantic tools call it as their own prepare phase.
+fn semantic_action_target_from(
+    args: &Value,
+    target: &ScreenshotTarget,
+    thread: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let Some(semantic) = semantic_target_from(args, target) else {
         return Ok(None);
     };
-    let Some(reference) = target.get("ref").and_then(Value::as_i64) else {
-        return Ok(Some(target));
+    let Some(reference) = target.reference else {
+        return Ok(Some(semantic));
     };
-    if args.get("x").and_then(Value::as_f64).is_some()
-        || args.get("y").and_then(Value::as_f64).is_some()
-    {
+    if target.x.is_some() || target.y.is_some() {
         return Err(
             "A ref target takes no x/y; it names an element from the elements listing.".into(),
         );
     }
-    resolve_element_ref_target(reference, &target, thread).map(Some)
+    resolve_element_ref_target(reference, &semantic, thread).map(Some)
+}
+
+fn semantic_action_target(args: &Value, thread: Option<&str>) -> Result<Option<Value>, String> {
+    let target = read_screenshot_target(args)?;
+    semantic_action_target_from(args, &target, thread)
 }
 
 /// WS surface for remote agent delegation, upstream `agentGateway.call`:
@@ -1153,7 +1314,7 @@ fn computer_tool_requires_foreground(name: &str, args: &Value) -> bool {
     if name == "computer_paste" {
         return true;
     }
-    if name == "computer_click" && semantic_target(args).is_some() {
+    if name == "computer_click" && semantic_target_present(args) {
         return false;
     }
     if name == "computer_type_text"
@@ -3055,33 +3216,27 @@ async fn call_simple_tool(name: &str, args: &Value, thread: Option<&str>) -> Res
                         .into(),
                 );
             };
-            target["value"] = json!(string_value_arg(args, "value").ok_or("value is required")?);
+            target["value"] = json!(read_step_value_arg(args)?);
             native_call_scoped("computer.setValue", &target, thread)
         }
         "computer_perform_action" => {
             let Some(mut target) = semantic_action_target(args, thread)? else {
                 return Err("computer_perform_action requires an exact ref, node_path, role or label target.".into());
             };
-            target["action"] = json!(string_arg(args, "action").ok_or("action is required")?);
+            target["action"] = json!(read_action_name_arg(args)?);
             native_call_scoped("computer.performAction", &target, thread)
         }
         "computer_select_text" => {
-            let Some(mut target) = semantic_action_target(args, thread)? else {
+            let target_shape = read_select_text_target(args)?;
+            let Some(mut target) = semantic_action_target_from(args, &target_shape, thread)? else {
                 return Err(
                     "computer_select_text requires an exact ref, node_path, role or label target."
                         .into(),
                 );
             };
-            target["start"] = json!(
-                args.get("start")
-                    .and_then(Value::as_u64)
-                    .ok_or("start is required")?
-            );
-            target["length"] = json!(
-                args.get("length")
-                    .and_then(Value::as_u64)
-                    .ok_or("length is required")?
-            );
+            let (start, length) = read_select_text_range_arg(args)?;
+            target["start"] = json!(start);
+            target["length"] = json!(length);
             native_call_scoped("computer.selectText", &target, thread)
         }
         "computer_launch_app" => native_call_scoped(
@@ -3254,6 +3409,9 @@ const BATCH_STEP_TYPES: &[&str] = &[
     "scroll",
     "type_text",
     "press_key",
+    "set_value",
+    "perform_action",
+    "select_text",
     "wait",
     "activate_window",
     "launch_app",
@@ -3278,6 +3436,9 @@ fn batch_step_tool_name(step_type: &str) -> Option<&'static str> {
         "scroll" => "computer_scroll",
         "type_text" => "computer_type_text",
         "press_key" => "computer_press_key",
+        "set_value" => "computer_set_value",
+        "perform_action" => "computer_perform_action",
+        "select_text" => "computer_select_text",
         "wait" => "computer_wait",
         "activate_window" => "computer_activate_window",
         "launch_app" => "computer_launch_app",
@@ -3294,6 +3455,176 @@ fn batch_step_tool_name(step_type: &str) -> Option<&'static str> {
         "get_accessibility_tree" => "computer_get_accessibility_tree",
         _ => return None,
     })
+}
+
+/// Upstream contracts' bounds for the semantic step payloads. MCP arguments
+/// are never validated against the JSON Schema, so these guards run before a
+/// batch dispatches anything.
+const COMPUTER_TEXT_MAX_LENGTH: usize = 16 * 1024;
+const COMPUTER_SEMANTIC_ACTION_MAX_LENGTH: usize = 256;
+const COMPUTER_SELECT_TEXT_RANGE_MAX: i64 = 4 * 1024 * 1024;
+const BATCH_STEP_CONDITION_FIELDS: &[&str] = &["if_element", "unless_element", "continue_on_error"];
+
+/// Upstream `RUN_STEP_FIELDS` for the semantic batch step kinds. Exact field
+/// admission keeps a mistyped field from being silently dropped.
+fn semantic_step_fields(step_type: &str) -> Option<&'static [&'static str]> {
+    Some(match step_type {
+        "set_value" => &[
+            "x",
+            "y",
+            "screenshot_id",
+            "screenshotId",
+            "label",
+            "role",
+            "ref",
+            "ref_ordinal",
+            "refOrdinal",
+            "window_id",
+            "windowId",
+            "value",
+        ],
+        "perform_action" => &[
+            "x",
+            "y",
+            "screenshot_id",
+            "screenshotId",
+            "label",
+            "role",
+            "ref",
+            "ref_ordinal",
+            "refOrdinal",
+            "window_id",
+            "windowId",
+            "action",
+        ],
+        "select_text" => &[
+            "label",
+            "role",
+            "ref",
+            "ref_ordinal",
+            "refOrdinal",
+            "window_id",
+            "windowId",
+            "start",
+            "length",
+        ],
+        _ => return None,
+    })
+}
+
+fn read_step_value_arg(args: &Value) -> Result<String, String> {
+    match args.get("value") {
+        Some(Value::String(text)) => {
+            if text.encode_utf16().count() > COMPUTER_TEXT_MAX_LENGTH {
+                Err("Argument \"value\" is too long.".into())
+            } else {
+                Ok(text.clone())
+            }
+        }
+        _ => Err("Argument \"value\" must be a string.".into()),
+    }
+}
+
+fn read_action_name_arg(args: &Value) -> Result<String, String> {
+    let Some(value) = args.get("action").filter(|value| !value.is_null()) else {
+        return Err("Missing required argument \"action\".".into());
+    };
+    let Some(text) = value.as_str() else {
+        return Err("Argument \"action\" must be a non-empty string.".into());
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Argument \"action\" must be a non-empty string.".into());
+    }
+    if trimmed.encode_utf16().count() > COMPUTER_SEMANTIC_ACTION_MAX_LENGTH {
+        return Err(format!(
+            "Argument \"action\" is longer than {COMPUTER_SEMANTIC_ACTION_MAX_LENGTH} characters."
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn read_select_text_range_arg(args: &Value) -> Result<(u64, u64), String> {
+    let start = read_optional_number_arg(args, "start")?;
+    let length = read_optional_number_arg(args, "length")?;
+    let (Some(start), Some(length)) = (start, length) else {
+        return Err("Arguments \"start\" and \"length\" are required.".into());
+    };
+    let check = |value: f64, name: &str| -> Result<u64, String> {
+        if value >= 0.0
+            && value.fract() == 0.0
+            && value <= COMPUTER_SELECT_TEXT_RANGE_MAX as f64
+        {
+            Ok(value as u64)
+        } else {
+            Err(format!(
+                "Argument \"{name}\" must be an integer between 0 and {COMPUTER_SELECT_TEXT_RANGE_MAX}."
+            ))
+        }
+    };
+    let start = check(start, "start")?;
+    let length = check(length, "length")?;
+    Ok((start, length))
+}
+
+/// Upstream `prepareRunStep`'s semantic kinds. Every argument reader runs now
+/// so a malformed batch is refused whole before step zero dispatches. A numeric
+/// ref is also bound now to the identity recorded in the thread's table; the
+/// step still resolves that identity against live state when it runs.
+fn validate_semantic_batch_step(
+    step: &Value,
+    step_type: &str,
+    index: usize,
+    thread: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let Some(fields) = semantic_step_fields(step_type) else {
+        return Ok(None);
+    };
+    let Some(object) = step.as_object() else {
+        return Ok(None);
+    };
+    let unknown: Vec<String> = object
+        .keys()
+        .filter(|key| {
+            key.as_str() != "type"
+                && !fields.contains(&key.as_str())
+                && !BATCH_STEP_CONDITION_FIELDS.contains(&key.as_str())
+        })
+        .map(|key| format!("{key:?}"))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "Step {index} ({step_type}): unknown field {}.",
+            unknown.join(", ")
+        ));
+    }
+    let target = if step_type == "select_text" {
+        read_select_text_target(step)?
+    } else {
+        read_screenshot_target(step)?
+    };
+    if target.reference.is_some() && (target.x.is_some() || target.y.is_some()) {
+        return Err(
+            "A ref target takes no x/y; it names an element from the elements listing.".into(),
+        );
+    }
+    match step_type {
+        "set_value" => {
+            read_step_value_arg(step)?;
+        }
+        "perform_action" => {
+            read_action_name_arg(step)?;
+        }
+        "select_text" => {
+            read_select_text_range_arg(step)?;
+        }
+        _ => {}
+    }
+    if target.reference.is_some() {
+        semantic_action_target_from(step, &target, thread)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Upstream `readBooleanArg` over one prepared step.
@@ -3902,6 +4233,7 @@ struct PreparedBatchStep {
     require_satisfied: bool,
     if_element: Option<StepCondition>,
     unless_element: Option<StepCondition>,
+    semantic_ref_target: Option<Value>,
 }
 
 async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, String> {
@@ -3992,6 +4324,7 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
                 "Step {index}: require_satisfied needs an unconditional verify_state step that stops on error. Omit if_element, unless_element and continue_on_error:true."
             ));
         }
+        let semantic_ref_target = validate_semantic_batch_step(step, &step_type, index, thread)?;
         let if_element = step_condition(step, "if_element", index)?;
         let unless_element = step_condition(step, "unless_element", index)?;
         prepared.push(PreparedBatchStep {
@@ -4002,6 +4335,7 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
             require_satisfied,
             if_element,
             unless_element,
+            semantic_ref_target,
         });
     }
     let mut results = Vec::new();
@@ -4042,6 +4376,24 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
         let mut arguments = step.clone();
         if let Some(object) = arguments.as_object_mut() {
             object.remove("type");
+            if let Some(target) = &prepared_step.semantic_ref_target {
+                for key in [
+                    "ref",
+                    "ref_ordinal",
+                    "refOrdinal",
+                    "label",
+                    "role",
+                    "window_id",
+                    "windowId",
+                ] {
+                    object.remove(key);
+                }
+                if let Some(target_object) = target.as_object() {
+                    for (key, value) in target_object {
+                        object.insert(key.clone(), value.clone());
+                    }
+                }
+            }
         }
         match call_simple_tool(prepared_step.tool_name, &arguments, thread).await {
             Ok(value) => {
@@ -4137,6 +4489,11 @@ async fn computer_batch(args: &Value, thread: Option<&str>) -> Result<Value, Str
 thread_local! {
     static NATIVE_TEST_RESPONSES: std::cell::RefCell<HashMap<String, Result<Value, String>>> =
         std::cell::RefCell::new(HashMap::new());
+    static NATIVE_TEST_HANDLERS: std::cell::RefCell<
+        HashMap<String, Box<dyn Fn(&Value) -> Result<Value, String>>>,
+    > = std::cell::RefCell::new(HashMap::new());
+    static NATIVE_TEST_PAYLOADS: std::cell::RefCell<HashMap<String, Value>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 #[cfg(test)]
@@ -4147,15 +4504,50 @@ fn set_native_test_response(tag: &str, response: Result<Value, String>) {
 }
 
 #[cfg(test)]
+fn set_native_test_handler(
+    tag: &str,
+    handler: impl Fn(&Value) -> Result<Value, String> + 'static,
+) {
+    NATIVE_TEST_HANDLERS.with(|handlers| {
+        handlers
+            .borrow_mut()
+            .insert(tag.to_string(), Box::new(handler));
+    });
+}
+
+#[cfg(test)]
 fn clear_native_test_responses() {
     NATIVE_TEST_RESPONSES.with(|responses| responses.borrow_mut().clear());
+    NATIVE_TEST_HANDLERS.with(|handlers| handlers.borrow_mut().clear());
+    NATIVE_TEST_PAYLOADS.with(|payloads| payloads.borrow_mut().clear());
+}
+
+#[cfg(test)]
+fn native_test_payload(tag: &str) -> Option<Value> {
+    NATIVE_TEST_PAYLOADS.with(|payloads| payloads.borrow().get(tag).cloned())
 }
 
 fn native_call(tag: &str, payload: &Value) -> Result<Value, String> {
     #[cfg(test)]
+    {
+        let handled = NATIVE_TEST_HANDLERS.with(|handlers| {
+            let handlers = handlers.borrow();
+            handlers.get(tag).map(|handler| handler(payload))
+        });
+        if let Some(response) = handled {
+            NATIVE_TEST_PAYLOADS.with(|payloads| {
+                payloads.borrow_mut().insert(tag.to_string(), payload.clone());
+            });
+            return response;
+        }
+    }
+    #[cfg(test)]
     if let Some(response) =
         NATIVE_TEST_RESPONSES.with(|responses| responses.borrow().get(tag).cloned())
     {
+        NATIVE_TEST_PAYLOADS.with(|payloads| {
+            payloads.borrow_mut().insert(tag.to_string(), payload.clone());
+        });
         return response;
     }
     match crate::computer_native::handle(tag, payload) {
@@ -6040,7 +6432,18 @@ mod computer_tool_guidance_tests {
             .expect("computer_run is advertised");
         assert_eq!(
             run["inputSchema"]["properties"]["steps"]["items"]["properties"]["type"]["enum"],
-            json!(["get_state", "click", "type_text", "press_key", "scroll", "wait", "launch_app"])
+            json!([
+                "get_state",
+                "click",
+                "type_text",
+                "press_key",
+                "scroll",
+                "wait",
+                "launch_app",
+                "set_value",
+                "perform_action",
+                "select_text"
+            ])
         );
     }
 
@@ -7224,5 +7627,670 @@ mod computer_tool_guidance_tests {
         assert_eq!(changes["changed"][0]["was"], json!("0"));
         assert_eq!(changes["changed"][0]["value"], json!("42"));
         assert!(changes["changed"][0].get("windowId").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_semantic_step_kinds_dispatch_and_report_results() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response(
+            "computer.setValue",
+            Ok(json!({
+                "computerId": "desktop",
+                "windowId": "w1",
+                "action": "computer_set_value",
+                "value": "hello"
+            })),
+        );
+        set_native_test_response(
+            "computer.performAction",
+            Ok(json!({
+                "computerId": "desktop",
+                "windowId": "w1",
+                "action": "computer_perform_action"
+            })),
+        );
+        set_native_test_response(
+            "computer.selectText",
+            Ok(json!({
+                "computerId": "desktop",
+                "windowId": "w1",
+                "action": "computer_select_text"
+            })),
+        );
+        set_native_test_response("computer.getState", Ok(closing_state_tree()));
+
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {
+                        "type": "set_value",
+                        "label": "Search",
+                        "role": "AXTextField",
+                        "window_id": "w1",
+                        "value": "hello",
+                        "continue_on_error": true
+                    },
+                    {
+                        "type": "perform_action",
+                        "label": "Calculate",
+                        "role": "AXButton",
+                        "window_id": "w1",
+                        "action": "press"
+                    },
+                    {
+                        "type": "select_text",
+                        "label": "Search",
+                        "role": "AXTextField",
+                        "window_id": "w1",
+                        "start": 0,
+                        "length": 5
+                    }
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(batch["stopped"], json!(false));
+        assert_eq!(batch["completed"], json!(3));
+        assert!(batch.get("stoppedReason").is_none());
+        let steps = batch["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["step"], json!(0));
+        assert_eq!(steps[0]["type"], json!("set_value"));
+        assert_eq!(steps[0]["ok"], json!(true));
+        assert_eq!(steps[0]["result"]["action"], json!("computer_set_value"));
+        assert_eq!(steps[0]["result"]["value"], json!("hello"));
+        assert_eq!(steps[0]["result"]["windowId"], json!("w1"));
+        assert_eq!(steps[1]["step"], json!(1));
+        assert_eq!(steps[1]["type"], json!("perform_action"));
+        assert_eq!(
+            steps[1]["result"]["action"],
+            json!("computer_perform_action")
+        );
+        assert_eq!(steps[2]["step"], json!(2));
+        assert_eq!(steps[2]["type"], json!("select_text"));
+        assert_eq!(steps[2]["result"]["action"], json!("computer_select_text"));
+
+        // The standalone argument readers receive the step's own fields.
+        let set_value = native_test_payload("computer.setValue").unwrap();
+        assert_eq!(set_value["label"], json!("Search"));
+        assert_eq!(set_value["role"], json!("AXTextField"));
+        assert_eq!(set_value["windowId"], json!("w1"));
+        assert_eq!(set_value["value"], json!("hello"));
+        let perform = native_test_payload("computer.performAction").unwrap();
+        assert_eq!(perform["label"], json!("Calculate"));
+        assert_eq!(perform["action"], json!("press"));
+        let select = native_test_payload("computer.selectText").unwrap();
+        assert_eq!(select["label"], json!("Search"));
+        assert_eq!(select["start"], json!(0));
+        assert_eq!(select["length"], json!(5));
+        // The closing read is scoped to the window the last step touched.
+        assert_eq!(
+            native_test_payload("computer.getState").unwrap()["windowId"],
+            json!("w1")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_semantic_steps_validate_before_dispatch() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response("computer.pressKey", Err("should not dispatch".into()));
+        set_native_test_response("computer.setValue", Err("should not dispatch".into()));
+        set_native_test_response("computer.performAction", Err("should not dispatch".into()));
+        set_native_test_response("computer.selectText", Err("should not dispatch".into()));
+
+        let too_long_value = "x".repeat(COMPUTER_TEXT_MAX_LENGTH + 1);
+        let too_long_action = "y".repeat(COMPUTER_SEMANTIC_ACTION_MAX_LENGTH + 1);
+        let cases: Vec<(Value, String)> = vec![
+            (
+                json!({"type": "set_value", "label": "A", "window_id": "w1"}),
+                "Argument \"value\" must be a string.".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": "A", "window_id": "w1", "value": 42}),
+                "Argument \"value\" must be a string.".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": "A", "window_id": "w1", "value": too_long_value}),
+                "Argument \"value\" is too long.".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": "A", "window_id": "w1", "value": "v", "val": "typo"}),
+                "Step 1 (set_value): unknown field \"val\".".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": 42, "window_id": "w1", "value": "v"}),
+                "Argument \"label\" must be a non-empty string.".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": "A", "window_id": " ", "value": "v"}),
+                "Argument \"window_id\" must be a non-empty string.".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": "A", "windowId": 7, "value": "v"}),
+                "Argument \"windowId\" must be a non-empty string.".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": "A", "ref": -1, "value": "v"}),
+                "Argument \"ref\" must be a non-negative integer.".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": "A", "ref": "2", "value": "v"}),
+                "Argument \"ref\" must be a number.".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": "A", "ref": 1.5, "value": "v"}),
+                "Argument \"ref\" must be a non-negative integer.".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": "A", "ref_ordinal": -1, "value": "v"}),
+                "Argument \"ref_ordinal\" must be a non-negative integer.".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": "A", "refOrdinal": -1, "value": "v"}),
+                "Argument \"ref_ordinal\" must be a non-negative integer.".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": "A", "refOrdinal": "0", "value": "v"}),
+                "Argument \"refOrdinal\" must be a number.".into(),
+            ),
+            (
+                json!({"type": "set_value", "ref": 0, "x": 5, "value": "v"}),
+                "A ref target takes no x/y; it names an element from the elements listing.".into(),
+            ),
+            (
+                json!({"type": "set_value", "ref": 0, "y": 5, "value": "v"}),
+                "A ref target takes no x/y; it names an element from the elements listing.".into(),
+            ),
+            (
+                json!({"type": "set_value", "label": "A", "value": "v", "require_satisfied": true}),
+                "Step 1 (set_value): unknown field \"require_satisfied\".".into(),
+            ),
+            (
+                json!({"type": "perform_action", "label": "A", "window_id": "w1"}),
+                "Missing required argument \"action\".".into(),
+            ),
+            (
+                json!({"type": "perform_action", "label": "A", "window_id": "w1", "action": null}),
+                "Missing required argument \"action\".".into(),
+            ),
+            (
+                json!({"type": "perform_action", "label": "A", "window_id": "w1", "action": "   "}),
+                "Argument \"action\" must be a non-empty string.".into(),
+            ),
+            (
+                json!({"type": "perform_action", "label": "A", "window_id": "w1", "action": 5}),
+                "Argument \"action\" must be a non-empty string.".into(),
+            ),
+            (
+                json!({"type": "perform_action", "label": "A", "window_id": "w1", "action": too_long_action}),
+                format!(
+                    "Argument \"action\" is longer than {COMPUTER_SEMANTIC_ACTION_MAX_LENGTH} characters."
+                ),
+            ),
+            (
+                json!({"type": "select_text", "label": "A", "window_id": "w1", "start": 0}),
+                "Arguments \"start\" and \"length\" are required.".into(),
+            ),
+            (
+                json!({"type": "select_text", "label": "A", "window_id": "w1", "start": -1, "length": 1}),
+                format!(
+                    "Argument \"start\" must be an integer between 0 and {COMPUTER_SELECT_TEXT_RANGE_MAX}."
+                ),
+            ),
+            (
+                json!({"type": "select_text", "label": "A", "window_id": "w1", "start": 0, "length": -1}),
+                format!(
+                    "Argument \"length\" must be an integer between 0 and {COMPUTER_SELECT_TEXT_RANGE_MAX}."
+                ),
+            ),
+            (
+                json!({"type": "select_text", "label": "A", "window_id": "w1", "start": "0", "length": 1}),
+                "Argument \"start\" must be a number.".into(),
+            ),
+            (
+                json!({"type": "select_text", "label": "A", "window_id": "w1", "start": 0, "length": 1.5}),
+                format!(
+                    "Argument \"length\" must be an integer between 0 and {COMPUTER_SELECT_TEXT_RANGE_MAX}."
+                ),
+            ),
+            (
+                json!({"type": "select_text", "label": "A", "window_id": "w1", "x": 5, "start": 0, "length": 1}),
+                "Step 1 (select_text): unknown field \"x\".".into(),
+            ),
+        ];
+        for (bad_step, expected) in cases {
+            let error = computer_batch(
+                &json!({
+                    "steps": [
+                        {"type": "press_key", "key": "enter"},
+                        bad_step
+                    ]
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error, expected);
+            assert!(!error.contains("should not dispatch"), "a step dispatched: {error}");
+            assert!(
+                native_test_payload("computer.pressKey").is_none(),
+                "step zero dispatched before validation: {error}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_semantic_step_uses_resolved_ref_identity() {
+        let _guard = NativeMockGuard::new();
+        let thread = "thread-batch-semantic-ref";
+        mint_ref_resolution_table(thread).await;
+        set_native_test_response(
+            "computer.setValue",
+            Ok(json!({"computerId": "desktop", "windowId": "w1"})),
+        );
+        set_native_test_response(
+            "computer.performAction",
+            Ok(json!({"computerId": "desktop", "windowId": "w1"})),
+        );
+        set_native_test_response(
+            "computer.selectText",
+            Ok(json!({"computerId": "desktop", "windowId": "w1"})),
+        );
+
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {"type": "set_value", "ref": 2, "window_id": "w1", "value": "hello"},
+                    {"type": "perform_action", "ref": 1, "action": "press"},
+                    {"type": "select_text", "ref": 2, "window_id": "w1", "start": 0, "length": 5}
+                ]
+            }),
+            Some(thread),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch["completed"], json!(3));
+        assert!(batch["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|step| step["ok"] == json!(true)));
+
+        // Ref 2 is the recorded AXTextField, not whatever occupies slot 2 now.
+        let set_value = native_test_payload("computer.setValue").unwrap();
+        assert_eq!(set_value["label"], json!("Search"));
+        assert_eq!(set_value["role"], json!("AXTextField"));
+        assert_eq!(set_value["windowId"], json!("w1"));
+        assert_eq!(set_value["refOrdinal"], json!(0));
+        assert_eq!(set_value["value"], json!("hello"));
+        assert!(set_value.get("ref").is_none());
+
+        // Ref 1 is the second same-labelled Save button.
+        let perform = native_test_payload("computer.performAction").unwrap();
+        assert_eq!(perform["label"], json!("Save"));
+        assert_eq!(perform["role"], json!("AXButton"));
+        assert_eq!(perform["refOrdinal"], json!(1));
+        assert_eq!(perform["action"], json!("press"));
+        assert!(perform.get("ref").is_none());
+
+        let select = native_test_payload("computer.selectText").unwrap();
+        assert_eq!(select["label"], json!("Search"));
+        assert_eq!(select["role"], json!("AXTextField"));
+        assert_eq!(select["start"], json!(0));
+        assert_eq!(select["length"], json!(5));
+
+        // A label claim beside the ref is checked during whole-batch
+        // preparation, before step zero can dispatch.
+        set_native_test_response("computer.setValue", Err("should not dispatch".into()));
+        let error = computer_batch(
+            &json!({
+                "steps": [
+                    {"type": "set_value", "ref": 2, "label": "Save", "value": "x"}
+                ]
+            }),
+            Some(thread),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("ref 2 is the AXTextField \"Search\", not \"Save\""),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_semantic_step_failure_respects_continue_on_error() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response("computer.performAction", Err("ax action failed".into()));
+        set_native_test_response(
+            "computer.pressKey",
+            Ok(json!({"computerId": "desktop", "ok": true})),
+        );
+        set_native_test_response("computer.getState", Ok(closing_state_tree()));
+
+        let stopped = computer_batch(
+            &json!({
+                "steps": [
+                    {
+                        "type": "perform_action",
+                        "label": "Calculate",
+                        "role": "AXButton",
+                        "window_id": "w1",
+                        "action": "press"
+                    },
+                    {"type": "press_key", "key": "enter"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped["stopped"], json!(true));
+        assert_eq!(stopped["completed"], json!(0));
+        let steps = stopped["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["step"], json!(0));
+        assert_eq!(steps[0]["type"], json!("perform_action"));
+        assert_eq!(steps[0]["ok"], json!(false));
+        assert_eq!(
+            steps[0]["error"],
+            json!({"code": "step_failed", "message": "ax action failed"})
+        );
+        assert!(native_test_payload("computer.pressKey").is_none());
+
+        let continued = computer_batch(
+            &json!({
+                "steps": [
+                    {
+                        "type": "perform_action",
+                        "label": "Calculate",
+                        "role": "AXButton",
+                        "window_id": "w1",
+                        "action": "press",
+                        "continue_on_error": true
+                    },
+                    {"type": "press_key", "key": "enter"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(continued["stopped"], json!(false));
+        assert_eq!(continued["completed"], json!(1));
+        let steps = continued["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["ok"], json!(false));
+        assert_eq!(steps[1]["step"], json!(1));
+        assert_eq!(steps[1]["ok"], json!(true));
+        assert!(native_test_payload("computer.pressKey").is_some());
+
+        // A structured native refusal keeps its exact step error object.
+        set_native_test_response(
+            "computer.performAction",
+            Err(json!({
+                "error": {
+                    "code": "approval_expired",
+                    "effect": "not-dispatched",
+                    "retryable": true,
+                    "message": "The approval expired before it was answered."
+                }
+            })
+            .to_string()),
+        );
+        let structured = computer_batch(
+            &json!({
+                "steps": [{
+                    "type": "perform_action",
+                    "label": "Calculate",
+                    "role": "AXButton",
+                    "action": "press"
+                }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            structured["steps"][0]["error"],
+            json!({
+                "code": "approval_expired",
+                "effect": "not-dispatched",
+                "retryable": true,
+                "message": "The approval expired before it was answered."
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_semantic_step_early_stop_closes_with_last_window() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response(
+            "computer.setValue",
+            Ok(json!({
+                "computerId": "desktop",
+                "windowId": "w1",
+                "action": "computer_set_value"
+            })),
+        );
+        set_native_test_response("computer.performAction", Err("target moved".into()));
+        set_native_test_response("computer.pressKey", Err("should not dispatch".into()));
+        set_native_test_response("computer.getState", Ok(closing_state_tree()));
+
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {
+                        "type": "set_value",
+                        "label": "Search",
+                        "role": "AXTextField",
+                        "window_id": "w1",
+                        "value": "draft"
+                    },
+                    {
+                        "type": "perform_action",
+                        "label": "Calculate",
+                        "role": "AXButton",
+                        "window_id": "w1",
+                        "action": "press"
+                    },
+                    {"type": "press_key", "key": "enter"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // The successful mutation scopes the best-effort closing read; the
+        // failure stops the run and the later input is omitted, not failed.
+        assert_eq!(batch["stopped"], json!(true));
+        assert_eq!(batch["completed"], json!(1));
+        let steps = batch["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["type"], json!("set_value"));
+        assert_eq!(steps[0]["ok"], json!(true));
+        assert_eq!(steps[1]["type"], json!("perform_action"));
+        assert_eq!(steps[1]["ok"], json!(false));
+        assert!(native_test_payload("computer.pressKey").is_none());
+        assert_eq!(
+            native_test_payload("computer.getState").unwrap()["windowId"],
+            json!("w1")
+        );
+        let state = &batch["state"];
+        assert_eq!(state["elementWindowId"], json!("w1"));
+        assert_eq!(state["elements"].as_array().unwrap().len(), 2);
+        assert!(!serde_json::to_string(&batch).unwrap().contains("should not dispatch"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_semantic_step_without_named_target_fails_at_step_run() {
+        let _guard = NativeMockGuard::new();
+        set_native_test_response(
+            "computer.pressKey",
+            Ok(json!({"computerId": "desktop", "ok": true})),
+        );
+        set_native_test_response("computer.setValue", Err("should not dispatch".into()));
+        set_native_test_response("computer.getState", Ok(closing_state_tree()));
+
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {"type": "press_key", "key": "enter"},
+                    {"type": "set_value", "window_id": "w1", "value": "v"}
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch["stopped"], json!(true));
+        assert_eq!(batch["completed"], json!(1));
+        let steps = batch["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["ok"], json!(true));
+        assert_eq!(steps[1]["ok"], json!(false));
+        assert!(
+            steps[1]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("requires an exact ref, node_path, role or label target."),
+            "unexpected error: {}",
+            steps[1]["error"]
+        );
+        assert!(!serde_json::to_string(&batch).unwrap().contains("should not dispatch"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_numeric_refs_stay_bound_from_batch_preparation() {
+        let _guard = NativeMockGuard::new();
+        let thread = "thread-batch-bound-targets";
+        mint_ref_resolution_table(thread).await;
+        set_native_test_response(
+            "computer.setValue",
+            Ok(json!({"computerId": "desktop", "windowId": "w1"})),
+        );
+        let scope_key = element_scope_key(Some(thread));
+        let mutated = std::cell::Cell::new(false);
+        set_native_test_handler("computer.getState", move |_| {
+            if !mutated.replace(true) {
+                let mut state = computer_element_state()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(table) = state.tables.get_mut(&scope_key) {
+                    table.entries.insert(
+                        2,
+                        ActionableElementRef {
+                            label: "Moved".into(),
+                            role: "AXButton".into(),
+                            window_id: "w1".into(),
+                            ordinal: 0,
+                        },
+                    );
+                }
+            }
+            Ok(ref_resolution_tree())
+        });
+
+        let batch = computer_batch(
+            &json!({
+                "steps": [
+                    {"type": "get_state", "window_id": "w1"},
+                    {"type": "set_value", "ref": 2, "value": "hello"}
+                ]
+            }),
+            Some(thread),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch["completed"], json!(2));
+        assert_eq!(batch["stopped"], json!(false));
+        // Even though the earlier get_state step ran before this action, the
+        // numeric ref was bound during whole-batch preparation to the element
+        // identity the thread had already observed.
+        let payload = native_test_payload("computer.setValue").unwrap();
+        assert_eq!(payload["label"], json!("Search"));
+        assert_eq!(payload["role"], json!("AXTextField"));
+        assert_eq!(payload["windowId"], json!("w1"));
+        assert_eq!(payload["refOrdinal"], json!(0));
+        assert_eq!(payload["value"], json!("hello"));
+        assert!(payload.get("ref").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn computer_run_semantic_steps_map_camel_case_target_claims() {
+        let _guard = NativeMockGuard::new();
+        let thread = "thread-batch-camel-target";
+        mint_ref_resolution_table(thread).await;
+
+        let resolved = semantic_action_target(
+            &json!({"ref": 2, "windowId": "w1", "refOrdinal": 0}),
+            Some(thread),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolved["label"], json!("Search"));
+        assert_eq!(resolved["role"], json!("AXTextField"));
+        assert_eq!(resolved["windowId"], json!("w1"));
+        assert_eq!(resolved["refOrdinal"], json!(0));
+
+        for (bad, expected) in [
+            (
+                json!({"ref": 2, "windowId": "w2"}),
+                "ref 2 is in window \"w1\", not \"w2\"",
+            ),
+            (
+                json!({"ref": 1, "refOrdinal": 0}),
+                "ref 1 is duplicate 2 of its label, not 1",
+            ),
+        ] {
+            let error = semantic_action_target(&bad, Some(thread)).unwrap_err();
+            assert!(error.contains(expected), "unexpected error: {error}");
+        }
+
+        set_native_test_response(
+            "computer.setValue",
+            Ok(json!({"computerId": "desktop", "windowId": "w1"})),
+        );
+        let batch = computer_batch(
+            &json!({
+                "steps": [{
+                    "type": "set_value",
+                    "label": "Save",
+                    "windowId": "w1",
+                    "refOrdinal": 1,
+                    "value": "x"
+                }]
+            }),
+            Some(thread),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch["completed"], json!(1));
+        let payload = native_test_payload("computer.setValue").unwrap();
+        assert_eq!(payload["label"], json!("Save"));
+        assert_eq!(payload["windowId"], json!("w1"));
+        assert_eq!(payload["refOrdinal"], json!(1));
+        assert!(payload.get("ref").is_none());
+
+        for (bad, expected) in [
+            (
+                json!({"type": "set_value", "ref": 2, "windowId": "w2", "value": "x"}),
+                "ref 2 is in window \"w1\", not \"w2\"",
+            ),
+            (
+                json!({"type": "set_value", "ref": 1, "refOrdinal": 0, "value": "x"}),
+                "ref 1 is duplicate 2 of its label, not 1",
+            ),
+        ] {
+            set_native_test_response("computer.setValue", Err("should not dispatch".into()));
+            let error = computer_batch(&json!({"steps": [bad]}), Some(thread))
+                .await
+                .unwrap_err();
+            assert!(error.contains(expected), "unexpected error: {error}");
+        }
     }
 }
