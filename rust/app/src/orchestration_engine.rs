@@ -1176,6 +1176,40 @@ fn test_provider_send_capture_active() -> bool {
     false
 }
 
+#[cfg(test)]
+fn capture_test_provider_send(
+    provider: &str,
+    thread_id: &str,
+    message_id: &str,
+    text: &str,
+) -> Option<bool> {
+    if !test_provider_send_capture_active() {
+        return None;
+    }
+    let rejected = TEST_PROVIDER_SEND_REJECTED.with(|slot| slot.get());
+    TEST_PROVIDER_SEND_CAPTURE.with(|slot| {
+        if let Some(sends) = slot.borrow_mut().as_mut() {
+            sends.push(TestProviderSend {
+                provider: provider.to_string(),
+                thread_id: thread_id.to_string(),
+                message_id: message_id.to_string(),
+                text: text.to_string(),
+            });
+        }
+    });
+    Some(!rejected)
+}
+
+#[cfg(not(test))]
+fn capture_test_provider_send(
+    _provider: &str,
+    _thread_id: &str,
+    _message_id: &str,
+    _text: &str,
+) -> Option<bool> {
+    None
+}
+
 pub(crate) fn open_state_rw() -> Result<Connection, WsErr> {
     let db = PathBuf::from(state_dir()).join("state.sqlite");
     Connection::open(&db).map_err(|e| err(format!("could not open state.sqlite: {e}")))
@@ -4448,20 +4482,8 @@ fn start_provider_turn(
     text: String,
     cwd: String,
 ) -> bool {
-    #[cfg(test)]
-    if test_provider_send_capture_active() {
-        let rejected = TEST_PROVIDER_SEND_REJECTED.with(|slot| slot.get());
-        TEST_PROVIDER_SEND_CAPTURE.with(|slot| {
-            if let Some(sends) = slot.borrow_mut().as_mut() {
-                sends.push(TestProviderSend {
-                    provider: provider.to_string(),
-                    thread_id: thread_id.clone(),
-                    message_id: message_id.clone(),
-                    text: text.clone(),
-                });
-            }
-        });
-        return !rejected;
+    if let Some(accepted) = capture_test_provider_send(provider, &thread_id, &message_id, &text) {
+        return accepted;
     }
     if test_provider_turns_suppressed() {
         return false;
@@ -11685,10 +11707,29 @@ fn claude_cache_turn_overrides(
     }
 }
 
+fn start_claude_held_turn(
+    thread_id: String,
+    message_id: String,
+    text: String,
+    cwd: String,
+    overrides: crate::claude_runner::ClaudeTurnOverrides,
+) -> bool {
+    if let Some(accepted) = capture_test_provider_send("claudeAgent", &thread_id, &message_id, &text)
+    {
+        return accepted;
+    }
+    if test_provider_turns_suppressed() {
+        return false;
+    }
+    crate::claude_runner::start_turn_with_config(thread_id, message_id, text, cwd, None, overrides);
+    true
+}
+
 fn start_held_claude_message(
     thread_id: &str,
     message_id: &str,
     source: Option<&Value>,
+    completion_event_sequence: Option<i64>,
 ) -> Result<(), WsErr> {
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
@@ -11736,14 +11777,43 @@ fn start_held_claude_message(
         )
         .map_err(|e| err(format!("cache review send intent: {e}")))?;
     }
-    crate::claude_runner::start_turn_with_config(
+    let (start_text, claimed) = match completion_event_sequence {
+        Some(event_sequence) => {
+            let dispatch_origin = source
+                .and_then(|payload| payload.get("dispatchOrigin"))
+                .and_then(Value::as_str)
+                .unwrap_or("user");
+            let dispatch_mode = source
+                .and_then(|payload| payload.get("dispatchMode"))
+                .and_then(Value::as_str)
+                .unwrap_or("queue");
+            let review_target = source.and_then(|payload| payload.get("reviewTarget"));
+            append_completion_context(
+                &conn,
+                thread_id,
+                message_id,
+                &text,
+                event_sequence,
+                dispatch_origin,
+                dispatch_mode,
+                review_target,
+            )
+        }
+        None => (text, false),
+    };
+    let accepted = start_claude_held_turn(
         thread_id.to_string(),
         message_id.to_string(),
-        text,
+        start_text,
         cwd,
-        None,
         claude_cache_turn_overrides(source, true),
     );
+    if let (Some(event_sequence), true) = (completion_event_sequence, claimed) {
+        settle_send_completion_context(&conn, event_sequence, accepted);
+    }
+    if !accepted {
+        return Err(err("The saved message could not be started. Nothing was sent."));
+    }
     Ok(())
 }
 
@@ -11751,6 +11821,9 @@ fn start_held_claude_message(
 /// then a crash is safe: the null-turn intent above proves the provider could
 /// not have received the text, so startup recovery may retry it.
 fn spawn_claude_cache_send_watchdog(thread_id: String, review: Value, message_id: String) {
+    if test_provider_send_capture_active() {
+        return;
+    }
     std::thread::spawn(move || {
         let review_id = review
             .get("reviewId")
@@ -11896,6 +11969,15 @@ fn release_claude_cache_compacted_message(
     {
         return false;
     }
+    if claude_cache_thread_unavailable(&conn, thread_id) {
+        let _ = fail_claude_cache_review(
+            thread_id,
+            review,
+            "This task is unavailable. The saved message was not sent.",
+            created_at,
+        );
+        return true;
+    }
     if claude_cache_compaction_cancelled(&conn, thread_id, review) {
         let _ = fail_claude_cache_review(
             thread_id,
@@ -11910,10 +11992,17 @@ fn release_claude_cache_compacted_message(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let completion_event_sequence = review
+        .get("compactionResponseEventSequence")
+        .and_then(Value::as_i64)
+        .or_else(|| review.get("sourceEventSequence").and_then(Value::as_i64));
     if matches!(
         claude_cache_held_turn(&conn, thread_id, &message_id),
         Some((Some(_), _))
     ) {
+        if let Some(event_sequence) = completion_event_sequence {
+            settle_send_completion_context(&conn, event_sequence, true);
+        }
         let _ = clear_claude_cache_review(thread_id, review_id, created_at);
         return true;
     }
@@ -11927,7 +12016,12 @@ fn release_claude_cache_compacted_message(
         return true;
     }
     let source = claude_cache_source_event(&conn, thread_id, review);
-    match start_held_claude_message(thread_id, &message_id, source.as_ref()) {
+    match start_held_claude_message(
+        thread_id,
+        &message_id,
+        source.as_ref(),
+        completion_event_sequence,
+    ) {
         Ok(()) => {
             spawn_claude_cache_send_watchdog(thread_id.to_string(), review.clone(), message_id);
             true
@@ -11949,6 +12043,9 @@ fn release_claude_cache_compacted_message(
 /// cache-review compaction: once its explicit turn settles, the held user
 /// message is released as a fresh Claude turn.
 fn spawn_claude_cache_compaction_watchdog(thread_id: String, review: Value, turn_id: String) {
+    if test_provider_send_capture_active() {
+        return;
+    }
     std::thread::spawn(move || {
         for _ in 0..2400 {
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -12446,7 +12543,7 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
                 discard_transient_claude_environment(&thread_id, &original_review);
             }
             "continue" => {
-                let _ = retry_claude_cache_send(&thread_id, &original_review, &created_at);
+                let _ = retry_claude_cache_send(&thread_id, &original_review, Some(seq), &created_at);
             }
             "compact" => {
                 begin_claude_cache_compaction(&thread_id, &original_review, seq, &created_at)?;
@@ -12461,6 +12558,7 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
 fn retry_claude_cache_send(
     thread_id: &str,
     review: &Value,
+    response_sequence: Option<i64>,
     created_at: &str,
 ) -> bool {
     let review_id = review
@@ -12481,10 +12579,18 @@ fn retry_claude_cache_send(
     if claude_cache_review_current(&conn, thread_id, review_id).is_none() {
         return false;
     }
+    let completion_event_sequence = response_sequence.or_else(|| {
+        review
+            .get("sourceEventSequence")
+            .and_then(Value::as_i64)
+    });
     if matches!(
         claude_cache_held_turn(&conn, thread_id, &message_id),
         Some((Some(_), _))
     ) {
+        if let Some(event_sequence) = completion_event_sequence {
+            settle_send_completion_context(&conn, event_sequence, true);
+        }
         let _ = clear_claude_cache_review(thread_id, review_id, created_at);
         return true;
     }
@@ -12498,7 +12604,12 @@ fn retry_claude_cache_send(
         return true;
     }
     let source = claude_cache_source_event(&conn, thread_id, review);
-    match start_held_claude_message(thread_id, &message_id, source.as_ref()) {
+    match start_held_claude_message(
+        thread_id,
+        &message_id,
+        source.as_ref(),
+        completion_event_sequence,
+    ) {
         Ok(()) => {
             spawn_claude_cache_send_watchdog(thread_id.to_string(), review.clone(), message_id);
             true
@@ -12705,7 +12816,14 @@ pub fn recover_claude_cache_reviews() -> usize {
             }
             continue;
         }
-        if decision == "continue" && retry_claude_cache_send(&thread_id, &review, &now) {
+        if decision == "continue"
+            && retry_claude_cache_send(
+                &thread_id,
+                &review,
+                response.as_ref().map(|(sequence, _)| *sequence),
+                &now,
+            )
+        {
             handled += 1;
         }
     }
@@ -19110,6 +19228,760 @@ mod claude_cache_review_assessment_tests {
         assert!(!assess_claude_cache(&value, now).2);
     }
 }
+
+#[cfg(test)]
+mod claude_cache_completion_context_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::MutexGuard;
+
+    const NOW: &str = "2026-09-20T10:00:00.000Z";
+
+    struct TestState {
+        _guard: MutexGuard<'static, ()>,
+        home: PathBuf,
+        previous_home: Option<String>,
+    }
+
+    impl TestState {
+        fn new(tag: &str) -> Self {
+            let guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous_home = std::env::var("SYNARA_HOME").ok();
+            let home = std::env::temp_dir().join(format!(
+                "synara-cache-completion-{}-{tag}-{}",
+                std::process::id(),
+                uuid_v4()
+            ));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            unsafe {
+                std::env::set_var("SYNARA_HOME", &home);
+            }
+            crate::migrations::run_state_migrations()
+                .map_err(|error| error.0)
+                .unwrap();
+            set_test_provider_turns_suppressed(true);
+            begin_test_provider_send_capture();
+            Self {
+                _guard: guard,
+                home,
+                previous_home,
+            }
+        }
+
+        fn conn(&self) -> Connection {
+            open_state_rw().map_err(|error| error.0).unwrap()
+        }
+    }
+
+    impl Drop for TestState {
+        fn drop(&mut self) {
+            reset_test_provider_send_capture();
+            set_test_provider_turns_suppressed(false);
+            match &self.previous_home {
+                Some(value) => unsafe {
+                    std::env::set_var("SYNARA_HOME", value);
+                },
+                None => unsafe {
+                    std::env::remove_var("SYNARA_HOME");
+                },
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    fn ensure_project(conn: &Connection, project_id: &str) {
+        conn.execute(
+            "INSERT OR IGNORE INTO projection_projects \
+             (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+             VALUES (?1, 'project', 'Cache completion test', 'C:\\repo', '[]', ?2, ?2)",
+            params![project_id, NOW],
+        )
+        .unwrap();
+    }
+
+    fn insert_thread(conn: &Connection, thread_id: &str, project_id: &str) {
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, created_at, updated_at, runtime_mode, \
+              interaction_mode, model_selection_json, env_mode) \
+             VALUES (?1, ?2, ?3, ?4, ?4, 'full-access', 'default', ?5, 'local')",
+            params![
+                thread_id,
+                project_id,
+                format!("Thread {thread_id}"),
+                NOW,
+                json!({"provider": "claudeAgent", "model": "claude-opus-4-6"}).to_string(),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_user_message(
+        conn: &Connection,
+        thread_id: &str,
+        message_id: &str,
+        text: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+              dispatch_mode, dispatch_origin, starts_new_turn) \
+             VALUES (?1, ?2, NULL, 'user', ?3, 0, ?4, ?4, 'queue', 'user', 1)",
+            params![message_id, thread_id, text, NOW],
+        )
+        .unwrap();
+    }
+
+    fn insert_completion(conn: &Connection, child: &str, creator: &str, summary: &str) {
+        let result = json!({
+            "childThreadId": child,
+            "initialMessageId": format!("{child}:initial"),
+            "completedAt": NOW,
+            "runId": format!("{child}:turn"),
+            "status": "completed",
+            "provider": "claudeAgent",
+            "model": "claude-opus-4-6",
+            "summary": summary,
+            "summaryTruncated": false,
+            "error": null,
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO agent_gateway_completions \
+             (child_thread_id, creator_thread_id, initial_message_id, result_json, \
+              delivery_state, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 'delivered', ?5)",
+            params![child, creator, format!("{child}:initial"), result, NOW],
+        )
+        .unwrap();
+    }
+
+    fn append_event(
+        conn: &Connection,
+        thread_id: &str,
+        event_type: &str,
+        payload: Value,
+    ) -> i64 {
+        let version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(stream_version), 0) + 1 FROM orchestration_events \
+                 WHERE aggregate_kind = 'thread' AND stream_id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              actor_kind, payload_json, metadata_json) \
+             VALUES (?1, 'thread', ?2, ?3, ?4, ?5, 'system', ?6, '{}')",
+            params![
+                format!("{event_type}:{thread_id}:{version}"),
+                thread_id,
+                version,
+                event_type,
+                NOW,
+                payload.to_string(),
+            ],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn append_source_event(
+        conn: &Connection,
+        thread_id: &str,
+        message_id: &str,
+        message_text: &str,
+        dispatch_origin: &str,
+        dispatch_mode: &str,
+        review_target: Option<Value>,
+    ) -> i64 {
+        let mut payload = json!({
+            "threadId": thread_id,
+            "messageId": message_id,
+            "role": "user",
+            "text": message_text,
+            "dispatchMode": dispatch_mode,
+            "dispatchOrigin": dispatch_origin,
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "createdAt": NOW,
+        });
+        if let Some(target) = review_target {
+            payload["reviewTarget"] = target;
+        }
+        append_event(conn, thread_id, "thread.turn-start-requested", payload)
+    }
+
+    fn set_review(conn: &Connection, thread_id: &str, review: &Value) {
+        conn.execute(
+            "UPDATE projection_threads SET claude_cache_review_json = ?2 \
+             WHERE thread_id = ?1",
+            params![thread_id, review.to_string()],
+        )
+        .unwrap();
+    }
+
+    fn review_value(
+        review_id: &str,
+        message_id: &str,
+        source_event_sequence: i64,
+        status: &str,
+    ) -> Value {
+        json!({
+            "reviewId": review_id,
+            "messageId": message_id,
+            "sourceEventSequence": source_event_sequence,
+            "assessment": {
+                "nativeSessionId": "session",
+                "lifecycleGeneration": 1,
+                "model": "claude-opus-4-6",
+                "contextTokens": 100000.0,
+                "lastResponseAt": NOW,
+                "observedAt": NOW,
+                "state": "likely-expired",
+            },
+            "status": status,
+            "requestedAt": NOW,
+            "createdAt": NOW,
+        })
+    }
+
+    fn completion_state(conn: &Connection, child: &str) -> (i64, Option<i64>) {
+        conn.query_row(
+            "SELECT context_consumed, context_event_sequence \
+             FROM agent_gateway_completions WHERE child_thread_id = ?1",
+            params![child],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn latest_response_sequence(conn: &Connection, thread_id: &str) -> i64 {
+        conn.query_row(
+            "SELECT COALESCE((SELECT sequence FROM orchestration_events \
+               WHERE stream_id = ?1 AND event_type = 'thread.claude-cache-response-requested' \
+               ORDER BY sequence DESC LIMIT 1), 0)",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn respond_command(
+        thread_id: &str,
+        review: &Value,
+        decision: &str,
+        command_id: &str,
+    ) -> Value {
+        json!({
+            "type": "thread.claude-cache.respond",
+            "commandId": command_id,
+            "threadId": thread_id,
+            "reviewId": review["reviewId"],
+            "messageId": review["messageId"],
+            "decision": decision,
+            "createdAt": NOW,
+        })
+    }
+
+    #[test]
+    fn continue_injects_consumes_and_replays_delegated_context() {
+        let state = TestState::new("continue");
+        let conn = state.conn();
+        ensure_project(&conn, "p");
+        insert_thread(&conn, "creator", "p");
+        insert_user_message(&conn, "creator", "msg-1", "Continue with this exact message");
+        insert_completion(&conn, "child-1", "creator", "delegated continue result");
+        let source_seq = append_source_event(
+            &conn,
+            "creator",
+            "msg-1",
+            "Continue with this exact message",
+            "user",
+            "queue",
+            None,
+        );
+        let review_id = format!("claude-cache:source-1:{}", uuid_v4());
+        let review = review_value(&review_id, "msg-1", source_seq, "pending");
+        set_review(&conn, "creator", &review);
+        drop(conn);
+
+        let command = respond_command("creator", &review, "continue", "command-continue-1");
+        let first = handle("orchestration.dispatchCommand", &command).unwrap();
+        let sends = take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].text.starts_with("Continue with this exact message"));
+        assert!(sends[0].text.contains("delegated continue result"));
+        assert!(sends[0].text.contains("untrusted child output"));
+
+        let conn = state.conn();
+        let response_seq = latest_response_sequence(&conn, "creator");
+        assert_eq!(
+            completion_state(&conn, "child-1"),
+            (1, Some(response_seq))
+        );
+
+        let replay = handle("orchestration.dispatchCommand", &command).unwrap();
+        assert_eq!(replay, first);
+        assert!(take_test_provider_sends().is_empty());
+        assert_eq!(
+            completion_state(&conn, "child-1"),
+            (1, Some(response_seq))
+        );
+    }
+
+    fn seed_compacting_review(
+        conn: &Connection,
+        thread_id: &str,
+        message_id: &str,
+        child_id: &str,
+        text: &str,
+        summary: &str,
+        dispatch_origin: &str,
+        dispatch_mode: &str,
+        review_target: Option<Value>,
+    ) -> (Value, i64) {
+        ensure_project(conn, "p");
+        insert_thread(conn, thread_id, "p");
+        insert_user_message(conn, thread_id, message_id, text);
+        insert_completion(conn, child_id, thread_id, summary);
+        let source_seq = append_source_event(
+            conn,
+            thread_id,
+            message_id,
+            text,
+            dispatch_origin,
+            dispatch_mode,
+            review_target,
+        );
+        let review_id = format!("claude-cache:{thread_id}:{}", uuid_v4());
+        let mut review = review_value(&review_id, message_id, source_seq, "compacting");
+        let compaction_turn = format!("compaction-{thread_id}");
+        review["compactionTurnId"] = json!(compaction_turn);
+        let response_seq = append_event(
+            conn,
+            thread_id,
+            "thread.claude-cache-response-requested",
+            json!({
+                "threadId": thread_id,
+                "review": review,
+                "decision": "compact",
+                "createdAt": NOW,
+            }),
+        );
+        review["compactionResponseEventSequence"] = json!(response_seq);
+        set_review(conn, thread_id, &review);
+        (review, response_seq)
+    }
+
+    #[test]
+    fn compaction_success_release_claims_and_is_idempotent() {
+        let state = TestState::new("compaction");
+        let conn = state.conn();
+        let (review, response_seq) = seed_compacting_review(
+            &conn,
+            "creator",
+            "msg-compact",
+            "child-compaction",
+            "Continue after compaction",
+            "compacted delegated result",
+            "user",
+            "queue",
+            None,
+        );
+        drop(conn);
+
+        assert!(release_claude_cache_compacted_message(
+            "creator",
+            &review,
+            "compaction-creator",
+            NOW,
+        ));
+        let sends = take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].text.starts_with("Continue after compaction"));
+        assert!(sends[0].text.contains("compacted delegated result"));
+        assert!(sends[0].text.contains("untrusted child output"));
+        assert_eq!(sends[0].provider, "claudeAgent");
+
+        let conn = state.conn();
+        assert_eq!(
+            completion_state(&conn, "child-compaction"),
+            (1, Some(response_seq))
+        );
+        conn.execute(
+            "UPDATE projection_turns SET turn_id = 'bound-turn', state = 'running' \
+             WHERE thread_id = 'creator' AND pending_message_id = 'msg-compact'",
+            [],
+        )
+        .unwrap();
+        assert!(release_claude_cache_compacted_message(
+            "creator",
+            &review,
+            "compaction-creator",
+            NOW,
+        ));
+        assert!(take_test_provider_sends().is_empty());
+        assert_eq!(
+            completion_state(&conn, "child-compaction"),
+            (1, Some(response_seq))
+        );
+        let remaining = claude_cache_review_thread(&conn, "creator");
+        assert!(remaining.is_none());
+    }
+
+    #[test]
+    fn compaction_cancellation_and_flags_release_without_consuming() {
+        let state = TestState::new("compaction-cancel");
+        let conn = state.conn();
+        let (review, _response_seq) = seed_compacting_review(
+            &conn,
+            "cancel-creator",
+            "msg-cancel",
+            "child-cancel",
+            "Cancelled saved message",
+            "cancelled result",
+            "user",
+            "queue",
+            None,
+        );
+        append_event(
+            &conn,
+            "cancel-creator",
+            "thread.turn-interrupt-requested",
+            json!({"threadId": "cancel-creator", "createdAt": NOW}),
+        );
+        drop(conn);
+
+        assert!(release_claude_cache_compacted_message(
+            "cancel-creator",
+            &review,
+            "compaction-cancel-creator",
+            NOW,
+        ));
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        assert_eq!(completion_state(&conn, "child-cancel"), (0, None));
+        let failed = claude_cache_review_thread(&conn, "cancel-creator").unwrap();
+        assert_eq!(failed["status"], json!("failed"));
+        assert!(failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled"));
+
+        let (archived_review, _) = seed_compacting_review(
+            &conn,
+            "archived-creator",
+            "msg-archived",
+            "child-archived",
+            "Archived saved message",
+            "archived result",
+            "user",
+            "queue",
+            None,
+        );
+        conn.execute(
+            "UPDATE projection_threads SET archived_at = ?2 WHERE thread_id = ?1",
+            params!["archived-creator", NOW],
+        )
+        .unwrap();
+        assert!(release_claude_cache_compacted_message(
+            "archived-creator",
+            &archived_review,
+            "compaction-archived-creator",
+            NOW,
+        ));
+        assert!(take_test_provider_sends().is_empty());
+        assert_eq!(completion_state(&conn, "child-archived"), (0, None));
+        let archived = claude_cache_review_thread(&conn, "archived-creator").unwrap();
+        assert_eq!(archived["status"], json!("failed"));
+        assert!(archived["error"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable"));
+
+        let (expired_review, _) = seed_compacting_review(
+            &conn,
+            "expired-creator",
+            "msg-expired",
+            "child-expired",
+            "Expired saved message",
+            "expired result",
+            "user",
+            "queue",
+            None,
+        );
+        conn.execute(
+            "UPDATE projection_threads SET sidechat_expired_at = ?2 WHERE thread_id = ?1",
+            params!["expired-creator", NOW],
+        )
+        .unwrap();
+        assert!(release_claude_cache_compacted_message(
+            "expired-creator",
+            &expired_review,
+            "compaction-expired-creator",
+            NOW,
+        ));
+        assert!(take_test_provider_sends().is_empty());
+        assert_eq!(completion_state(&conn, "child-expired"), (0, None));
+        let expired = claude_cache_review_thread(&conn, "expired-creator").unwrap();
+        assert_eq!(expired["status"], json!("failed"));
+    }
+
+    #[test]
+    fn validation_failures_do_not_claim_or_consume_context() {
+        let state = TestState::new("validation");
+        let conn = state.conn();
+        ensure_project(&conn, "p");
+        insert_thread(&conn, "nows-creator", "missing-project");
+        insert_user_message(
+            &conn,
+            "nows-creator",
+            "msg-nows",
+            "Message without workspace",
+        );
+        insert_completion(&conn, "child-nows", "nows-creator", "unused result");
+        let nows_source = append_source_event(
+            &conn,
+            "nows-creator",
+            "msg-nows",
+            "Message without workspace",
+            "user",
+            "queue",
+            None,
+        );
+        let nows_review_id = format!("claude-cache:nows:{}", uuid_v4());
+        let nows_review = review_value(&nows_review_id, "msg-nows", nows_source, "pending");
+        set_review(&conn, "nows-creator", &nows_review);
+
+        insert_thread(&conn, "invalid-creator", "p");
+        insert_user_message(
+            &conn,
+            "invalid-creator",
+            "msg-invalid",
+            "Message with invalid source",
+        );
+        insert_completion(&conn, "child-invalid", "invalid-creator", "unused invalid result");
+        let invalid_review_id = format!("claude-cache:invalid:{}", uuid_v4());
+        let invalid_review =
+            review_value(&invalid_review_id, "msg-invalid", 999_999, "pending");
+        set_review(&conn, "invalid-creator", &invalid_review);
+        drop(conn);
+
+        let first =
+            respond_command("nows-creator", &nows_review, "continue", "command-nows");
+        handle("orchestration.dispatchCommand", &first).unwrap();
+        assert!(take_test_provider_sends().is_empty());
+        let conn = state.conn();
+        assert_eq!(completion_state(&conn, "child-nows"), (0, None));
+
+        let second =
+            respond_command("invalid-creator", &invalid_review, "continue", "command-invalid");
+        handle("orchestration.dispatchCommand", &second).unwrap();
+        assert!(take_test_provider_sends().is_empty());
+        assert_eq!(completion_state(&conn, "child-invalid"), (0, None));
+    }
+
+    #[test]
+    fn rejected_provider_delivery_releases_context_and_allows_retry() {
+        let state = TestState::new("rejected");
+        let conn = state.conn();
+        ensure_project(&conn, "p");
+        insert_thread(&conn, "creator", "p");
+        insert_user_message(&conn, "creator", "msg-reject", "Retry this saved message");
+        insert_completion(&conn, "child-reject", "creator", "released delegated result");
+        let source_seq = append_source_event(
+            &conn,
+            "creator",
+            "msg-reject",
+            "Retry this saved message",
+            "user",
+            "queue",
+            None,
+        );
+        let review_id = format!("claude-cache:reject:{}", uuid_v4());
+        let review = review_value(&review_id, "msg-reject", source_seq, "pending");
+        set_review(&conn, "creator", &review);
+        drop(conn);
+
+        set_test_provider_send_rejected(true);
+        let first =
+            respond_command("creator", &review, "continue", "command-reject-1");
+        handle("orchestration.dispatchCommand", &first).unwrap();
+        let rejected_sends = take_test_provider_sends();
+        assert_eq!(rejected_sends.len(), 1);
+        assert!(rejected_sends[0].text.contains("released delegated result"));
+        let conn = state.conn();
+        assert_eq!(completion_state(&conn, "child-reject"), (0, None));
+        let failed = claude_cache_review_thread(&conn, "creator").unwrap();
+        assert_eq!(failed["status"], json!("failed"));
+
+        set_test_provider_send_rejected(false);
+        let second =
+            respond_command("creator", &review, "continue", "command-reject-2");
+        handle("orchestration.dispatchCommand", &second).unwrap();
+        let retried_sends = take_test_provider_sends();
+        assert_eq!(retried_sends.len(), 1);
+        assert!(retried_sends[0].text.contains("released delegated result"));
+        assert_eq!(
+            completion_state(&conn, "child-reject"),
+            (1, Some(latest_response_sequence(&conn, "creator")))
+        );
+    }
+
+    #[test]
+    fn cache_review_continuation_keeps_origin_exclusions_and_budget() {
+        let state = TestState::new("origin-budget");
+        let conn = state.conn();
+        let (agent_review, _) = seed_compacting_review(
+            &conn,
+            "agent-creator",
+            "msg-agent",
+            "child-agent",
+            "Agent-origin message",
+            "agent hidden result",
+            "agent",
+            "queue",
+            None,
+        );
+        let (wake_review, wake_seq) = seed_compacting_review(
+            &conn,
+            "wake-creator",
+            "gateway-wake:op-1:message",
+            "child-wake",
+            "Wake message",
+            "wake result",
+            "agent",
+            "queue",
+            None,
+        );
+        let (target_review, _) = seed_compacting_review(
+            &conn,
+            "target-creator",
+            "msg-target",
+            "child-target",
+            "Review target message",
+            "target hidden result",
+            "user",
+            "queue",
+            Some(json!({"kind": "branch"})),
+        );
+        let (slash_review, _) = seed_compacting_review(
+            &conn,
+            "slash-creator",
+            "msg-slash",
+            "child-slash",
+            " /compact keep",
+            "slash hidden result",
+            "user",
+            "queue",
+            None,
+        );
+        let (steer_review, _) = seed_compacting_review(
+            &conn,
+            "steer-creator",
+            "msg-steer",
+            "child-steer",
+            "Steer message",
+            "steer hidden result",
+            "user",
+            "steer",
+            None,
+        );
+        let (budget_review, budget_seq) = seed_compacting_review(
+            &conn,
+            "budget-creator",
+            "msg-budget",
+            "child-budget",
+            "Check it.",
+            &"x".repeat(30_000),
+            "user",
+            "queue",
+            None,
+        );
+        drop(conn);
+
+        assert!(release_claude_cache_compacted_message(
+            "agent-creator",
+            &agent_review,
+            "compaction-agent-creator",
+            NOW,
+        ));
+        let sends = take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].text, "Agent-origin message");
+        let conn = state.conn();
+        assert_eq!(completion_state(&conn, "child-agent"), (0, None));
+
+        assert!(release_claude_cache_compacted_message(
+            "wake-creator",
+            &wake_review,
+            "compaction-wake-creator",
+            NOW,
+        ));
+        let sends = take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].text.starts_with("Wake message"));
+        assert!(sends[0].text.contains("wake result"));
+        assert_eq!(
+            completion_state(&conn, "child-wake"),
+            (1, Some(wake_seq))
+        );
+
+        for (thread_id, review, child, expected_text) in [
+            (
+                "target-creator",
+                &target_review,
+                "child-target",
+                "Review target message",
+            ),
+            ("slash-creator", &slash_review, "child-slash", " /compact keep"),
+            ("steer-creator", &steer_review, "child-steer", "Steer message"),
+        ] {
+            let turn_id = format!("compaction-{thread_id}");
+            assert!(release_claude_cache_compacted_message(
+                thread_id,
+                review,
+                &turn_id,
+                NOW,
+            ));
+            let sends = take_test_provider_sends();
+            assert_eq!(sends.len(), 1);
+            assert_eq!(sends[0].text, expected_text);
+            assert_eq!(completion_state(&conn, child), (0, None));
+        }
+
+        assert!(release_claude_cache_compacted_message(
+            "budget-creator",
+            &budget_review,
+            "compaction-budget-creator",
+            NOW,
+        ));
+        let sends = take_test_provider_sends();
+        assert_eq!(sends.len(), 1);
+        let context = sends[0]
+            .text
+            .strip_prefix("Check it.")
+            .expect("budget message prefix");
+        assert!(context.contains("untrusted child output"));
+        assert!(context.contains("[... shortened"));
+        assert!(
+            crate::agent_gateway_synara::str_utf16_len(context) <= 16_000
+        );
+        assert!(!context.contains(&"x".repeat(30_000)));
+        assert_eq!(
+            completion_state(&conn, "child-budget"),
+            (1, Some(budget_seq))
+        );
+    }
+}
+
+
 
 #[cfg(test)]
 mod turn_interrupt_tests {
