@@ -545,6 +545,7 @@ async fn main() {
         crate::sidechat_expiry::spawn_expiry_watcher();
         crate::hub_work::spawn_admission_loop();
         crate::bots::spawn_settlement_loop();
+        crate::agent_gateway_synara::spawn_completion_delivery_loop();
         std::thread::spawn(|| {
             loop {
                 crate::remote_connections::retry_reconnecting_once();
