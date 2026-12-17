@@ -1631,6 +1631,7 @@ mod state {
         pub review_detail_meta: String,
         pub automation_selected: Option<String>,
         pub automation_dialog_open: bool,
+        pub provider_sign_in: Option<ProviderSignInState>,
         pub automation_delete_confirm: Option<String>,
         pub automation_edit_name: rune::TextEdit,
         pub automation_schedule_kind: String,
@@ -2043,6 +2044,22 @@ mod state {
         pub status: String,
         pub auth_status: String,
         pub message: String,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct ProviderSignInState {
+        pub provider: String,
+        pub instance_id: String,
+        pub label: String,
+        pub attempt: u32,
+        pub thread_id: String,
+        pub terminal_id: String,
+        pub opening: bool,
+        pub started: bool,
+        pub exited: bool,
+        pub failed: bool,
+        pub error: String,
+        pub options_sent: bool,
     }
 
     pub struct ModelOption {
@@ -2507,6 +2524,7 @@ mod state {
             review_detail_meta: String::new(),
             automation_selected: None,
             automation_dialog_open: false,
+            provider_sign_in: None,
             automation_delete_confirm: None,
             automation_edit_name: rune::TextEdit::new(""),
             automation_schedule_kind: "hourly".to_string(),
@@ -14705,6 +14723,12 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     .or_else(|| s_provider_rows.iter().find(|r| r.provider == prov || (prov == "claudeAgent" && r.provider == "claude")));
                 let has_update = prow.map(|r| r.update_available).unwrap_or(false);
                 let on = provider_enabled(s, prov);
+                let sign_in_instance = if matches!(prov, "codex" | "claudeAgent" | "cursor" | "devin" | "antigravity" | "grok" | "droid" | "opencode" | "pi" | "omp") {
+                    prow.filter(|r| r.installed && r.auth_status != "authenticated")
+                        .map(|r| if r.instance_id.is_empty() { prov.to_string() } else { r.instance_id.clone() })
+                } else {
+                    None
+                };
                 let status = if !on {
                     "Provider is disabled in Synara settings.".to_string()
                 } else if let Some(r) = prow {
@@ -14773,6 +14797,34 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                 })
                                 .build(k),
                         )
+                        .child(if let Some(instance) = sign_in_instance.clone() {
+                            let prov_signin = prov.to_string();
+                            let label_signin = label.to_string();
+                            el().key(format!("prov-signin-{prov}"))
+                                .role("button")
+                                .label("Sign in")
+                                .px(10.0)
+                                .py(4.0)
+                                .center()
+                                .radius(7.0)
+                                .border(1.0, k.c.border_base)
+                                .fill(k.c.layer_02)
+                                .child(
+                                    text("Sign in".to_string())
+                                        .font(type_::MONO_CAPTION)
+                                        .color(k.c.text_base),
+                                )
+                                .on_press(move |_s: &mut ShellState| {
+                                    crate::commands::send(crate::commands::ShellCommand::OpenProviderSignIn(
+                                        prov_signin.clone(),
+                                        instance.clone(),
+                                        label_signin.clone(),
+                                    ));
+                                })
+                                .into()
+                        } else {
+                            el().key(format!("prov-nosignin-{prov}")).w(0.0).h(0.0).into()
+                        })
                         .child(if has_update {
                             let prov_owned = prow.map(|r| r.provider.clone()).unwrap_or_else(|| prov.to_string());
                             el().key(format!("prov-update-{prov}"))
@@ -17884,6 +17936,175 @@ fn archive_project_confirm_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f
         .child(
             el().key("archive-project-confirm-pos")
                 .pin(Some(400.0 + x_shift), Some(320.0 + y_shift), None, None)
+                .child(card),
+        )
+        .into()
+}
+
+fn provider_sign_in_instructions(provider: &str) -> &'static str {
+    match provider {
+        "codex" => "Complete the browser sign-in. Synara will check this account afterward.",
+        "claudeAgent" => "Choose your login method and complete the browser sign-in, including any Apple or organization prompts.",
+        "cursor" => "Complete the Cursor browser sign-in.",
+        "devin" => "Choose your Devin or Windsurf login and follow the browser or enterprise sign-in prompts.",
+        "antigravity" => "Follow Antigravity's sign-in prompts. Your browser or system credential store may ask for approval.",
+        "grok" => "Complete the Grok browser sign-in or the authorization steps shown below.",
+        "droid" => "Follow Droid's startup and browser sign-in prompts.",
+        "opencode" => "Choose a model provider, then complete its OAuth or API-key setup.",
+        "pi" | "omp" => "Complete any startup prompts, then choose Sign-in options to select a model provider and authenticate.",
+        _ => "Follow the sign-in prompts.",
+    }
+}
+
+fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
+    let dark = s.ui_dark_theme();
+    let Some(d) = s.provider_sign_in.clone() else {
+        return el().key("provider-signin-none").into();
+    };
+    let instructions = provider_sign_in_instructions(&d.provider);
+    let status_line = if d.failed {
+        if d.error.is_empty() {
+            "The sign-in process could not start.".to_string()
+        } else {
+            d.error.clone()
+        }
+    } else if d.exited {
+        "The sign-in process ended. If the account did not connect, try again.".to_string()
+    } else if d.opening {
+        "Starting the sign-in process\u{2026}".to_string()
+    } else {
+        String::new()
+    };
+    let interactive_command = matches!(d.provider.as_str(), "pi" | "omp");
+    let term_thread = d.thread_id.clone();
+    let term_terminal = d.terminal_id.clone();
+    let mut card = col().key("provider-signin-card")
+        .w(680.0)
+        .px(20.0)
+        .py(16.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(
+            row().key("provider-signin-head")
+                .w_full()
+                .items_center()
+                .child(
+                    el().key("provider-signin-title").grow(1.0).child(
+                        text(format!("Sign in to {}", d.label)).font(type_::TITLE).color(k.c.text_base),
+                    ),
+                )
+                .child(
+                    el().key("provider-signin-close-x")
+                        .role("button")
+                        .label("Close")
+                        .size(22.0, 22.0)
+                        .center()
+                        .radius(6.0)
+                        .child(
+                            rune::icon(&rune_theme_opencode::icons::CLOSE, 11.0)
+                                .color(k.c.text_muted),
+                        )
+                        .on_press(|_s: &mut ShellState| {
+                            crate::commands::send(crate::commands::ShellCommand::CloseProviderSignIn);
+                        }),
+                ),
+        )
+        .child(
+            text(instructions.to_string()).font(type_::LABEL).color(k.c.text_muted),
+        );
+    if !status_line.is_empty() {
+        card = card.child(
+            text(status_line).font(type_::MONO_CAPTION).color(if d.failed { k.c.text_accent } else { k.c.text_muted }),
+        );
+    }
+    card = card.child(
+        el().key("provider-signin-terminal")
+            .w_full()
+            .h(320.0)
+            .radius(8.0)
+            .border(1.0, k.c.border_base)
+            .fill(crate::theme::c("#0d0d0d"))
+            .child(dock_terminal("", k, s, "signin", &term_thread, &term_terminal)),
+    );
+    let mut footer = row().key("provider-signin-footer")
+        .w_full()
+        .items_center()
+        .gap(8.0);
+    if interactive_command && !d.exited && !d.failed {
+        let opt_thread = d.thread_id.clone();
+        let opt_terminal = d.terminal_id.clone();
+        footer = footer.child(
+            el().key("provider-signin-options")
+                .role("button")
+                .label("Show sign-in options")
+                .px(10.0)
+                .py(5.0)
+                .center()
+                .radius(7.0)
+                .border(1.0, k.c.border_base)
+                .fill(k.c.layer_02)
+                .child(
+                    text("Show sign-in options".to_string()).font(type_::MONO_CAPTION).color(k.c.text_base),
+                )
+                .on_press(move |s: &mut ShellState| {
+                    if let Some(dialog) = s.provider_sign_in.as_mut() {
+                        if dialog.options_sent {
+                            return;
+                        }
+                        dialog.options_sent = true;
+                    }
+                    send_terminal_target_data(&opt_thread, &opt_terminal, "/login\r".to_string());
+                }),
+        );
+    }
+    footer = footer.child(el().key("provider-signin-footsp").grow(1.0));
+    if d.exited || d.failed {
+        footer = footer.child(
+            el().key("provider-signin-retry")
+                .role("button")
+                .label("Try again")
+                .px(12.0)
+                .py(5.0)
+                .center()
+                .radius(7.0)
+                .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
+                .child(
+                    text("Try again".to_string()).font(type_::LABEL).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })),
+                )
+                .on_press(|_s: &mut ShellState| {
+                    crate::commands::send(crate::commands::ShellCommand::RetryProviderSignIn);
+                }),
+        );
+    }
+    footer = footer.child(
+        el().key("provider-signin-close")
+            .role("button")
+            .label("Close")
+            .px(12.0)
+            .py(5.0)
+            .center()
+            .radius(7.0)
+            .border(1.0, k.c.border_base)
+            .fill(k.c.layer_02)
+            .child(
+                text("Close".to_string()).font(type_::LABEL).color(k.c.text_base),
+            )
+            .on_press(|_s: &mut ShellState| {
+                crate::commands::send(crate::commands::ShellCommand::CloseProviderSignIn);
+            }),
+    );
+    card = card.child(footer);
+    let x_shift = (win_w - 1200.0) * 0.5;
+    let y_shift = (win_h - 800.0) * 0.5;
+    el().key("provider-signin-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(crate::theme::c(if dark { "#00000066" } else { "#00000033" }))
+        .modal_trap()
+        .child(
+            el().key("provider-signin-pos")
+                .pin(Some(260.0 + x_shift), Some(150.0 + y_shift), None, None)
                 .child(card),
         )
         .into()
@@ -21614,6 +21835,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.automation_dialog_open {
         overlays.push(automation_dialog_overlay(s, &k, win_w, win_h));
     }
+    if s.provider_sign_in.is_some() {
+        overlays.push(provider_sign_in_overlay(s, &k, win_w, win_h));
+    }
     if s.automation_delete_confirm.is_some() {
         overlays.push(automation_delete_overlay(s, &k, win_w, win_h));
     }
@@ -22819,13 +23043,16 @@ fn dock_terminal(
     output: &str,
     k: &Kit,
     s: &ShellState,
-    workspace: bool,
+    key_scope: &str,
     thread_id: &str,
     terminal_id: &str,
 ) -> El {
-    let input_key = if workspace { "workspace-terminal-input" } else { "terminal-input" };
-    let shell_key = if workspace { "workspace-terminal" } else { "dock-terminal" };
-    let lines_key = if workspace { "workspace-terminal-lines" } else { "dock-terminal-lines" };
+    let (input_key, shell_key, lines_key) = match key_scope {
+        "workspace" => ("workspace-terminal-input", "workspace-terminal", "workspace-terminal-lines"),
+        "signin" => ("signin-terminal-input", "signin-terminal", "signin-terminal-lines"),
+        _ => ("terminal-input", "dock-terminal", "dock-terminal-lines"),
+    };
+    let key_scope = key_scope.to_string();
     let palette = crate::terminal_emulator::terminal_palette(s.ui_dark_theme());
     let terminal_family_stack = crate::terminal_emulator::effective_terminal_family_stack(
         &s.terminal_font_family_input.text,
@@ -22955,9 +23182,9 @@ fn dock_terminal(
         .focusable(true)
         .focus_on_press()
         .on_focus_change(move |s: &mut ShellState, focused, _tx| {
-            if workspace {
+            if key_scope == "workspace" {
                 s.workspace_terminal_input.focused = focused;
-            } else {
+            } else if key_scope != "signin" {
                 s.terminal_input.focused = focused;
             }
         })
@@ -23296,7 +23523,7 @@ fn terminal_workspace_overlay(s: &ShellState, k: &Kit) -> El {
     col().key("terminal-workspace-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(crate::theme::c("#0d0d0d"))
-        .child(dock_terminal(output, k, s, true, &thread_id, &terminal_id))
+        .child(dock_terminal(output, k, s, "workspace", &thread_id, &terminal_id))
         .into()
 }
 
@@ -23348,7 +23575,8 @@ fn selected_terminal_workspace(s: &ShellState) -> state::TerminalWorkspaceState 
 fn terminal_cursor_visible_surface(s: &ShellState) -> bool {
     s.window_focused
         && (terminal_workspace_terminal_tab_active(s)
-            || (s.terminal_active && s.dock_active == "terminal"))
+            || (s.terminal_active && s.dock_active == "terminal")
+            || s.provider_sign_in.is_some())
 }
 
 fn start_terminal_font_metric_watch(handle: rune::AppHandle<ShellState>) {
@@ -26309,7 +26537,7 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellStat
             if !active {
                 dock_empty("terminal", "No terminal yet", "Start a terminal from a thread to see it here.", k)
             } else {
-                crate::dock_terminal(output, k, s, false, thread_id, terminal_id)
+                crate::dock_terminal(output, k, s, "dock", thread_id, terminal_id)
             }
         }
         "browser" => dock_browser(s, k),

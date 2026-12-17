@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub enum ShellCommand {
     OpenThread(String),
+    OpenProviderSignIn(String, String, String),
+    CloseProviderSignIn,
+    RetryProviderSignIn,
     SendMessage(String, Vec<String>),
     CreateSidechat,
     OpenSidechat(String),
@@ -1849,6 +1852,11 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         json!({"threadId": thread_id, "terminalId": terminal_id, "data": data}),
                     );
                 }
+                ShellCommand::OpenProviderSignIn(provider, instance_id, label) => {
+                    open_provider_sign_in(&client, &handle, provider, instance_id, label, 0);
+                }
+                ShellCommand::CloseProviderSignIn => close_provider_sign_in(&client, &handle),
+                ShellCommand::RetryProviderSignIn => retry_provider_sign_in(&client, &handle),
                 ShellCommand::TerminalResize(key, cols, rows, generation) => {
                     let current = {
                         let (tx, rx) = channel();
@@ -5672,6 +5680,177 @@ fn terminal_open(
                 "The backend could not start or reattach the terminal session.",
             );
         });
+    }
+}
+
+fn open_provider_sign_in(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    provider: String,
+    instance_id: String,
+    label: String,
+    attempt: u32,
+) {
+    // upstream: one attempt owns one login session; a fresh attempt gets a fresh
+    // synthetic thread so late output from the retired login never crosses over.
+    {
+        let (tx, rx) = channel();
+        handle.update(move |s, _tx| {
+            let existing = s
+                .provider_sign_in
+                .as_ref()
+                .map(|d| (d.thread_id.clone(), d.terminal_id.clone()));
+            let _ = tx.send(existing);
+        });
+        if let Some((thread_id, terminal_id)) = rx.recv().ok().flatten() {
+            let _ = client.call_result(
+                "terminal.close",
+                json!({"threadId": thread_id, "terminalId": terminal_id, "deleteHistory": true}),
+            );
+        }
+    }
+    let thread_id = format!("provider-auth-{}", uuid::Uuid::new_v4());
+    let terminal_id = "sign-in".to_string();
+    {
+        let dialog = crate::state::ProviderSignInState {
+            provider,
+            instance_id: instance_id.clone(),
+            label,
+            attempt,
+            thread_id: thread_id.clone(),
+            terminal_id: terminal_id.clone(),
+            opening: true,
+            ..Default::default()
+        };
+        handle.update(move |s, _tx| {
+            s.provider_sign_in = Some(dialog);
+        });
+    }
+    let cwd = std::env::temp_dir().to_string_lossy().to_string();
+    let result = client.call_result(
+        "terminal.open",
+        json!({
+            "threadId": thread_id,
+            "terminalId": terminal_id,
+            "cwd": cwd,
+            "cols": 80,
+            "rows": 24,
+            "streamOutput": true,
+            "providerAuthInstanceId": instance_id,
+        }),
+    );
+    match result {
+        Ok(Some(snap)) => {
+            let history = snap
+                .get("history")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let output_seq = snap
+                .get("outputSeq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let replay_preamble = snap
+                .get("replayPreamble")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let state_thread = thread_id.clone();
+            let state_terminal = terminal_id.clone();
+            handle.update(move |s, _tx| {
+                let key = ShellState::terminal_storage_key(&state_thread, &state_terminal);
+                s.terminal_running.insert(key.clone());
+                if let Some(emulator) = s.terminal_emulators.get_mut(&key) {
+                    emulator.sent_backend_size = Some((80, 24));
+                    if emulator.pending_backend_size == Some((80, 24)) {
+                        emulator.pending_backend_size = None;
+                    }
+                }
+                s.set_terminal_output_with_replay_for(
+                    &state_thread,
+                    &state_terminal,
+                    history.clone(),
+                    output_seq,
+                    &replay_preamble,
+                );
+                if let Some(d) = s.provider_sign_in.as_mut() {
+                    if d.thread_id == state_thread {
+                        d.opening = false;
+                        d.started = true;
+                    }
+                }
+            });
+        }
+        Ok(None) => {
+            handle.update(move |s, _tx| {
+                if let Some(d) = s.provider_sign_in.as_mut() {
+                    d.opening = false;
+                    d.failed = true;
+                    d.error = "The backend did not answer the sign-in request.".to_string();
+                }
+            });
+        }
+        Err(error) => {
+            handle.update(move |s, _tx| {
+                if let Some(d) = s.provider_sign_in.as_mut() {
+                    d.opening = false;
+                    d.failed = true;
+                    d.error = error;
+                }
+            });
+        }
+    }
+}
+
+fn close_provider_sign_in(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    let ids = {
+        let (tx, rx) = channel();
+        handle.update(move |s, _tx| {
+            let ids = s
+                .provider_sign_in
+                .as_ref()
+                .map(|d| (d.thread_id.clone(), d.terminal_id.clone()));
+            let _ = tx.send(ids);
+        });
+        rx.recv().ok().flatten()
+    };
+    if let Some((thread_id, terminal_id)) = ids {
+        let _ = client.call_result(
+            "terminal.close",
+            json!({"threadId": thread_id, "terminalId": terminal_id, "deleteHistory": true}),
+        );
+    }
+    handle.update(move |s, _tx| {
+        if let Some(d) = s.provider_sign_in.take() {
+            let key = ShellState::terminal_storage_key(&d.thread_id, &d.terminal_id);
+            s.terminal_running.remove(&key);
+            s.terminal_activity_running.remove(&key);
+            s.terminal_activity_agent.remove(&key);
+            s.terminal_cli_kind.remove(&key);
+            s.terminal_outputs.remove(&key);
+            s.terminal_emulators.remove(&key);
+        }
+    });
+}
+
+fn retry_provider_sign_in(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    let current = {
+        let (tx, rx) = channel();
+        handle.update(move |s, _tx| {
+            let current = s.provider_sign_in.as_ref().map(|d| {
+                (
+                    d.provider.clone(),
+                    d.instance_id.clone(),
+                    d.label.clone(),
+                    d.attempt,
+                )
+            });
+            let _ = tx.send(current);
+        });
+        rx.recv().ok().flatten()
+    };
+    if let Some((provider, instance_id, label, attempt)) = current {
+        open_provider_sign_in(client, handle, provider, instance_id, label, attempt + 1);
     }
 }
 

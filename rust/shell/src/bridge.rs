@@ -1862,6 +1862,25 @@ pub fn start(handle: AppHandle<ShellState>) {
                                         &thread_id,
                                         &terminal_id,
                                     );
+                                    // upstream: the sign-in window keeps the login's final output
+                                    // visible and re-checks the account instead of discarding both.
+                                    let sign_in_match = s
+                                        .provider_sign_in
+                                        .as_ref()
+                                        .map(|d| d.thread_id == thread_id && d.terminal_id == terminal_id)
+                                        .unwrap_or(false);
+                                    if sign_in_match {
+                                        if let Some(d) = s.provider_sign_in.as_mut() {
+                                            d.exited = true;
+                                            d.opening = false;
+                                        }
+                                        s.terminal_running.remove(&exited_key);
+                                        s.terminal_activity_running.remove(&exited_key);
+                                        s.terminal_activity_agent.remove(&exited_key);
+                                        s.terminal_cli_kind.remove(&exited_key);
+                                        crate::commands::send(crate::commands::ShellCommand::RefreshProviders);
+                                        return;
+                                    }
                                     s.terminal_running.remove(&exited_key);
                                     s.terminal_activity_running.remove(&exited_key);
                                     s.terminal_activity_agent.remove(&exited_key);
