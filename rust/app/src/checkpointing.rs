@@ -229,15 +229,31 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
 /// `git diff` between two refs, bounded like upstream
 /// (`CHECKPOINT_DIFF_MAX_OUTPUT_BYTES`); empty-string diff when the refs
 /// resolve to the same tree. None when either ref is missing.
+///
+/// The argument list mirrors upstream `diffCheckpoints` so stored patches keep
+/// the same hunk minimization, prefixes, and external-diff/textconv isolation.
 fn diff_refs(cwd: &Path, from_ref: &str, to_ref: &str) -> Option<String> {
     if ref_commit(cwd, from_ref).is_none() || ref_commit(cwd, to_ref).is_none() {
         return None;
     }
-    let _admission = admit(cwd, OP_DIFF, &["diff", "--no-color", from_ref, to_ref]).ok()?;
+    let args = [
+        "diff",
+        "--patch",
+        "--minimal",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-relative",
+        from_ref,
+        to_ref,
+    ];
+    let _admission = admit(cwd, OP_DIFF, &args).ok()?;
     let out = Command::new("git")
         .arg("-C")
         .arg(cwd)
-        .args(["diff", "--no-color", from_ref, to_ref])
+        .args(args)
         .output()
         .ok()?;
     if !out.status.success() {
@@ -254,18 +270,38 @@ fn diff_refs(cwd: &Path, from_ref: &str, to_ref: &str) -> Option<String> {
 /// Names of files differing between two refs, newline-free `-z` parsing.
 /// Upstream turnSummary files carry per-file stats; capture them at write
 /// time via --numstat + --name-status so readers never re-parse the diff.
+///
+/// `--no-renames` matches upstream `changedPaths`: a rename is reported as a
+/// delete plus an add so the path set is the same one upstream diffs and
+/// filters, and partial-path consumers never see a synthetic rename entry.
 fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
     let stats = git(
         cwd,
         OP_CHANGED_PATHS,
-        &["diff", "--numstat", "-z", from_ref, to_ref],
+        &[
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "--no-relative",
+            from_ref,
+            to_ref,
+        ],
         None,
     )
     .ok();
     let names = git(
         cwd,
         OP_CHANGED_PATHS,
-        &["diff", "--name-status", "-z", from_ref, to_ref],
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--no-relative",
+            from_ref,
+            to_ref,
+        ],
         None,
     )
     .ok();
@@ -560,6 +596,87 @@ pub(crate) fn spawn_revert(thread_id: String, turn_count: i64, root: PathBuf) {
     });
 }
 
+/// Restore the worktree and index to the checkpoint commit, mirroring
+/// upstream `restoreCheckpoint` step for step:
+///
+/// 1. `git restore --source <commit> --worktree --staged -- .`
+/// 2. `git clean -fd -- .`
+/// 3. `git reset --quiet -- .` when HEAD exists
+///
+/// Restoring both index and worktree from the checkpoint tree, then resetting
+/// the index to HEAD, leaves the checkpoint content in the worktree as an
+/// ordinary unstaged change instead of a staged one. `clean -fd` deliberately
+/// omits `-x`, so ignored files survive; `restore` does not delete untracked
+/// files, so `clean` is what removes them. Returns `Ok(false)` when the ref
+/// does not resolve, matching upstream's false return for a missing ref.
+fn restore_checkpoint(cwd: &Path, reference: &str) -> Result<bool, WsErr> {
+    let Some(commit) = ref_commit(cwd, reference) else {
+        return Ok(false);
+    };
+
+    let restore_args = [
+        "restore",
+        "--source",
+        commit.as_str(),
+        "--worktree",
+        "--staged",
+        "--",
+        ".",
+    ];
+    let restore = {
+        let _admission = admit(cwd, OP_RESTORE, &restore_args)?;
+        Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(restore_args)
+            .output()
+            .map_err(|e| err(format!("git restore spawn: {e}")))?
+    };
+    if !restore.status.success() {
+        return Err(err(format!(
+            "git restore failed: {}",
+            String::from_utf8_lossy(&restore.stderr).trim()
+        )));
+    }
+
+    let clean_args = ["clean", "-fd", "--", "."];
+    let clean = {
+        let _admission = admit(cwd, OP_RESTORE, &clean_args)?;
+        Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(clean_args)
+            .output()
+            .map_err(|e| err(format!("git clean spawn: {e}")))?
+    };
+    if !clean.status.success() {
+        return Err(err(format!(
+            "git clean failed: {}",
+            String::from_utf8_lossy(&clean.stderr).trim()
+        )));
+    }
+
+    if head_commit(cwd).is_some() {
+        let reset_args = ["reset", "--quiet", "--", "."];
+        let reset = {
+            let _admission = admit(cwd, OP_RESTORE, &reset_args)?;
+            Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(reset_args)
+                .output()
+                .map_err(|e| err(format!("git reset spawn: {e}")))?
+        };
+        if !reset.status.success() {
+            return Err(err(format!(
+                "git reset failed: {}",
+                String::from_utf8_lossy(&reset.stderr).trim()
+            )));
+        }
+    }
+    Ok(true)
+}
+
 fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsErr> {
     let reference = ref_for_turn(thread_id, turn_count);
     if ref_commit(root, &reference).is_none() {
@@ -575,39 +692,8 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
     );
     let _ = capture(root, &rescue);
 
-    // read-tree --reset -u syncs index and worktree to the checkpoint tree.
-    // Because captures record `git add -A`, every non-ignored file present at
-    // capture time is tracked afterward; `git clean -fd` then removes exactly
-    // the files created after the checkpoint, which is the revert semantic.
-    let reset = {
-        let _admission = admit(root, OP_RESTORE, &["read-tree", "--reset", "-u", &reference])?;
-        Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["read-tree", "--reset", "-u", &reference])
-            .output()
-            .map_err(|e| err(format!("read-tree spawn: {e}")))?
-    };
-    if !reset.status.success() {
-        return Err(err(format!(
-            "read-tree --reset failed: {}",
-            String::from_utf8_lossy(&reset.stderr).trim()
-        )));
-    }
-    let clean = {
-        let _admission = admit(root, OP_RESTORE, &["clean", "-fd"])?;
-        Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["clean", "-fd"])
-            .output()
-            .map_err(|e| err(format!("clean spawn: {e}")))?
-    };
-    if !clean.status.success() {
-        return Err(err(format!(
-            "git clean failed: {}",
-            String::from_utf8_lossy(&clean.stderr).trim()
-        )));
+    if !restore_checkpoint(root, &reference)? {
+        return Err(err(format!("checkpoint ref {reference} not found")));
     }
     // The rescue ref stays in place — it is the user's only copy of the
     // pre-revert state. Upstream deletes it after the conversation rollback
@@ -621,6 +707,21 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     fn temp_repo() -> PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -630,26 +731,15 @@ mod tests {
             std::env::temp_dir().join(format!("synara-ckpt-test-{}-{unique}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let run = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&dir)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?}: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        run(&["init", "-q"]);
-        run(&["config", "user.email", "test@test"]);
-        run(&["config", "user.name", "Test"]);
+        run_git(&dir, &["init", "-q"]);
+        run_git(&dir, &["config", "user.email", "test@test"]);
+        run_git(&dir, &["config", "user.name", "Test"]);
+        // Keep fixture blobs byte-identical across Windows/macOS/Linux so
+        // restore assertions do not depend on the host's autocrlf default.
+        run_git(&dir, &["config", "core.autocrlf", "false"]);
         std::fs::write(dir.join("a.txt"), "one").unwrap();
-        run(&["add", "."]);
-        run(&["commit", "-q", "-m", "init"]);
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "init"]);
         dir
     }
 
@@ -701,6 +791,109 @@ mod tests {
             "refs/synara/checkpoints/t/turn/1",
         );
         assert_eq!(files[0].get("path").and_then(Value::as_str), Some("a.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changed_files_reports_add_modify_delete_and_rename_as_delete_plus_add() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("b.txt"), "bee\n").unwrap();
+        std::fs::write(dir.join("d.txt"), "dee\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "fixture"]);
+
+        let base = "refs/synara/checkpoints/t/base";
+        let tip = "refs/synara/checkpoints/t/tip";
+        capture(&dir, base).unwrap();
+
+        std::fs::write(dir.join("a.txt"), "one changed\n").unwrap();
+        std::fs::remove_file(dir.join("b.txt")).unwrap();
+        std::fs::write(dir.join("c.txt"), "new file\n").unwrap();
+        run_git(&dir, &["mv", "d.txt", "e.txt"]);
+
+        capture(&dir, tip).unwrap();
+
+        let files = changed_files(&dir, base, tip);
+        let kinds: std::collections::HashMap<String, String> = files
+            .iter()
+            .map(|file| {
+                (
+                    file.get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    file.get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(kinds.get("a.txt").map(String::as_str), Some("modified"));
+        assert_eq!(kinds.get("b.txt").map(String::as_str), Some("deleted"));
+        assert_eq!(kinds.get("c.txt").map(String::as_str), Some("added"));
+        // Upstream `changedPaths` passes --no-renames, so a rename surfaces as
+        // a delete plus an add instead of one synthetic "renamed" entry.
+        assert_eq!(kinds.get("d.txt").map(String::as_str), Some("deleted"));
+        assert_eq!(kinds.get("e.txt").map(String::as_str), Some("added"));
+        assert!(!kinds.values().any(|kind| kind == "renamed"));
+
+        let diff = diff_refs(&dir, base, tip).unwrap();
+        assert!(diff.contains("diff --git a/a.txt b/a.txt"), "{diff}");
+        assert!(diff.contains("+one changed"), "{diff}");
+        assert!(diff.contains("deleted file mode"), "{diff}");
+        assert!(diff.contains("new file mode"), "{diff}");
+        // `diffCheckpoints` leaves Git's default rename detection enabled, so
+        // the patch shows the rename while the changed-path set above (like
+        // upstream `changedPaths`) reports delete + add.
+        assert!(diff.contains("rename from d.txt"), "{diff}");
+        assert!(diff.contains("rename to e.txt"), "{diff}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_checkpoint_matches_upstream_restore_clean_reset() {
+        let dir = temp_repo();
+        std::fs::write(dir.join(".gitignore"), "ignored.log\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "ignore"]);
+        std::fs::write(dir.join("a.txt"), "checkpoint\n").unwrap();
+        let reference = "refs/synara/checkpoints/t/turn/1";
+        capture(&dir, reference).unwrap();
+
+        assert!(
+            !restore_checkpoint(&dir, "refs/synara/checkpoints/t/missing").unwrap(),
+            "missing ref must report false without touching the worktree"
+        );
+
+        // Drift after the checkpoint: edit, tracked delete, untracked file,
+        // staged addition, and an ignored file that clean must preserve.
+        std::fs::write(dir.join("a.txt"), "drift\n").unwrap();
+        std::fs::remove_file(dir.join(".gitignore")).unwrap();
+        std::fs::write(dir.join("untracked.txt"), "temp\n").unwrap();
+        std::fs::write(dir.join("staged.txt"), "staged\n").unwrap();
+        run_git(&dir, &["add", "staged.txt"]);
+        std::fs::write(dir.join("ignored.log"), "keep me\n").unwrap();
+
+        assert!(restore_checkpoint(&dir, reference).unwrap());
+
+        // Worktree returns to the checkpoint tree, including tracked deletes.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "checkpoint\n"
+        );
+        assert!(dir.join(".gitignore").exists(), "tracked delete restored");
+        // Untracked and staged-only files are cleaned; ignored files stay.
+        assert!(!dir.join("untracked.txt").exists());
+        assert!(!dir.join("staged.txt").exists());
+        assert!(dir.join("ignored.log").exists(), "ignored file preserved");
+        // `reset --quiet -- .` leaves the index matching HEAD, so the
+        // checkpoint content shows up as an unstaged change instead of a
+        // staged one (the read-tree approximation staged it).
+        let staged = git_stdout(&dir, OP_TEST, &["diff", "--cached", "--name-only"]).unwrap();
+        assert!(staged.is_empty(), "index should match HEAD, got {staged:?}");
+        let unstaged = git_stdout(&dir, OP_TEST, &["diff", "--name-only"]).unwrap();
+        assert_eq!(unstaged, "a.txt");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
