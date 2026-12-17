@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub enum ShellCommand {
     OpenThread(String),
     OpenProviderSignIn(String, String, String),
+    OpenExternalUrl(String),
+    CopyText(String),
     CloseProviderSignIn,
     RetryProviderSignIn,
     SendMessage(String, Vec<String>),
@@ -1855,6 +1857,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::OpenProviderSignIn(provider, instance_id, label) => {
                     open_provider_sign_in(&client, &handle, provider, instance_id, label, 0);
                 }
+                ShellCommand::OpenExternalUrl(url) => open_external_url(&url),
+                ShellCommand::CopyText(text) => copy_text_to_clipboard(&text),
                 ShellCommand::CloseProviderSignIn => close_provider_sign_in(&client, &handle),
                 ShellCommand::RetryProviderSignIn => retry_provider_sign_in(&client, &handle),
                 ShellCommand::TerminalResize(key, cols, rows, generation) => {
@@ -5683,6 +5687,75 @@ fn terminal_open(
     }
 }
 
+fn open_external_url(url: &str) {
+    // upstream shell.openExternal: the sign-in page belongs in the system browser.
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn copy_text_to_clipboard(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::Write;
+        if let Ok(mut child) = std::process::Command::new("clip")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        if let Ok(mut child) = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::io::Write;
+        if let Ok(mut child) = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
 fn open_provider_sign_in(
     client: &Arc<Client>,
     handle: &AppHandle<ShellState>,
@@ -5830,6 +5903,7 @@ fn close_provider_sign_in(client: &Arc<Client>, handle: &AppHandle<ShellState>) 
             s.terminal_outputs.remove(&key);
             s.terminal_emulators.remove(&key);
         }
+        s.provider_sign_in_code_input = rune::TextEdit::new("");
     });
 }
 
