@@ -66,8 +66,9 @@ fn mime_for(path: &str) -> &'static str {
 
 /// Range-aware file response shared by `/api/local-image` and `/attachments`.
 /// Semantics match upstream streamedFileResponse exactly: `bytes=a-b`,
-/// `bytes=a-`, `bytes=-suffix`, 416 with `Content-Range: bytes */size` on
-/// unsatisfiable ranges, and `Accept-Ranges: bytes` on every response.
+/// `bytes=a-`, `bytes=-suffix`, any unsatisfiable/malformed range answers 416
+/// with `Content-Range: bytes */size`, a satisfiable Range always answers 206
+/// with `Content-Range`, and `Accept-Ranges: bytes` is on every response.
 pub(crate) fn file_response_with_range(
     path: &Path,
     range_header: Option<&str>,
@@ -83,50 +84,31 @@ pub(crate) fn file_response_with_range(
     }
     let mut start: u64 = 0;
     let mut end: u64 = size.saturating_sub(1);
-    let mut partial = false;
     if let Some(range) = range_header {
-        partial = true;
-        if let Some(spec) = range.strip_prefix("bytes=") {
-            let mut parts = spec.splitn(2, '-');
-            let first = parts.next().unwrap_or("");
-            let second = parts.next().unwrap_or("");
-            if !first.is_empty() || !second.is_empty() {
-                if first.is_empty() {
-                    let suffix: u64 = second.parse().unwrap_or(u64::MAX);
-                    start = size.saturating_sub(suffix);
-                } else {
-                    start = first.parse().unwrap_or(u64::MAX);
-                    if !second.is_empty() {
-                        end = second.parse::<u64>().unwrap_or(u64::MAX).min(end);
-                    }
-                }
-            } else {
-                start = u64::MAX;
-            }
-        } else {
-            start = u64::MAX;
-        }
-        if start == u64::MAX || start > end || start >= size {
-            return (
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                [
-                    (header::CONTENT_RANGE, format!("bytes */{size}")),
-                    (header::ACCEPT_RANGES, "bytes".to_string()),
-                ],
-            )
-                .into_response();
+        let parsed = parse_byte_range(range, size);
+        let Some((parsed_start, parsed_end)) = parsed else {
+            return range_not_satisfiable(size, cache_control);
+        };
+        start = parsed_start;
+        end = parsed_end;
+        if start > end || start >= size {
+            return range_not_satisfiable(size, cache_control);
         }
     }
-    let length = end.saturating_sub(start) + 1;
+    let length = if size == 0 { 0 } else { end - start + 1 };
     let data = match std::fs::read(path) {
         Ok(bytes) => {
             let s = (start as usize).min(bytes.len());
             let e = ((end as usize) + 1).min(bytes.len());
-            bytes[s..e].to_vec()
+            if s >= e {
+                Vec::new()
+            } else {
+                bytes[s..e].to_vec()
+            }
         }
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
-    let status = if partial && length < size {
+    let status = if range_header.is_some() {
         StatusCode::PARTIAL_CONTENT
     } else {
         StatusCode::OK
@@ -134,6 +116,7 @@ pub(crate) fn file_response_with_range(
     let mut response = axum::response::Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, length)
         .header(header::CACHE_CONTROL, cache_control)
         .header(header::ACCEPT_RANGES, "bytes");
     if status == StatusCode::PARTIAL_CONTENT {
@@ -142,6 +125,58 @@ pub(crate) fn file_response_with_range(
     response
         .body(axum::body::Body::from(data))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+fn parse_byte_range(range: &str, size: u64) -> Option<(u64, u64)> {
+    let spec = range.strip_prefix("bytes=")?;
+    let (first, second) = spec.split_once('-')?;
+    if second.contains('-') {
+        return None;
+    }
+    if first.is_empty() && second.is_empty() {
+        return None;
+    }
+    if !first.bytes().all(|byte| byte.is_ascii_digit())
+        || !second.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let end_cap = size.saturating_sub(1);
+    if first.is_empty() {
+        let suffix = second.parse::<u64>().ok()?;
+        if suffix > MAX_SAFE_INTEGER {
+            return None;
+        }
+        return Some((size.saturating_sub(suffix), end_cap));
+    }
+    let start = first.parse::<u64>().ok()?;
+    if start > MAX_SAFE_INTEGER {
+        return None;
+    }
+    let end = if second.is_empty() {
+        end_cap
+    } else {
+        let explicit_end = second.parse::<u64>().ok()?;
+        if explicit_end > MAX_SAFE_INTEGER {
+            return None;
+        }
+        explicit_end.min(end_cap)
+    };
+    Some((start, end))
+}
+
+fn range_not_satisfiable(size: u64, cache_control: &str) -> Response {
+    (
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        [
+            (header::CONTENT_RANGE, format!("bytes */{size}")),
+            (header::ACCEPT_RANGES, "bytes".to_string()),
+            (header::CACHE_CONTROL, cache_control.to_string()),
+        ],
+    )
+        .into_response()
 }
 
 fn is_inside(path: &Path, root: &Path) -> bool {

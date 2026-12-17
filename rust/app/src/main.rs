@@ -431,7 +431,7 @@ async fn main() {
                 .options(attachments_http::preflight),
         )
         .route(
-            "/attachments/{id}",
+            "/attachments/{*path}",
             axum::routing::get(attachments_http::serve),
         )
         .route(

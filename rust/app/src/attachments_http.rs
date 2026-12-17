@@ -2289,86 +2289,229 @@ fn thumbnail_sidecar_response(bytes: Vec<u8>, mime: &'static str) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// Ids never carry an extension or path segments; the extension is resolved
-/// by scanning the known set exactly like upstream resolveAttachmentPathById.
+/// Upstream normalizeAttachmentRelativePath: collapse separators and "."/".."
+/// like `path.normalize`, strip leading separators, and reject parent escapes,
+/// empty paths, or NUL bytes.
+fn normalize_attachment_relative_path(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
+    let trailing_separator = raw.ends_with('/') || raw.ends_with('\\');
+    let normalized_separators = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in normalized_separators.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => match parts.last() {
+                Some(last) if *last != ".." => {
+                    parts.pop();
+                }
+                _ => parts.push(".."),
+            },
+            other => parts.push(other),
+        }
+    }
+    let mut normalized = parts.join("/");
+    if normalized.is_empty() {
+        normalized = if trailing_separator {
+            "./".to_string()
+        } else {
+            return None;
+        };
+    } else if trailing_separator {
+        normalized.push('/');
+    }
+    if normalized == ".." || normalized.starts_with("../") {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Upstream resolveAttachmentRelativePath: resolve under the attachments root
+/// and refuse anything that escapes it.
+fn resolve_attachment_relative_path(
+    root: &std::path::Path,
+    relative_path: &str,
+) -> Option<PathBuf> {
+    let normalized = normalize_attachment_relative_path(relative_path)?;
+    if normalized == "./" || normalized.split('/').any(|part| part.contains(':')) {
+        return None;
+    }
+    Some(root.join(normalized))
+}
+
+/// Upstream attachmentsEffectRouteLayer private-prefix guard: managed objects,
+/// staging parts, and agent-authored visual HTML never serve from the HTTP
+/// attachments route. Case-insensitive for the visuals directory because the
+/// attachments root may sit on a case-insensitive volume.
+fn is_blocked_attachment_path(normalized: &str) -> bool {
+    normalized.starts_with("objects/")
+        || normalized.starts_with(".staging/")
+        || normalized.to_ascii_lowercase().starts_with("visuals/")
+}
+
+/// Upstream resolveAttachmentPathById: scan the known extensions in order.
+fn resolve_legacy_attachment_id_path(root: &std::path::Path, id: &str) -> Option<PathBuf> {
+    for extension in SERVE_EXTENSIONS {
+        let Some(candidate) =
+            resolve_attachment_relative_path(root, &format!("{id}{extension}"))
+        else {
+            continue;
+        };
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachmentPathError {
+    Invalid,
+    NotFound,
+}
+
+/// Upstream file-path selection for one normalized request path: a claimed
+/// managed blob resolves through its repository relative path, a single
+/// extensionless segment is a legacy id lookup, and any path with a separator
+/// or extension is resolved directly as a relative path.
+fn resolve_serve_path(
+    root: &std::path::Path,
+    normalized: &str,
+    managed_relative_path: Option<&str>,
+) -> Result<PathBuf, AttachmentPathError> {
+    let is_id_lookup = !normalized.contains('/') && !normalized.contains('.');
+    let resolved = if let Some(relative_path) = managed_relative_path {
+        resolve_attachment_relative_path(root, relative_path)
+    } else if is_id_lookup && !normalized.starts_with("att_v2_") {
+        resolve_legacy_attachment_id_path(root, normalized)
+    } else if !is_id_lookup {
+        resolve_attachment_relative_path(root, normalized)
+    } else {
+        None
+    };
+    resolved.ok_or(if is_id_lookup {
+        AttachmentPathError::NotFound
+    } else {
+        AttachmentPathError::Invalid
+    })
+}
+
+fn apply_attachment_lifecycle_headers(response: &mut Response, path: &std::path::Path) {
+    let headers = response.headers_mut();
+    headers.insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+    let is_svg = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.eq_ignore_ascii_case("svg"))
+        .unwrap_or(false);
+    if is_svg {
+        headers.insert(
+            axum::http::header::HeaderName::from_static("content-security-policy"),
+            axum::http::HeaderValue::from_static(
+                "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+            ),
+        );
+        headers.insert(
+            axum::http::header::HeaderName::from_static("x-content-type-options"),
+            axum::http::HeaderValue::from_static("nosniff"),
+        );
+    }
+}
+
+fn serve_from_root(
+    root: &std::path::Path,
+    raw_path: &str,
+    query: Option<&str>,
+    headers: &axum::http::HeaderMap,
+) -> Response {
+    let Some(normalized) = normalize_attachment_relative_path(raw_path) else {
+        return (StatusCode::BAD_REQUEST, "Invalid attachment path").into_response();
+    };
+    if is_blocked_attachment_path(&normalized) {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    let is_id_lookup = !normalized.contains('/') && !normalized.contains('.');
+    // Managed blobs resolve only through a claimed lifecycle row, matching
+    // upstream findClaimedById: staged, deleting, and deleted rows never serve,
+    // and the stored size must still match the object on disk. Serving stays
+    // request-authenticated, not owner-filtered, so a controller and its paired
+    // remote surface can stream the same committed thread attachment.
+    let managed_blob = if is_id_lookup && normalized.starts_with("att_v2_") {
+        lookup_claimed_blob(&normalized)
+    } else {
+        None
+    };
+    let managed_relative_path = managed_blob
+        .as_ref()
+        .map(|(_, relative_path, _)| relative_path.as_str());
+    let file_path = match resolve_serve_path(root, &normalized, managed_relative_path) {
+        Ok(path) => path,
+        Err(AttachmentPathError::NotFound) => {
+            return (StatusCode::NOT_FOUND, "Not Found").into_response();
+        }
+        Err(AttachmentPathError::Invalid) => {
+            return (StatusCode::BAD_REQUEST, "Invalid attachment path").into_response();
+        }
+    };
+    let Ok(real) = file_path.canonicalize() else {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    };
+    let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let metadata = std::fs::metadata(&real).ok();
+    let Some(metadata) = metadata.filter(|meta| meta.is_file()) else {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    };
+    if !real.starts_with(&real_root) {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    if let Some((_, _, size_bytes)) = managed_blob.as_ref() {
+        if let Some(expected) = *size_bytes {
+            if metadata.len() as i64 != expected {
+                return (StatusCode::NOT_FOUND, "Not Found").into_response();
+            }
+        }
+    }
+    let variant = query_param(query.unwrap_or_default(), "variant");
+    if let Some((kind, _, _)) = managed_blob.as_ref() {
+        // Transcript thumbnails use the sidecar; a missing or invalid one
+        // falls back to the original below.
+        if kind.as_str() == "image" && variant.as_deref() == Some("thumbnail") {
+            if let Some((bytes, mime)) = read_thumbnail_sidecar(&real, &real_root) {
+                return thumbnail_sidecar_response(bytes, mime);
+            }
+        }
+    }
+    let range = headers.get(header::RANGE).and_then(|value| value.to_str().ok());
+    let mime = crate::local_image::local_image_mime_for(&real.to_string_lossy());
+    let mut response = crate::local_image::file_response_with_range(
+        &real,
+        range,
+        mime,
+        "private, no-store",
+    );
+    apply_attachment_lifecycle_headers(&mut response, &real);
+    response
+}
+
+/// GET /attachments/{*path}, matching upstream attachmentsEffectRouteLayer:
+/// id lookups scan legacy extensions or resolve a claimed managed blob, any
+/// other normalized relative path resolves under the attachments root, and
+/// private prefixes never serve.
 pub async fn serve(
-    Path(id): Path<String>,
+    Path(raw_path): Path<String>,
     RawQuery(query): RawQuery,
     headers: axum::http::HeaderMap,
 ) -> Response {
     if let Err(response) = crate::http_security::authorize_http_request(&headers) {
         return response;
     }
-    if id.is_empty()
-        || id.contains('/')
-        || id.contains('\\')
-        || id.contains('.')
-        || id.contains('\0')
-        || id == ".."
-    {
-        return (StatusCode::NOT_FOUND, "Not Found").into_response();
-    }
-    let variant = query_param(&query.unwrap_or_default(), "variant");
-    let root = attachments_root();
-    // Managed blobs resolve only through a claimed lifecycle row, matching
-    // upstream findClaimedById: staged, deleting, and deleted rows never serve,
-    // and the stored size must still match the object on disk. Serving stays
-    // request-authenticated, not owner-filtered, so a controller and its paired
-    // remote surface can stream the same committed thread attachment.
-    if id.starts_with("att_v2_") {
-        if is_managed_attachment_id(&id) {
-            if let Some((kind, rel, size_bytes)) = lookup_claimed_blob(&id) {
-                let candidate = root.join(&rel);
-                if let Ok(real) = candidate.canonicalize() {
-                    let real_root = root.canonicalize().unwrap_or_else(|_| root.clone());
-                    let size_matches = match size_bytes {
-                        Some(expected) => std::fs::metadata(&real)
-                            .map(|meta| meta.len() as i64 == expected)
-                            .unwrap_or(false),
-                        None => true,
-                    };
-                    if real.starts_with(&real_root) && real.is_file() && size_matches {
-                        // Transcript thumbnails use the sidecar; a missing or
-                        // invalid one falls back to the original below.
-                        if kind == "image" && variant.as_deref() == Some("thumbnail") {
-                            if let Some((bytes, mime)) =
-                                read_thumbnail_sidecar(&real, &real_root)
-                            {
-                                return thumbnail_sidecar_response(bytes, mime);
-                            }
-                        }
-                        let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-                        let mime =
-                            crate::local_image::local_image_mime_for(&real.to_string_lossy());
-                        return crate::local_image::file_response_with_range(
-                            &real,
-                            range,
-                            mime,
-                            "private, no-store",
-                        );
-                    }
-                }
-            }
-        }
-        return (StatusCode::NOT_FOUND, "Not Found").into_response();
-    }
-    for ext in SERVE_EXTENSIONS {
-        let candidate = root.join(format!("{id}{ext}"));
-        if let Ok(real) = candidate.canonicalize() {
-            let real_root = root.canonicalize().unwrap_or_else(|_| root.clone());
-            if real.starts_with(&real_root) && real.is_file() {
-                let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-                let mime = crate::local_image::local_image_mime_for(&real.to_string_lossy());
-                return crate::local_image::file_response_with_range(
-                    &real,
-                    range,
-                    mime,
-                    "private, no-store",
-                );
-            }
-        }
-    }
-    (StatusCode::NOT_FOUND, "Not Found").into_response()
+    serve_from_root(
+        &attachments_root(),
+        &raw_path,
+        query.as_deref(),
+        &headers,
+    )
 }
 
 #[cfg(test)]
@@ -2498,6 +2641,232 @@ mod tests {
     fn serve_rejects_path_segments() {
         assert!("/etc/passwd".contains('/'));
         assert!(!is_managed_attachment_id("../att_v2_0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn attachments_wildcard_route_registers_nested_paths() {
+        let _router = axum::Router::<()>::new().route(
+            "/attachments/{*path}",
+            axum::routing::get(serve),
+        );
+    }
+
+    #[test]
+    fn attachment_relative_path_normalization_matches_upstream() {
+        assert_eq!(
+            normalize_attachment_relative_path("./visuals/thread-1/vis.html").as_deref(),
+            Some("visuals/thread-1/vis.html")
+        );
+        assert_eq!(
+            normalize_attachment_relative_path("..assets/image.png").as_deref(),
+            Some("..assets/image.png")
+        );
+        assert_eq!(
+            normalize_attachment_relative_path("a/../b.png").as_deref(),
+            Some("b.png")
+        );
+        assert_eq!(
+            normalize_attachment_relative_path("a/../").as_deref(),
+            Some("./")
+        );
+        assert_eq!(normalize_attachment_relative_path("../outside.bin"), None);
+        assert_eq!(normalize_attachment_relative_path("..\\outside.bin"), None);
+        assert_eq!(normalize_attachment_relative_path(".."), None);
+        assert_eq!(normalize_attachment_relative_path("bad\0name"), None);
+
+        assert!(is_blocked_attachment_path("objects/aa/blob.png"));
+        assert!(is_blocked_attachment_path(".staging/att_v2_x.part"));
+        assert!(is_blocked_attachment_path("visuals/thread-1/vis.html"));
+        assert!(is_blocked_attachment_path("Visuals/thread-1/vis.html"));
+        assert!(!is_blocked_attachment_path("..assets/image.png"));
+        assert!(!is_blocked_attachment_path("att_v2_0123456789abcdef0123456789abcdef"));
+    }
+
+    fn header_text<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn serve_resolves_legacy_ids_and_relative_paths_with_upstream_headers() {
+        let root = temp_attachments_root("serve-paths");
+        let headers = axum::http::HeaderMap::new();
+        let png = b"\x89PNG\r\n\x1a\n";
+        std::fs::write(
+            root.join("thread-1-6ec544e7-9130-4a8b-993d-9635297d04d3.png"),
+            png,
+        )
+        .unwrap();
+
+        let response = serve_from_root(
+            &root,
+            "thread-1-6ec544e7-9130-4a8b-993d-9635297d04d3",
+            None,
+            &headers,
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(header_text(&response, "content-type"), Some("image/png"));
+        assert_eq!(
+            header_text(&response, "cache-control"),
+            Some("private, no-store")
+        );
+        assert_eq!(header_text(&response, "pragma"), Some("no-cache"));
+        assert_eq!(header_text(&response, "accept-ranges"), Some("bytes"));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), png);
+
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+        std::fs::write(root.join("legacy-svg.svg"), svg).unwrap();
+        let response = serve_from_root(&root, "legacy-svg", None, &headers);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(header_text(&response, "content-type"), Some("image/svg+xml"));
+        assert_eq!(
+            header_text(&response, "content-security-policy"),
+            Some("sandbox; default-src 'none'; style-src 'unsafe-inline'")
+        );
+        assert_eq!(
+            header_text(&response, "x-content-type-options"),
+            Some("nosniff")
+        );
+        assert_eq!(
+            header_text(&response, "cache-control"),
+            Some("private, no-store")
+        );
+        assert_eq!(header_text(&response, "pragma"), Some("no-cache"));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), svg);
+
+        let nested = root.join("sub/dir/pic.png");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, png).unwrap();
+        for raw_path in ["sub/dir/pic.png", "a/../sub/dir/pic.png"] {
+            let response = serve_from_root(&root, raw_path, None, &headers);
+            assert_eq!(response.status(), StatusCode::OK, "{raw_path}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), png, "{raw_path}");
+        }
+
+        let missing = serve_from_root(&root, "sub/dir/missing.png", None, &headers);
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let missing_body = axum::body::to_bytes(missing.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(missing_body.as_ref(), b"Not Found");
+
+        let traversal = serve_from_root(&root, "../outside.png", None, &headers);
+        assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
+        let traversal_body = axum::body::to_bytes(traversal.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(traversal_body.as_ref(), b"Invalid attachment path");
+
+        for (relative, expected) in [
+            ("objects/aa/hidden.png", StatusCode::NOT_FOUND),
+            (".staging/att_v2_x.part", StatusCode::NOT_FOUND),
+            ("visuals/thread-1/vis.html", StatusCode::NOT_FOUND),
+            ("./Visuals/thread-1/vis.html", StatusCode::NOT_FOUND),
+        ] {
+            let path = root.join(relative.trim_start_matches("./"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"private").unwrap();
+            let response = serve_from_root(&root, relative, None, &headers);
+            assert_eq!(response.status(), expected, "{relative}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), b"Not Found", "{relative}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn serve_range_responses_follow_upstream_streamed_file_semantics() {
+        let root = temp_attachments_root("serve-range");
+        std::fs::write(root.join("range-id.png"), b"abcd").unwrap();
+        let with_range = |value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                header::RANGE,
+                axum::http::HeaderValue::from_str(value).unwrap(),
+            );
+            headers
+        };
+
+        let response = serve_from_root(
+            &root,
+            "range-id",
+            None,
+            &with_range("bytes=0-"),
+        );
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_text(&response, "content-range"), Some("bytes 0-3/4"));
+        assert_eq!(header_text(&response, "accept-ranges"), Some("bytes"));
+        assert_eq!(header_text(&response, "pragma"), Some("no-cache"));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"abcd");
+
+        let suffix = serve_from_root(&root, "range-id", None, &with_range("bytes=-2"));
+        assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_text(&suffix, "content-range"), Some("bytes 2-3/4"));
+        let body = axum::body::to_bytes(suffix.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"cd");
+
+        let partial = serve_from_root(&root, "range-id", None, &with_range("bytes=1-2"));
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_text(&partial, "content-range"), Some("bytes 1-2/4"));
+        let body = axum::body::to_bytes(partial.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"bc");
+
+        for invalid in [
+            "bytes=0-1,3",
+            "bytes=3-1",
+            "bytes=4-",
+            "bytes=-0",
+            "bytes=-",
+            "bytes=abc",
+            "items=0-1",
+        ] {
+            let response = serve_from_root(&root, "range-id", None, &with_range(invalid));
+            assert_eq!(
+                response.status(),
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "{invalid}"
+            );
+            assert_eq!(
+                header_text(&response, "content-range"),
+                Some("bytes */4"),
+                "{invalid}"
+            );
+            assert_eq!(
+                header_text(&response, "accept-ranges"),
+                Some("bytes"),
+                "{invalid}"
+            );
+            assert_eq!(
+                header_text(&response, "cache-control"),
+                Some("private, no-store"),
+                "{invalid}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(body.is_empty(), "{invalid}");
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
