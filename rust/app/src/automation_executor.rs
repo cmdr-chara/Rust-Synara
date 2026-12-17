@@ -981,32 +981,33 @@ fn fire_occurrence_on(
             ],
         )
         .map_err(|e| err(format!("automation run insert: {e}")))?;
-    if inserted == 0 {
-        // Occurrence already exists — a retry or a duplicate pass must not
-        // double-fire. The schedule was advanced transactionally with the
-        // original insert, so nothing to do.
-        tx.rollback().ok();
-        return Ok(None);
-    }
+    let inserted = inserted > 0;
+    // Upstream `createRunAndIncrementDefinition` still applies the schedule
+    // advance and runnability check when the occurrence row already existed
+    // (e.g. a crash left a durable run before the schedule moved), counting no
+    // extra iteration and never re-dispatching.
+    let consume_iteration = if inserted { 1 } else { 0 };
     let updated = tx
         .execute(
             "UPDATE automation_definitions \
-             SET iteration_count = iteration_count + 1, updated_at = ?2 \
+             SET iteration_count = iteration_count + ?4, updated_at = ?2 \
              WHERE automation_id = ?1 \
                AND archived_at IS NULL \
                AND enabled = 1 \
                AND updated_at = ?3 \
                AND (max_iterations IS NULL OR iteration_count < max_iterations)",
-            params![automation.id, now, automation.updated_at],
+            params![automation.id, now, automation.updated_at, consume_iteration],
         )
         .map_err(|e| err(format!("automation claim: {e}")))?;
     if updated != 1 {
         tx.rollback().ok();
         return Ok(None);
     }
-    if schedule_type == "once"
-        && (skipped_reason.is_some() || (eligibility_reason.is_none() && next.is_none()))
-    {
+    let complete_deferred_one_shot =
+        inserted && schedule_type == "once" && skipped_reason.is_some();
+    let disable_once =
+        eligibility_reason.is_none() && schedule_type == "once" && next.is_none();
+    if complete_deferred_one_shot || disable_once {
         tx.execute(
             "UPDATE automation_definitions \
              SET enabled = 0, next_run_at = NULL, disabled_reason = 'schedule', \
@@ -1026,7 +1027,7 @@ fn fire_occurrence_on(
         .map_err(|e| err(format!("automation tx commit: {e}")))?;
 
     // Dispatch outside the transaction: thread/turn creation is engine work.
-    if eligibility_reason.is_none() {
+    if inserted && eligibility_reason.is_none() {
         Ok(Some(pending_dispatch(
             &run_id,
             automation.clone(),
@@ -3758,6 +3759,62 @@ mod tests {
         assert_eq!(status, "pending");
         assert_eq!(scheduled_for, now);
         assert_eq!(trigger_type, "scheduled");
+    }
+
+    #[test]
+    fn duplicate_scheduled_occurrence_advances_schedule_without_dispatch_or_recount() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-crash-replay", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"interval\",\"everySeconds\":300}', next_run_at = ?1 \
+             WHERE automation_id = 'auto-crash-replay'",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO automation_runs \
+             (run_id, automation_id, project_id, thread_id, turn_id, trigger_type, status, \
+              scheduled_for, permission_snapshot_json, created_at, updated_at) \
+             VALUES ('run-crashed', 'auto-crash-replay', 'project-1', NULL, NULL, 'scheduled', \
+                     'interrupted', ?1, '{}', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+
+        let settings = provider_enabled_settings();
+        let mut dispatched = Vec::new();
+        let ran = run_due_once_with_settings(&conn, now, "owner", 3, &settings, &mut |job| {
+            dispatched.push(job.run_id.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        assert!(dispatched.is_empty());
+
+        let (next_run, iterations, enabled): (Option<String>, i64, i64) = conn
+            .query_row(
+                "SELECT next_run_at, iteration_count, enabled FROM automation_definitions \
+                 WHERE automation_id = 'auto-crash-replay'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(next_run.as_deref(), Some("2026-06-16T10:05:00.000Z"));
+        assert_eq!(iterations, 0);
+        assert_eq!(enabled, 1);
+
+        let (runs, status): (i64, String) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(status), '') FROM automation_runs \
+                 WHERE automation_id = 'auto-crash-replay'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(runs, 1);
+        assert_eq!(status, "interrupted");
     }
 
     #[test]

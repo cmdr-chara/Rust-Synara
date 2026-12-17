@@ -906,22 +906,35 @@ fn same_completion_policy(left: &Value, right: &Value) -> bool {
 }
 
 fn update(payload: &Value) -> Result<Value, WsErr> {
+    let conn = open_state_rw().map_err(|_| err("Failed to update automation."))?;
+    let now = crate::todo::iso_now_ms();
+    update_on(&conn, payload, &now)
+}
+
+fn update_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsErr> {
     let id = payload["id"]
         .as_str()
         .or_else(|| payload["automationId"].as_str())
         .unwrap_or_default();
-    let conn = open_state_rw().map_err(|_| err("Failed to update automation."))?;
-    let existing = load_definition(&conn, id)?;
+    let existing = load_definition(conn, id)?;
     if existing.get("proposalState").and_then(Value::as_str) == Some("pending") {
         return Err(err(
             "Pending automation proposals must be accepted or dismissed first.",
         ));
     }
-    let now = crate::todo::iso_now_ms();
+    let now = now.to_string();
+    let schedule_provided = payload
+        .get("schedule")
+        .is_some_and(|value| !value.is_null());
     let schedule = match payload.get("schedule") {
         Some(value) if !value.is_null() => value.clone(),
         _ => existing.get("schedule").cloned().unwrap_or(Value::Null),
     };
+    let schedule_type = schedule.get("type").and_then(Value::as_str).unwrap_or("");
+    let existing_next_run_at = existing
+        .get("nextRunAt")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let enabled = payload
         .get("enabled")
         .and_then(Value::as_bool)
@@ -995,7 +1008,7 @@ fn update(payload: &Value) -> Result<Value, WsErr> {
         .get("provider")
         .and_then(Value::as_str)
         .unwrap_or("");
-    validate_dedicated_provider_update(&conn, &existing, updated_mode, updated_provider)?;
+    validate_dedicated_provider_update(conn, &existing, updated_mode, updated_provider)?;
     // apply provided fields only
     let sets: Vec<(&str, Value)> = [
         ("name", payload.get("name").cloned()),
@@ -1024,23 +1037,44 @@ fn update(payload: &Value) -> Result<Value, WsErr> {
         conn.execute(&sql, rusqlite::params![id, bound])
             .map_err(|e| err(e.to_string()))?;
     }
-    if let Some(schedule) = payload.get("schedule").filter(|v| !v.is_null()) {
-        let schedule_install_salt = get_or_create_install_salt(&conn, &now)?;
-        let next_run_at: Option<String> = match crate::automation_schedule::compute_next_run_at(
-            schedule,
+    let next_run_at: Option<String> = if matches!(schedule_type, "manual" | "project-event") {
+        None
+    } else if schedule_provided {
+        let schedule_install_salt = get_or_create_install_salt(conn, &now)?;
+        match crate::automation_schedule::compute_next_run_at(
+            &schedule,
             &now,
             Some((&schedule_install_salt, id)),
         ) {
             Ok(next) => next,
-            Err(_) => existing
-                .get("nextRunAt")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        };
+            Err(_) => existing_next_run_at.clone(),
+        }
+    } else if existing_next_run_at.is_some() {
+        existing_next_run_at.clone()
+    } else {
+        let schedule_install_salt = get_or_create_install_salt(conn, &now)?;
+        crate::automation_schedule::compute_next_run_at(
+            &schedule,
+            &now,
+            Some((&schedule_install_salt, id)),
+        )
+        .ok()
+        .flatten()
+    };
+    if schedule_provided {
         conn.execute(
             "UPDATE automation_definitions SET schedule_json = ?2, next_run_at = ?3 \
              WHERE automation_id = ?1",
             rusqlite::params![id, schedule.to_string(), next_run_at],
+        )
+        .map_err(|e| err(e.to_string()))?;
+    } else if matches!(schedule_type, "manual" | "project-event")
+        || existing_next_run_at.is_none()
+    {
+        conn.execute(
+            "UPDATE automation_definitions SET next_run_at = ?2 \
+             WHERE automation_id = ?1",
+            rusqlite::params![id, next_run_at],
         )
         .map_err(|e| err(e.to_string()))?;
     }
@@ -2526,5 +2560,65 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn update_backfills_missing_next_run_at_from_existing_schedule() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-backfill", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"interval\",\"everySeconds\":3600}', \
+                 acknowledged_risks_json = '[\"local-checkout\"]', next_run_at = NULL \
+             WHERE automation_id = 'auto-backfill'",
+            [],
+        )
+        .unwrap();
+        let updated = update_on(
+            &conn,
+            &json!({"id": "auto-backfill", "name": "Renamed"}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(updated["name"], json!("Renamed"));
+        assert_eq!(updated["nextRunAt"], json!("2026-06-16T11:00:00.000Z"));
+    }
+
+    #[test]
+    fn update_backfill_uses_deterministic_jitter_and_clears_manual_schedule() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        conn.execute(
+            "INSERT INTO automation_settings (setting_key, setting_value, updated_at) \
+             VALUES ('schedule-jitter-salt', 'install-salt', ?1)",
+            params![now],
+        )
+        .unwrap();
+        insert_definition(&conn, "automation-a", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"daily\",\"timeOfDay\":\"09:30\"}', \
+                 acknowledged_risks_json = '[\"local-checkout\"]', next_run_at = NULL \
+             WHERE automation_id = 'automation-a'",
+            [],
+        )
+        .unwrap();
+        let updated = update_on(
+            &conn,
+            &json!({"id": "automation-a", "name": "Daily"}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(updated["nextRunAt"], json!("2026-06-17T09:30:15.000Z"));
+
+        let manual = update_on(
+            &conn,
+            &json!({"id": "automation-a", "schedule": {"type": "manual"}}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(manual["schedule"], json!({"type": "manual"}));
+        assert_eq!(manual["nextRunAt"], Value::Null);
     }
 }
