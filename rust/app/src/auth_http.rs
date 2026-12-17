@@ -53,20 +53,46 @@ fn generate_pairing_token() -> String {
         .collect()
 }
 
-pub fn session_cookie_name() -> String {
-    match std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse::<u16>().ok())
-    {
-        Some(port) => format!("synara_session_{port}"),
-        None => "synara_session".to_string(),
+fn resolve_session_cookie_name(desktop_mode: bool, port: u16) -> String {
+    if desktop_mode {
+        format!("synara_session_{port}")
+    } else {
+        "synara_session".to_string()
     }
+}
+
+pub fn session_cookie_name() -> String {
+    let desktop_mode = std::env::var("SYNARA_MODE")
+        .ok()
+        .as_deref()
+        == Some("desktop");
+    resolve_session_cookie_name(desktop_mode, crate::mcp_connectors::server_port())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CredentialSource {
     Bearer,
     Cookie,
+}
+
+fn session_cookie_token(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+    let mut found = None;
+    for header in headers.get_all(header::COOKIE) {
+        let Ok(cookie_header) = header.to_str() else {
+            continue;
+        };
+        for part in cookie_header.split(';') {
+            let Some((name, value)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if name.trim() != cookie_name {
+                continue;
+            }
+            let value = value.trim();
+            found = (!value.is_empty()).then(|| value.to_string());
+        }
+    }
+    found
 }
 
 fn extract_session_token(headers: &HeaderMap) -> Option<(String, CredentialSource)> {
@@ -81,17 +107,8 @@ fn extract_session_token(headers: &HeaderMap) -> Option<(String, CredentialSourc
             }
         }
     }
-    let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
-    let cookie_name = session_cookie_name();
-    for part in cookie_header.split(';') {
-        let part = part.trim();
-        if let Some((name, value)) = part.split_once('=') {
-            if name == cookie_name || name == "synara_session" {
-                return Some((value.to_string(), CredentialSource::Cookie));
-            }
-        }
-    }
-    None
+    session_cookie_token(headers, &session_cookie_name())
+        .map(|token| (token, CredentialSource::Cookie))
 }
 
 /// Credential provenance for an HTTP request, matching upstream
@@ -319,6 +336,29 @@ fn authenticate_http_required(headers: &HeaderMap) -> Result<AuthenticatedSessio
         Ok(None) => Err(unauthorized_request_response()),
         Err(response) => Err(response),
     }
+}
+
+/// Upstream `authenticateWebSocketUpgrade`: a non-blank `wsToken` query
+/// credential is exclusive and never falls back to cookie/bearer credentials;
+/// a blank or absent one falls back to ordinary HTTP session authentication.
+pub(crate) fn authenticate_websocket_upgrade(
+    headers: &HeaderMap,
+    ws_token: Option<&str>,
+) -> Result<AuthenticatedSession, Response> {
+    if let Some(token) = ws_token.filter(|token| !token.trim().is_empty()) {
+        let Some(session) = authenticate_websocket_ticket(token) else {
+            return Err(unauthorized_request_response());
+        };
+        if crate::remote_sessions::require_remote_session_admission(
+            session.access_origin.as_deref(),
+        )
+        .is_err()
+        {
+            return Err(remote_authorization_unavailable_response());
+        }
+        return Ok(session);
+    }
+    authenticate_http_required(headers)
 }
 
 fn create_session_row(
@@ -2379,5 +2419,293 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(auth_session_count(), baseline + 1);
+    }
+
+    #[test]
+    fn session_cookie_name_matches_runtime_mode() {
+        assert_eq!(resolve_session_cookie_name(false, 8580), "synara_session");
+        assert_eq!(
+            resolve_session_cookie_name(true, 8580),
+            "synara_session_8580"
+        );
+        assert_eq!(
+            resolve_session_cookie_name(true, 8080),
+            "synara_session_8080"
+        );
+    }
+
+    #[test]
+    fn session_cookie_parser_accepts_only_exact_non_empty_name() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "other=1; synara_session = abc ; synara_session_8580 = def"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            session_cookie_token(&headers, "synara_session").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            session_cookie_token(&headers, "synara_session_8580").as_deref(),
+            Some("def")
+        );
+        assert_eq!(session_cookie_token(&headers, "synara_session_x"), None);
+        let mut empty = HeaderMap::new();
+        empty.insert(header::COOKIE, "synara_session=".parse().unwrap());
+        assert_eq!(session_cookie_token(&empty, "synara_session"), None);
+    }
+
+    #[tokio::test]
+    async fn http_transport_cookie_name_follows_runtime_mode_and_ignores_empty_values() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-transport-cookie");
+        let cookie_name = session_cookie_name();
+        let other_name = if cookie_name == "synara_session" {
+            "synara_session_8580"
+        } else {
+            "synara_session"
+        };
+        let token = seed_session(
+            "transport-cookie",
+            "cookie-user",
+            "owner",
+            "browser-session-cookie",
+            "local",
+        );
+
+        let mut empty_cookie = HeaderMap::new();
+        empty_cookie.insert(
+            header::COOKIE,
+            format!("other=1; {cookie_name}=; theme=dark").parse().unwrap(),
+        );
+        let response = logout(empty_cookie).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response_json(response).await,
+            json!({ "error": "Authentication required." })
+        );
+
+        let mut wrong_name = HeaderMap::new();
+        wrong_name.insert(
+            header::COOKIE,
+            format!("{other_name}={token}").parse().unwrap(),
+        );
+        let response = logout(wrong_name).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response_json(response).await,
+            json!({ "error": "Authentication required." })
+        );
+
+        let mut valid_cookie = HeaderMap::new();
+        valid_cookie.insert(
+            header::COOKIE,
+            format!("other=1; {cookie_name} = {token} ; theme=dark")
+                .parse()
+                .unwrap(),
+        );
+        let state = response_json(session_state(valid_cookie).await).await;
+        assert_eq!(state["authenticated"], true);
+    }
+
+    #[tokio::test]
+    async fn http_transport_expired_and_revoked_credentials_are_unauthorized() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-transport-expired");
+        let expired_token = seed_session(
+            "transport-expired",
+            "expired-user",
+            "owner",
+            "browser-session-cookie",
+            "local",
+        );
+        let revoked_token = seed_session(
+            "transport-revoked",
+            "revoked-user",
+            "owner",
+            "browser-session-cookie",
+            "local",
+        );
+        {
+            let conn = open_state_rw().unwrap();
+            conn.execute(
+                "UPDATE auth_sessions SET expires_at = '2000-01-01T00:00:00.000Z' WHERE session_id = 'transport-expired'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE auth_sessions SET revoked_at = '2026-01-01T00:00:00.000Z' WHERE session_id = 'transport-revoked'",
+                [],
+            )
+            .unwrap();
+        }
+
+        for token in [
+            expired_token.as_str(),
+            revoked_token.as_str(),
+            "not-a-valid-token",
+        ] {
+            let response = logout(bearer_headers(token)).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response_json(response).await,
+                json!({ "error": "Unauthorized request." })
+            );
+        }
+
+        let missing = logout(HeaderMap::new()).await;
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response_json(missing).await,
+            json!({ "error": "Authentication required." })
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_transport_matches_query_ticket_precedence() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-ws-transport");
+        let token = seed_session(
+            "ws-transport",
+            "ws-user",
+            "owner",
+            "browser-session-cookie",
+            "local",
+        );
+        let other_token = seed_session(
+            "ws-transport-other",
+            "ws-other-user",
+            "owner",
+            "browser-session-cookie",
+            "local",
+        );
+
+        let Err(response) = authenticate_websocket_upgrade(&HeaderMap::new(), None) else {
+            panic!("missing credential must be rejected");
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response_json(response).await,
+            json!({ "error": "Authentication required." })
+        );
+
+        let mut empty_cookie = HeaderMap::new();
+        empty_cookie.insert(
+            header::COOKIE,
+            format!("{}=", session_cookie_name()).parse().unwrap(),
+        );
+        let Err(response) = authenticate_websocket_upgrade(&empty_cookie, None) else {
+            panic!("empty cookie must be treated as absent");
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response_json(response).await,
+            json!({ "error": "Authentication required." })
+        );
+
+        let cookie = cookie_headers(&token);
+        let session = match authenticate_websocket_upgrade(&cookie, Some("   ")) {
+            Ok(session) => session,
+            Err(response) => panic!("blank wsToken must fall back: {}", response.status()),
+        };
+        assert_eq!(session.session_id, "ws-transport");
+        assert_eq!(session.credential_source, CredentialSource::Cookie);
+        assert!(matches!(
+            authenticate_websocket_upgrade(&cookie, Some("")),
+            Ok(session) if session.session_id == "ws-transport"
+        ));
+
+        let mut bearer_and_cookie = cookie.clone();
+        bearer_and_cookie.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let session = match authenticate_websocket_upgrade(&bearer_and_cookie, Some("")) {
+            Ok(session) => session,
+            Err(response) => panic!("fallback bearer rejected: {}", response.status()),
+        };
+        assert_eq!(session.credential_source, CredentialSource::Bearer);
+
+        let Err(response) =
+            authenticate_websocket_upgrade(&cookie, Some("not-a-valid-ticket"))
+        else {
+            panic!("explicit invalid wsToken must not fall back to cookie");
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response_json(response).await,
+            json!({ "error": "Unauthorized request." })
+        );
+
+        let mut invalid_cookie = HeaderMap::new();
+        invalid_cookie.insert(
+            header::COOKIE,
+            format!("{}=bogus", session_cookie_name()).parse().unwrap(),
+        );
+        let Err(response) = authenticate_websocket_upgrade(&invalid_cookie, None) else {
+            panic!("invalid cookie must be rejected");
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response_json(response).await,
+            json!({ "error": "Unauthorized request." })
+        );
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let (ticket, _) =
+            auth_sessions::issue_websocket_ticket("ws-transport", now_ms + 60_000).unwrap();
+        let session = match authenticate_websocket_upgrade(&HeaderMap::new(), Some(&ticket)) {
+            Ok(session) => session,
+            Err(response) => panic!("valid ticket rejected: {}", response.status()),
+        };
+        assert_eq!(session.session_id, "ws-transport");
+        assert_eq!(session.credential_source, CredentialSource::Cookie);
+
+        let Err(response) = authenticate_websocket_upgrade(&HeaderMap::new(), Some(&ticket))
+        else {
+            panic!("replayed ticket must be rejected");
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response_json(response).await,
+            json!({ "error": "Unauthorized request." })
+        );
+
+        let (padded_ticket, _) =
+            auth_sessions::issue_websocket_ticket("ws-transport", now_ms + 60_000).unwrap();
+        let padded = format!("  {padded_ticket}  ");
+        let Err(response) =
+            authenticate_websocket_upgrade(&HeaderMap::new(), Some(padded.as_str()))
+        else {
+            panic!("padded ticket must be rejected as untrimmed credential");
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response_json(response).await,
+            json!({ "error": "Unauthorized request." })
+        );
+
+        let (other_ticket, _) =
+            auth_sessions::issue_websocket_ticket("ws-transport-other", now_ms + 60_000).unwrap();
+        let session = match authenticate_websocket_upgrade(
+            &cookie_headers(&other_token),
+            Some(&other_ticket),
+        ) {
+            Ok(session) => session,
+            Err(response) => panic!("valid ticket rejected: {}", response.status()),
+        };
+        assert_eq!(session.session_id, "ws-transport-other");
+        let _ = token;
     }
 }

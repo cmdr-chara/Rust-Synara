@@ -208,14 +208,16 @@ fn websocket_upgrade_refusal_response(status: StatusCode) -> Response {
 fn authenticate_rpc_websocket_upgrade(
     headers: &HeaderMap,
     uri: &Uri,
-) -> Result<Option<crate::auth_http::AuthenticatedSession>, axum::http::StatusCode> {
+) -> Result<Option<crate::auth_http::AuthenticatedSession>, Response> {
     let legacy_token = query_value(uri, "token");
     if trusted_local_legacy_token(legacy_token.as_deref(), headers) {
         return Ok(None);
     }
     let ws_ticket = query_value(uri, "wsToken");
     let explicit = ws_ticket.is_some()
-        || headers.get(axum::http::header::AUTHORIZATION).is_some()
+        || headers
+            .get(axum::http::header::AUTHORIZATION)
+            .is_some_and(|value| !value.is_empty())
         || headers
             .get(axum::http::header::COOKIE)
             .and_then(|value| value.to_str().ok())
@@ -226,17 +228,10 @@ fn authenticate_rpc_websocket_upgrade(
     {
         return Ok(None);
     }
-    let session = ws_ticket
-        .as_deref()
-        .and_then(crate::auth_http::authenticate_websocket_ticket)
-        .or_else(|| crate::auth_http::authenticate(headers))
-        .ok_or(axum::http::StatusCode::UNAUTHORIZED)?;
-    if crate::remote_sessions::require_remote_session_admission(session.access_origin.as_deref())
-        .is_err()
-    {
-        return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    match crate::auth_http::authenticate_websocket_upgrade(headers, ws_ticket.as_deref()) {
+        Ok(session) => Ok(Some(session)),
+        Err(response) => Err(response),
     }
-    Ok(Some(session))
 }
 
 #[derive(Default)]
@@ -460,7 +455,7 @@ async fn device_frames_upgrade(
     }
     let authenticated_session = match authenticate_rpc_websocket_upgrade(&headers, &uri) {
         Ok(session) => session,
-        Err(status) => return websocket_upgrade_refusal_response(status),
+        Err(response) => return response,
     };
     let admission = match admit_authenticated_socket(authenticated_session.as_ref(), false) {
         Ok(admission) => admission,
@@ -501,7 +496,7 @@ async fn computer_frames_upgrade(
     }
     let authenticated_session = match authenticate_rpc_websocket_upgrade(&headers, &uri) {
         Ok(session) => session,
-        Err(status) => return websocket_upgrade_refusal_response(status),
+        Err(response) => return response,
     };
     let admission = match admit_authenticated_socket(authenticated_session.as_ref(), false) {
         Ok(admission) => admission,
@@ -684,7 +679,7 @@ async fn upgrade(
     let authenticated_session = if authenticated_websocket_path(uri.path()) {
         match authenticate_rpc_websocket_upgrade(&headers, &uri) {
             Ok(session) => session,
-            Err(status) => return websocket_upgrade_refusal_response(status),
+            Err(response) => return response,
         }
     } else {
         None
@@ -3041,14 +3036,19 @@ mod admission_tests {
         );
     }
 
-    #[test]
-    fn explicit_invalid_websocket_ticket_is_rejected() {
+    #[tokio::test]
+    async fn explicit_invalid_websocket_ticket_is_rejected() {
         let headers = headers(&[]);
         let uri: Uri = "/ws?wsToken=not-a-valid-ticket".parse().unwrap();
-        assert!(matches!(
-            super::authenticate_rpc_websocket_upgrade(&headers, &uri),
-            Err(axum::http::StatusCode::UNAUTHORIZED)
-        ));
+        let Err(response) = super::authenticate_rpc_websocket_upgrade(&headers, &uri) else {
+            panic!("invalid websocket ticket must be rejected");
+        };
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"], "Unauthorized request.");
     }
 
     #[test]
@@ -3479,10 +3479,15 @@ mod admission_tests {
                 .expect("remote lease");
         let remote_uri: Uri = "/ws".parse().unwrap();
         let remote_headers = headers(&[("authorization", &format!("Bearer {}", lease.token))]);
-        assert!(matches!(
-            super::authenticate_rpc_websocket_upgrade(&remote_headers, &remote_uri),
-            Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
-        ));
+        let Err(response) =
+            super::authenticate_rpc_websocket_upgrade(&remote_headers, &remote_uri)
+        else {
+            panic!("remote bearer without admission must be refused");
+        };
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3491,10 +3496,15 @@ mod admission_tests {
             crate::auth_sessions::issue_websocket_ticket(&lease.session_id, now_ms + 60_000)
                 .unwrap();
         let ticket_uri: Uri = format!("/ws?wsToken={ticket}").parse().unwrap();
-        assert!(matches!(
-            super::authenticate_rpc_websocket_upgrade(&headers(&[]), &ticket_uri),
-            Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
-        ));
+        let Err(response) =
+            super::authenticate_rpc_websocket_upgrade(&headers(&[]), &ticket_uri)
+        else {
+            panic!("remote ticket without admission must be refused");
+        };
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
 
         let local_token = crate::auth_sessions::issue_session_token(
             local_id,
