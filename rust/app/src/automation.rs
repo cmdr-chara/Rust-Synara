@@ -84,6 +84,14 @@ fn publish_definition_upserted(definition: &Value) {
     }));
 }
 
+/// Reload a durably written definition and publish its sanitized stream shape.
+/// Used by executor-owned transitions after their write or transaction commits.
+pub(crate) fn publish_definition_upserted_for_id(conn: &Connection, automation_id: &str) {
+    if let Ok(definition) = load_definition_on(conn, automation_id) {
+        publish_definition_upserted(&definition);
+    }
+}
+
 fn publish_definition_deleted(automation_id: &str) {
     publish_event(json!({
         "type": "definition-deleted",

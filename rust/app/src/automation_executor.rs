@@ -457,14 +457,18 @@ fn complete_deferred_one_shot(
     if schedule_type != "once" {
         return Ok(());
     }
-    conn.execute(
-        "UPDATE automation_definitions \
-         SET enabled = 0, next_run_at = NULL, disabled_reason = 'schedule', \
-             disabled_at = ?2, updated_at = ?2 \
-         WHERE automation_id = ?1",
-        params![definition.id, now],
-    )
-    .map_err(|e| err(format!("Failed to complete deferred one-shot automation. {e}")))?;
+    let changed = conn
+        .execute(
+            "UPDATE automation_definitions \
+             SET enabled = 0, next_run_at = NULL, disabled_reason = 'schedule', \
+                 disabled_at = ?2, updated_at = ?2 \
+             WHERE automation_id = ?1",
+            params![definition.id, now],
+        )
+        .map_err(|e| err(format!("Failed to complete deferred one-shot automation. {e}")))?;
+    if changed > 0 {
+        crate::automation::publish_definition_upserted_for_id(conn, &definition.id);
+    }
     Ok(())
 }
 
@@ -729,17 +733,25 @@ where
         if let Some(max_iterations) = automation.max_iterations
             && automation.iteration_count >= max_iterations
         {
-            if let Err(e) = conn.execute(
+            match conn.execute(
                 "UPDATE automation_definitions \
                  SET enabled = 0, next_run_at = NULL, disabled_reason = 'max-iterations', \
                      disabled_at = ?2, updated_at = ?2 \
                  WHERE automation_id = ?1 AND enabled = 1 AND archived_at IS NULL",
                 params![automation.id, now],
             ) {
-                eprintln!(
+                Ok(changed) => {
+                    if changed > 0 {
+                        crate::automation::publish_definition_upserted_for_id(
+                            conn,
+                            &automation.id,
+                        );
+                    }
+                }
+                Err(e) => eprintln!(
                     "automation occurrence failed for {}: {e}",
                     automation.id
-                );
+                ),
             }
             continue;
         }
@@ -857,6 +869,7 @@ fn claim_scheduled_run_on(
     if inserted {
         crate::automation::publish_run_upserted_for_id(conn, &run_id);
     }
+    crate::automation::publish_definition_upserted_for_id(conn, &automation.id);
     Ok(inserted.then_some(run_id))
 }
 
@@ -991,6 +1004,9 @@ fn record_skipped_occurrence_on(
         .map_err(|e| err(format!("automation tx commit: {e}")))?;
     if inserted > 0 {
         crate::automation::publish_run_upserted_for_id(conn, &run_id);
+    }
+    if changed == 1 {
+        crate::automation::publish_definition_upserted_for_id(conn, &automation.id);
     }
     Ok(())
 }
@@ -1192,6 +1208,7 @@ fn fire_occurrence_on(
     if inserted {
         crate::automation::publish_run_upserted_for_id(conn, &run_id);
     }
+    crate::automation::publish_definition_upserted_for_id(conn, &automation.id);
 
     // Dispatch outside the transaction: thread/turn creation is engine work.
     if inserted && eligibility_reason.is_none() {
@@ -1381,6 +1398,12 @@ fn mark_run_dispatch_failed(
     tx.commit()
         .map_err(|e| err(format!("Failed to update automation run. {e}")))?;
 
+    if accounting.is_some_and(|(_, auto_disabled)| auto_disabled)
+        && let Some(automation_id) = automation_id.as_deref()
+    {
+        crate::automation::publish_definition_upserted_for_id(conn, automation_id);
+    }
+
     let failed_result = dispatch_failed_result(&summary);
     conn.execute(
         "UPDATE automation_runs SET result_json = ?2, updated_at = ?3 WHERE run_id = ?1",
@@ -1388,6 +1411,7 @@ fn mark_run_dispatch_failed(
     )
     .map_err(|e| err(format!("Failed to update automation run result. {e}")))?;
 
+    let mut max_iterations_disabled: Option<String> = None;
     if let Some((consecutive_failure_count, auto_disabled)) = accounting {
         if auto_disabled {
             let notice = format!(
@@ -1447,19 +1471,49 @@ fn mark_run_dispatch_failed(
                 && archived_at.is_none()
                 && max_iterations.is_some_and(|max| iterations >= max)
             {
-                conn.execute(
-                    "UPDATE automation_definitions \
-                     SET enabled = 0, next_run_at = NULL, disabled_reason = 'max-iterations', \
-                         disabled_at = ?2, updated_at = ?2 \
-                     WHERE automation_id = ?1",
-                    params![automation_id, now],
-                )
-                .map_err(|e| err(format!("Failed to update automation failure accounting. {e}")))?;
+                let changed = conn
+                    .execute(
+                        "UPDATE automation_definitions \
+                         SET enabled = 0, next_run_at = NULL, disabled_reason = 'max-iterations', \
+                             disabled_at = ?2, updated_at = ?2 \
+                         WHERE automation_id = ?1",
+                        params![automation_id, now],
+                    )
+                    .map_err(|e| {
+                        err(format!("Failed to update automation failure accounting. {e}"))
+                    })?;
+                if changed > 0 {
+                    max_iterations_disabled = Some(automation_id.to_string());
+                }
             }
         }
     }
     crate::automation::publish_run_upserted_for_id(conn, run_id);
+    if let Some(automation_id) = max_iterations_disabled.as_deref() {
+        crate::automation::publish_definition_upserted_for_id(conn, automation_id);
+    }
     Ok(())
+}
+
+/// Upstream `attachDefinitionThread`: a dedicated automation attaches its
+/// created thread as continuation target once, and the change is published.
+fn attach_dedicated_thread_on(
+    conn: &rusqlite::Connection,
+    automation_id: &str,
+    thread_id: &str,
+    now: &str,
+) -> Result<bool, WsErr> {
+    let changed = conn
+        .execute(
+            "UPDATE automation_definitions SET target_thread_id = ?2, updated_at = ?3 \
+             WHERE automation_id = ?1 AND target_thread_id IS NULL",
+            params![automation_id, thread_id, now],
+        )
+        .map_err(|e| err(format!("Failed to attach the automation thread. {e}")))?;
+    if changed > 0 {
+        crate::automation::publish_definition_upserted_for_id(conn, automation_id);
+    }
+    Ok(changed > 0)
 }
 
 fn dispatch_run(
@@ -1600,11 +1654,7 @@ fn dispatch_run_inner(
     // A dedicated automation adopts its first thread as the continuation target.
     if owns_thread {
         if let Ok(conn) = open_state_rw() {
-            let _ = conn.execute(
-                "UPDATE automation_definitions SET target_thread_id = ?2, updated_at = ?3 \
-                 WHERE automation_id = ?1 AND target_thread_id IS NULL",
-                params![automation.id, thread_id, now],
-            );
+            let _ = attach_dedicated_thread_on(&conn, &automation.id, &thread_id, now);
         }
     }
 
@@ -1789,23 +1839,33 @@ fn settle_run(conn: &rusqlite::Connection, run_id: &str, status: &str, now: &str
     }
     if status == "succeeded" {
         if failures != 0 {
-            let _ = conn.execute(
-                "UPDATE automation_definitions \
-                 SET consecutive_failure_count = 0, updated_at = ?2 \
-                 WHERE automation_id = ?1 AND enabled = 1 AND archived_at IS NULL \
-                   AND consecutive_failure_count <> 0",
-                params![automation_id, now],
-            );
+            let changed = conn
+                .execute(
+                    "UPDATE automation_definitions \
+                     SET consecutive_failure_count = 0, updated_at = ?2 \
+                     WHERE automation_id = ?1 AND enabled = 1 AND archived_at IS NULL \
+                       AND consecutive_failure_count <> 0",
+                    params![automation_id, now],
+                )
+                .unwrap_or(0);
+            if changed > 0 {
+                crate::automation::publish_definition_upserted_for_id(conn, &automation_id);
+            }
         }
         if max_iterations.is_some_and(|max| max > 0 && iterations >= max) {
-            let _ = conn.execute(
-                "UPDATE automation_definitions \
-                 SET enabled = 0, next_run_at = NULL, disabled_reason = 'max-iterations', \
-                     disabled_at = ?2, updated_at = ?2 \
-                 WHERE automation_id = ?1 AND enabled = 1 AND archived_at IS NULL",
-                params![automation_id, now],
-            );
-            eprintln!("automation {} disabled: max-iterations", automation_id);
+            let changed = conn
+                .execute(
+                    "UPDATE automation_definitions \
+                     SET enabled = 0, next_run_at = NULL, disabled_reason = 'max-iterations', \
+                         disabled_at = ?2, updated_at = ?2 \
+                     WHERE automation_id = ?1 AND enabled = 1 AND archived_at IS NULL",
+                    params![automation_id, now],
+                )
+                .unwrap_or(0);
+            if changed > 0 {
+                crate::automation::publish_definition_upserted_for_id(conn, &automation_id);
+                eprintln!("automation {} disabled: max-iterations", automation_id);
+            }
         }
         return;
     }
@@ -1821,22 +1881,32 @@ fn settle_run(conn: &rusqlite::Connection, run_id: &str, status: &str, now: &str
         params![automation_id, new_failures, now],
     );
     if auto_disabled {
-        let _ = conn.execute(
-            "UPDATE automation_definitions \
-             SET enabled = 0, next_run_at = NULL, disabled_reason = 'failures', \
-                 disabled_at = ?2, updated_at = ?2 \
-             WHERE automation_id = ?1 AND enabled = 1 AND archived_at IS NULL",
-            params![automation_id, now],
-        );
+        let changed = conn
+            .execute(
+                "UPDATE automation_definitions \
+                 SET enabled = 0, next_run_at = NULL, disabled_reason = 'failures', \
+                     disabled_at = ?2, updated_at = ?2 \
+                 WHERE automation_id = ?1 AND enabled = 1 AND archived_at IS NULL",
+                params![automation_id, now],
+            )
+            .unwrap_or(0);
+        if changed > 0 {
+            crate::automation::publish_definition_upserted_for_id(conn, &automation_id);
+        }
         eprintln!("automation {} disabled: failures", automation_id);
     } else if max_iterations.is_some_and(|max| max > 0 && iterations >= max) {
-        let _ = conn.execute(
-            "UPDATE automation_definitions \
-             SET enabled = 0, next_run_at = NULL, disabled_reason = 'max-iterations', \
-                 disabled_at = ?2, updated_at = ?2 \
-             WHERE automation_id = ?1 AND enabled = 1 AND archived_at IS NULL",
-            params![automation_id, now],
-        );
+        let changed = conn
+            .execute(
+                "UPDATE automation_definitions \
+                 SET enabled = 0, next_run_at = NULL, disabled_reason = 'max-iterations', \
+                     disabled_at = ?2, updated_at = ?2 \
+                 WHERE automation_id = ?1 AND enabled = 1 AND archived_at IS NULL",
+                params![automation_id, now],
+            )
+            .unwrap_or(0);
+        if changed > 0 {
+            crate::automation::publish_definition_upserted_for_id(conn, &automation_id);
+        }
         eprintln!("automation {} disabled: max-iterations", automation_id);
     }
 }
@@ -3145,6 +3215,7 @@ where
         );
         return CompletionEvaluationDisposition::Evaluated;
     }
+    crate::automation::publish_definition_upserted_for_id(conn, &run.automation_id);
     let _ = record_completion_evaluation(
         conn,
         &run.run_id,
@@ -5834,6 +5905,17 @@ mod tests {
             .collect()
     }
 
+    fn definition_upserted_for(events: &[Value], automation_id: &str) -> Vec<Value> {
+        events
+            .iter()
+            .filter(|event| {
+                event["type"] == json!("definition-upserted")
+                    && event["definition"]["id"] == json!(automation_id)
+            })
+            .cloned()
+            .collect()
+    }
+
     fn set_run_snapshot_provider_options(
         conn: &rusqlite::Connection,
         run_id: &str,
@@ -5996,6 +6078,13 @@ mod tests {
         insert_definition(&conn, "auto-eval-pub", "standalone", None);
         set_completion_policy(&conn, "auto-eval-pub");
         conn.execute(
+            "UPDATE automation_definitions \
+             SET provider_options_json = '{\"codex\":{\"apiKey\":\"do-not-stream\"}}' \
+             WHERE automation_id = 'auto-eval-pub'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO projection_threads (thread_id) VALUES ('eval-pub-thread')",
             [],
         )
@@ -6047,9 +6136,41 @@ mod tests {
             event["run"]["result"],
             run_result(&conn, "run-eval-pub").unwrap()
         );
+        let definitions = definition_upserted_for(&events, "auto-eval-pub");
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0]["definition"]["enabled"], json!(false));
+        assert_eq!(
+            definitions[0]["definition"]["disabledReason"],
+            json!("completion")
+        );
+        assert!(
+            definitions[0]["definition"]
+                .get("providerOptions")
+                .is_none()
+        );
+        assert_eq!(
+            definitions[0]["definition"],
+            crate::automation::load_definition_on(&conn, "auto-eval-pub").unwrap()
+        );
+        let def_pos = events
+            .iter()
+            .position(|entry| {
+                entry["type"] == json!("definition-upserted")
+                    && entry["definition"]["id"] == json!("auto-eval-pub")
+            })
+            .expect("definition event");
+        let run_pos = events
+            .iter()
+            .position(|entry| {
+                entry["type"] == json!("run-upserted")
+                    && entry["run"]["id"] == json!("run-eval-pub")
+            })
+            .expect("run event");
+        assert!(def_pos < run_pos);
 
         let deferred_events = drain_subscription(&mut receiver);
         assert!(run_upserted_for(&deferred_events, "run-eval-pub").is_empty());
+        assert!(definition_upserted_for(&deferred_events, "auto-eval-pub").is_empty());
     }
 
     #[test]
@@ -6362,6 +6483,10 @@ mod tests {
             }),
             "rolled-back claim must not publish a run-upserted event"
         );
+        assert!(
+            definition_upserted_for(&events, "auto-fire-rollback-pub").is_empty(),
+            "rolled-back claim must not publish a definition-upserted event"
+        );
     }
 
     #[test]
@@ -6439,5 +6564,487 @@ mod tests {
             json!("Automation run was interrupted during recovery.")
         );
         assert_eq!(upserts[0]["run"]["finishedAt"], json!(now));
+    }
+
+    #[test]
+    fn dedicated_attachment_publishes_once() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-ded-pub", "dedicated", None);
+        let mut receiver = crate::automation::subscribe_events();
+        assert!(attach_dedicated_thread_on(&conn, "auto-ded-pub", "ded-thread", now).unwrap());
+        let events = drain_subscription(&mut receiver);
+        let defs = definition_upserted_for(&events, "auto-ded-pub");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["definition"]["targetThreadId"], json!("ded-thread"));
+        assert_eq!(defs[0]["definition"], crate::automation::load_definition_on(&conn, "auto-ded-pub").unwrap());
+        assert!(!attach_dedicated_thread_on(&conn, "auto-ded-pub", "other-thread", now).unwrap());
+        let events = drain_subscription(&mut receiver);
+        assert!(definition_upserted_for(&events, "auto-ded-pub").is_empty());
+    }
+
+    #[test]
+    fn scheduled_advance_publishes_sanitized_definition() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        let settings = provider_enabled_settings();
+        insert_definition(&conn, "auto-def-adv-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"interval\",\"everySeconds\":300}', \
+                 next_run_at = ?1, \
+                 provider_options_json = '{\"codex\":{\"apiKey\":\"secret\"}}' \
+             WHERE automation_id = 'auto-def-adv-pub'",
+            params![now],
+        )
+        .unwrap();
+        let automation = load_automation_any(&conn, "auto-def-adv-pub").unwrap();
+        let mut receiver = crate::automation::subscribe_events();
+        let job = fire_occurrence_on(&conn, &automation, now, &settings, "salt")
+            .unwrap()
+            .expect("due occurrence dispatches");
+        assert_eq!(job.automation.id, "auto-def-adv-pub");
+        let events = drain_subscription(&mut receiver);
+        let defs = definition_upserted_for(&events, "auto-def-adv-pub");
+        assert_eq!(defs.len(), 1);
+        let definition = &defs[0]["definition"];
+        assert_eq!(definition["iterationCount"], json!(1));
+        assert!(definition.get("providerOptions").is_none());
+        assert_eq!(
+            definition,
+            &crate::automation::load_definition_on(&conn, "auto-def-adv-pub").unwrap()
+        );
+        assert!(should_wake_scheduler(&defs[0]));
+    }
+
+    #[test]
+    fn skipped_occurrence_publishes_definition_advance() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:11:00.000Z";
+        let settings = provider_enabled_settings();
+        insert_definition(&conn, "auto-def-skip-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"interval\",\"everySeconds\":300}', \
+                 misfire_policy = 'skip', \
+                 next_run_at = '2026-06-16T10:05:00.000Z' \
+             WHERE automation_id = 'auto-def-skip-pub'",
+            [],
+        )
+        .unwrap();
+        let automation = load_automation_any(&conn, "auto-def-skip-pub").unwrap();
+        let mut receiver = crate::automation::subscribe_events();
+        fire_occurrence_on(&conn, &automation, now, &settings, "salt").unwrap();
+        let events = drain_subscription(&mut receiver);
+        let defs = definition_upserted_for(&events, "auto-def-skip-pub");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["definition"]["iterationCount"], json!(0));
+        assert_eq!(
+            defs[0]["definition"],
+            crate::automation::load_definition_on(&conn, "auto-def-skip-pub").unwrap()
+        );
+    }
+
+    #[test]
+    fn one_shot_skip_completion_publishes_definition_disable() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:11:00.000Z";
+        let settings = provider_enabled_settings();
+        insert_definition(&conn, "auto-def-once-skip-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"once\",\"runAt\":\"2026-06-16T10:00:15.000Z\"}', \
+                 misfire_policy = 'skip', \
+                 next_run_at = '2026-06-16T10:00:15.000Z' \
+             WHERE automation_id = 'auto-def-once-skip-pub'",
+            [],
+        )
+        .unwrap();
+        let automation = load_automation_any(&conn, "auto-def-once-skip-pub").unwrap();
+        let mut receiver = crate::automation::subscribe_events();
+        fire_occurrence_on(&conn, &automation, now, &settings, "salt").unwrap();
+        let events = drain_subscription(&mut receiver);
+        let defs = definition_upserted_for(&events, "auto-def-once-skip-pub");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["definition"]["enabled"], json!(false));
+        assert_eq!(defs[0]["definition"]["disabledReason"], json!("schedule"));
+        assert_eq!(defs[0]["definition"]["nextRunAt"], Value::Null);
+    }
+
+    #[test]
+    fn deferred_one_shot_completion_publishes_definition() {
+        let conn = test_conn();
+        let scheduled_for = "2026-06-16T10:00:00.000Z";
+        let now = "2026-06-16T10:02:00.000Z";
+        let settings = provider_enabled_settings();
+        insert_definition(&conn, "auto-defer-once-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET schedule_json = '{\"type\":\"once\",\"runAt\":\"2026-06-16T10:00:15.000Z\"}', \
+                 provider_options_json = '{\"codex\":{\"apiKey\":\"secret\"}}' \
+             WHERE automation_id = 'auto-defer-once-pub'",
+            [],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-defer-once-pub",
+            "auto-defer-once-pub",
+            "pending",
+            scheduled_for,
+            Some("2026-06-16T10:01:59.000Z"),
+            scheduled_for,
+        );
+        let mut receiver = crate::automation::subscribe_events();
+        let job =
+            prepare_deferred_retry_with_settings(&conn, "run-defer-once-pub", now, &settings)
+                .unwrap()
+                .expect("deferred one-shot dispatches");
+        assert_eq!(job.automation.id, "auto-defer-once-pub");
+        let events = drain_subscription(&mut receiver);
+        let defs = definition_upserted_for(&events, "auto-defer-once-pub");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["definition"]["enabled"], json!(false));
+        assert_eq!(defs[0]["definition"]["disabledReason"], json!("schedule"));
+        assert_eq!(defs[0]["definition"]["nextRunAt"], Value::Null);
+        assert!(defs[0]["definition"].get("providerOptions").is_none());
+        assert_eq!(
+            defs[0]["definition"],
+            crate::automation::load_definition_on(&conn, "auto-defer-once-pub").unwrap()
+        );
+
+        insert_definition(&conn, "auto-defer-interval-pub", "standalone", None);
+        insert_deferred_run(
+            &conn,
+            "run-defer-interval-pub",
+            "auto-defer-interval-pub",
+            "pending",
+            scheduled_for,
+            Some("2026-06-16T10:01:59.000Z"),
+            scheduled_for,
+        );
+        assert!(
+            prepare_deferred_retry_with_settings(
+                &conn,
+                "run-defer-interval-pub",
+                now,
+                &settings
+            )
+            .unwrap()
+            .is_some()
+        );
+        let events = drain_subscription(&mut receiver);
+        assert!(definition_upserted_for(&events, "auto-defer-interval-pub").is_empty());
+    }
+
+    #[test]
+    fn due_pass_max_iterations_disable_publishes_definition() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        let settings = provider_enabled_settings();
+        insert_definition(&conn, "auto-due-max-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET max_iterations = 1, iteration_count = 1, next_run_at = ?1 \
+             WHERE automation_id = 'auto-due-max-pub'",
+            params![now],
+        )
+        .unwrap();
+        let mut receiver = crate::automation::subscribe_events();
+        let ran = run_due_once_with_settings(&conn, now, "owner", 3, &settings, &mut |_job| {
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        let events = drain_subscription(&mut receiver);
+        let defs = definition_upserted_for(&events, "auto-due-max-pub");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["definition"]["enabled"], json!(false));
+        assert_eq!(defs[0]["definition"]["disabledReason"], json!("max-iterations"));
+        assert_eq!(
+            defs[0]["definition"],
+            crate::automation::load_definition_on(&conn, "auto-due-max-pub").unwrap()
+        );
+    }
+
+    #[test]
+    fn failure_consecutive_disable_publishes_definition() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-fail-pub2", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET stop_after_consecutive_failures = 2 \
+             WHERE automation_id = 'auto-fail-pub2'",
+            [],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-fail-pub2-1",
+            "auto-fail-pub2",
+            "pending",
+            now,
+            None,
+            now,
+        );
+        let mut receiver = crate::automation::subscribe_events();
+        mark_run_dispatch_failed(&conn, "run-fail-pub2-1", "first", now).unwrap();
+        let events = drain_subscription(&mut receiver);
+        assert!(definition_upserted_for(&events, "auto-fail-pub2").is_empty());
+        assert_eq!(run_upserted_for(&events, "run-fail-pub2-1").len(), 1);
+
+        insert_deferred_run(
+            &conn,
+            "run-fail-pub2-2",
+            "auto-fail-pub2",
+            "pending",
+            now,
+            None,
+            now,
+        );
+        mark_run_dispatch_failed(&conn, "run-fail-pub2-2", "second", now).unwrap();
+        let events = drain_subscription(&mut receiver);
+        let defs = definition_upserted_for(&events, "auto-fail-pub2");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["definition"]["disabledReason"], json!("failures"));
+        assert_eq!(
+            defs[0]["definition"],
+            crate::automation::load_definition_on(&conn, "auto-fail-pub2").unwrap()
+        );
+        assert_eq!(run_upserted_for(&events, "run-fail-pub2-2").len(), 1);
+    }
+
+    #[test]
+    fn failure_max_iterations_and_terminal_publication() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-fail-max-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET stop_after_consecutive_failures = 3, max_iterations = 1, \
+                 iteration_count = 1 \
+             WHERE automation_id = 'auto-fail-max-pub'",
+            [],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-fail-max-pub",
+            "auto-fail-max-pub",
+            "pending",
+            now,
+            None,
+            now,
+        );
+        let mut receiver = crate::automation::subscribe_events();
+        mark_run_dispatch_failed(&conn, "run-fail-max-pub", "boom", now).unwrap();
+        let events = drain_subscription(&mut receiver);
+        let defs = definition_upserted_for(&events, "auto-fail-max-pub");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["definition"]["disabledReason"], json!("max-iterations"));
+        let run_pos = events
+            .iter()
+            .position(|entry| entry["type"] == json!("run-upserted"))
+            .unwrap();
+        let def_pos = events
+            .iter()
+            .position(|entry| entry["type"] == json!("definition-upserted"))
+            .unwrap();
+        assert!(run_pos < def_pos);
+
+        insert_deferred_run(
+            &conn,
+            "run-fail-max-terminal",
+            "auto-fail-max-pub",
+            "succeeded",
+            now,
+            None,
+            now,
+        );
+        mark_run_dispatch_failed(&conn, "run-fail-max-terminal", "late", now).unwrap();
+        let events = drain_subscription(&mut receiver);
+        assert!(run_upserted_for(&events, "run-fail-max-terminal").is_empty());
+        assert!(definition_upserted_for(&events, "auto-fail-max-pub").is_empty());
+    }
+
+    #[test]
+    fn settle_success_failure_reset_publishes_definition() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-settle-reset-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET consecutive_failure_count = 2 \
+             WHERE automation_id = 'auto-settle-reset-pub'",
+            [],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-settle-reset-pub",
+            "auto-settle-reset-pub",
+            "succeeded",
+            now,
+            None,
+            now,
+        );
+        let mut receiver = crate::automation::subscribe_events();
+        settle_run(&conn, "run-settle-reset-pub", "succeeded", now);
+        let events = drain_subscription(&mut receiver);
+        let defs = definition_upserted_for(&events, "auto-settle-reset-pub");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["definition"]["consecutiveFailureCount"], json!(0));
+        assert_eq!(
+            defs[0]["definition"],
+            crate::automation::load_definition_on(&conn, "auto-settle-reset-pub").unwrap()
+        );
+
+        settle_run(&conn, "run-settle-reset-pub", "succeeded", now);
+        let events = drain_subscription(&mut receiver);
+        assert!(definition_upserted_for(&events, "auto-settle-reset-pub").is_empty());
+    }
+
+    #[test]
+    fn settle_success_max_iterations_publishes_definition() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-settle-max-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET max_iterations = 1, iteration_count = 1 \
+             WHERE automation_id = 'auto-settle-max-pub'",
+            [],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-settle-max-pub",
+            "auto-settle-max-pub",
+            "succeeded",
+            now,
+            None,
+            now,
+        );
+        let mut receiver = crate::automation::subscribe_events();
+        settle_run(&conn, "run-settle-max-pub", "succeeded", now);
+        let events = drain_subscription(&mut receiver);
+        let defs = definition_upserted_for(&events, "auto-settle-max-pub");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["definition"]["disabledReason"], json!("max-iterations"));
+        assert_eq!(defs[0]["definition"]["enabled"], json!(false));
+    }
+
+    #[test]
+    fn settle_failure_auto_disable_publishes_definition() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-settle-fail-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET stop_after_consecutive_failures = 1 \
+             WHERE automation_id = 'auto-settle-fail-pub'",
+            [],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-settle-fail-pub",
+            "auto-settle-fail-pub",
+            "failed",
+            now,
+            None,
+            now,
+        );
+        let mut receiver = crate::automation::subscribe_events();
+        settle_run(&conn, "run-settle-fail-pub", "failed", now);
+        let events = drain_subscription(&mut receiver);
+        let defs = definition_upserted_for(&events, "auto-settle-fail-pub");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["definition"]["disabledReason"], json!("failures"));
+        assert_eq!(defs[0]["definition"]["enabled"], json!(false));
+    }
+
+    #[test]
+    fn settle_failure_counter_without_disable_publishes_nothing() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-settle-count-pub", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET stop_after_consecutive_failures = 3 \
+             WHERE automation_id = 'auto-settle-count-pub'",
+            [],
+        )
+        .unwrap();
+        insert_deferred_run(
+            &conn,
+            "run-settle-count-pub",
+            "auto-settle-count-pub",
+            "failed",
+            now,
+            None,
+            now,
+        );
+        let mut receiver = crate::automation::subscribe_events();
+        settle_run(&conn, "run-settle-count-pub", "failed", now);
+        let events = drain_subscription(&mut receiver);
+        assert!(definition_upserted_for(&events, "auto-settle-count-pub").is_empty());
+        let failures: i64 = conn
+            .query_row(
+                "SELECT consecutive_failure_count FROM automation_definitions WHERE automation_id = 'auto-settle-count-pub'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(failures, 1);
+    }
+
+    #[test]
+    fn completion_non_match_does_not_publish_definition() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-eval-nomatch-pub", "standalone", None);
+        set_completion_policy(&conn, "auto-eval-nomatch-pub");
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id) VALUES ('nomatch-thread')",
+            [],
+        )
+        .unwrap();
+        insert_completed_run_for_completion(
+            &conn,
+            "run-eval-nomatch-pub",
+            "auto-eval-nomatch-pub",
+            Some("nomatch-thread"),
+            now,
+        );
+        let settings = json!({
+            "providers": {"codex": {"enabled": true}},
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5-codex"}
+        });
+        let mut receiver = crate::automation::subscribe_events();
+        let processed = process_pending_completion_evaluations_with(
+            &conn,
+            now,
+            &settings,
+            &mut |_input, _prompt, _schema| {
+                CompletionEvaluationAttempt::Evaluated(
+                    json!({"stopMatched": true, "confidence": 0.4, "reason": "weak"}),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(processed, 1);
+        let events = drain_subscription(&mut receiver);
+        assert!(definition_upserted_for(&events, "auto-eval-nomatch-pub").is_empty());
+        assert_eq!(run_upserted_for(&events, "run-eval-nomatch-pub").len(), 1);
+        let enabled: i64 = conn
+            .query_row(
+                "SELECT enabled FROM automation_definitions WHERE automation_id = 'auto-eval-nomatch-pub'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(enabled, 1);
     }
 }
