@@ -234,6 +234,16 @@ fn register_start_failure(
     session
         .has_running_subprocess
         .store(false, Ordering::Relaxed);
+    session
+        .managed_agent_running
+        .store(false, Ordering::Relaxed);
+    *session
+        .managed_agent_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    session
+        .managed_agent_observed
+        .store(false, Ordering::Relaxed);
     store_session(Arc::clone(&session));
     emit_start_error(thread_id, terminal_id, error);
     session
@@ -361,6 +371,9 @@ pub struct Session {
     mode_replay_tracker: Mutex<ModeReplayTracker>,
     has_running_subprocess: AtomicBool,
     activity_lock: Mutex<()>,
+    managed_agent_running: AtomicBool,
+    managed_agent_state: Mutex<Option<&'static str>>,
+    managed_agent_observed: AtomicBool,
     pending_input_buffer: Mutex<String>,
     detected_cli_kind: Mutex<Option<&'static str>>,
     provider_descendant_observed: AtomicBool,
@@ -422,6 +435,9 @@ impl Session {
             mode_replay_tracker: Mutex::new(ModeReplayTracker::default()),
             has_running_subprocess: AtomicBool::new(false),
             activity_lock: Mutex::new(()),
+            managed_agent_running: AtomicBool::new(false),
+            managed_agent_state: Mutex::new(None),
+            managed_agent_observed: AtomicBool::new(false),
             pending_input_buffer: Mutex::new(String::new()),
             detected_cli_kind: Mutex::new(terminal_cli_kind_from_runtime_env(env)),
             provider_descendant_observed: AtomicBool::new(false),
@@ -1605,7 +1621,13 @@ fn emit_activity_event(session: &Arc<Session>) {
         .detected_cli_kind
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let agent_state = if running && cli_kind.is_some() {
+    let managed_state = *session
+        .managed_agent_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let agent_state = if let Some(state) = managed_state {
+        Value::String(state.to_string())
+    } else if running && cli_kind.is_some() {
         Value::String("running".to_string())
     } else {
         Value::Null
@@ -1713,7 +1735,13 @@ fn evaluate_polled_activity(
     let should_clear_detected = detected_cli_kind.is_some()
         && !activity.has_provider_descendant
         && (provider_descendant_observed || !provider_busy);
-    let has_running_subprocess = if activity.has_provider_descendant {
+    let has_running_subprocess = if session.managed_agent_observed.load(Ordering::Relaxed) {
+        // Hooks have fired — trust them as the sole source of truth (superset
+        // model). Only non-provider subprocesses (e.g. a user-spawned build)
+        // add to the hook-reported state.
+        session.managed_agent_running.load(Ordering::Relaxed)
+            || activity.has_non_provider_subprocess
+    } else if activity.has_provider_descendant {
         activity.has_non_provider_subprocess || provider_busy
     } else {
         activity.has_running_subprocess
@@ -2998,6 +3026,79 @@ fn normalize_provider_output_signature(visible_text: &str) -> String {
     utf16_tail(normalized.trim(), 256)
 }
 
+fn agent_state_from_hook_event(event: &str) -> &'static str {
+    match event {
+        "PermissionRequest" => "attention",
+        "Stop" => "review",
+        _ => "running",
+    }
+}
+
+fn consume_hook_events(session: &Arc<Session>, hook_events: &[String]) {
+    let Some(latest_hook) = hook_events.last() else {
+        return;
+    };
+    let _activity_guard = session
+        .activity_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    session
+        .managed_agent_observed
+        .store(true, Ordering::Relaxed);
+    let next_running = latest_hook != "Stop";
+    let next_state = agent_state_from_hook_event(latest_hook);
+    let current_detected = *session
+        .detected_cli_kind
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let next_detected = if latest_hook == "Stop" {
+        None
+    } else {
+        current_detected
+    };
+    let current_provider_observed = session
+        .provider_descendant_observed
+        .load(Ordering::Relaxed);
+    let next_provider_observed = if latest_hook == "Stop" {
+        false
+    } else {
+        current_provider_observed
+    };
+    let state_changed = session.managed_agent_running.load(Ordering::Relaxed) != next_running
+        || *session
+            .managed_agent_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            != Some(next_state)
+        || current_detected != next_detected
+        || current_provider_observed != next_provider_observed;
+    if !state_changed {
+        return;
+    }
+    session
+        .managed_agent_running
+        .store(next_running, Ordering::Relaxed);
+    *session
+        .managed_agent_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(next_state);
+    *session
+        .detected_cli_kind
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = next_detected;
+    session
+        .provider_descendant_observed
+        .store(next_provider_observed, Ordering::Relaxed);
+    session
+        .has_running_subprocess
+        .store(next_running, Ordering::Relaxed);
+    *session
+        .updated_at
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = now_iso();
+    emit_activity_event(session);
+}
+
 fn append_output_history(session: &Arc<Session>, data: &str) {
     let pending = session
         .pending_history_control_sequence
@@ -3009,6 +3110,7 @@ fn append_output_history(session: &Arc<Session>, data: &str) {
         .pending_history_control_sequence
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = sanitized.pending_control_sequence;
+    consume_hook_events(session, &sanitized.hook_events);
     if sanitized.visible_text.is_empty() {
         return;
     }
@@ -3345,6 +3447,9 @@ fn spawn(
         mode_replay_tracker: Mutex::new(ModeReplayTracker::default()),
         has_running_subprocess: AtomicBool::new(false),
         activity_lock: Mutex::new(()),
+        managed_agent_running: AtomicBool::new(false),
+        managed_agent_state: Mutex::new(None),
+        managed_agent_observed: AtomicBool::new(false),
         pending_input_buffer: Mutex::new(String::new()),
         detected_cli_kind: Mutex::new(terminal_cli_kind_from_runtime_env(env)),
         provider_descendant_observed: AtomicBool::new(false),
@@ -3460,6 +3565,16 @@ fn spawn(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            watch
+                .managed_agent_running
+                .store(false, Ordering::Relaxed);
+            *watch
+                .managed_agent_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            watch
+                .managed_agent_observed
+                .store(false, Ordering::Relaxed);
         }
         *watch.exit.lock().unwrap_or_else(|e| e.into_inner()) = (code, None);
         *watch.status.lock().unwrap_or_else(|e| e.into_inner()) = "exited";
@@ -3839,6 +3954,16 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .unwrap_or_else(|e| e.into_inner()) = String::new();
             session
                 .provider_descendant_observed
+                .store(false, Ordering::Relaxed);
+            session
+                .managed_agent_running
+                .store(false, Ordering::Relaxed);
+            *session
+                .managed_agent_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            session
+                .managed_agent_observed
                 .store(false, Ordering::Relaxed);
             if let Ok(mut mirror) = session.terminal_mirror.lock() {
                 mirror.process(b"[H[2J[3J");
@@ -4328,6 +4453,123 @@ mod tests {
         let later = now + 31_000;
         let second = evaluate_polled_activity(&session, &idle_activity, later);
         assert_eq!(second, (false, None, false));
+    }
+
+    #[test]
+    fn hook_events_drive_managed_agent_state() {
+        let thread_id = unique_thread_id("terminal-hook-state");
+        let session = Session::errored(
+            &thread_id,
+            "default",
+            &std::env::temp_dir().to_string_lossy(),
+            120,
+            30,
+            &[],
+            false,
+            "",
+        );
+        consume_hook_events(&session, &["Start".to_string()]);
+        assert!(session.managed_agent_observed.load(Ordering::Relaxed));
+        assert!(session.managed_agent_running.load(Ordering::Relaxed));
+        assert_eq!(
+            *session
+                .managed_agent_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            Some("running")
+        );
+        assert!(session.has_running_subprocess.load(Ordering::Relaxed));
+
+        consume_hook_events(&session, &["PermissionRequest".to_string()]);
+        assert_eq!(
+            *session
+                .managed_agent_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            Some("attention")
+        );
+        assert!(session.managed_agent_running.load(Ordering::Relaxed));
+
+        *session
+            .detected_cli_kind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some("claude");
+        session
+            .provider_descendant_observed
+            .store(true, Ordering::Relaxed);
+        consume_hook_events(&session, &["Stop".to_string()]);
+        assert_eq!(
+            *session
+                .managed_agent_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            Some("review")
+        );
+        assert!(!session.managed_agent_running.load(Ordering::Relaxed));
+        assert!(!session.has_running_subprocess.load(Ordering::Relaxed));
+        assert_eq!(
+            *session
+                .detected_cli_kind
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            None
+        );
+        assert!(!session.provider_descendant_observed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn hook_output_without_visible_text_still_updates_state() {
+        let thread_id = unique_thread_id("terminal-hook-invisible");
+        let session = Session::errored(
+            &thread_id,
+            "default",
+            &std::env::temp_dir().to_string_lossy(),
+            120,
+            30,
+            &[],
+            false,
+            "",
+        );
+        let chunk = "\u{1b}]633;SYNARA_AGENT_EVENT=Start\u{7}";
+        let sanitized = sanitize_terminal_history_chunk("", chunk);
+        assert!(sanitized.visible_text.is_empty());
+        assert_eq!(sanitized.hook_events, vec!["Start".to_string()]);
+        append_output_history(&session, chunk);
+        assert!(session.managed_agent_observed.load(Ordering::Relaxed));
+        assert!(session.managed_agent_running.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn managed_hooks_superset_process_heuristics_in_polling() {
+        let thread_id = unique_thread_id("terminal-hook-superset");
+        let session = Session::errored(
+            &thread_id,
+            "default",
+            &std::env::temp_dir().to_string_lossy(),
+            120,
+            30,
+            &[],
+            false,
+            "",
+        );
+        consume_hook_events(&session, &["Start".to_string()]);
+        let empty_tree = SubprocessActivity::default();
+        let now = now_ms();
+        let (running, _, _) = evaluate_polled_activity(&session, &empty_tree, now);
+        assert!(running, "hook-reported agent must stay busy without process evidence");
+
+        consume_hook_events(&session, &["Stop".to_string()]);
+        let (running, _, _) = evaluate_polled_activity(&session, &empty_tree, now);
+        assert!(!running, "stopped hook agent with no subprocess must be idle");
+
+        let with_nonprovider = SubprocessActivity {
+            cli_kind: None,
+            has_running_subprocess: true,
+            has_provider_descendant: false,
+            has_non_provider_subprocess: true,
+        };
+        let (running, _, _) = evaluate_polled_activity(&session, &with_nonprovider, now);
+        assert!(running, "non-provider subprocess must add to hook state");
     }
 
     #[test]
