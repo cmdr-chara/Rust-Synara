@@ -2,8 +2,11 @@
 //! subscribe). Reads run against a byte copy of state.sqlite; writes require
 //! `SYNARA_NO_UPSTREAM` (upstream holds the db lock otherwise).
 
+use std::sync::OnceLock;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
+use tokio::sync::broadcast;
 
 use crate::orchestration_engine::open_state_rw;
 use crate::orchestration_snapshot::open_state_copy;
@@ -11,6 +14,53 @@ use crate::todo::WsErr;
 
 fn err(message: impl Into<String>) -> WsErr {
     WsErr(message.into(), None)
+}
+
+const AUTOMATION_EVENT_BUFFER: usize = 1024;
+
+fn event_sender() -> &'static broadcast::Sender<Value> {
+    static SENDER: OnceLock<broadcast::Sender<Value>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, _) = broadcast::channel(AUTOMATION_EVENT_BUFFER);
+        tx
+    })
+}
+
+/// Subscribes to automation service events, mirroring upstream
+/// `AutomationService.streamEvents`. Events are published only after their
+/// write commits; there is no replay buffer.
+pub fn subscribe_events() -> broadcast::Receiver<Value> {
+    event_sender().subscribe()
+}
+
+fn publish_event(event: Value) {
+    let _ = event_sender().send(event);
+}
+
+/// Upstream `sanitizeAutomationStreamEvent` strips provider launch options
+/// before a definition crosses the stream boundary. `definition_from_row`
+/// already omits `providerOptions`; keep the sanitizer at the publication
+/// boundary so no caller can leak it.
+fn sanitize_definition_for_stream(definition: &Value) -> Value {
+    let mut sanitized = definition.clone();
+    if let Some(object) = sanitized.as_object_mut() {
+        object.remove("providerOptions");
+    }
+    sanitized
+}
+
+fn publish_definition_upserted(definition: &Value) {
+    publish_event(json!({
+        "type": "definition-upserted",
+        "definition": sanitize_definition_for_stream(definition),
+    }));
+}
+
+fn publish_definition_deleted(automation_id: &str) {
+    publish_event(json!({
+        "type": "definition-deleted",
+        "automationId": automation_id,
+    }));
 }
 
 fn no_upstream() -> bool {
@@ -739,9 +789,13 @@ fn create(payload: &Value) -> Result<Value, WsErr> {
         ));
     }
     let conn = open_state_rw().map_err(|_| err("Failed to create automation."))?;
-    let project_id = payload["projectId"].as_str().unwrap_or_default();
-    project_exists(&conn, project_id)?;
     let now = crate::todo::iso_now_ms();
+    create_on(&conn, payload, &now)
+}
+
+fn create_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsErr> {
+    let project_id = payload["projectId"].as_str().unwrap_or_default();
+    project_exists(conn, project_id)?;
     let schedule = payload
         .get("schedule")
         .cloned()
@@ -774,12 +828,12 @@ fn create(payload: &Value) -> Result<Value, WsErr> {
         max_iterations,
         minimum_interval_seconds,
         &acknowledged_risks,
-        &now,
+        now,
     )?;
     validate_execution_policies(&retry_policy)?;
     validate_risk_acknowledgements(runtime_mode, worktree_mode, &acknowledged_risks)?;
     let id = crate::orchestration_engine::uuid_v4();
-    let schedule_install_salt = get_or_create_install_salt(&conn, &now)?;
+    let schedule_install_salt = get_or_create_install_salt(conn, now)?;
     let stop_after = match payload.get("stopAfterConsecutiveFailures") {
         None => Some(3),
         Some(Value::Null) => None,
@@ -795,7 +849,7 @@ fn create(payload: &Value) -> Result<Value, WsErr> {
     let initial_next_run: Option<String> =
         crate::automation_schedule::compute_next_run_at(
             &schedule,
-            &now,
+            now,
             Some((&schedule_install_salt, &id)),
         )
         .map_err(err)?;
@@ -889,7 +943,9 @@ fn create(payload: &Value) -> Result<Value, WsErr> {
         ],
     )
     .map_err(|e| err(e.to_string()))?;
-    load_definition(&conn, &id)
+    let definition = load_definition(conn, &id)?;
+    publish_definition_upserted(&definition);
+    Ok(definition)
 }
 
 fn same_completion_policy(left: &Value, right: &Value) -> bool {
@@ -941,7 +997,10 @@ fn update_on_with_before_save(
     }
     for attempt in 1..=AUTOMATION_DEFINITION_UPDATE_MAX_ATTEMPTS {
         match update_attempt_on(conn, payload, now, attempt, before_save)? {
-            Some(updated) => return Ok(updated),
+            Some(updated) => {
+                publish_definition_upserted(&updated);
+                return Ok(updated);
+            }
             None if attempt < AUTOMATION_DEFINITION_UPDATE_MAX_ATTEMPTS => continue,
             None => return Err(err("The automation changed while saving. Try again.")),
         }
@@ -1237,15 +1296,19 @@ fn update_attempt_on(
 }
 
 fn resolve_proposal(payload: &Value) -> Result<Value, WsErr> {
+    let conn = open_state_rw().map_err(|_| err("Failed to resolve automation proposal."))?;
+    let now = crate::todo::iso_now_ms();
+    resolve_proposal_on(&conn, payload, &now)
+}
+
+fn resolve_proposal_on(conn: &Connection, payload: &Value, now: &str) -> Result<Value, WsErr> {
     let id = payload["automationId"].as_str().unwrap_or_default();
     let resolution = payload["resolution"].as_str().unwrap_or_default();
-    let conn = open_state_rw().map_err(|_| err("Failed to resolve automation proposal."))?;
-    let def = load_definition(&conn, id)?;
+    let def = load_definition(conn, id)?;
     if def["proposalState"].as_str() != Some("pending") {
         return Err(err("Automation proposal is no longer pending."));
     }
     let accepted = resolution == "accepted";
-    let now = crate::todo::iso_now_ms();
     let schedule = def.get("schedule").cloned().unwrap_or(Value::Null);
     let next_run_at: Option<String> = if accepted {
         let acknowledged_risks = string_array(def.get("acknowledgedRisks"));
@@ -1260,12 +1323,12 @@ fn resolve_proposal(payload: &Value) -> Result<Value, WsErr> {
             max_iterations,
             minimum_interval_seconds,
             &acknowledged_risks,
-            &now,
+            now,
         )?;
-        let schedule_install_salt = get_or_create_install_salt(&conn, &now)?;
+        let schedule_install_salt = get_or_create_install_salt(conn, now)?;
         crate::automation_schedule::compute_next_run_at(
             &schedule,
-            &now,
+            now,
             Some((&schedule_install_salt, id)),
         )
         .map_err(err)?
@@ -1282,7 +1345,7 @@ fn resolve_proposal(payload: &Value) -> Result<Value, WsErr> {
                 if accepted { 1 } else { 0 },
                 next_run_at,
                 resolution,
-                if accepted { None } else { Some(now.clone()) },
+                if accepted { None } else { Some(now.to_string()) },
                 now,
             ],
         )
@@ -1290,7 +1353,60 @@ fn resolve_proposal(payload: &Value) -> Result<Value, WsErr> {
     if changed != 1 {
         return Err(err("Automation proposal is no longer pending."));
     }
-    Ok(json!({"definition": load_definition(&conn, id)?}))
+    let definition = load_definition(conn, id)?;
+    if accepted {
+        publish_definition_upserted(&definition);
+    } else {
+        publish_definition_deleted(id);
+    }
+    Ok(json!({"definition": definition}))
+}
+
+fn delete(payload: &Value) -> Result<Value, WsErr> {
+    if !no_upstream() {
+        return Err(err("automation writes require SYNARA_NO_UPSTREAM."));
+    }
+    let conn = open_state_rw().map_err(|_| err("Failed to delete automation."))?;
+    let id = payload
+        .get("id")
+        .or_else(|| payload.get("automationId"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| err("Failed to delete automation."))?;
+    let now = iso_now();
+    delete_on(&conn, id, &now)
+}
+
+fn delete_on(conn: &Connection, id: &str, now: &str) -> Result<Value, WsErr> {
+    // Cancel any active runs first (best effort).
+    let mut stmt = conn
+        .prepare(
+            "SELECT run_id FROM automation_runs \
+             WHERE automation_id = ?1 AND status IN ('pending','claimed','running','waiting-for-approval')",
+        )
+        .map_err(|_| err("Failed to delete automation."))?;
+    let active: Vec<String> = stmt
+        .query_map(params![id], |r| r.get::<_, String>(0))
+        .map_err(|_| err("Failed to delete automation."))?
+        .flatten()
+        .collect();
+    for run_id in active {
+        let _ = conn.execute(
+            "UPDATE automation_runs \
+             SET status='cancelled', finished_at=?2, updated_at=?2, \
+                 deferred_until=NULL, lease_expires_at=NULL, claimed_by=NULL \
+             WHERE run_id=?1",
+            params![run_id, now],
+        );
+    }
+    conn.execute(
+        "UPDATE automation_definitions \
+         SET archived_at=?2, updated_at=?2, enabled=0 \
+         WHERE automation_id=?1",
+        params![id, now],
+    )
+    .map_err(|_| err("Failed to delete automation."))?;
+    publish_definition_deleted(id);
+    Ok(json!({}))
 }
 
 pub(crate) const HEARTBEAT_DEFER_RETRY_MS: i64 = 15_000;
@@ -2108,47 +2224,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             }
             Ok(json!({ "run": run }))
         }
-        "automation.delete" => {
-            if !no_upstream() {
-                return Err(err("automation writes require SYNARA_NO_UPSTREAM."));
-            }
-            let conn = open_state_rw().map_err(|_| err("Failed to delete automation."))?;
-            let id = payload
-                .get("id")
-                .or_else(|| payload.get("automationId"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| err("Failed to delete automation."))?;
-            let now = iso_now();
-            // Cancel any active runs first (best effort).
-            let mut stmt = conn
-                .prepare(
-                    "SELECT run_id FROM automation_runs \
-                     WHERE automation_id = ?1 AND status IN ('pending','claimed','running','waiting-for-approval')",
-                )
-                .map_err(|_| err("Failed to delete automation."))?;
-            let active: Vec<String> = stmt
-                .query_map(params![id], |r| r.get::<_, String>(0))
-                .map_err(|_| err("Failed to delete automation."))?
-                .flatten()
-                .collect();
-            for run_id in active {
-                let _ = conn.execute(
-                    "UPDATE automation_runs \
-                     SET status='cancelled', finished_at=?2, updated_at=?2, \
-                         deferred_until=NULL, lease_expires_at=NULL, claimed_by=NULL \
-                     WHERE run_id=?1",
-                    params![run_id, now],
-                );
-            }
-            conn.execute(
-                "UPDATE automation_definitions \
-                 SET archived_at=?2, updated_at=?2, enabled=0 \
-                 WHERE automation_id=?1",
-                params![id, now],
-            )
-            .map_err(|_| err("Failed to delete automation."))?;
-            Ok(json!({}))
-        }
+        "automation.delete" => delete(payload),
         _ => Err(err(format!("unsupported method {tag}"))),
     }
 }
@@ -2184,7 +2260,7 @@ mod tests {
                 mode TEXT NOT NULL DEFAULT 'standalone', target_thread_id TEXT,
                 proposal_state TEXT, heartbeat_cooldown_seconds INTEGER NOT NULL DEFAULT 60,
                 notification_policy TEXT, max_iterations INTEGER,
-                stop_after_consecutive_failures INTEGER,
+                stop_after_consecutive_failures INTEGER, stop_on_error INTEGER,
                 consecutive_failure_count INTEGER NOT NULL DEFAULT 0,
                 disabled_reason TEXT, disabled_at TEXT,
                 completion_policy_json TEXT NOT NULL DEFAULT '{\"type\":\"none\"}',
@@ -2226,6 +2302,9 @@ mod tests {
             );
             CREATE TABLE automation_settings (
                 setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY, deleted_at TEXT
             );",
         )
         .unwrap();
@@ -2796,5 +2875,141 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated["updatedAt"], json!("2026-06-16T10:00:00.001Z"));
+    }
+
+    fn next_event_matching(
+        receiver: &mut broadcast::Receiver<Value>,
+        predicate: impl Fn(&Value) -> bool,
+    ) -> Value {
+        loop {
+            match receiver.try_recv() {
+                Ok(event) if predicate(&event) => return event,
+                Ok(_) => continue,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    panic!("expected matching automation event");
+                }
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    panic!("automation event channel closed")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn definition_lifecycle_publishes_upstream_stream_events() {
+        let conn = test_conn();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id) VALUES ('project-create')",
+            [],
+        )
+        .unwrap();
+        let now = "2026-06-16T10:00:00.000Z";
+        let mut receiver = subscribe_events();
+
+        let created = create_on(
+            &conn,
+            &json!({
+                "projectId": "project-create",
+                "name": "Lifecycle",
+                "prompt": "check status",
+                "schedule": {"type": "manual"},
+                "modelSelection": {
+                    "provider": "codex",
+                    "instanceId": "codex",
+                    "model": "gpt-5-codex"
+                },
+                "worktreeMode": "local",
+                "acknowledgedRisks": ["local-checkout"],
+                "providerOptions": {"codex": {"secret": "do-not-stream"}}
+            }),
+            now,
+        )
+        .unwrap();
+        let created_id = created["id"].as_str().unwrap().to_string();
+        let event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("definition-upserted")
+                && event["definition"]["id"] == json!(created_id)
+        });
+        assert_eq!(
+            event,
+            json!({"type": "definition-upserted", "definition": created})
+        );
+        assert!(event["definition"].get("providerOptions").is_none());
+
+        let updated = update_on(
+            &conn,
+            &json!({
+                "id": created_id,
+                "name": "Lifecycle renamed",
+                "acknowledgedRisks": ["local-checkout"]
+            }),
+            now,
+        )
+        .unwrap();
+        let event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("definition-upserted")
+                && event["definition"]["id"] == json!(created_id)
+        });
+        assert_eq!(
+            event,
+            json!({"type": "definition-upserted", "definition": updated})
+        );
+
+        conn.execute(
+            "UPDATE automation_definitions SET proposal_state = 'pending', enabled = 0 \
+             WHERE automation_id = ?1",
+            params![created_id],
+        )
+        .unwrap();
+        let accepted = resolve_proposal_on(
+            &conn,
+            &json!({"automationId": created_id, "resolution": "accepted"}),
+            now,
+        )
+        .unwrap();
+        let event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("definition-upserted")
+                && event["definition"]["id"] == json!(created_id)
+        });
+        assert_eq!(
+            event,
+            json!({"type": "definition-upserted", "definition": accepted["definition"]})
+        );
+
+        insert_definition(&conn, "auto-dismiss", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions SET proposal_state = 'pending', enabled = 0 \
+             WHERE automation_id = 'auto-dismiss'",
+            [],
+        )
+        .unwrap();
+        let dismissed = resolve_proposal_on(
+            &conn,
+            &json!({"automationId": "auto-dismiss", "resolution": "dismissed"}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(dismissed["definition"]["proposalState"], json!("dismissed"));
+        assert_eq!(dismissed["definition"]["archivedAt"], json!(now));
+        let event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("definition-deleted")
+                && event["automationId"] == json!("auto-dismiss")
+        });
+        assert_eq!(
+            event,
+            json!({"type": "definition-deleted", "automationId": "auto-dismiss"})
+        );
+
+        let deleted = delete_on(&conn, &created_id, now).unwrap();
+        assert_eq!(deleted, json!({}));
+        let event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("definition-deleted")
+                && event["automationId"] == json!(created_id)
+        });
+        assert_eq!(
+            event,
+            json!({"type": "definition-deleted", "automationId": created_id})
+        );
     }
 }

@@ -802,6 +802,93 @@ pub(crate) async fn intercept_todo_pub(
     .await
 }
 
+fn automation_visible_definition_ids(
+    snapshot: &serde_json::Value,
+) -> std::collections::HashSet<String> {
+    snapshot
+        .get("definitions")
+        .and_then(serde_json::Value::as_array)
+        .map(|definitions| {
+            definitions
+                .iter()
+                .filter_map(|definition| {
+                    definition
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn automation_definition_visible(
+    definition: &serde_json::Value,
+    project_id: Option<&str>,
+    include_archived: bool,
+) -> bool {
+    if let Some(project_id) = project_id
+        && definition
+            .get("projectId")
+            .and_then(serde_json::Value::as_str)
+            != Some(project_id)
+    {
+        return false;
+    }
+    if !include_archived
+        && definition
+            .get("archivedAt")
+            .is_some_and(|archived_at| !archived_at.is_null())
+    {
+        return false;
+    }
+    true
+}
+
+/// True when a refreshed snapshot differs from the previous one only in
+/// definitions whose changes were already forwarded as lifecycle events.
+fn automation_snapshot_diff_is_pending_definitions(
+    previous: Option<&serde_json::Value>,
+    current: &serde_json::Value,
+    pending_definition_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    if pending_definition_ids.is_empty() {
+        return false;
+    }
+    let (Some(previous), Some(current)) = (previous.as_object(), current.as_object()) else {
+        return false;
+    };
+    if previous.get("runs") != current.get("runs")
+        || previous.get("memories") != current.get("memories")
+    {
+        return false;
+    }
+    let visible_definitions = |snapshot: &serde_json::Map<String, serde_json::Value>| {
+        let definitions = snapshot.get("definitions")?.as_array()?;
+        Some(
+            definitions
+                .iter()
+                .filter(|definition| {
+                    definition
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|id| !pending_definition_ids.contains(id))
+                })
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (Some(previous), Some(current)) =
+        (visible_definitions(previous), visible_definitions(current))
+    else {
+        return false;
+    };
+    previous == current
+}
+
 type AutoGateDownloadJob =
     tokio::sync::oneshot::Sender<Result<serde_json::Value, crate::todo::WsErr>>;
 
@@ -1838,31 +1925,158 @@ async fn intercept_todo(
             .get("includeArchived")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let mut events = crate::automation::subscribe_events();
         let tx = native_tx.clone();
         let rid = request_id.clone();
         let task = tokio::spawn(async move {
-            let mut last: Option<String> = None;
+            fn send_event(
+                tx: &tokio::sync::mpsc::UnboundedSender<ClientMessage>,
+                rid: &serde_json::Value,
+                event: &serde_json::Value,
+            ) -> bool {
+                let chunk = serde_json::json!({
+                    "_tag": "Chunk", "requestId": rid,
+                    "values": [event.clone()],
+                });
+                tx.send(ClientMessage::Text(chunk.to_string().into()))
+                    .is_ok()
+            }
+
+            let mut last_snapshot: Option<serde_json::Value> = None;
+            let mut visible_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut pending_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+
             loop {
                 match crate::automation::snapshot_event(project_id.as_deref(), include_archived) {
-                    Ok(event) => {
-                        let enc = event.to_string();
-                        if last.as_deref() != Some(enc.as_str()) {
-                            last = Some(enc);
-                            let chunk = serde_json::json!({
-                                "_tag": "Chunk", "requestId": rid,
-                                "values": [event],
-                            });
-                            if tx
-                                .send(ClientMessage::Text(chunk.to_string().into()))
-                                .is_err()
-                            {
-                                return;
+                    Ok(snapshot) => {
+                        visible_ids = automation_visible_definition_ids(&snapshot);
+                        if !send_event(&tx, &rid, &snapshot) {
+                            return;
+                        }
+                        last_snapshot = Some(snapshot);
+                        break;
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    }
+                }
+            }
+
+            loop {
+                tokio::select! {
+                    biased;
+                    event = events.recv() => {
+                        match event {
+                            Ok(event) => {
+                                let kind = event
+                                    .get("type")
+                                    .and_then(serde_json::Value::as_str);
+                                let mut forward = true;
+                                match kind {
+                                    Some("definition-upserted") => {
+                                        if let Some(definition) = event.get("definition") {
+                                            forward = automation_definition_visible(
+                                                definition,
+                                                project_id.as_deref(),
+                                                include_archived,
+                                            );
+                                            if forward {
+                                                if let Some(id) = definition
+                                                    .get("id")
+                                                    .and_then(serde_json::Value::as_str)
+                                                {
+                                                    visible_ids.insert(id.to_string());
+                                                    let already_in_snapshot = last_snapshot
+                                                        .as_ref()
+                                                        .and_then(|snapshot| snapshot.get("definitions"))
+                                                        .and_then(serde_json::Value::as_array)
+                                                        .and_then(|definitions| {
+                                                            definitions.iter().find(|candidate| {
+                                                                candidate.get("id") == definition.get("id")
+                                                            })
+                                                        })
+                                                        .is_some_and(|candidate| candidate == definition);
+                                                    if !already_in_snapshot {
+                                                        pending_ids.insert(id.to_string());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some("definition-deleted") => {
+                                        let id = event
+                                            .get("automationId")
+                                            .and_then(serde_json::Value::as_str);
+                                        if project_id.is_some() {
+                                            forward = id.is_some_and(|id| visible_ids.contains(id));
+                                        }
+                                        if forward {
+                                            if let Some(id) = id {
+                                                let still_in_snapshot = last_snapshot
+                                                    .as_ref()
+                                                    .and_then(|snapshot| snapshot.get("definitions"))
+                                                    .and_then(serde_json::Value::as_array)
+                                                    .is_some_and(|definitions| {
+                                                        definitions.iter().any(|candidate| {
+                                                            candidate.get("id").and_then(serde_json::Value::as_str) == Some(id)
+                                                        })
+                                                    });
+                                                if still_in_snapshot {
+                                                    pending_ids.insert(id.to_string());
+                                                }
+                                                visible_ids.remove(id);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if forward && !send_event(&tx, &rid, &event) {
+                                    return;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if let Ok(snapshot) = crate::automation::snapshot_event(
+                                    project_id.as_deref(),
+                                    include_archived,
+                                ) {
+                                    last_snapshot = Some(snapshot.clone());
+                                    visible_ids = automation_visible_definition_ids(&snapshot);
+                                    pending_ids.clear();
+                                    if !send_event(&tx, &rid, &snapshot) {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1500)) => {
+                        if let Ok(snapshot) = crate::automation::snapshot_event(
+                            project_id.as_deref(),
+                            include_archived,
+                        ) {
+                            if last_snapshot.as_ref() != Some(&snapshot) {
+                                if automation_snapshot_diff_is_pending_definitions(
+                                    last_snapshot.as_ref(),
+                                    &snapshot,
+                                    &pending_ids,
+                                ) {
+                                    last_snapshot = Some(snapshot);
+                                } else {
+                                    visible_ids = automation_visible_definition_ids(&snapshot);
+                                    let sent = send_event(&tx, &rid, &snapshot);
+                                    last_snapshot = Some(snapshot);
+                                    if !sent {
+                                        return;
+                                    }
+                                }
+                                pending_ids.clear();
                             }
                         }
                     }
-                    Err(_) => {}
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             }
         });
         if let Ok(mut map) = streams.lock() {
@@ -3231,5 +3445,129 @@ mod admission_tests {
             None => unsafe { std::env::remove_var("SYNARA_HOME") },
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn automation_snapshot(
+        definitions: Vec<serde_json::Value>,
+        runs: Vec<serde_json::Value>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "type": "snapshot",
+            "definitions": definitions,
+            "runs": runs,
+            "memories": [],
+        })
+    }
+
+    fn test_definition(id: &str, updated_at: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "projectId": "project-1",
+            "updatedAt": updated_at,
+            "archivedAt": null,
+        })
+    }
+
+    #[test]
+    fn automation_snapshot_diff_recognizes_forwarded_definition_events() {
+        let previous = automation_snapshot(
+            vec![test_definition("a", "t1")],
+            vec![serde_json::json!({"id": "run-1"})],
+        );
+        let updated = automation_snapshot(
+            vec![test_definition("a", "t2")],
+            vec![serde_json::json!({"id": "run-1"})],
+        );
+        let pending: std::collections::HashSet<String> =
+            ["a".to_string()].into_iter().collect();
+        assert!(super::automation_snapshot_diff_is_pending_definitions(
+            Some(&previous),
+            &updated,
+            &pending,
+        ));
+
+        let created = automation_snapshot(vec![test_definition("a", "t1")], vec![]);
+        let empty = automation_snapshot(vec![], vec![]);
+        assert!(super::automation_snapshot_diff_is_pending_definitions(
+            Some(&empty),
+            &created,
+            &pending,
+        ));
+        assert!(super::automation_snapshot_diff_is_pending_definitions(
+            Some(&created),
+            &empty,
+            &pending,
+        ));
+
+        let with_other = automation_snapshot(
+            vec![test_definition("a", "t2"), test_definition("b", "t1")],
+            vec![serde_json::json!({"id": "run-1"})],
+        );
+        assert!(!super::automation_snapshot_diff_is_pending_definitions(
+            Some(&previous),
+            &with_other,
+            &pending,
+        ));
+        let with_run = automation_snapshot(
+            vec![test_definition("a", "t2")],
+            vec![serde_json::json!({"id": "run-2"})],
+        );
+        assert!(!super::automation_snapshot_diff_is_pending_definitions(
+            Some(&previous),
+            &with_run,
+            &pending,
+        ));
+        let no_pending = std::collections::HashSet::new();
+        assert!(!super::automation_snapshot_diff_is_pending_definitions(
+            Some(&previous),
+            &updated,
+            &no_pending,
+        ));
+    }
+
+    #[test]
+    fn automation_stream_visibility_and_snapshot_ids_follow_scope() {
+        let snapshot = automation_snapshot(
+            vec![
+                test_definition("a", "t1"),
+                serde_json::json!({
+                    "id": "b",
+                    "projectId": "project-2",
+                    "updatedAt": "t1",
+                    "archivedAt": null,
+                }),
+            ],
+            vec![],
+        );
+        let ids = super::automation_visible_definition_ids(&snapshot);
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains("a"));
+        assert!(ids.contains("b"));
+        let a = &snapshot["definitions"][0];
+        assert!(super::automation_definition_visible(
+            a,
+            Some("project-1"),
+            false
+        ));
+        assert!(!super::automation_definition_visible(
+            a,
+            Some("project-2"),
+            false
+        ));
+        let archived = serde_json::json!({
+            "id": "a",
+            "projectId": "project-1",
+            "archivedAt": "t2",
+        });
+        assert!(!super::automation_definition_visible(
+            &archived,
+            Some("project-1"),
+            false
+        ));
+        assert!(super::automation_definition_visible(
+            &archived,
+            Some("project-1"),
+            true
+        ));
     }
 }
