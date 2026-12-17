@@ -3,7 +3,7 @@
 //! `provider_session_runtime`; runners prefer their live projected provider
 //! thread id and use this only when no live session has been recorded yet.
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 fn cursor_string(cursor: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| {
@@ -235,6 +235,409 @@ fn persisted_claude_launch_matches(
         launch.options.as_ref(),
     );
     persisted_fingerprint == current_fingerprint.as_deref()
+}
+
+/// Details of an ordinary model-selection change that would abandon a
+/// protected Claude/Codex native continuation. Mirrors the rejection shape of
+/// upstream `incompatibleContinuationMessage`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProtectedContinuationConflict {
+    pub previous_provider: String,
+    pub previous_instance_id: String,
+    pub next_provider: String,
+    pub next_instance_id: String,
+}
+
+fn uses_protected_native_continuation(provider: &str) -> bool {
+    provider == "codex" || provider == "claudeAgent"
+}
+
+fn owned_payload_string(payload: Option<&Value>, key: &str) -> Option<String> {
+    payload
+        .and_then(|value| value.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn provider_instance_id_from_payload(payload: Option<&Value>) -> Option<String> {
+    if let Some(instance_id) = owned_payload_string(payload, "providerInstanceId") {
+        return Some(instance_id);
+    }
+    let selection = payload
+        .and_then(|value| value.get("modelSelection"))
+        .and_then(Value::as_object)?;
+    selection
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            selection
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        })
+}
+
+fn provider_environment_option_from_instance(
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<Value> {
+    let profile_dir = instance
+        .config
+        .get("profileDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let mut map = Map::new();
+    for (key, value) in &instance.environment {
+        map.insert(key.clone(), json!(value));
+    }
+    for (key, value) in
+        crate::provider_instances::profile_directory_environment(&instance.driver, profile_dir)
+    {
+        map.insert(key, json!(value));
+    }
+    (instance.has_environment || !map.is_empty()).then_some(Value::Object(map))
+}
+
+fn normalized_binary_path_override_for_driver(
+    driver: &str,
+    value: Option<&str>,
+) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let default_binary = match driver {
+        "codex" => "codex",
+        "claudeAgent" => "claude",
+        _ => "",
+    };
+    (trimmed != default_binary).then(|| trimmed.to_string())
+}
+
+/// Upstream `providerStartOptionsFromInstance` for `codex`, reduced to the
+/// launch fields that own the native session store.
+fn codex_provider_start_options(
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<Value> {
+    if instance.driver != "codex" {
+        return None;
+    }
+    let config = &instance.config;
+    let config_string = |key: &str| {
+        config
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let profile_dir = config_string("profileDir").unwrap_or_default();
+    let environment = provider_environment_option_from_instance(instance);
+    let binary_path = normalized_binary_path_override_for_driver(
+        "codex",
+        config.get("binaryPath").and_then(Value::as_str),
+    );
+    let home_path = config_string("homePath").or_else(|| {
+        (!profile_dir.is_empty()).then_some(profile_dir)
+    });
+    let shadow_home_path = config_string("shadowHomePath");
+    let account_id = config_string("accountId").or_else(|| {
+        if instance.is_default || shadow_home_path.is_some() {
+            None
+        } else {
+            Some(instance.instance_id.clone())
+        }
+    });
+    if binary_path.is_none()
+        && home_path.is_none()
+        && shadow_home_path.is_none()
+        && account_id.is_none()
+        && environment.is_none()
+    {
+        return None;
+    }
+    let mut codex = Map::new();
+    if let Some(environment) = environment {
+        codex.insert("environment".into(), environment);
+    }
+    if let Some(binary_path) = binary_path {
+        codex.insert("binaryPath".into(), Value::String(binary_path));
+    }
+    if let Some(home_path) = home_path {
+        codex.insert("homePath".into(), Value::String(home_path));
+    }
+    if let Some(shadow_home_path) = shadow_home_path {
+        codex.insert("shadowHomePath".into(), Value::String(shadow_home_path));
+    }
+    if let Some(account_id) = account_id {
+        codex.insert("accountId".into(), Value::String(account_id));
+    }
+    Some(json!({ "codex": Value::Object(codex) }))
+}
+
+fn target_provider_start_options(
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<Value> {
+    match instance.driver.as_str() {
+        "claudeAgent" => {
+            crate::usage_limit_binding::claude_provider_start_options(instance)
+        }
+        "codex" => codex_provider_start_options(instance),
+        _ => None,
+    }
+}
+
+fn continuation_owning_provider_options(
+    provider: &str,
+    options: Option<&Value>,
+) -> Option<Value> {
+    if provider == "claudeAgent" {
+        return crate::usage_limit_binding::claude_continuation_owning_options(options);
+    }
+    options.and_then(|value| value.get(provider)).cloned()
+}
+
+fn provider_start_options_equal_for_target(
+    provider: &str,
+    payload: Option<&Value>,
+    target: &crate::provider_instances::ResolvedInstance,
+) -> bool {
+    let persisted_options = payload
+        .and_then(|value| value.get("providerOptions"))
+        .filter(|value| value.is_object());
+    let persisted_redacted =
+        persisted_options.map(crate::orchestration_engine::sanitize_provider_options);
+    let target_options = target_provider_start_options(target);
+    let target_redacted = target_options
+        .as_ref()
+        .map(crate::orchestration_engine::sanitize_provider_options);
+    if continuation_owning_provider_options(provider, persisted_redacted.as_ref())
+        != continuation_owning_provider_options(provider, target_redacted.as_ref())
+    {
+        return false;
+    }
+    let persisted_fingerprint = payload
+        .and_then(|value| value.get("providerOptionsCredentialsFingerprint"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let target_fingerprint = crate::usage_limit_binding::credentials_fingerprint_for_provider(
+        provider,
+        target_options.as_ref(),
+    );
+    persisted_fingerprint == target_fingerprint.as_deref()
+}
+
+fn persisted_launch_matches_target_exactly(
+    binding_provider: &str,
+    binding_instance_id: &str,
+    payload: Option<&Value>,
+    target: &crate::provider_instances::ResolvedInstance,
+) -> bool {
+    binding_provider == target.driver
+        && binding_instance_id == target.instance_id
+        && provider_start_options_equal_for_target(binding_provider, payload, target)
+}
+
+fn current_continuation_identity_for_target(
+    target: &crate::provider_instances::ResolvedInstance,
+    platform: &str,
+    base_env: &[(String, String)],
+    home_dir: &str,
+) -> Option<String> {
+    match target.driver.as_str() {
+        "claudeAgent" => {
+            crate::usage_limit_binding::claude_continuation_identity_for_instance(
+                platform, base_env, home_dir, target,
+            )
+        }
+        "codex" => crate::usage_limit_binding::codex_continuation_identity_for_instance(
+            platform, base_env, home_dir, target,
+        ),
+        _ => None,
+    }
+}
+
+/// Upstream `persistedContinuationMatchesLaunch` for the target instance the
+/// model selection would resolve to.
+fn persisted_continuation_matches_target(
+    binding_provider: &str,
+    binding_instance_id: &str,
+    payload: Option<&Value>,
+    target: &crate::provider_instances::ResolvedInstance,
+    platform: &str,
+    base_env: &[(String, String)],
+    home_dir: &str,
+) -> bool {
+    if binding_provider != target.driver {
+        return false;
+    }
+    let persisted_identity = payload
+        .and_then(|value| value.get("continuationIdentity"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let current_identity =
+        current_continuation_identity_for_target(target, platform, base_env, home_dir);
+    if let Some(persisted_identity) = persisted_identity {
+        if current_identity.as_deref() == Some(persisted_identity) {
+            return target.driver != "claudeAgent"
+                || persisted_launch_matches_target_exactly(
+                    binding_provider,
+                    binding_instance_id,
+                    payload,
+                    target,
+                );
+        }
+        return target.driver == "codex"
+            && crate::usage_limit_binding::codex_shared_continuation_identity_is_safe_migration(
+                persisted_identity,
+                current_identity.as_deref(),
+            );
+    }
+    if target.driver == "codex"
+        && current_identity
+            .as_deref()
+            .and_then(crate::usage_limit_binding::parse_codex_shared_continuation_identity)
+            .is_some()
+    {
+        return false;
+    }
+    persisted_launch_matches_target_exactly(
+        binding_provider,
+        binding_instance_id,
+        payload,
+        target,
+    )
+}
+
+fn persisted_resume_cursor_present(cursor_json: Option<&str>) -> bool {
+    let Some(raw) = cursor_json.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(raw)
+        .map(|value| !value.is_null())
+        .unwrap_or(true)
+}
+
+/// Reject an ordinary model-selection change that would silently move a thread
+/// off a protected Claude/Codex native continuation. Mirrors upstream
+/// `ProviderService.startSession`'s protected-continuation guard while leaving
+/// explicit handoffs (abandonment) to the caller.
+pub(crate) fn protected_continuation_conflict(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    next_model_selection: &Value,
+) -> Option<ProtectedContinuationConflict> {
+    let next = next_model_selection.as_object()?;
+    let next_provider = next
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)?;
+    let next_instance_id = next
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| next_provider.clone());
+
+    let row: Option<(String, Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT provider_name, provider_instance_id, resume_cursor_json, runtime_payload_json \
+             FROM provider_session_runtime WHERE thread_id = ?1",
+            rusqlite::params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .ok();
+    let (binding_provider, stored_instance_id, cursor_json, payload_json) = row?;
+    let binding_provider = binding_provider.trim().to_string();
+    if binding_provider.is_empty() {
+        return None;
+    }
+    let payload = payload_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    if payload
+        .as_ref()
+        .and_then(|value| value.get("continuationResetRequested"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return None;
+    }
+    let previous_instance_id = stored_instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| provider_instance_id_from_payload(payload.as_ref()))
+        .unwrap_or_else(|| binding_provider.clone());
+
+    let settings = crate::server_settings::current();
+    let resolved_target = crate::provider_instances::resolve_instance(
+        &settings,
+        Some(next_instance_id.as_str()),
+        Some(next_provider.as_str()),
+    );
+    let target_provider = resolved_target
+        .as_ref()
+        .map(|instance| instance.driver.clone())
+        .unwrap_or_else(|| next_provider.clone());
+    let next_instance_id = resolved_target
+        .as_ref()
+        .map(|instance| instance.instance_id.clone())
+        .unwrap_or(next_instance_id);
+    if !uses_protected_native_continuation(&binding_provider)
+        && !uses_protected_native_continuation(&target_provider)
+    {
+        return None;
+    }
+
+    let has_available_resume_cursor = persisted_resume_cursor_present(cursor_json.as_deref());
+    let base_env: Vec<(String, String)> = std::env::vars().collect();
+    let home_dir = crate::server_lifecycle::canonical_workspace_roots()
+        .0
+        .to_string_lossy()
+        .into_owned();
+    let platform = crate::usage_limit_binding::current_platform();
+    let exact_launch_match = resolved_target.as_ref().is_some_and(|target| {
+        persisted_launch_matches_target_exactly(
+            &binding_provider,
+            &previous_instance_id,
+            payload.as_ref(),
+            target,
+        )
+    });
+    let continuation_compatible = resolved_target.as_ref().is_some_and(|target| {
+        persisted_continuation_matches_target(
+            &binding_provider,
+            &previous_instance_id,
+            payload.as_ref(),
+            target,
+            platform,
+            &base_env,
+            &home_dir,
+        )
+    });
+    let incompatible = if has_available_resume_cursor {
+        !continuation_compatible
+    } else {
+        !exact_launch_match
+    };
+    incompatible.then(|| ProtectedContinuationConflict {
+        previous_provider: binding_provider,
+        previous_instance_id,
+        next_provider: target_provider,
+        next_instance_id,
+    })
 }
 
 fn claude_cursor_compatible(
