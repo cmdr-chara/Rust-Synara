@@ -5,12 +5,14 @@
 //! and broadcasts the `TerminalEvent` union on a global channel that
 //! `terminal.subscribeEvents` replays to subscribers.
 
+use base64::Engine as _;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::System;
 use tokio::sync::broadcast;
@@ -73,7 +75,7 @@ pub(crate) fn close_thread_sessions(thread_id: &str) {
 
 /// Retire a session and release its PTY tree. Mirrors an explicit
 /// `terminal.close` so a batcher/reader never keeps emitting after removal.
-fn retire_session(session: &Session, delete_history: bool) {
+fn retire_session(session: &Arc<Session>, delete_history: bool) {
     session.retired.store(true, Ordering::Relaxed);
     session.output_ack_paused.store(false, Ordering::Relaxed);
     session.output_ack_sync.1.notify_all();
@@ -89,12 +91,73 @@ fn retire_session(session: &Session, delete_history: bool) {
     if *session.status.lock().unwrap_or_else(|e| e.into_inner()) == "running" {
         terminate_process_tree(session);
     }
+    for _ in 0..100 {
+        if session.output_batcher_done.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     if delete_history {
+        delete_persisted_history(&session.thread_id, &session.terminal_id);
         session
             .history
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    } else {
+        let history = session
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _ = persist_history_now(&session.thread_id, &session.terminal_id, history);
+    }
+}
+
+const MAX_RETAINED_INACTIVE_SESSIONS: usize = 128;
+
+fn evict_inactive_sessions_if_needed() {
+    let mut inactive: Vec<(String, String, Arc<Session>)> = STORE
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, session)| {
+            *session.status.lock().unwrap_or_else(|e| e.into_inner()) != "running"
+        })
+        .map(|(key, session)| {
+            (
+                key.clone(),
+                session
+                    .updated_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                Arc::clone(session),
+            )
+        })
+        .collect();
+    if inactive.len() <= MAX_RETAINED_INACTIVE_SESSIONS {
+        return;
+    }
+    inactive.sort_by(|left, right| {
+        left.1
+            .cmp(&right.1)
+            .then_with(|| left.2.thread_id.cmp(&right.2.thread_id))
+            .then_with(|| left.2.terminal_id.cmp(&right.2.terminal_id))
+    });
+    let to_evict = inactive.len() - MAX_RETAINED_INACTIVE_SESSIONS;
+    for (key, _, session) in inactive.into_iter().take(to_evict) {
+        let removed = STORE
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        if let Some(session) = removed {
+            retire_session(&session, false);
+        } else {
+            drop(session);
+        }
     }
 }
 
@@ -109,6 +172,7 @@ fn store_session(session: Arc<Session>) {
     if let Some(old) = old {
         retire_session(&old, false);
     }
+    evict_inactive_sessions_if_needed();
 }
 
 /// Stop and remove the previous occupant before starting its replacement.
@@ -138,9 +202,19 @@ fn register_start_failure(
     rows: u16,
     env: &[(String, String)],
     stream_output: bool,
+    initial_history: &str,
     error: &WsErr,
 ) -> Arc<Session> {
-    let session = Session::errored(thread_id, terminal_id, cwd, cols, rows, env, stream_output);
+    let session = Session::errored(
+        thread_id,
+        terminal_id,
+        cwd,
+        cols,
+        rows,
+        env,
+        stream_output,
+        initial_history,
+    );
     store_session(Arc::clone(&session));
     emit_start_error(thread_id, terminal_id, error);
     session
@@ -168,6 +242,9 @@ fn close_thread_sessions_for_thread(thread_id: &str, delete_history: bool) {
         {
             retire_session(&session, delete_history);
         }
+    }
+    if delete_history {
+        delete_all_persisted_history_for_thread(thread_id);
     }
 }
 
@@ -220,28 +297,8 @@ pub(crate) fn close_thread_sessions_opened_at_or_before(
 }
 
 fn now_iso() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // Compact ISO-8601 UTC; sub-second precision is not part of the contract.
-    let days = secs / 86_400;
-    let secs = secs % 86_400;
-    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    // civil-from-days (Howard Hinnant).
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let yr = if mo <= 2 { y + 1 } else { y };
-    format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+    crate::todo::iso_now_ms()
 }
-
 fn terminal_mirror(cols: u16, rows: u16) -> vt100::Parser {
     vt100::Parser::new(
         std::num::NonZeroU16::new(rows).unwrap_or(std::num::NonZeroU16::MIN),
@@ -302,6 +359,7 @@ impl Session {
         rows: u16,
         env: &[(String, String)],
         stream_output: bool,
+        initial_history: &str,
     ) -> Arc<Session> {
         Arc::new(Session {
             thread_id: thread_id.to_string(),
@@ -315,7 +373,7 @@ impl Session {
             child: Mutex::new(None),
             startup_input: Mutex::new(StartupInputGate::default()),
             pid: 0,
-            history: Mutex::new(String::new()),
+            history: Mutex::new(initial_history.to_string()),
             pending_history_control_sequence: Mutex::new(String::new()),
             status: Mutex::new("error"),
             exit: Mutex::new((None, None)),
@@ -1544,7 +1602,373 @@ fn sanitize_terminal_history_chunk(
     }
 }
 
-fn append_output_history(session: &Session, data: &str) {
+const HISTORY_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
+
+type TerminalHistoryKey = (String, String);
+
+struct PendingHistoryWrite {
+    session: Arc<Session>,
+    dirty_at: Instant,
+}
+
+enum HistoryFlushPayload {
+    None,
+    History(String),
+}
+
+enum HistoryPersistMessage {
+    Dirty {
+        key: TerminalHistoryKey,
+        session: Arc<Session>,
+        dirty_at: Instant,
+    },
+    Flush {
+        key: TerminalHistoryKey,
+        payload: HistoryFlushPayload,
+        ack: mpsc::Sender<()>,
+    },
+    FlushThread {
+        thread_id: String,
+        ack: mpsc::Sender<()>,
+    },
+}
+
+fn terminal_logs_dir() -> PathBuf {
+    PathBuf::from(crate::todo::state_dir())
+        .join("logs")
+        .join("terminals")
+}
+
+fn encoded_history_token(value: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.as_bytes())
+}
+
+fn safe_thread_history_id(thread_id: &str) -> String {
+    format!("terminal_{}", encoded_history_token(thread_id))
+}
+
+fn legacy_safe_thread_history_id(thread_id: &str) -> String {
+    thread_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn terminal_history_path(thread_id: &str, terminal_id: &str) -> PathBuf {
+    let thread_part = safe_thread_history_id(thread_id);
+    if terminal_id == DEFAULT_TERMINAL_ID {
+        return terminal_logs_dir().join(format!("{thread_part}.log"));
+    }
+    terminal_logs_dir().join(format!(
+        "{thread_part}_{}.log",
+        encoded_history_token(terminal_id)
+    ))
+}
+
+fn legacy_terminal_history_path(thread_id: &str) -> PathBuf {
+    terminal_logs_dir().join(format!("{}.log", legacy_safe_thread_history_id(thread_id)))
+}
+
+static HISTORY_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn write_terminal_history_file(path: &PathBuf, history: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let temp = path.with_file_name(format!(
+        "{}.tmp-{}-{}",
+        path.file_name().and_then(|name| name.to_str()).unwrap_or("terminal.log"),
+        std::process::id(),
+        HISTORY_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed) + 1,
+    ));
+    std::fs::write(&temp, history).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
+    }
+    match std::fs::rename(&temp, path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            let _ = std::fs::remove_file(path);
+            match std::fs::rename(&temp, path) {
+                Ok(()) => Ok(()),
+                Err(second_error) => {
+                    let _ = std::fs::remove_file(&temp);
+                    Err(format!("{first_error}; retry after removing destination failed: {second_error}"))
+                }
+            }
+        }
+    }
+}
+
+fn write_pending_history(key: &TerminalHistoryKey, session: &Session) {
+    let history = session
+        .history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Err(error) = write_terminal_history_file(&terminal_history_path(&key.0, &key.1), &history)
+    {
+        eprintln!(
+            "failed to persist terminal history for thread {} terminal {}: {error}",
+            key.0, key.1
+        );
+    }
+}
+
+fn handle_history_flush(
+    pending: &mut HashMap<TerminalHistoryKey, PendingHistoryWrite>,
+    key: TerminalHistoryKey,
+    payload: HistoryFlushPayload,
+) {
+    match payload {
+        HistoryFlushPayload::History(history) => {
+            pending.remove(&key);
+            if let Err(error) =
+                write_terminal_history_file(&terminal_history_path(&key.0, &key.1), &history)
+            {
+                eprintln!(
+                    "failed to persist terminal history for thread {} terminal {}: {error}",
+                    key.0, key.1
+                );
+            }
+        }
+        HistoryFlushPayload::None => {
+            if let Some(write) = pending.remove(&key) {
+                write_pending_history(&key, &write.session);
+            }
+        }
+    }
+}
+
+fn handle_history_persist_message(
+    pending: &mut HashMap<TerminalHistoryKey, PendingHistoryWrite>,
+    message: HistoryPersistMessage,
+) {
+    match message {
+        HistoryPersistMessage::Dirty {
+            key,
+            session,
+            dirty_at,
+        } => {
+            pending.insert(key, PendingHistoryWrite { session, dirty_at });
+        }
+        HistoryPersistMessage::Flush { key, payload, ack } => {
+            handle_history_flush(pending, key, payload);
+            let _ = ack.send(());
+        }
+        HistoryPersistMessage::FlushThread { thread_id, ack } => {
+            let keys: Vec<TerminalHistoryKey> = pending
+                .keys()
+                .filter(|key| key.0 == thread_id)
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(write) = pending.remove(&key) {
+                    write_pending_history(&key, &write.session);
+                }
+            }
+            let _ = ack.send(());
+        }
+    }
+}
+
+fn terminal_history_persist_actor(rx: mpsc::Receiver<HistoryPersistMessage>) {
+    let mut pending: HashMap<TerminalHistoryKey, PendingHistoryWrite> = HashMap::new();
+    loop {
+        let now = Instant::now();
+        let next_wait = pending
+            .values()
+            .map(|write| {
+                write
+                    .dirty_at
+                    .checked_add(HISTORY_PERSIST_DEBOUNCE)
+                    .unwrap_or(write.dirty_at)
+                    .saturating_duration_since(now)
+            })
+            .min()
+            .unwrap_or(Duration::from_millis(250));
+        match rx.recv_timeout(next_wait) {
+            Ok(first) => {
+                handle_history_persist_message(&mut pending, first);
+                while let Ok(message) = rx.try_recv() {
+                    handle_history_persist_message(&mut pending, message);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        let now = Instant::now();
+        let due: Vec<TerminalHistoryKey> = pending
+            .iter()
+            .filter(|(_, write)| {
+                write
+                    .dirty_at
+                    .checked_add(HISTORY_PERSIST_DEBOUNCE)
+                    .unwrap_or(write.dirty_at)
+                    <= now
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in due {
+            if let Some(write) = pending.remove(&key) {
+                write_pending_history(&key, &write.session);
+            }
+        }
+    }
+}
+
+static HISTORY_PERSIST_TX: LazyLock<mpsc::Sender<HistoryPersistMessage>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || terminal_history_persist_actor(rx));
+    tx
+});
+
+fn queue_history_persist(session: &Arc<Session>) {
+    let _ = HISTORY_PERSIST_TX.send(HistoryPersistMessage::Dirty {
+        key: (session.thread_id.clone(), session.terminal_id.clone()),
+        session: Arc::clone(session),
+        dirty_at: Instant::now(),
+    });
+}
+
+fn flush_history_key(
+    thread_id: &str,
+    terminal_id: &str,
+    payload: HistoryFlushPayload,
+) -> Result<(), WsErr> {
+    let (ack_tx, ack_rx) = mpsc::channel();
+    HISTORY_PERSIST_TX
+        .send(HistoryPersistMessage::Flush {
+            key: (thread_id.to_string(), terminal_id.to_string()),
+            payload,
+            ack: ack_tx,
+        })
+        .map_err(|_| WsErr("terminal history persistence is unavailable".to_string(), None))?;
+    ack_rx
+        .recv()
+        .map_err(|_| WsErr("terminal history persistence is unavailable".to_string(), None))
+}
+
+fn flush_thread_history(thread_id: &str) -> Result<(), WsErr> {
+    let (ack_tx, ack_rx) = mpsc::channel();
+    HISTORY_PERSIST_TX
+        .send(HistoryPersistMessage::FlushThread {
+            thread_id: thread_id.to_string(),
+            ack: ack_tx,
+        })
+        .map_err(|_| WsErr("terminal history persistence is unavailable".to_string(), None))?;
+    ack_rx
+        .recv()
+        .map_err(|_| WsErr("terminal history persistence is unavailable".to_string(), None))
+}
+
+fn persist_history_now(thread_id: &str, terminal_id: &str, history: String) -> Result<(), WsErr> {
+    flush_history_key(
+        thread_id,
+        terminal_id,
+        HistoryFlushPayload::History(history),
+    )
+}
+
+fn sanitize_persisted_terminal_history(raw: &str) -> String {
+    sanitize_terminal_history_chunk("", raw).visible_text
+}
+
+fn capped_persisted_history(raw: &str) -> String {
+    cap_history_by_limits(
+        &sanitize_persisted_terminal_history(raw),
+        HISTORY_LINE_MAX,
+        HISTORY_MAX,
+    )
+}
+
+fn read_history_file_capped(path: &PathBuf) -> Result<Option<String>, WsErr> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(WsErr(
+                format!("failed to read terminal history {}: {error}", path.display()),
+                None,
+            ));
+        }
+    };
+    let capped = capped_persisted_history(&raw);
+    if capped != raw {
+        write_terminal_history_file(path, &capped).map_err(|error| {
+            WsErr(
+                format!("failed to repair terminal history {}: {error}", path.display()),
+                None,
+            )
+        })?;
+    }
+    Ok(Some(capped))
+}
+
+fn read_persisted_history(thread_id: &str, terminal_id: &str) -> Result<String, WsErr> {
+    flush_history_key(thread_id, terminal_id, HistoryFlushPayload::None)?;
+    let path = terminal_history_path(thread_id, terminal_id);
+    if let Some(history) = read_history_file_capped(&path)? {
+        return Ok(history);
+    }
+    if terminal_id != DEFAULT_TERMINAL_ID {
+        return Ok(String::new());
+    }
+    let legacy_path = legacy_terminal_history_path(thread_id);
+    let Some(history) = read_history_file_capped(&legacy_path)? else {
+        return Ok(String::new());
+    };
+    write_terminal_history_file(&path, &history).map_err(|error| {
+        WsErr(
+            format!("failed to migrate terminal history {}: {error}", path.display()),
+            None,
+        )
+    })?;
+    let _ = std::fs::remove_file(&legacy_path);
+    Ok(history)
+}
+
+fn delete_persisted_history(thread_id: &str, terminal_id: &str) {
+    let _ = flush_history_key(thread_id, terminal_id, HistoryFlushPayload::None);
+    let _ = std::fs::remove_file(terminal_history_path(thread_id, terminal_id));
+    if terminal_id == DEFAULT_TERMINAL_ID {
+        let _ = std::fs::remove_file(legacy_terminal_history_path(thread_id));
+    }
+}
+
+fn delete_all_persisted_history_for_thread(thread_id: &str) {
+    let _ = flush_thread_history(thread_id);
+    let thread_part = safe_thread_history_id(thread_id);
+    let default_name = format!("{thread_part}.log");
+    let legacy_name = format!("{}.log", legacy_safe_thread_history_id(thread_id));
+    let scoped_prefix = format!("{thread_part}_");
+    if let Ok(entries) = std::fs::read_dir(terminal_logs_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name == default_name || name == legacy_name || name.starts_with(&scoped_prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn append_output_history(session: &Arc<Session>, data: &str) {
     let pending = session
         .pending_history_control_sequence
         .lock()
@@ -1562,9 +1986,20 @@ fn append_output_history(session: &Session, data: &str) {
     history.push_str(&sanitized.visible_text);
     let capped = cap_history_by_limits(&history, HISTORY_LINE_MAX, HISTORY_MAX);
     *history = capped;
+    drop(history);
+    queue_history_persist(session);
 }
 
-fn process_output_batch(session: &Session, batch: &mut OutputBatch, emit_events: bool) {
+fn flush_output_batch(session: &Arc<Session>, emit_events: bool) {
+    let mut batch = session
+        .output_batch
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    process_output_batch(session, &mut batch, emit_events);
+}
+
+fn process_output_batch(session: &Arc<Session>, batch: &mut OutputBatch, emit_events: bool) {
     if batch.pending.is_empty() {
         return;
     }
@@ -1594,6 +2029,9 @@ fn process_output_batch(session: &Session, batch: &mut OutputBatch, emit_events:
 }
 
 fn queue_output_bytes(session: &Session, bytes: &[u8]) {
+    if session.retired.load(Ordering::Relaxed) {
+        return;
+    }
     let (lock, cvar) = &session.output_batch;
     let mut batch = lock.lock().unwrap_or_else(|e| e.into_inner());
     if batch.pending.is_empty() {
@@ -1727,6 +2165,7 @@ fn spawn(
     rows: u16,
     env: &[(String, String)],
     stream_output: bool,
+    initial_history: &str,
 ) -> Result<Arc<Session>, WsErr> {
     #[cfg(test)]
     if FORCE_SPAWN_FAILURE.with(std::cell::Cell::get) {
@@ -1813,7 +2252,7 @@ fn spawn(
             pending: Vec::new(),
         }),
         pid,
-        history: Mutex::new(String::new()),
+        history: Mutex::new(initial_history.to_string()),
         pending_history_control_sequence: Mutex::new(String::new()),
         status: Mutex::new("running"),
         exit: Mutex::new((None, None)),
@@ -1928,6 +2367,7 @@ fn spawn(
         *watch.writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *watch.master.lock().unwrap_or_else(|e| e.into_inner()) = None;
         watch.emit(json!({"type": "exited", "exitCode": code.map(Value::from).unwrap_or(Value::Null), "exitSignal": Value::Null}));
+        evict_inactive_sessions_if_needed();
     });
     // Retire any session already occupying this key before replacing it.
     store_session(Arc::clone(&session));
@@ -1978,6 +2418,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                         .map(|session| session.stream_output.load(Ordering::Relaxed))
                         .unwrap_or(true)
                 });
+            let had_existing = existing.is_some();
             if let Some(existing) = existing {
                 let running = *existing.status.lock().unwrap_or_else(|e| e.into_inner()) == "running";
                 if running {
@@ -2033,11 +2474,27 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                         .last_opened_at
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = crate::todo::iso_now_ms();
+                    flush_output_batch(&existing, true);
                     return Ok(Some(existing.snapshot()));
                 }
             }
             retire_stored_session(&key);
-            match spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream) {
+            let initial_history = if had_existing {
+                persist_history_now(&thread_id, &terminal_id, String::new())?;
+                String::new()
+            } else {
+                read_persisted_history(&thread_id, &terminal_id)?
+            };
+            match spawn(
+                &thread_id,
+                &terminal_id,
+                &cwd,
+                cols,
+                rows,
+                &env,
+                stream,
+                &initial_history,
+            ) {
                 Ok(session) => {
                     session.emit(json!({"type": "started", "snapshot": session.snapshot()}));
                     Ok(Some(session.snapshot()))
@@ -2054,6 +2511,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                         rows,
                         &env,
                         stream,
+                        &initial_history,
                         &error,
                     )
                     .snapshot(),
@@ -2079,7 +2537,8 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .map(|session| session.stream_output.load(Ordering::Relaxed))
                 .unwrap_or(true);
             retire_stored_session(&key);
-            match spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream) {
+            persist_history_now(&thread_id, &terminal_id, String::new())?;
+            match spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream, "") {
                 Ok(fresh) => {
                     fresh.emit(json!({"type": "restarted", "snapshot": fresh.snapshot()}));
                     Ok(Some(fresh.snapshot()))
@@ -2093,6 +2552,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                         rows,
                         &env,
                         stream,
+                        "",
                         &error,
                     )
                     .snapshot(),
@@ -2217,6 +2677,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             if let Ok(mut mirror) = session.terminal_mirror.lock() {
                 mirror.process(b"[H[2J[3J");
             }
+            persist_history_now(&session.thread_id, &session.terminal_id, String::new())?;
             session.emit(json!({"type": "cleared"}));
             Ok(None)
         }
@@ -2528,6 +2989,99 @@ mod tests {
         assert!(test_session_probe(&thread_id, "two").is_none());
     }
 
+    fn wait_for_persisted_test_history(
+        thread_id: &str,
+        terminal_id: &str,
+        marker: &str,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if test_session_probe(thread_id, terminal_id)
+                .and_then(|snapshot| snapshot["history"].as_str().map(str::to_string))
+                .is_some_and(|history| history.contains(marker))
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+
+    #[test]
+    fn terminal_history_persists_restores_and_deletes_upstream() {
+        let thread_id = unique_thread_id("terminal-history-restore");
+        let marker = format!("MARKER-{}", now_ms());
+        let path = terminal_history_path(&thread_id, "default");
+        let _ = std::fs::remove_file(&path);
+
+        open_test_session(&thread_id, "default");
+        let input = if cfg!(target_os = "windows") {
+            format!("echo {marker}\r")
+        } else {
+            format!("echo {marker}\n")
+        };
+        handle(
+            "terminal.write",
+            &json!({"threadId": thread_id, "terminalId": "default", "data": input}),
+        )
+        .expect("write marker");
+        assert!(
+            wait_for_persisted_test_history(&thread_id, "default", &marker, Duration::from_secs(8)),
+            "terminal history did not observe the marker"
+        );
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "terminalId": "default"}),
+        )
+        .expect("close and persist");
+        assert!(path.exists(), "close must persist terminal history");
+
+        let reopened = handle(
+            "terminal.open",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": "default",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "streamOutput": false,
+            }),
+        )
+        .expect("reopen terminal")
+        .expect("reopen snapshot");
+        assert!(
+            reopened["history"].as_str().is_some_and(|history| history.contains(&marker)),
+            "reopen must restore persisted history"
+        );
+
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "terminalId": "default", "deleteHistory": true}),
+        )
+        .expect("delete persisted history");
+        assert!(!path.exists(), "deleteHistory must remove the history file");
+    }
+
+    #[test]
+    fn legacy_terminal_history_migrates_sanitized_and_capped() {
+        let thread_id = unique_thread_id("terminal-history/legacy");
+        let next_path = terminal_history_path(&thread_id, "default");
+        let legacy_path = legacy_terminal_history_path(&thread_id);
+        let _ = std::fs::remove_file(&next_path);
+        let _ = std::fs::remove_file(&legacy_path);
+        std::fs::create_dir_all(terminal_logs_dir()).expect("create terminal logs dir");
+        std::fs::write(
+            &legacy_path,
+            "before\u{1b}[H\u{1b}[2K\u{1b}[31mlegacy\u{1b}[0m\n",
+        )
+        .expect("write legacy history");
+
+        let restored = read_persisted_history(&thread_id, "default").expect("read migrated history");
+        assert_eq!(restored, "before\u{1b}[31mlegacy\u{1b}[0m\n");
+        assert!(next_path.exists(), "legacy history must migrate to the scoped path");
+        assert!(!legacy_path.exists(), "legacy history file must be removed");
+        let _ = std::fs::remove_file(next_path);
+    }
+
     #[test]
     fn idle_only_close_requires_an_explicit_terminal_id() {
         let err = handle(
@@ -2759,6 +3313,36 @@ mod tests {
         })
         .expect("a spawn failure still resolves terminal.open with a snapshot")
         .expect("error snapshot")
+    }
+
+    #[test]
+    fn inactive_terminal_sessions_evict_oldest_after_upstream_retention_limit() {
+        let thread_id = unique_thread_id("terminal-eviction");
+        for index in 0..=MAX_RETAINED_INACTIVE_SESSIONS {
+            let terminal_id = format!("evict-{index}");
+            with_forced_spawn_failure(|| {
+                handle(
+                    "terminal.open",
+                    &json!({
+                        "threadId": thread_id,
+                        "terminalId": terminal_id,
+                        "cwd": std::env::temp_dir().to_string_lossy(),
+                        "streamOutput": false,
+                    }),
+                )
+            })
+            .expect("open errored eviction fixture");
+        }
+        assert!(test_session_probe(&thread_id, "evict-0").is_none());
+        assert!(
+            test_session_probe(&thread_id, &format!("evict-{MAX_RETAINED_INACTIVE_SESSIONS}"))
+                .is_some()
+        );
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "deleteHistory": true}),
+        )
+        .expect("close eviction fixtures");
     }
 
     #[test]
