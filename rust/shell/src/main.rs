@@ -2045,6 +2045,7 @@ mod state {
         pub update_available: bool,
         pub status: String,
         pub auth_status: String,
+        pub auth_label: String,
         pub message: String,
     }
 
@@ -3999,6 +4000,7 @@ mod state {
                                 }),
                             status: r.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
                             auth_status: r.get("authStatus").and_then(Value::as_str).unwrap_or("").to_string(),
+                            auth_label: r.get("authLabel").and_then(Value::as_str).unwrap_or("").to_string(),
                             message: r.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
                             provider,
                         })
@@ -17974,8 +17976,19 @@ fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> 
     };
     let instructions = provider_sign_in_instructions(&d.provider);
     let browser_flow = matches!(d.provider.as_str(), "codex" | "claudeAgent" | "cursor" | "grok");
+    let auth_label = s
+        .provider_rows
+        .iter()
+        .find(|r| r.instance_id == d.instance_id)
+        .or_else(|| s.provider_rows.iter().find(|r| r.provider == d.provider))
+        .map(|r| r.auth_label.clone())
+        .unwrap_or_default();
     let status_line = if d.connected {
-        "Connected.".to_string()
+        if auth_label.is_empty() {
+            "Connected.".to_string()
+        } else {
+            format!("Connected as {auth_label}.")
+        }
     } else if d.failed {
         if d.error.is_empty() {
             "The sign-in process could not start.".to_string()
