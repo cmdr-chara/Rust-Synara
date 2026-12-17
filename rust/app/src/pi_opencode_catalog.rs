@@ -352,6 +352,50 @@ fn auth_file_revision(path: &std::path::Path) -> Option<AuthFileRevision> {
 struct AuthFileSnapshot {
     data: Value,
     revision: Option<AuthFileRevision>,
+    /// Shared single-flight reload mirroring `AuthStorage.readState.reload`.
+    reload: Option<std::sync::Arc<AuthReload>>,
+}
+
+/// Shared in-flight reload for one `auth.json` path. Upstream coalesces
+/// overlapping `readLatestData` callers onto one `reload` promise and clears
+/// the slot only when the promise still matches it.
+struct AuthReload {
+    outcome: Mutex<Option<Result<Value, ()>>>,
+    ready: std::sync::Condvar,
+}
+
+impl AuthReload {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    fn publish(&self, result: Result<Value, ()>) {
+        let mut outcome = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *outcome = Some(result);
+        self.ready.notify_all();
+    }
+
+    fn wait(&self) -> Result<Value, ()> {
+        let mut outcome = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(result) = outcome.as_ref() {
+                return result.clone();
+            }
+            outcome = self
+                .ready
+                .wait(outcome)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
 }
 
 /// Pi 1.4.0 `AuthStorage` caches one parsed `auth.json` per path across
@@ -410,30 +454,33 @@ fn parse_auth_file_content(content: &str) -> Result<Value, ()> {
     serde_json::from_str(strip_bom(content)).map_err(|_| ())
 }
 
-/// Read the cached `AuthStorage` data, reloading on a revision change.
-///
-/// Like `AuthStorage.reload`/`readLatestData`, the reload runs inside the
-/// cross-process `auth.json.lock` (`FileAuthStorageBackend.withLockAsync`)
-/// before reading content and statting the revision, so a concurrent writer
-/// cannot leave old bytes stamped with a new revision. A missing or empty
-/// file is `{}`; a malformed reload preserves the cached data/revision and
-/// reports an error (fail closed, matching `readLatestData` when a signal is
-/// supplied, as `Models.checkAuth` always does through `operationSignal`).
-fn read_auth_snapshot_with_options(
+enum AuthReloadRole {
+    Waiter(std::sync::Arc<AuthReload>),
+    Leader(std::sync::Arc<AuthReload>),
+}
+
+/// `AuthStorage.readLatestData` clears `readState.reload` only when it still
+/// points to the settling reload, so a stale reload cannot drop a newer flight.
+fn clear_auth_reload_if_current(
+    entry: &mut AuthFileSnapshot,
+    reload: &std::sync::Arc<AuthReload>,
+) {
+    if entry
+        .reload
+        .as_ref()
+        .is_some_and(|current| std::sync::Arc::ptr_eq(current, reload))
+    {
+        entry.reload = None;
+    }
+}
+
+/// Reload one snapshot inside the cross-process `auth.json.lock`, updating the
+/// cached data and revision under the same lock before release. Malformed
+/// content preserves the last valid data/revision and fails closed.
+fn perform_auth_snapshot_reload(
     path: &std::path::Path,
     lock_options: PiAuthLockOptions,
 ) -> Result<Value, ()> {
-    {
-        let snapshots = AUTH_FILE_SNAPSHOTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = snapshots.get(path) {
-            let revision = auth_file_revision(path);
-            if revision.is_some() && revision == entry.revision {
-                return Ok(entry.data.clone());
-            }
-        }
-    }
     ensure_pi_auth_file_exists(path).map_err(|_| ())?;
     let lock = acquire_pi_auth_lock_with(
         &pi_auth_lock_path(path),
@@ -454,6 +501,7 @@ fn read_auth_snapshot_with_options(
                 .or_insert_with(|| AuthFileSnapshot {
                     data: json!({}),
                     revision: None,
+                    reload: None,
                 });
             entry.data = parsed;
             entry.revision = loaded_revision;
@@ -464,6 +512,65 @@ fn read_auth_snapshot_with_options(
     })();
     let _ = lock.release();
     outcome
+}
+
+/// Read the cached `AuthStorage` data, reloading on a revision change.
+///
+/// Like `AuthStorage.readLatestData`, overlapping callers for the same path
+/// join one in-flight reload instead of re-entering the cross-process
+/// `auth.json.lock` (`FileAuthStorageBackend.withLockAsync`). The reload reads
+/// content and stats the revision under the lock, so a concurrent writer
+/// cannot leave old bytes stamped with a new revision. A missing or empty file
+/// is `{}`; a malformed reload preserves the cached data/revision and reports
+/// an error to every joined reader (fail closed, matching `readLatestData`
+/// when a signal is supplied, as `Models.checkAuth` always does through
+/// `operationSignal`).
+fn read_auth_snapshot_with_options(
+    path: &std::path::Path,
+    lock_options: PiAuthLockOptions,
+) -> Result<Value, ()> {
+    let role = {
+        let mut snapshots = AUTH_FILE_SNAPSHOTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = snapshots.get(path) {
+            let revision = auth_file_revision(path);
+            if revision.is_some() && revision == entry.revision {
+                return Ok(entry.data.clone());
+            }
+        }
+        let existing = snapshots.get(path).and_then(|entry| entry.reload.clone());
+        if let Some(reload) = existing {
+            AuthReloadRole::Waiter(reload)
+        } else {
+            let reload = std::sync::Arc::new(AuthReload::new());
+            let entry = snapshots
+                .entry(path.to_path_buf())
+                .or_insert_with(|| AuthFileSnapshot {
+                    data: json!({}),
+                    revision: None,
+                    reload: None,
+                });
+            entry.reload = Some(reload.clone());
+            AuthReloadRole::Leader(reload)
+        }
+    };
+    match role {
+        AuthReloadRole::Waiter(reload) => reload.wait(),
+        AuthReloadRole::Leader(reload) => {
+            let result = perform_auth_snapshot_reload(path, lock_options);
+            {
+                let mut snapshots = AUTH_FILE_SNAPSHOTS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = snapshots.get_mut(path) {
+                    clear_auth_reload_if_current(entry, &reload);
+                }
+            }
+            reload.publish(result.clone());
+            result
+        }
+    }
 }
 
 pub(crate) enum StoredAuthRead {
@@ -729,6 +836,7 @@ fn update_auth_snapshot(
         .or_insert_with(|| AuthFileSnapshot {
             data: json!({}),
             revision: None,
+            reload: None,
         });
     entry.data = data;
     entry.revision = revision;
@@ -4625,6 +4733,172 @@ mod tests {
         assert!(!lock_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wait_for_inflight_auth_reload(path: &std::path::Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let in_flight = AUTH_FILE_SNAPSHOTS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(path)
+                .is_some_and(|entry| entry.reload.is_some());
+            if in_flight {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected an in-flight auth reload"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn overlapping_auth_reloads_coalesce_across_the_cross_process_lock() {
+        let dir = temp_auth_dir("pi-catalog-auth-coalesce");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+
+        std::fs::write(
+            &auth_path,
+            r#"{"opencode":{"type":"api_key","key":"seed"}}"#,
+        )
+        .unwrap();
+        assert_eq!(stored_auth_credential(&dir, "opencode").unwrap()["key"], "seed");
+
+        // Another process holds the lock while this process reloads.
+        std::fs::create_dir(&lock_path).unwrap();
+        std::fs::write(
+            &auth_path,
+            r#"{"opencode":{"type":"api_key","key":"stale-one"}}"#,
+        )
+        .unwrap();
+        let leader_dir = dir.clone();
+        let leader = std::thread::spawn(move || stored_auth_credential(&leader_dir, "opencode"));
+        wait_for_inflight_auth_reload(&auth_path);
+
+        // A second in-process caller with a much shorter lock deadline joins
+        // the in-flight reload instead of starting its own lock acquisition.
+        let waiter_dir = dir.clone();
+        let waiter = std::thread::spawn(move || {
+            read_stored_auth_with_options(&waiter_dir, "opencode", auth_lock_test_options(12))
+        });
+        // A writer can still change the file while the reload waits; the
+        // reload must snapshot the bytes read under the lock at release.
+        std::fs::write(
+            &auth_path,
+            r#"{"opencode":{"type":"api_key","key":"under-lock"}}"#,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!leader.is_finished(), "leader waits for the lock holder");
+        assert!(
+            !waiter.is_finished(),
+            "overlapping reload must coalesce instead of timing out on the lock"
+        );
+
+        std::fs::remove_dir(&lock_path).unwrap();
+        let credential = leader.join().unwrap().expect("leader credential");
+        assert_eq!(credential["key"], "under-lock");
+        let waiter = waiter.join().unwrap();
+        assert!(
+            matches!(
+                waiter,
+                StoredAuthRead::Credential(ref value) if value["key"] == "under-lock"
+            ),
+            "joined reader shares the leader's under-lock snapshot"
+        );
+        assert!(!lock_path.exists());
+        {
+            let snapshots = AUTH_FILE_SNAPSHOTS.lock().unwrap();
+            let entry = snapshots.get(&auth_path).expect("snapshot");
+            assert!(entry.reload.is_none(), "flight must clear when it settles");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_malformed_auth_reload_fails_closed_for_every_joiner_and_recovers() {
+        let dir = temp_auth_dir("pi-catalog-auth-coalesce-malformed");
+        let auth_path = dir.join("auth.json");
+        let lock_path = pi_auth_lock_path(&auth_path);
+
+        std::fs::write(
+            &auth_path,
+            r#"{"opencode":{"type":"api_key","key":"seed"}}"#,
+        )
+        .unwrap();
+        assert_eq!(stored_auth_credential(&dir, "opencode").unwrap()["key"], "seed");
+        let seeded_revision = auth_file_revision(&auth_path);
+
+        std::fs::create_dir(&lock_path).unwrap();
+        std::fs::write(&auth_path, r#"{"opencode":"#).unwrap();
+        let leader_dir = dir.clone();
+        let leader = std::thread::spawn(move || {
+            read_stored_auth_with_options(&leader_dir, "opencode", auth_lock_test_options(5_000))
+        });
+        wait_for_inflight_auth_reload(&auth_path);
+
+        let waiter_dir = dir.clone();
+        let waiter = std::thread::spawn(move || {
+            read_stored_auth_with_options(&waiter_dir, "opencode", auth_lock_test_options(12))
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!leader.is_finished());
+        assert!(
+            !waiter.is_finished(),
+            "malformed reload waiters share the in-flight lock wait"
+        );
+
+        std::fs::remove_dir(&lock_path).unwrap();
+        assert!(matches!(leader.join().unwrap(), StoredAuthRead::Invalid));
+        assert!(matches!(waiter.join().unwrap(), StoredAuthRead::Invalid));
+        {
+            let snapshots = AUTH_FILE_SNAPSHOTS.lock().unwrap();
+            let entry = snapshots.get(&auth_path).expect("snapshot");
+            assert_eq!(entry.data["opencode"]["key"], "seed");
+            assert_eq!(entry.revision, seeded_revision);
+            assert!(
+                entry.reload.is_none(),
+                "a failed reload must clear the in-flight slot"
+            );
+        }
+
+        // A repaired file triggers a fresh reload after the failed one settled.
+        std::fs::write(
+            &auth_path,
+            r#"{"opencode":{"type":"api_key","key":"recovered"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            stored_auth_credential(&dir, "opencode").expect("recovered")["key"],
+            "recovered"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_auth_reload_completion_does_not_clear_newer_flight() {
+        let newer = std::sync::Arc::new(AuthReload::new());
+        let stale = std::sync::Arc::new(AuthReload::new());
+        let mut entry = AuthFileSnapshot {
+            data: json!({}),
+            revision: None,
+            reload: Some(newer.clone()),
+        };
+        clear_auth_reload_if_current(&mut entry, &stale);
+        assert!(
+            entry
+                .reload
+                .as_ref()
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, &newer)),
+            "an older reload settling must not clear a newer in-flight reload"
+        );
+        clear_auth_reload_if_current(&mut entry, &newer);
+        assert!(entry.reload.is_none());
     }
 
     #[test]
