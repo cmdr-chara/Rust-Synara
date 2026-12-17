@@ -101,6 +101,7 @@ mod pi_opencode_catalog;
 mod pi_runner;
 mod pr_command_detection;
 mod process_command;
+mod process_argument_redaction;
 mod project_agent;
 mod project_imports;
 mod projects_devserver;

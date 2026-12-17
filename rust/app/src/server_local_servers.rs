@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Command;
 use std::sync::LazyLock;
 
+use crate::process_argument_redaction::redact_process_table_args;
 use crate::todo::WsErr;
 
 fn err(msg: impl Into<String>) -> WsErr {
@@ -442,6 +443,13 @@ fn detect_dev_server_kind_from_text(command: &str, args: &str) -> Option<&'stati
     None
 }
 
+/// Public diagnostic argument text: redact secrets fail-closed, then cap at
+/// upstream `MAX_PROCESS_ARGS_CHARS`. Raw text stays available internally for
+/// lineage classification.
+fn public_local_server_args(raw_args: &str) -> String {
+    redact_process_table_args(raw_args)
+}
+
 pub fn list_local_servers() -> Result<Value, WsErr> {
     // Upstream reads listeners only through `lsof`/`ps`, which do not exist on
     // Windows; the monitor is inert there rather than guessing from netstat.
@@ -500,6 +508,7 @@ pub fn list_local_servers() -> Result<Value, WsErr> {
         else {
             continue;
         };
+        let public_args = public_local_server_args(&args);
         let cwd = table.cwd_with_lineage(pid);
         let id = format!(
             "{}:{}",
@@ -515,7 +524,7 @@ pub fn list_local_servers() -> Result<Value, WsErr> {
             "pid": pid,
             "command": proc_.command,
             "displayName": display_name,
-            "args": args,
+            "args": public_args,
             "ports": ports,
             "addresses": addresses,
             "isStoppable": true,
@@ -597,7 +606,7 @@ pub fn stop_local_server(payload: &Value) -> Result<Value, WsErr> {
 mod tests {
     use super::{
         address_url, detect_dev_server_kind_from_text, is_ignored_local_server_process,
-        normalize_command_name, tokenize_command_line,
+        normalize_command_name, public_local_server_args, tokenize_command_line,
     };
 
     #[test]
@@ -722,5 +731,24 @@ mod tests {
             Some("http://[::1]:8080")
         );
         assert_eq!(address_url("*", 0), None);
+    }
+
+    #[test]
+    fn public_local_server_args_redact_secrets_and_cap_process_table_output() {
+        let raw = "node /repo/node_modules/.bin/vite --api-key supersecret --host 127.0.0.1";
+        let public = public_local_server_args(raw);
+        assert!(!public.contains("supersecret"));
+        assert!(public.contains("--api-key [redacted]"));
+        assert_eq!(detect_dev_server_kind_from_text("node", raw), Some("Vite"));
+
+        assert_eq!(
+            public_local_server_args(
+                "docker run -e APP_PASSWORD=correct horse image --verbose"
+            ),
+            "docker run -e APP_PASSWORD=[redacted]"
+        );
+
+        let long_args = format!("bash -c {}", "x".repeat(1_200));
+        assert_eq!(public_local_server_args(&long_args).chars().count(), 1_000);
     }
 }
