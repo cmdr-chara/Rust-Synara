@@ -4,7 +4,7 @@
 //! waits, and the on-demand application playbooks from the recovery/readiness work.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -1966,6 +1966,127 @@ fn apply_first_mutation_disclosure(
     }
 }
 
+/// Upstream `COMPUTER_TOOL_REFRESH_GUIDANCE`: the routing reminder attached on
+/// the cadence below and appended/prepended to computer tool results.
+const COMPUTER_TOOL_REFRESH_GUIDANCE: &str = "Computer routing reminder: inspect unknown controls with computer_get_state. On macOS, type into a known field with bundle_id and label or an observed writable ref, even in a partial tree. Use background typing when it can reach the field. App-wide macOS menu: computer_run({steps:[{type:\"invoke_menu\",bundle_id:bundleId,path:[menu,item]}]}). Returns app state. Use window_id for window-specific commands. Visible-use consent required. Use screenshot coordinates for an unlisted control or when scroll guidance requests them. computer_type_text with window_id alone inserts the whole string into the focused field; never spell text through computer_press_key. Background text is focus-neutral only when Cua proves one writable Accessibility target. Foreground delivery requires the user's visible-use authorization; never replay uncertain delivery; off-Space pixels are not live.";
+
+const COMPUTER_TOOL_GUIDANCE_INTERVAL: u64 = 10;
+const COMPUTER_TOOL_GUIDANCE_MAX_THREADS: usize = 256;
+
+/// Upstream `ToolGuidanceCadence`: first use of a thread refreshes, then every
+/// `interval` uses. Threads are kept in insertion-order FIFO order (a use moves
+/// the thread to the newest end) and capped at `maximum_threads`.
+struct ToolGuidanceCadence {
+    interval: u64,
+    maximum_threads: usize,
+    uses_by_thread: HashMap<String, u64>,
+    order: VecDeque<String>,
+}
+
+impl ToolGuidanceCadence {
+    fn new(interval: u64, maximum_threads: usize) -> Self {
+        assert!(
+            interval >= 1,
+            "Tool guidance interval must be a positive integer."
+        );
+        assert!(
+            maximum_threads >= 1,
+            "Tool guidance thread limit must be a positive integer."
+        );
+        Self {
+            interval,
+            maximum_threads,
+            uses_by_thread: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn should_refresh(&mut self, thread_id: &str) -> bool {
+        let uses = self.uses_by_thread.get(thread_id).copied().unwrap_or(0) + 1;
+        self.uses_by_thread.insert(thread_id.to_string(), uses);
+        if let Some(position) = self.order.iter().position(|entry| entry == thread_id) {
+            self.order.remove(position);
+        }
+        self.order.push_back(thread_id.to_string());
+        while self.uses_by_thread.len() > self.maximum_threads {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.uses_by_thread.remove(&oldest);
+        }
+        uses == 1 || (uses - 1) % self.interval == 0
+    }
+}
+
+fn computer_tool_guidance_cadence() -> &'static std::sync::Mutex<ToolGuidanceCadence> {
+    static CADENCE: OnceLock<std::sync::Mutex<ToolGuidanceCadence>> = OnceLock::new();
+    CADENCE.get_or_init(|| {
+        std::sync::Mutex::new(ToolGuidanceCadence::new(
+            COMPUTER_TOOL_GUIDANCE_INTERVAL,
+            COMPUTER_TOOL_GUIDANCE_MAX_THREADS,
+        ))
+    })
+}
+
+fn guidance_for_thread(thread_id: &str) -> Option<&'static str> {
+    let refresh = computer_tool_guidance_cadence()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .should_refresh(thread_id);
+    refresh.then_some(COMPUTER_TOOL_REFRESH_GUIDANCE)
+}
+
+/// Upstream `withGuidanceOnResult`: injects the routing reminder into the first
+/// text part. A JSON object gains/appends `toolGuidance` (unless a receipt's
+/// own `toolGuidance` wins), non-JSON text gets the reminder prepended, and a
+/// result with no text part gains one in front of the existing parts.
+fn with_guidance_on_result(
+    result: &mut Value,
+    guidance: Option<&str>,
+    prefer_receipt_guidance: bool,
+) {
+    let Some(guidance) = guidance else {
+        return;
+    };
+    let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(index) = content
+        .iter()
+        .position(|entry| entry.get("type").and_then(Value::as_str) == Some("text"))
+    else {
+        content.insert(0, json!({"type": "text", "text": guidance}));
+        return;
+    };
+    let Some(text) = content[index]
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    if let Ok(Value::Object(mut record)) = serde_json::from_str::<Value>(&text) {
+        let existing = record
+            .get("toolGuidance")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        if existing.is_some() && prefer_receipt_guidance {
+            return;
+        }
+        let next = match existing {
+            Some(existing) => format!("{existing} {guidance}"),
+            None => guidance.to_string(),
+        };
+        record.insert("toolGuidance".to_string(), json!(next));
+        if let Ok(serialized) = serde_json::to_string(&Value::Object(record)) {
+            content[index] = json!({"type": "text", "text": serialized});
+        }
+        return;
+    }
+    content[index] = json!({"type": "text", "text": format!("{guidance}\n{text}")});
+}
+
 fn gateway_tool_call_result(
     tool_name: &str,
     thread: Option<&str>,
@@ -2002,6 +2123,16 @@ fn gateway_tool_call_result(
             result
         }
     };
+    if computer_setup_signal_applies(tool_name) {
+        if let Some(thread_id) = thread {
+            let guidance = guidance_for_thread(thread_id);
+            with_guidance_on_result(
+                &mut result,
+                guidance,
+                tool_name == "computer_type_text",
+            );
+        }
+    }
     if let Some(signal) = signal.as_ref() {
         surface_computer_setup_required(tool_name, thread, invocation_turn_id, signal);
     }
@@ -4424,5 +4555,175 @@ mod computer_setup_signal_tests {
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("The helper refused: -32000."));
         assert!(text.contains("setup card"));
+    }
+}
+
+#[cfg(test)]
+mod computer_tool_guidance_tests {
+    use super::*;
+
+    const GUIDE: &str = "guide";
+
+    #[test]
+    fn cadence_refreshes_first_then_every_interval() {
+        let mut cadence = ToolGuidanceCadence::new(10, 256);
+        let results: Vec<bool> = (0..22)
+            .map(|_| cadence.should_refresh("thread-a"))
+            .collect();
+        for (index, refresh) in results.iter().enumerate() {
+            let expected = index == 0 || index == 10 || index == 20;
+            assert_eq!(*refresh, expected, "use index {index}");
+        }
+    }
+
+    #[test]
+    fn cadence_fifo_evicts_oldest_thread_and_reorders_reused_thread() {
+        let mut cadence = ToolGuidanceCadence::new(10, 2);
+        assert!(cadence.should_refresh("t1"));
+        assert!(cadence.should_refresh("t2"));
+        // Reusing t1 makes t2 the oldest, so t3 evicts t2 rather than t1.
+        assert!(!cadence.should_refresh("t1"));
+        assert!(cadence.should_refresh("t3"));
+        assert_eq!(cadence.uses_by_thread.len(), 2);
+        assert_eq!(cadence.uses_by_thread.get("t2"), None);
+        assert_eq!(cadence.uses_by_thread.get("t1"), Some(&2));
+        // Evicted threads restart at use 1 and refresh again.
+        assert!(cadence.should_refresh("t2"));
+        assert_eq!(cadence.uses_by_thread.get("t1"), None);
+        assert_eq!(cadence.uses_by_thread.len(), 2);
+    }
+
+    #[test]
+    fn guidance_constant_matches_upstream_text_and_cadence() {
+        assert_eq!(COMPUTER_TOOL_GUIDANCE_INTERVAL, 10);
+        assert_eq!(COMPUTER_TOOL_GUIDANCE_MAX_THREADS, 256);
+        assert!(COMPUTER_TOOL_REFRESH_GUIDANCE
+            .starts_with("Computer routing reminder: inspect unknown controls with computer_get_state."));
+        assert_eq!(
+            COMPUTER_TOOL_REFRESH_GUIDANCE,
+            "Computer routing reminder: inspect unknown controls with computer_get_state. On macOS, type into a known field with bundle_id and label or an observed writable ref, even in a partial tree. Use background typing when it can reach the field. App-wide macOS menu: computer_run({steps:[{type:\"invoke_menu\",bundle_id:bundleId,path:[menu,item]}]}). Returns app state. Use window_id for window-specific commands. Visible-use consent required. Use screenshot coordinates for an unlisted control or when scroll guidance requests them. computer_type_text with window_id alone inserts the whole string into the focused field; never spell text through computer_press_key. Background text is focus-neutral only when Cua proves one writable Accessibility target. Foreground delivery requires the user's visible-use authorization; never replay uncertain delivery; off-Space pixels are not live."
+        );
+    }
+
+    #[test]
+    fn guidance_adds_field_to_json_text_and_appends_existing_guidance() {
+        let mut fresh = json!({
+            "content": [
+                {"type": "image", "data": "abc", "mimeType": "image/png"},
+                {"type": "text", "text": "{\"ok\":true}"}
+            ]
+        });
+        with_guidance_on_result(&mut fresh, Some(GUIDE), false);
+        assert_eq!(fresh["content"][0]["type"], json!("image"));
+        let parsed: Value =
+            serde_json::from_str(fresh["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed, json!({"ok": true, "toolGuidance": GUIDE}));
+
+        let mut existing = json!({
+            "content": [{"type": "text", "text": "{\"ok\":true,\"toolGuidance\":\"receipt\"}"}]
+        });
+        with_guidance_on_result(&mut existing, Some(GUIDE), false);
+        let parsed: Value =
+            serde_json::from_str(existing["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            json!({"ok": true, "toolGuidance": "receipt guide"})
+        );
+    }
+
+    #[test]
+    fn guidance_prefers_receipt_guidance_for_type_text() {
+        let mut result = json!({
+            "content": [{"type": "text", "text": "{\"ok\":true,\"toolGuidance\":\"targeted receipt\"}"}]
+        });
+        let before = result.clone();
+        with_guidance_on_result(&mut result, Some(GUIDE), true);
+        assert_eq!(result, before);
+    }
+
+    #[test]
+    fn guidance_prepends_to_non_json_and_non_object_text() {
+        for original in ["[1,2,3]", "plain prose", "null", "\"text\""] {
+            let mut result = json!({"content": [{"type": "text", "text": original}]});
+            with_guidance_on_result(&mut result, Some(GUIDE), false);
+            assert_eq!(
+                result["content"][0]["text"],
+                json!(format!("{GUIDE}\n{original}"))
+            );
+        }
+    }
+
+    #[test]
+    fn guidance_inserts_text_part_when_none_exists() {
+        let mut result = json!({
+            "content": [{"type": "image", "data": "abc", "mimeType": "image/png"}]
+        });
+        with_guidance_on_result(&mut result, Some(GUIDE), false);
+        assert_eq!(
+            result["content"],
+            json!([
+                {"type": "text", "text": GUIDE},
+                {"type": "image", "data": "abc", "mimeType": "image/png"}
+            ])
+        );
+
+        let mut empty = json!({"content": []});
+        with_guidance_on_result(&mut empty, Some(GUIDE), false);
+        assert_eq!(empty["content"], json!([{"type": "text", "text": GUIDE}]));
+
+        let mut no_guidance = json!({"content": [{"type": "text", "text": "x"}]});
+        let before = no_guidance.clone();
+        with_guidance_on_result(&mut no_guidance, None, false);
+        assert_eq!(no_guidance, before);
+    }
+
+    #[test]
+    fn gateway_computer_result_path_applies_cadence_and_preserves_receipt() {
+        // First use of a thread injects the reminder after wrapping as MCP JSON.
+        let first = gateway_tool_call_result(
+            "computer_get_state",
+            Some("guidance-integration-thread-1"),
+            None,
+            GatewayToolCallOutcome::from_result(Ok(json!({"ok": true}))),
+            false,
+        );
+        let parsed: Value =
+            serde_json::from_str(first["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["toolGuidance"], json!(COMPUTER_TOOL_REFRESH_GUIDANCE));
+        assert!(first["structuredContent"].get("toolGuidance").is_none());
+
+        // The second use is inside the interval and adds nothing.
+        let second = gateway_tool_call_result(
+            "computer_get_state",
+            Some("guidance-integration-thread-1"),
+            None,
+            GatewayToolCallOutcome::from_result(Ok(json!({"ok": true}))),
+            false,
+        );
+        let parsed: Value =
+            serde_json::from_str(second["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(parsed.get("toolGuidance").is_none());
+
+        // computer_type_text keeps a targeted receipt guidance and still gets
+        // the first-mutation disclosure ahead of the guidance step.
+        let receipt = gateway_tool_call_result(
+            "computer_type_text",
+            Some("guidance-integration-thread-type"),
+            Some("turn-1"),
+            GatewayToolCallOutcome::from_result(Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": "{\"ok\":true,\"toolGuidance\":\"targeted receipt\"}"
+                }]
+            }))),
+            false,
+        );
+        let parsed: Value =
+            serde_json::from_str(receipt["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["toolGuidance"], json!("targeted receipt"));
+        assert_eq!(
+            parsed["disclosure"],
+            json!(COMPUTER_CONTROL_ON_DISCLOSURE)
+        );
     }
 }
