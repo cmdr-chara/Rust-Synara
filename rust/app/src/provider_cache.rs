@@ -107,6 +107,22 @@ fn store_omp_discovery_cache_entry(
     }
 }
 
+/// One upstream-style OMP discovery lock shared by the model and command
+/// adapters (`Semaphore.make(1)` in OmpAdapter). Only OMP misses take it, and
+/// unrelated providers never wait on it. Cache hits bypass the lock entirely;
+/// a miss re-checks the cache after acquiring so a concurrent duplicate miss
+/// reuses the first result instead of spawning a second discovery process.
+fn omp_discovery_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn acquire_omp_discovery_lock() -> std::sync::MutexGuard<'static, ()> {
+    omp_discovery_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn now_ms_i64() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2028,15 +2044,43 @@ fn grok_discovery_result(instance_id: Option<&str>) -> Result<Value, WsErr> {
     Ok(json!({"models": models, "source": "grok-cli", "cached": false, "degraded": false}))
 }
 
-fn omp_discovery_result(instance_id: Option<&str>) -> Result<Value, WsErr> {
-    let binary = crate::acp_runner::resolve_provider_cli_for_instance("omp", instance_id)
-        .ok_or_else(|| err("OMP does not support CLI discovery"))?;
-    let mut command = crate::acp_runner::provider_process_command_for_provider_instance(
-        "omp",
-        &binary,
-        instance_id,
-        None,
-    )?;
+/// Upstream `buildOmpProcessEnv`: the account boundary environment plus the
+/// effective agent dir as `PI_CODING_AGENT_DIR`, so `omp models --json` reads
+/// the same profile directory as a session would.
+fn omp_discovery_execution_environment(
+    instance: &crate::provider_instances::ResolvedInstance,
+    agent_dir: Option<&str>,
+) -> Result<Vec<(String, String)>, WsErr> {
+    let mut environment = provider_process_environment(instance).map_err(err)?;
+    if let Some(agent_dir) = agent_dir.map(str::trim).filter(|value| !value.is_empty()) {
+        upsert_environment_value(&mut environment, "PI_CODING_AGENT_DIR", agent_dir);
+    }
+    Ok(environment)
+}
+
+fn upsert_environment_value(
+    environment: &mut Vec<(String, String)>,
+    key: &str,
+    value: &str,
+) {
+    if let Some((_, existing)) = environment
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        *existing = value.to_string();
+    } else {
+        environment.push((key.to_string(), value.to_string()));
+    }
+}
+
+fn omp_discovery_result(
+    instance: &crate::provider_instances::ResolvedInstance,
+    binary: &str,
+    agent_dir: Option<&str>,
+) -> Result<Value, WsErr> {
+    let environment = omp_discovery_execution_environment(instance, agent_dir)?;
+    let mut command =
+        crate::acp_runner::provider_process_command_in_environment(binary, &environment, None);
     let output = command
         .args(["models", "--json"])
         .output()
@@ -2643,15 +2687,29 @@ fn omp_account_cache_scope(input: &DiscoveryKeyInput, instance_id: &str) -> Stri
     format!("{digest:x}")
 }
 
+#[cfg(test)]
 fn omp_model_cache_key(
     payload: &Value,
     instance: &crate::provider_instances::ResolvedInstance,
 ) -> String {
     let input = discovery_key_input(payload, instance);
-    let scope = omp_account_cache_scope(&input, &instance.instance_id);
-    let binary_path = input.binary_path.unwrap_or_else(|| "omp".to_string());
-    let agent_dir = input.agent_dir.unwrap_or_default();
+    omp_model_cache_key_from_input(&input, &instance.instance_id)
+}
+
+fn omp_model_cache_key_from_input(input: &DiscoveryKeyInput, instance_id: &str) -> String {
+    let scope = omp_account_cache_scope(input, instance_id);
+    let binary_path = omp_discovery_binary(input);
+    let agent_dir = input.agent_dir.clone().unwrap_or_default();
     format!("{binary_path}\0{agent_dir}\0{scope}")
+}
+
+/// Upstream listModels/`resolveOmpCliBinaryPath` default: the trimmed
+/// configured override, then `omp`.
+fn omp_discovery_binary(input: &DiscoveryKeyInput) -> String {
+    input
+        .binary_path
+        .clone()
+        .unwrap_or_else(|| "omp".to_string())
 }
 
 /// Upstream OMP command key:
@@ -2659,13 +2717,117 @@ fn omp_model_cache_key(
 /// (the ACP session starts in that directory) while the model catalog is not.
 fn omp_command_cache_key(input: &DiscoveryKeyInput, instance_id: &str) -> String {
     let scope = omp_account_cache_scope(input, instance_id);
-    let binary_path = input
-        .binary_path
-        .clone()
-        .unwrap_or_else(|| "omp".to_string());
+    let binary_path = omp_discovery_binary(input);
     let agent_dir = input.agent_dir.clone().unwrap_or_default();
     let cwd = input.cwd.clone().unwrap_or_default();
     format!("{binary_path}\0{agent_dir}\0{cwd}\0{scope}")
+}
+
+fn trim_non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// `nodePath.resolve` for the cwd boundary: absolute inputs pass through and
+/// relative inputs resolve against the process working directory.
+fn resolve_absolute_discovery_path(value: &str) -> String {
+    let path = std::path::Path::new(value);
+    if path.is_absolute() {
+        return path.to_string_lossy().into_owned();
+    }
+    std::path::absolute(path)
+        .map(|absolute| absolute.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| value.to_string())
+}
+
+#[cfg(windows)]
+fn windows_wsl_unc_linux_path(value: &str) -> Option<(String, String)> {
+    let trimmed = value.trim();
+    let rest = trimmed.strip_prefix(r"\\")?;
+    let (root, after_root) = rest.split_once('\\')?;
+    if !root.eq_ignore_ascii_case("wsl.localhost") && !root.eq_ignore_ascii_case("wsl$") {
+        return None;
+    }
+    let (distribution, suffix) = match after_root.split_once('\\') {
+        Some((distribution, suffix)) => (distribution, suffix),
+        None => (after_root, ""),
+    };
+    let distribution = distribution.trim();
+    if distribution.is_empty() {
+        return None;
+    }
+    let mut linux_path = String::from("/");
+    linux_path.push_str(
+        &suffix
+            .split('\\')
+            .filter(|segment| !segment.is_empty())
+            .collect::<Vec<_>>()
+            .join("/"),
+    );
+    Some((distribution.to_string(), linux_path))
+}
+
+/// Upstream `resolveExecutionWorkingDirectory`: protocol cwd for a Windows WSL
+/// UNC workspace is the distribution's Linux path; other hosts leave it alone.
+fn execution_working_directory(cwd: &str) -> String {
+    #[cfg(windows)]
+    {
+        if let Some((_, linux_path)) = windows_wsl_unc_linux_path(cwd) {
+            return linux_path;
+        }
+    }
+    cwd.to_string()
+}
+
+/// Upstream `resolveAcpSessionCwd` fallback order: explicit input, then
+/// session cwd, then server cwd, then the home directory. Returns `None` when
+/// nothing is configured so discovery rejects instead of spawning in "".
+fn resolve_acp_session_cwd_path(
+    input_cwd: Option<&str>,
+    session_cwd: Option<&str>,
+    server_cwd: Option<&str>,
+    home_dir: Option<&str>,
+) -> Option<String> {
+    let candidate = trim_non_empty(input_cwd)
+        .or_else(|| trim_non_empty(session_cwd))
+        .or_else(|| trim_non_empty(server_cwd))
+        .or_else(|| trim_non_empty(home_dir))?;
+    Some(resolve_absolute_discovery_path(candidate))
+}
+
+/// Upstream `resolveOmpSessionCwd` -> `resolveAcpSessionCwd`: the resolved
+/// session cwd after `resolveExecutionWorkingDirectory` normalization.
+fn resolve_acp_session_cwd(
+    input_cwd: Option<&str>,
+    session_cwd: Option<&str>,
+    server_cwd: Option<&str>,
+    home_dir: Option<&str>,
+) -> Option<String> {
+    resolve_acp_session_cwd_path(input_cwd, session_cwd, server_cwd, home_dir)
+        .map(|cwd| execution_working_directory(&cwd))
+}
+
+/// Command discovery has two cwds, matching upstream: the child process and
+/// the discovery cache key use the resolved Windows path, while the ACP
+/// `session/new` payload uses the normalized protocol path.
+fn omp_command_discovery_cwds(payload: &Value) -> Option<(String, String)> {
+    let server_cwd = std::env::current_dir()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned());
+    let home_dir = crate::server_lifecycle::user_home_dir();
+    let input_cwd = payload.get("cwd").and_then(Value::as_str);
+    let cwd = resolve_acp_session_cwd_path(
+        input_cwd,
+        None,
+        server_cwd.as_deref(),
+        Some(&home_dir),
+    )?;
+    let protocol_cwd = resolve_acp_session_cwd(
+        input_cwd,
+        None,
+        server_cwd.as_deref(),
+        Some(&home_dir),
+    )?;
+    Some((cwd, protocol_cwd))
 }
 
 fn omp_command_discovery_result_with_cache<F>(
@@ -2675,19 +2837,30 @@ fn omp_command_discovery_result_with_cache<F>(
     discover: F,
 ) -> Result<Value, WsErr>
 where
-    F: FnOnce(&str) -> Result<Vec<Value>, WsErr>,
+    F: FnOnce(&str, &str, &str, Option<&str>) -> Result<Vec<Value>, WsErr>,
 {
     let force_reload = payload
         .get("forceReload")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let input = discovery_key_input(payload, instance);
+    let (cwd, protocol_cwd) = omp_command_discovery_cwds(payload).ok_or_else(|| {
+        err("cwd is required and no server cwd fallback is available.")
+    })?;
+    let mut input = discovery_key_input(payload, instance);
+    input.cwd = Some(cwd.clone());
     let cache_key = omp_command_cache_key(&input, &instance.instance_id);
     if let Some(cached) = lookup_omp_discovery_cache(cache, &cache_key, force_reload) {
         return Ok(cached);
     }
-    let cwd = input.cwd.as_deref().unwrap_or("");
-    let commands = discover(cwd)?;
+    let binary = omp_discovery_binary(&input);
+    let agent_dir = input.agent_dir.clone();
+    let _guard = acquire_omp_discovery_lock();
+    // A concurrent miss for the same or another OMP key may have populated the
+    // cache while this caller waited for the shared discovery lock.
+    if let Some(cached) = lookup_omp_discovery_cache(cache, &cache_key, force_reload) {
+        return Ok(cached);
+    }
+    let commands = discover(&cwd, &protocol_cwd, &binary, agent_dir.as_deref())?;
     let has_commands = !commands.is_empty();
     let result = json!({
         "commands": commands,
@@ -2702,30 +2875,54 @@ where
     Ok(result)
 }
 
+/// Upstream OMP model discovery: one five-minute adapter cache with no
+/// adapter-level forceReload bypass (`refresh` is a shared-service concern
+/// that OMP bypasses completely), serialized through the same discovery lock
+/// as command discovery.
+fn omp_model_discovery_result_with_cache<F>(
+    cache: &std::sync::Mutex<OmpDiscoveryCache>,
+    payload: &Value,
+    instance: &crate::provider_instances::ResolvedInstance,
+    discover: F,
+) -> Result<Value, WsErr>
+where
+    F: FnOnce(&str, Option<&str>) -> Result<Value, WsErr>,
+{
+    let input = discovery_key_input(payload, instance);
+    let cache_key = omp_model_cache_key_from_input(&input, &instance.instance_id);
+    if let Some(cached) = lookup_omp_discovery_cache(cache, &cache_key, false) {
+        return Ok(cached);
+    }
+    let binary = omp_discovery_binary(&input);
+    let agent_dir = input.agent_dir.clone();
+    let _guard = acquire_omp_discovery_lock();
+    if let Some(cached) = lookup_omp_discovery_cache(cache, &cache_key, false) {
+        return Ok(cached);
+    }
+    let result = discover(&binary, agent_dir.as_deref())?;
+    store_omp_discovery_cache_entry(cache, &cache_key, &result);
+    Ok(result)
+}
+
 fn dynamic_discovery_result(
     provider: &str,
     payload: &Value,
     instance: &crate::provider_instances::ResolvedInstance,
 ) -> Option<Result<Value, WsErr>> {
+    // OMP owns separate bounded discovery caches upstream instead of the
+    // generic hash map used by the other providers.
+    if provider == "omp" {
+        return Some(omp_model_discovery_result_with_cache(
+            omp_model_discovery_cache(),
+            payload,
+            instance,
+            |binary, agent_dir| omp_discovery_result(instance, binary, agent_dir),
+        ));
+    }
     let force_reload = payload
         .get("forceReload")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // OMP owns separate bounded discovery caches upstream instead of the
-    // generic hash map used by the other providers.
-    if provider == "omp" {
-        let cache_key = omp_model_cache_key(payload, instance);
-        if let Some(cached) =
-            lookup_omp_discovery_cache(omp_model_discovery_cache(), &cache_key, force_reload)
-        {
-            return Some(Ok(cached));
-        }
-        let result = dynamic_discovery_result_uncached(provider, payload)?;
-        if let Ok(value) = &result {
-            store_omp_discovery_cache_entry(omp_model_discovery_cache(), &cache_key, value);
-        }
-        return Some(result);
-    }
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
     let instance_key = payload
         .get("instanceId")
@@ -2760,9 +2957,6 @@ fn dynamic_discovery_result_uncached(
             "source": "devin-cloud.static",
             "cached": false
         }))),
-        "omp" => Some(omp_discovery_result(
-            payload.get("instanceId").and_then(Value::as_str).filter(|value| !value.is_empty()),
-        )),
         "grok" => Some(grok_discovery_result(
             payload.get("instanceId").and_then(Value::as_str).filter(|value| !value.is_empty()),
         )),
@@ -3157,11 +3351,21 @@ fn list_commands(payload: &Value) -> Result<Value, WsErr> {
             omp_command_discovery_cache(),
             payload,
             &resolved_instance,
-            |cwd| {
-                crate::acp_runner::discover_acp_commands(
+            |cwd, protocol_cwd, binary, agent_dir| {
+                let agent_dir_environment = agent_dir
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| {
+                        vec![("PI_CODING_AGENT_DIR".to_string(), value.to_string())]
+                    })
+                    .unwrap_or_default();
+                crate::acp_runner::discover_acp_commands_with_overrides(
                     "omp",
                     cwd,
+                    Some(protocol_cwd),
                     Some(resolved_instance.instance_id.as_str()),
+                    Some(binary),
+                    &agent_dir_environment,
                 )
             },
         );
@@ -9044,28 +9248,47 @@ mod tests {
             false,
         );
         let unique = crate::orchestration_engine::uuid_v4();
+        let cwd = std::env::temp_dir()
+            .join(format!("rune-omp-command-{unique}"))
+            .to_string_lossy()
+            .to_string();
+        let binary = format!("omp-{unique}");
         let payload = json!({
             "provider": "omp",
-            "cwd": format!("/repo/{unique}"),
-            "binaryPath": format!("omp-{unique}"),
+            "cwd": cwd,
+            "binaryPath": format!("  {binary}  "),
+            "agentDir": "  /agent-work  ",
         });
 
         let empty_calls = std::sync::atomic::AtomicUsize::new(0);
-        let first = omp_command_discovery_result_with_cache(&cache, &payload, &instance, |cwd| {
-            assert_eq!(cwd, format!("/repo/{unique}"));
-            empty_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(Vec::new())
-        })
+        let expected_cwd = std::env::temp_dir()
+            .join(format!("rune-omp-command-{unique}"))
+            .to_string_lossy()
+            .to_string();
+        let first = omp_command_discovery_result_with_cache(
+            &cache,
+            &payload,
+            &instance,
+            |cwd, protocol_cwd, binary, agent_dir| {
+                assert_eq!(cwd, expected_cwd);
+                assert_eq!(protocol_cwd, expected_cwd);
+                assert_eq!(binary, format!("omp-{unique}"));
+                assert_eq!(agent_dir, Some("/agent-work"));
+                empty_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        )
         .unwrap();
         assert_eq!(first["commands"], json!([]));
         assert_eq!(first["source"], json!("omp-acp"));
         assert_eq!(first["cached"], json!(false));
 
-        let second = omp_command_discovery_result_with_cache(&cache, &payload, &instance, |_| {
-            empty_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(Vec::new())
-        })
-        .unwrap();
+        let second =
+            omp_command_discovery_result_with_cache(&cache, &payload, &instance, |_, _, _, _| {
+                empty_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Vec::new())
+            })
+            .unwrap();
         assert_eq!(second["cached"], json!(false));
         assert_eq!(
             empty_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -9075,7 +9298,7 @@ mod tests {
 
         let nonempty_calls = std::sync::atomic::AtomicUsize::new(0);
         let discovered = vec![json!({"name": "help", "description": "Show help"})];
-        let first = omp_command_discovery_result_with_cache(&cache, &payload, &instance, |_| {
+        let first = omp_command_discovery_result_with_cache(&cache, &payload, &instance, |_, _, _, _| {
             nonempty_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(discovered.clone())
         })
@@ -9083,7 +9306,7 @@ mod tests {
         assert_eq!(first["cached"], json!(false));
         assert_eq!(first["commands"], json!(discovered));
 
-        let hit = omp_command_discovery_result_with_cache(&cache, &payload, &instance, |_| {
+        let hit = omp_command_discovery_result_with_cache(&cache, &payload, &instance, |_, _, _, _| {
             panic!("cache hit must not run discovery");
         })
         .unwrap();
@@ -9094,7 +9317,7 @@ mod tests {
         let mut forced_payload = payload.clone();
         forced_payload["forceReload"] = json!(true);
         let forced =
-            omp_command_discovery_result_with_cache(&cache, &forced_payload, &instance, |_| {
+            omp_command_discovery_result_with_cache(&cache, &forced_payload, &instance, |_, _, _, _| {
                 nonempty_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(discovered.clone())
             })
@@ -9104,10 +9327,11 @@ mod tests {
 
         let mut env_payload = payload.clone();
         env_payload["environment"] = json!({"OMP_ACCOUNT": "other"});
-        let env_first = omp_command_discovery_result_with_cache(&cache, &env_payload, &instance, |_| {
-            Ok(discovered.clone())
-        })
-        .unwrap();
+        let env_first =
+            omp_command_discovery_result_with_cache(&cache, &env_payload, &instance, |_, _, _, _| {
+                Ok(discovered.clone())
+            })
+            .unwrap();
         assert_eq!(
             env_first["cached"],
             json!(false),
@@ -9115,16 +9339,302 @@ mod tests {
         );
 
         let mut other_cwd = payload.clone();
-        other_cwd["cwd"] = json!(format!("/repo/{unique}-other"));
-        let cwd_first = omp_command_discovery_result_with_cache(&cache, &other_cwd, &instance, |_| {
-            Ok(discovered.clone())
-        })
-        .unwrap();
+        other_cwd["cwd"] = json!(
+            std::env::temp_dir()
+                .join(format!("rune-omp-command-{unique}-other"))
+                .to_string_lossy()
+                .to_string()
+        );
+        let cwd_first =
+            omp_command_discovery_result_with_cache(&cache, &other_cwd, &instance, |_, _, _, _| {
+                Ok(discovered.clone())
+            })
+            .unwrap();
         assert_eq!(
             cwd_first["cached"],
             json!(false),
             "cwd changes miss the command cache"
         );
+    }
+
+    #[test]
+    fn omp_model_discovery_cache_hits_bypass_lock_and_ignore_force_reload() {
+        let cache = std::sync::Mutex::new(OmpDiscoveryCache::default());
+        let instance = resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({}),
+            Vec::new(),
+            false,
+        );
+        let unique = crate::orchestration_engine::uuid_v4();
+        let payload = json!({
+            "provider": "omp",
+            "binaryPath": format!("  omp-model-{unique}  "),
+            "agentDir": "  /model-agent  ",
+        });
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let first =
+            omp_model_discovery_result_with_cache(&cache, &payload, &instance, |binary, agent_dir| {
+                assert_eq!(binary, format!("omp-model-{unique}"));
+                assert_eq!(agent_dir, Some("/model-agent"));
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!({"models": [{"slug": "m"}], "source": "omp-cli", "cached": false}))
+            })
+            .unwrap();
+        assert_eq!(first["cached"], json!(false));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let hit =
+            omp_model_discovery_result_with_cache(&cache, &payload, &instance, |_, _| {
+                panic!("model cache hit must not run discovery");
+            })
+            .unwrap();
+        assert_eq!(hit["cached"], json!(true));
+        assert_eq!(hit["models"], json!([{"slug": "m"}]));
+
+        let mut forced = payload.clone();
+        forced["forceReload"] = json!(true);
+        let forced_hit =
+            omp_model_discovery_result_with_cache(&cache, &forced, &instance, |_, _| {
+                panic!("OMP model discovery has no adapter-level forceReload bypass");
+            })
+            .unwrap();
+        assert_eq!(forced_hit["cached"], json!(true));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn omp_discovery_lock_serializes_distinct_misses() {
+        let instance = std::sync::Arc::new(resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({}),
+            Vec::new(),
+            false,
+        ));
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let unique = crate::orchestration_engine::uuid_v4();
+        let handles = ["first", "second"].map(|key| {
+            let instance = instance.clone();
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let order = order.clone();
+            let unique = unique.clone();
+            std::thread::spawn(move || {
+                let cache = std::sync::Mutex::new(OmpDiscoveryCache::default());
+                let payload = json!({
+                    "provider": "omp",
+                    "binaryPath": format!("omp-lock-{unique}-{key}"),
+                });
+                omp_model_discovery_result_with_cache(
+                    &cache,
+                    &payload,
+                    instance.as_ref(),
+                    |_, _| {
+                        let running = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        max_active.fetch_max(running, std::sync::atomic::Ordering::SeqCst);
+                        order.lock().unwrap().push(format!("start-{key}"));
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        order.lock().unwrap().push(format!("end-{key}"));
+                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(json!({"models": [{"slug": key}], "source": "test", "cached": false}))
+                    },
+                )
+                .unwrap();
+            })
+        });
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(
+            max_active.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "distinct OMP discovery misses never overlap under the shared lock"
+        );
+        let order = order.lock().unwrap();
+        assert_eq!(order.len(), 4);
+        assert!(order[1].starts_with("end-"));
+        assert_eq!(
+            order[0].strip_prefix("start-"),
+            order[1].strip_prefix("end-"),
+            "the second miss starts only after the first discovery finishes"
+        );
+    }
+
+    #[test]
+    fn omp_discovery_lock_reuses_concurrent_duplicate_miss() {
+        let instance = std::sync::Arc::new(resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({}),
+            Vec::new(),
+            false,
+        ));
+        let cache = std::sync::Arc::new(std::sync::Mutex::new(OmpDiscoveryCache::default()));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unique = crate::orchestration_engine::uuid_v4();
+        let payload = json!({
+            "provider": "omp",
+            "binaryPath": format!("omp-duplicate-{unique}"),
+        });
+        let handles = (0..2)
+            .map(|_| {
+                let instance = instance.clone();
+                let cache = cache.clone();
+                let calls = calls.clone();
+                let payload = payload.clone();
+                std::thread::spawn(move || {
+                    omp_model_discovery_result_with_cache(
+                        cache.as_ref(),
+                        &payload,
+                        instance.as_ref(),
+                        |_, _| {
+                            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(30));
+                            Ok(json!({"models": [{"slug": "m"}], "source": "test", "cached": false}))
+                        },
+                    )
+                    .unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        let results = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a duplicate miss reuses the result written while it waited for the lock"
+        );
+        assert_eq!(
+            results.iter().filter(|result| result["cached"] == json!(true)).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn resolve_acp_session_cwd_prefers_input_then_session_then_server_then_home() {
+        let root = std::env::temp_dir();
+        let explicit = root.join("rune-explicit-cwd").to_string_lossy().to_string();
+        let session = root.join("rune-session-cwd").to_string_lossy().to_string();
+        let server = root.join("rune-server-cwd").to_string_lossy().to_string();
+        let home = root.join("rune-home-cwd").to_string_lossy().to_string();
+        assert_eq!(
+            resolve_acp_session_cwd(
+                Some(&format!("  {explicit}  ")),
+                Some(&session),
+                Some(&server),
+                Some(&home)
+            ),
+            Some(explicit)
+        );
+        assert_eq!(
+            resolve_acp_session_cwd(Some("   "), Some(&session), Some(&server), Some(&home)),
+            Some(session),
+            "blank input cwd falls through to the session cwd"
+        );
+        assert_eq!(
+            resolve_acp_session_cwd(None, None, Some(&server), Some(&home)),
+            Some(server)
+        );
+        assert_eq!(
+            resolve_acp_session_cwd(None, None, Some("  "), Some(&home)),
+            Some(home),
+            "blank server cwd falls through to the home directory"
+        );
+        assert_eq!(
+            resolve_acp_session_cwd(None, None, Some("  "), Some("  ")),
+            None,
+            "no cwd and no fallback must reject discovery"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_acp_session_cwd_normalizes_windows_wsl_unc_paths() {
+        assert_eq!(
+            resolve_acp_session_cwd(
+                Some(r"\\wsl.localhost\Ubuntu-24.04\home\dev\synara"),
+                None,
+                None,
+                None
+            ),
+            Some("/home/dev/synara".to_string())
+        );
+        assert_eq!(
+            resolve_acp_session_cwd(Some(r"\\wsl$\Debian\home\dev\repo"), None, None, None),
+            Some("/home/dev/repo".to_string())
+        );
+        assert_eq!(
+            resolve_acp_session_cwd(Some(r"C:\src\synara"), None, None, None),
+            Some(r"C:\src\synara".to_string()),
+            "ordinary Windows workspaces pass through unchanged"
+        );
+        let (spawn_cwd, protocol_cwd) = omp_command_discovery_cwds(&json!({
+            "cwd": r"\\wsl$\Debian\home\dev\repo"
+        }))
+        .unwrap();
+        assert_eq!(
+            spawn_cwd, r"\\wsl$\Debian\home\dev\repo",
+            "the child keeps launching in the Windows UNC workspace"
+        );
+        assert_eq!(
+            protocol_cwd, "/home/dev/repo",
+            "only the ACP session cwd is translated for WSL"
+        );
+    }
+
+    #[test]
+    fn omp_discovery_input_precedence_trims_binary_and_agent_dir() {
+        let instance = resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({"binaryPath": "  omp-instance  ", "agentDir": "  /instance-agent  "}),
+            Vec::new(),
+            false,
+        );
+        let payload = json!({
+            "provider": "omp",
+            "binaryPath": "  omp-payload  ",
+            "agentDir": "  /payload-agent  ",
+        });
+        let input = discovery_key_input(&payload, &instance);
+        assert_eq!(
+            omp_discovery_binary(&input),
+            "omp-instance",
+            "instance config overrides the payload and trims whitespace"
+        );
+        assert_eq!(input.agent_dir.as_deref(), Some("/instance-agent"));
+        assert_eq!(
+            omp_model_cache_key_from_input(&input, "omp"),
+            "omp-instance\0/instance-agent\0"
+        );
+
+        let default_instance = resolved_instance_for_cache_test(
+            "omp",
+            "omp",
+            true,
+            json!({"binaryPath": "omp", "agentDir": "   "}),
+            Vec::new(),
+            false,
+        );
+        let unset_payload = json!({
+            "provider": "omp",
+            "binaryPath": "   ",
+            "agentDir": "   ",
+        });
+        let input = discovery_key_input(&unset_payload, &default_instance);
+        assert_eq!(omp_discovery_binary(&input), "omp");
+        assert_eq!(input.agent_dir, None);
+        assert_eq!(omp_model_cache_key_from_input(&input, "omp"), "omp\0\0");
     }
 
     #[test]

@@ -5908,9 +5908,35 @@ pub(crate) fn discover_acp_commands(
     cwd: &str,
     instance_id: Option<&str>,
 ) -> Result<Vec<Value>, WsErr> {
+    discover_acp_commands_with_overrides(provider, cwd, None, instance_id, None, &[])
+}
+
+/// Discovery variant that lets a caller pin the already-resolved provider
+/// binary and append account overrides (for example OMP's
+/// `PI_CODING_AGENT_DIR`) without changing the generic ACP launch path.
+/// `session_cwd` is the protocol cwd (a WSL UNC workspace becomes its Linux
+/// path) while the child process keeps launching in `cwd`.
+pub(crate) fn discover_acp_commands_with_overrides(
+    provider: &str,
+    cwd: &str,
+    session_cwd: Option<&str>,
+    instance_id: Option<&str>,
+    binary_override: Option<&str>,
+    extra_environment: &[(String, String)],
+) -> Result<Vec<Value>, WsErr> {
+    let session_cwd = session_cwd
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(cwd);
     let mut launch = acp_launch_profile_ex(provider, "full-access", None, None, &[])
         .ok_or_else(|| err(format!("{provider} does not support ACP command discovery")))?;
-    apply_provider_instance_binary_path(&mut launch, provider, instance_id);
+    match binary_override.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(binary) => {
+            launch.process_binary = binary.to_string();
+            launch.binary = binary.to_string();
+        }
+        None => apply_provider_instance_binary_path(&mut launch, provider, instance_id),
+    }
     let mut launch_wrapped = {
         let mut b = launch.process_binary.clone();
         let mut a = launch.args.clone();
@@ -5930,6 +5956,9 @@ pub(crate) fn discover_acp_commands(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     for (key, value) in &launch.env {
+        command.env(key, value);
+    }
+    for (key, value) in extra_environment {
         command.env(key, value);
     }
     let mut child = command.spawn().map_err(|e| {
@@ -5964,7 +5993,7 @@ pub(crate) fn discover_acp_commands(
         let setup = |rpc: &mut Rpc| {
             rpc.call(
                 "session/new",
-                json!({"cwd": if cwd.is_empty() { "." } else { cwd }, "mcpServers": []}),
+                json!({"cwd": if session_cwd.is_empty() { "." } else { session_cwd }, "mcpServers": []}),
             )
         };
         // non-interactive discovery must not authenticate (see antigravity note)
