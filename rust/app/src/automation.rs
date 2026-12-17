@@ -49,6 +49,26 @@ fn sanitize_definition_for_stream(definition: &Value) -> Value {
     sanitized
 }
 
+/// Upstream `withoutAutomationRunProviderOptions`: permission snapshots keep
+/// their shape, but provider launch options never cross the stream boundary.
+fn sanitize_run_for_stream(run: &Value) -> Value {
+    let mut sanitized = run.clone();
+    if let Some(snapshot) = sanitized
+        .get_mut("permissionSnapshot")
+        .and_then(Value::as_object_mut)
+    {
+        snapshot.remove("providerOptions");
+    }
+    sanitized
+}
+
+fn publish_run_upserted(run: &Value) {
+    publish_event(json!({
+        "type": "run-upserted",
+        "run": sanitize_run_for_stream(run),
+    }));
+}
+
 fn publish_definition_upserted(definition: &Value) {
     publish_event(json!({
         "type": "definition-upserted",
@@ -1376,6 +1396,36 @@ fn delete(payload: &Value) -> Result<Value, WsErr> {
     delete_on(&conn, id, &now)
 }
 
+fn cancelled_run_result() -> Value {
+    json!({
+        "outcome": "needs-attention",
+        "summary": "Automation run was cancelled.",
+        "severity": "warning",
+        "unread": true,
+        "archivedAt": null,
+    })
+}
+
+fn cancel_run_on(conn: &Connection, run_id: &str, now: &str) -> Result<Value, WsErr> {
+    conn.execute(
+        "UPDATE automation_runs \
+         SET status='cancelled', finished_at=?2, updated_at=?2, \
+             deferred_until=NULL, lease_expires_at=NULL, claimed_by=NULL \
+         WHERE run_id=?1 AND status IN ('pending','claimed','running','waiting-for-approval')",
+        params![run_id, now],
+    )
+    .map_err(|_| err("Failed to cancel automation run."))?;
+    let run = load_run(conn, run_id)?;
+    if run.get("status").and_then(Value::as_str) == Some("cancelled") {
+        write_run_result(conn, run_id, cancelled_run_result(), now)?;
+        let updated = load_run(conn, run_id)?;
+        publish_run_upserted(&updated);
+        return Ok(updated);
+    }
+    publish_run_upserted(&run);
+    Ok(run)
+}
+
 fn delete_on(conn: &Connection, id: &str, now: &str) -> Result<Value, WsErr> {
     // Cancel any active runs first (best effort).
     let mut stmt = conn
@@ -1390,13 +1440,7 @@ fn delete_on(conn: &Connection, id: &str, now: &str) -> Result<Value, WsErr> {
         .flatten()
         .collect();
     for run_id in active {
-        let _ = conn.execute(
-            "UPDATE automation_runs \
-             SET status='cancelled', finished_at=?2, updated_at=?2, \
-                 deferred_until=NULL, lease_expires_at=NULL, claimed_by=NULL \
-             WHERE run_id=?1",
-            params![run_id, now],
-        );
+        let _ = cancel_run_on(conn, &run_id, now);
     }
     conn.execute(
         "UPDATE automation_definitions \
@@ -2012,7 +2056,9 @@ pub(crate) fn claim_manual_pending_run(
     }
     tx.commit()
         .map_err(|e| err(format!("Failed to claim automation run. {e}")))?;
-    load_run(conn, &run_id).map(Some)
+    let run = load_run(conn, &run_id)?;
+    publish_run_upserted(&run);
+    Ok(Some(run))
 }
 
 pub(crate) fn run_now_on(
@@ -2198,30 +2244,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| err("Failed to cancel automation run."))?;
             let now = iso_now();
-            conn.execute(
-                "UPDATE automation_runs \
-                 SET status='cancelled', finished_at=?2, updated_at=?2, \
-                     deferred_until=NULL, lease_expires_at=NULL, claimed_by=NULL \
-                 WHERE run_id=?1 AND status IN ('pending','claimed','running','waiting-for-approval')",
-                params![run_id, now],
-            )
-            .map_err(|_| err("Failed to cancel automation run."))?;
-            let run = load_run(&conn, run_id)?;
-            if run.get("status").and_then(|v| v.as_str()) == Some("cancelled") {
-                write_run_result(
-                    &conn,
-                    run_id,
-                    json!({
-                        "outcome": "needs-attention",
-                        "summary": "Automation run was cancelled.",
-                        "severity": "warning",
-                        "unread": true,
-                        "archivedAt": null,
-                    }),
-                    &now,
-                )?;
-                return Ok(json!({ "run": load_run(&conn, run_id)? }));
-            }
+            let run = cancel_run_on(&conn, run_id, &now)?;
             Ok(json!({ "run": run }))
         }
         "automation.delete" => delete(payload),
@@ -2233,10 +2256,18 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
 /// plus the stream event wrapper.
 pub fn snapshot_event(project_id: Option<&str>, include_archived: bool) -> Result<Value, WsErr> {
     with_state_copy("Failed to list automations.", |conn| {
+        let definitions = list_definitions(conn, project_id, include_archived)?
+            .iter()
+            .map(sanitize_definition_for_stream)
+            .collect::<Vec<_>>();
+        let runs = list_runs(conn, project_id, include_archived)?
+            .iter()
+            .map(sanitize_run_for_stream)
+            .collect::<Vec<_>>();
         Ok(json!({
             "type": "snapshot",
-            "definitions": list_definitions(conn, project_id, include_archived)?,
-            "runs": list_runs(conn, project_id, include_archived)?,
+            "definitions": definitions,
+            "runs": runs,
             "memories": list_memories(conn),
         }))
     })
@@ -2896,6 +2927,52 @@ mod tests {
         }
     }
 
+    fn drain_matching_events(
+        receiver: &mut broadcast::Receiver<Value>,
+        predicate: impl Fn(&Value) -> bool,
+    ) -> Vec<Value> {
+        let mut events = Vec::new();
+        loop {
+            match receiver.try_recv() {
+                Ok(event) => {
+                    if predicate(&event) {
+                        events.push(event);
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        events
+    }
+
+    fn set_run_permission_snapshot_provider_options(
+        conn: &Connection,
+        run_id: &str,
+        now: &str,
+    ) {
+        let snapshot = json!({
+            "provider": "codex",
+            "modelSelection": {
+                "provider": "codex",
+                "instanceId": "codex",
+                "model": "gpt-5-codex"
+            },
+            "runtimeMode": "approval-required",
+            "interactionMode": "default",
+            "worktreeMode": "local",
+            "allowedCapabilities": ["send-turn"],
+            "createdAt": now,
+            "providerOptions": {"codex": {"apiKey": "do-not-stream"}}
+        });
+        conn.execute(
+            "UPDATE automation_runs SET permission_snapshot_json = ?2 WHERE run_id = ?1",
+            params![run_id, snapshot.to_string()],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn definition_lifecycle_publishes_upstream_stream_events() {
         let conn = test_conn();
@@ -3010,6 +3087,240 @@ mod tests {
         assert_eq!(
             event,
             json!({"type": "definition-deleted", "automationId": created_id})
+        );
+    }
+
+    #[test]
+    fn run_stream_sanitizer_strips_permission_provider_options() {
+        let run = json!({
+            "id": "run-sanitize-options",
+            "automationId": "auto-sanitize-options",
+            "projectId": "project-1",
+            "permissionSnapshot": {
+                "provider": "codex",
+                "runtimeMode": "approval-required",
+                "providerOptions": {"codex": {"apiKey": "secret"}}
+            }
+        });
+        let sanitized = sanitize_run_for_stream(&run);
+        assert_eq!(
+            sanitized["permissionSnapshot"],
+            json!({"provider": "codex", "runtimeMode": "approval-required"})
+        );
+        assert_eq!(
+            run["permissionSnapshot"]["providerOptions"]["codex"]["apiKey"],
+            json!("secret")
+        );
+
+        let mut receiver = subscribe_events();
+        publish_run_upserted(&run);
+        let event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("run-upserted")
+                && event["run"]["id"] == json!("run-sanitize-options")
+        });
+        assert_eq!(event, json!({"type": "run-upserted", "run": sanitized}));
+        assert!(
+            event["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn run_now_publishes_claimed_run_upserted_after_durable_claim() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-run-publish", "standalone", None);
+        let mut receiver = subscribe_events();
+
+        let result = run_now_on(&conn, "auto-run-publish", now).unwrap();
+        let run = result["run"].clone();
+        let run_id = run["id"].as_str().unwrap().to_string();
+        assert_eq!(load_run(&conn, &run_id).unwrap(), run);
+
+        let event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("run-upserted") && event["run"]["id"] == json!(run_id)
+        });
+        assert_eq!(event, json!({"type": "run-upserted", "run": run}));
+        assert!(
+            event["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+        let duplicate = drain_matching_events(&mut receiver, |event| {
+            event["type"] == json!("run-upserted") && event["run"]["id"] == json!(run_id)
+        });
+        assert!(duplicate.is_empty());
+    }
+
+    #[test]
+    fn run_now_rollback_publishes_no_run_upserted() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-run-reject-publish", "standalone", None);
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET max_iterations = 0, iteration_count = 0, \
+                 updated_at = '2026-06-16T09:00:00.000Z' \
+             WHERE automation_id = 'auto-run-reject-publish'",
+            [],
+        )
+        .unwrap();
+        let mut receiver = subscribe_events();
+
+        let error = run_now_on(&conn, "auto-run-reject-publish", now).unwrap_err();
+        assert_eq!(
+            error.0,
+            "Automation run capacity or iteration limit was reached."
+        );
+        let events = drain_matching_events(&mut receiver, |event| {
+            event["type"] == json!("run-upserted")
+                && event["run"]["automationId"] == json!("auto-run-reject-publish")
+        });
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn cancel_run_publishes_run_upserted_after_durable_write() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-cancel-publish", "standalone", None);
+        insert_active_run(
+            &conn,
+            "run-cancel-publish",
+            "auto-cancel-publish",
+            None,
+            "running",
+            "manual",
+            now,
+        );
+        set_run_permission_snapshot_provider_options(&conn, "run-cancel-publish", now);
+        let mut receiver = subscribe_events();
+
+        let run = cancel_run_on(&conn, "run-cancel-publish", now).unwrap();
+        assert_eq!(run["status"], json!("cancelled"));
+        assert_eq!(run["finishedAt"], json!(now));
+        assert_eq!(run["result"], cancelled_run_result());
+        assert_eq!(
+            run["permissionSnapshot"]["providerOptions"]["codex"]["apiKey"],
+            json!("do-not-stream")
+        );
+        assert_eq!(load_run(&conn, "run-cancel-publish").unwrap(), run);
+
+        let event = next_event_matching(&mut receiver, |event| {
+            event["type"] == json!("run-upserted")
+                && event["run"]["id"] == json!("run-cancel-publish")
+        });
+        assert_eq!(
+            event,
+            json!({"type": "run-upserted", "run": sanitize_run_for_stream(&run)})
+        );
+        assert!(
+            event["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+        assert_eq!(
+            event["run"]["permissionSnapshot"]["provider"],
+            json!("codex")
+        );
+        let duplicate = drain_matching_events(&mut receiver, |event| {
+            event["type"] == json!("run-upserted")
+                && event["run"]["id"] == json!("run-cancel-publish")
+        });
+        assert!(duplicate.is_empty());
+    }
+
+    #[test]
+    fn cancel_run_write_failure_publishes_no_run_upserted() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_active_run(
+            &conn,
+            "run-cancel-readonly",
+            "auto-cancel-readonly",
+            None,
+            "running",
+            "manual",
+            now,
+        );
+        conn.execute_batch("PRAGMA query_only = ON").unwrap();
+        let mut receiver = subscribe_events();
+
+        let error = cancel_run_on(&conn, "run-cancel-readonly", now).unwrap_err();
+        assert_eq!(error.0, "Failed to cancel automation run.");
+        let events = drain_matching_events(&mut receiver, |event| {
+            event["type"] == json!("run-upserted")
+                && event["run"]["id"] == json!("run-cancel-readonly")
+        });
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn delete_publishes_active_run_cancellations_before_definition_deleted() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-delete-publish", "standalone", None);
+        insert_active_run(
+            &conn,
+            "run-delete-active",
+            "auto-delete-publish",
+            None,
+            "running",
+            "manual",
+            now,
+        );
+        set_run_permission_snapshot_provider_options(&conn, "run-delete-active", now);
+        insert_active_run(
+            &conn,
+            "run-delete-done",
+            "auto-delete-publish",
+            None,
+            "succeeded",
+            "manual",
+            now,
+        );
+        let mut receiver = subscribe_events();
+
+        let deleted = delete_on(&conn, "auto-delete-publish", now).unwrap();
+        assert_eq!(deleted, json!({}));
+        assert_eq!(
+            load_definition(&conn, "auto-delete-publish").unwrap()["archivedAt"],
+            json!(now)
+        );
+        let stored = load_run(&conn, "run-delete-active").unwrap();
+        assert_eq!(stored["status"], json!("cancelled"));
+        assert_eq!(stored["result"], cancelled_run_result());
+        assert_eq!(
+            stored["permissionSnapshot"]["providerOptions"]["codex"]["apiKey"],
+            json!("do-not-stream")
+        );
+        let untouched = load_run(&conn, "run-delete-done").unwrap();
+        assert_eq!(untouched["status"], json!("succeeded"));
+        assert_eq!(untouched["result"], Value::Null);
+
+        let events = drain_matching_events(&mut receiver, |event| {
+            (event["type"] == json!("run-upserted")
+                && (event["run"]["id"] == json!("run-delete-active")
+                    || event["run"]["id"] == json!("run-delete-done")))
+                || (event["type"] == json!("definition-deleted")
+                    && event["automationId"] == json!("auto-delete-publish"))
+        });
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], json!("run-upserted"));
+        assert_eq!(events[0]["run"]["id"], json!("run-delete-active"));
+        assert_eq!(
+            events[0],
+            json!({"type": "run-upserted", "run": sanitize_run_for_stream(&stored)})
+        );
+        assert!(
+            events[0]["run"]["permissionSnapshot"]
+                .get("providerOptions")
+                .is_none()
+        );
+        assert_eq!(
+            events[1],
+            json!({"type": "definition-deleted", "automationId": "auto-delete-publish"})
         );
     }
 }

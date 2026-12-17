@@ -845,25 +845,42 @@ fn automation_definition_visible(
     true
 }
 
-/// True when a refreshed snapshot differs from the previous one only in
-/// definitions whose changes were already forwarded as lifecycle events.
-fn automation_snapshot_diff_is_pending_definitions(
+fn automation_run_visible(
+    run: &serde_json::Value,
+    project_id: Option<&str>,
+    visible_definition_ids: &std::collections::HashSet<String>,
+) -> bool {
+    if let Some(project_id) = project_id
+        && run
+            .get("projectId")
+            .and_then(serde_json::Value::as_str)
+            != Some(project_id)
+    {
+        return false;
+    }
+    run.get("automationId")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|automation_id| visible_definition_ids.contains(automation_id))
+}
+
+/// True when a refreshed snapshot differs from the previous one only
+/// in definitions/runs whose changes were already forwarded as lifecycle events.
+fn automation_snapshot_diff_is_pending_updates(
     previous: Option<&serde_json::Value>,
     current: &serde_json::Value,
     pending_definition_ids: &std::collections::HashSet<String>,
+    pending_run_ids: &std::collections::HashSet<String>,
 ) -> bool {
     let Some(previous) = previous else {
         return false;
     };
-    if pending_definition_ids.is_empty() {
+    if pending_definition_ids.is_empty() && pending_run_ids.is_empty() {
         return false;
     }
     let (Some(previous), Some(current)) = (previous.as_object(), current.as_object()) else {
         return false;
     };
-    if previous.get("runs") != current.get("runs")
-        || previous.get("memories") != current.get("memories")
-    {
+    if previous.get("memories") != current.get("memories") {
         return false;
     }
     let visible_definitions = |snapshot: &serde_json::Map<String, serde_json::Value>| {
@@ -881,12 +898,47 @@ fn automation_snapshot_diff_is_pending_definitions(
                 .collect::<Vec<_>>(),
         )
     };
-    let (Some(previous), Some(current)) =
+    let visible_runs = |snapshot: &serde_json::Map<String, serde_json::Value>| {
+        let runs = snapshot.get("runs")?.as_array()?;
+        Some(
+            runs.iter()
+                .filter(|run| {
+                    run.get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|id| !pending_run_ids.contains(id))
+                })
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (Some(previous_definitions), Some(current_definitions)) =
         (visible_definitions(previous), visible_definitions(current))
     else {
         return false;
     };
-    previous == current
+    if previous_definitions != current_definitions {
+        return false;
+    }
+    let (Some(previous_runs), Some(current_runs)) =
+        (visible_runs(previous), visible_runs(current))
+    else {
+        return false;
+    };
+    previous_runs == current_runs
+}
+
+#[allow(dead_code)]
+fn automation_snapshot_diff_is_pending_definitions(
+    previous: Option<&serde_json::Value>,
+    current: &serde_json::Value,
+    pending_definition_ids: &std::collections::HashSet<String>,
+) -> bool {
+    automation_snapshot_diff_is_pending_updates(
+        previous,
+        current,
+        pending_definition_ids,
+        &std::collections::HashSet::new(),
+    )
 }
 
 type AutoGateDownloadJob =
@@ -1947,6 +1999,8 @@ async fn intercept_todo(
                 std::collections::HashSet::new();
             let mut pending_ids: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
+            let mut pending_run_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
 
             loop {
                 match crate::automation::snapshot_event(project_id.as_deref(), include_archived) {
@@ -2030,6 +2084,35 @@ async fn intercept_todo(
                                             }
                                         }
                                     }
+                                    Some("run-upserted") => {
+                                        if let Some(run) = event.get("run") {
+                                            forward = automation_run_visible(
+                                                run,
+                                                project_id.as_deref(),
+                                                &visible_ids,
+                                            );
+                                            if forward {
+                                                if let Some(id) = run
+                                                    .get("id")
+                                                    .and_then(serde_json::Value::as_str)
+                                                {
+                                                    let already_in_snapshot = last_snapshot
+                                                        .as_ref()
+                                                        .and_then(|snapshot| snapshot.get("runs"))
+                                                        .and_then(serde_json::Value::as_array)
+                                                        .and_then(|runs| {
+                                                            runs.iter().find(|candidate| {
+                                                                candidate.get("id") == run.get("id")
+                                                            })
+                                                        })
+                                                        .is_some_and(|candidate| candidate == run);
+                                                    if !already_in_snapshot {
+                                                        pending_run_ids.insert(id.to_string());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     _ => {}
                                 }
                                 if forward && !send_event(&tx, &rid, &event) {
@@ -2044,6 +2127,7 @@ async fn intercept_todo(
                                     last_snapshot = Some(snapshot.clone());
                                     visible_ids = automation_visible_definition_ids(&snapshot);
                                     pending_ids.clear();
+                                    pending_run_ids.clear();
                                     if !send_event(&tx, &rid, &snapshot) {
                                         return;
                                     }
@@ -2058,10 +2142,11 @@ async fn intercept_todo(
                             include_archived,
                         ) {
                             if last_snapshot.as_ref() != Some(&snapshot) {
-                                if automation_snapshot_diff_is_pending_definitions(
+                                if automation_snapshot_diff_is_pending_updates(
                                     last_snapshot.as_ref(),
                                     &snapshot,
                                     &pending_ids,
+                                    &pending_run_ids,
                                 ) {
                                     last_snapshot = Some(snapshot);
                                 } else {
@@ -2073,6 +2158,7 @@ async fn intercept_todo(
                                     }
                                 }
                                 pending_ids.clear();
+                                pending_run_ids.clear();
                             }
                         }
                     }
@@ -3569,6 +3655,94 @@ mod admission_tests {
             &archived,
             Some("project-1"),
             true
+        ));
+    }
+
+    #[test]
+    fn automation_run_visibility_follows_definition_scope() {
+        let visible_ids: std::collections::HashSet<String> =
+            ["a".to_string()].into_iter().collect();
+        let run = serde_json::json!({
+            "id": "run-1",
+            "automationId": "a",
+            "projectId": "project-1",
+        });
+        assert!(super::automation_run_visible(
+            &run,
+            Some("project-1"),
+            &visible_ids
+        ));
+        assert!(super::automation_run_visible(&run, None, &visible_ids));
+        assert!(!super::automation_run_visible(
+            &run,
+            Some("project-2"),
+            &visible_ids
+        ));
+        let out_of_scope = serde_json::json!({
+            "id": "run-2",
+            "automationId": "b",
+            "projectId": "project-1",
+        });
+        assert!(!super::automation_run_visible(
+            &out_of_scope,
+            Some("project-1"),
+            &visible_ids
+        ));
+    }
+
+    #[test]
+    fn automation_snapshot_diff_recognizes_forwarded_run_events() {
+        let previous = automation_snapshot(
+            vec![test_definition("a", "t1")],
+            vec![serde_json::json!({"id": "run-1", "status": "pending"})],
+        );
+        let updated = automation_snapshot(
+            vec![test_definition("a", "t1")],
+            vec![serde_json::json!({"id": "run-1", "status": "cancelled"})],
+        );
+        let pending_definitions: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let pending_runs: std::collections::HashSet<String> =
+            ["run-1".to_string()].into_iter().collect();
+        assert!(super::automation_snapshot_diff_is_pending_updates(
+            Some(&previous),
+            &updated,
+            &pending_definitions,
+            &pending_runs,
+        ));
+
+        let with_other_run = automation_snapshot(
+            vec![test_definition("a", "t1")],
+            vec![
+                serde_json::json!({"id": "run-1", "status": "cancelled"}),
+                serde_json::json!({"id": "run-2", "status": "pending"}),
+            ],
+        );
+        assert!(!super::automation_snapshot_diff_is_pending_updates(
+            Some(&previous),
+            &with_other_run,
+            &pending_definitions,
+            &pending_runs,
+        ));
+
+        let with_definition_change = automation_snapshot(
+            vec![test_definition("a", "t2")],
+            vec![serde_json::json!({"id": "run-1", "status": "cancelled"})],
+        );
+        assert!(!super::automation_snapshot_diff_is_pending_updates(
+            Some(&previous),
+            &with_definition_change,
+            &pending_definitions,
+            &pending_runs,
+        ));
+
+        let no_pending_runs: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        assert!(!super::automation_snapshot_diff_is_pending_updates(
+            Some(&previous),
+            &updated,
+            &pending_definitions,
+            &no_pending_runs,
         ));
     }
 }
