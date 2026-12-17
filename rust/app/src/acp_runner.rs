@@ -6206,6 +6206,207 @@ fn acp_session_cost_usd(
     None
 }
 
+/// Upstream `nonNegativeInteger`: accept only finite non-negative JS numbers
+/// and floor them into an integer token count.
+fn js_non_negative_integer(value: Option<&Value>) -> Option<i64> {
+    let number = value?.as_f64()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    Some(number.floor() as i64)
+}
+
+/// Latest context occupancy snapshot for one live ACP session, rebuilt from the
+/// persisted `usage_update` runtime event(s). Upstream keeps this on the live
+/// session context (`latestContextUsage`) and resets it with the process, so
+/// the lookup is scoped by native session id and lifecycle generation.
+fn acp_latest_context_usage(
+    conn: &Connection,
+    thread_id: &str,
+    session_id: &str,
+    lifecycle_generation: Option<&str>,
+) -> Option<Value> {
+    if session_id.is_empty() {
+        return None;
+    }
+    let generation = lifecycle_generation.filter(|generation| !generation.is_empty());
+    let mut statement = conn
+        .prepare(
+            "SELECT payload_json FROM orchestration_events \
+             WHERE aggregate_kind = 'thread' AND stream_id = ?1 \
+               AND event_type = 'thread.token-usage.updated' \
+               AND json_extract(payload_json, '$.raw.payload.sessionId') = ?2 \
+               AND json_extract(payload_json, '$.raw.payload.update.sessionUpdate') = 'usage_update' \
+               AND ((?3 IS NULL AND json_extract(payload_json, '$.lifecycleGeneration') IS NULL) \
+                    OR json_extract(payload_json, '$.lifecycleGeneration') = ?3) \
+             ORDER BY sequence DESC",
+        )
+        .ok()?;
+    let rows = statement
+        .query_map(params![thread_id, session_id, generation], |row| {
+            row.get::<_, String>(0)
+        })
+        .ok()?;
+    for raw in rows.flatten() {
+        let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(usage) = payload.get("usage").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(used_tokens) = usage.get("usedTokens").filter(|value| {
+            value
+                .as_f64()
+                .is_some_and(|number| number.is_finite() && number >= 0.0)
+        }) else {
+            continue;
+        };
+        let mut context = serde_json::Map::new();
+        context.insert("usedTokens".to_string(), used_tokens.clone());
+        for key in ["usedPercent", "maxTokens", "compactsAutomatically"] {
+            if let Some(value) = usage.get(key).filter(|value| !value.is_null()) {
+                context.insert(key.to_string(), value.clone());
+            }
+        }
+        return Some(Value::Object(context));
+    }
+    None
+}
+
+/// Upstream `cursorPromptUsageSnapshot`: ACP's final PromptResponse usage is a
+/// cumulative session counter. It becomes a token usage snapshot for Profile
+/// while preserving the latest live context occupancy when Cursor has reported
+/// one through `usage_update`.
+fn acp_prompt_usage_snapshot(usage: &Value, context_usage: Option<&Value>) -> Option<Value> {
+    let object = usage.as_object()?;
+    let total_processed_tokens = js_non_negative_integer(object.get("totalTokens"))?;
+    let mut snapshot = serde_json::Map::new();
+    if let Some(context) = context_usage.and_then(Value::as_object) {
+        for (key, value) in context {
+            snapshot.insert(key.clone(), value.clone());
+        }
+    } else {
+        snapshot.insert("usedTokens".to_string(), json!(0));
+    }
+    snapshot.insert(
+        "totalProcessedTokens".to_string(),
+        json!(total_processed_tokens),
+    );
+    for (source, target) in [
+        ("inputTokens", "inputTokens"),
+        ("outputTokens", "outputTokens"),
+        ("thoughtTokens", "reasoningOutputTokens"),
+        ("cachedReadTokens", "cachedInputTokens"),
+        ("cachedWriteTokens", "cacheCreationInputTokens"),
+    ] {
+        if let Some(value) = js_non_negative_integer(object.get(source)) {
+            snapshot.insert(target.to_string(), json!(value));
+        }
+    }
+    Some(Value::Object(snapshot))
+}
+
+fn js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+/// Upstream ACP `turn.completed` usage payload: every ACP adapter preserves
+/// the raw PromptResponse `usage` object when truthy, Antigravity additionally
+/// derives `modelUsage`, and all adapters carry the cumulative session cost.
+fn acp_turn_completed_usage(
+    prompt_response_usage: &Value,
+    prompt_model_usage: Option<&Value>,
+    session_cost_usd: Option<f64>,
+) -> Option<Value> {
+    let include_usage = js_truthy(prompt_response_usage);
+    if !include_usage && prompt_model_usage.is_none() && session_cost_usd.is_none() {
+        return None;
+    }
+    let mut usage = serde_json::Map::new();
+    if include_usage {
+        usage.insert("usage".to_string(), prompt_response_usage.clone());
+    }
+    if let Some(model_usage) = prompt_model_usage {
+        usage.insert("modelUsage".to_string(), model_usage.clone());
+    }
+    if let Some(cost) = session_cost_usd {
+        usage.insert("cumulativeCostUsd".to_string(), json!(cost));
+    }
+    Some(Value::Object(usage))
+}
+
+/// Upstream Cursor `onSuccess` metric: a valid PromptResponse usage produces a
+/// `thread.token-usage.updated` runtime event and, when projectable, a
+/// `context-window.updated` activity. Non-Cursor ACP adapters deliberately do
+/// not synthesize a token snapshot from cumulative prompt usage.
+fn apply_acp_prompt_usage_snapshot(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    provider: &str,
+    session_id: &str,
+    lifecycle_generation: Option<&str>,
+    result: &Value,
+    context_usage: Option<&Value>,
+) -> Result<bool, WsErr> {
+    if provider != "cursor" {
+        return Ok(false);
+    }
+    let Some(usage) = result.get("usage") else {
+        return Ok(false);
+    };
+    let Some(snapshot) = acp_prompt_usage_snapshot(usage, context_usage) else {
+        return Ok(false);
+    };
+    let provider_thread_id = (!session_id.is_empty()).then_some(session_id);
+    let usage_session = usage_session_id(provider, provider_thread_id, lifecycle_generation);
+    let _ = match append_context_window_updated(
+        conn,
+        thread_id,
+        turn_id,
+        provider,
+        &snapshot,
+        usage_session.as_deref(),
+    ) {
+        Ok(changed) => changed,
+        Err(error) => {
+            eprintln!("acp_runner: prompt usage activity failed: {}", error.0);
+            true
+        }
+    };
+    let mut payload = json!({
+        "threadId": thread_id,
+        "turnId": turn_id,
+        "usage": snapshot,
+        "raw": {
+            "source": "acp.jsonrpc",
+            "method": "session/update",
+            "payload": result,
+        },
+    });
+    if let Some(generation) = lifecycle_generation.filter(|generation| !generation.is_empty())
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert("lifecycleGeneration".to_string(), json!(generation));
+    }
+    if let Err(error) = append_event(
+        conn,
+        thread_id,
+        "thread.token-usage.updated",
+        &iso_now_ms(),
+        payload,
+    ) {
+        eprintln!("acp_runner: prompt usage event failed: {}", error.0);
+    }
+    Ok(true)
+}
+
 /// Project one ACP `usage_update` through the upstream context-window
 /// pipeline: normalize, stamp provider/session, keep consecutive identical
 /// activities deduped, and persist the raw usage payload (including any
@@ -7995,6 +8196,7 @@ fn run_turn(
     };
 
     let mut session_id_out = String::new();
+    let mut prompt_response_result = Value::Null;
     let mut prompt_response_usage = Value::Null;
     let mut devin_plan_file_path: Option<String> = if reused_session_id.is_some() {
         DEVIN_PLAN_PATHS
@@ -8655,6 +8857,7 @@ fn run_turn(
         for late in rpc.take_buffered_notifications() {
             let _ = route_late_acp_notification(&late);
         }
+        prompt_response_result = result.clone();
         prompt_response_usage = result.get("usage").cloned().unwrap_or(Value::Null);
         Ok(result
             .get("stopReason")
@@ -8737,26 +8940,34 @@ fn run_turn(
     };
     let session_cost_usd =
         acp_session_cost_usd(&conn, thread_id, &session_id_out, session_generation.as_deref());
-    let activity_usage = if captured_usage.is_some()
-        || prompt_model_usage.is_some()
-        || session_cost_usd.is_some()
-    {
-        let mut usage = serde_json::Map::new();
-        if let Some(captured) = captured_usage.clone() {
-            usage.insert("usage".to_string(), captured);
-        }
-        if let Some(model_usage) = prompt_model_usage.clone() {
-            usage.insert("modelUsage".to_string(), model_usage);
-        }
-        if let Some(cost) = session_cost_usd {
-            usage.insert("cumulativeCostUsd".to_string(), json!(cost));
-        }
-        Some(Value::Object(usage))
-    } else {
-        None
-    };
+    let activity_usage = acp_turn_completed_usage(
+        &prompt_response_usage,
+        prompt_model_usage.as_ref(),
+        session_cost_usd,
+    );
     match result {
         Ok(reason) => {
+            if provider == "cursor" {
+                let context_usage = acp_latest_context_usage(
+                    &conn,
+                    thread_id,
+                    &session_id_out,
+                    session_generation.as_deref(),
+                )
+                .or_else(|| captured_usage.clone());
+                if let Err(error) = apply_acp_prompt_usage_snapshot(
+                    &conn,
+                    thread_id,
+                    &turn_id,
+                    provider,
+                    &session_id_out,
+                    session_generation.as_deref(),
+                    &prompt_response_result,
+                    context_usage.as_ref(),
+                ) {
+                    eprintln!("acp_runner: prompt usage snapshot failed: {}", error.0);
+                }
+            }
             let interrupted = cancelled_flag || reason == "cancelled";
             let state = if interrupted {
                 "interrupted"
@@ -11813,5 +12024,344 @@ mod tests {
         assert_eq!(payload["provider"], json!("cursor"));
         assert_eq!(payload["cumulativeCostUsd"], json!(0.45));
         assert!(payload.get("totalCostUsd").is_none());
+    }
+
+    #[test]
+    fn cursor_prompt_usage_snapshot_matches_upstream_contract() {
+        assert_eq!(
+            acp_prompt_usage_snapshot(
+                &json!({
+                    "totalTokens": 1_234.9,
+                    "inputTokens": 900.2,
+                    "outputTokens": 200.8,
+                    "thoughtTokens": 100.4,
+                    "cachedReadTokens": 30.6,
+                    "cachedWriteTokens": 3.2,
+                }),
+                None,
+            ),
+            Some(json!({
+                "usedTokens": 0,
+                "totalProcessedTokens": 1_234,
+                "inputTokens": 900,
+                "outputTokens": 200,
+                "reasoningOutputTokens": 100,
+                "cachedInputTokens": 30,
+                "cacheCreationInputTokens": 3,
+            }))
+        );
+
+        assert_eq!(acp_prompt_usage_snapshot(&Value::Null, None), None);
+        assert_eq!(acp_prompt_usage_snapshot(&json!({}), None), None);
+        assert_eq!(
+            acp_prompt_usage_snapshot(&json!({"totalTokens": -1}), None),
+            None
+        );
+        assert_eq!(
+            acp_prompt_usage_snapshot(&json!({"totalTokens": "10"}), None),
+            None
+        );
+        assert_eq!(
+            acp_prompt_usage_snapshot(
+                &json!({"totalTokens": 10, "inputTokens": -1, "outputTokens": 2}),
+                None,
+            ),
+            Some(json!({
+                "usedTokens": 0,
+                "totalProcessedTokens": 10,
+                "outputTokens": 2,
+            }))
+        );
+
+        let preserved = acp_prompt_usage_snapshot(
+            &json!({"totalTokens": 400, "inputTokens": 350, "outputTokens": 50}),
+            Some(&json!({
+                "usedTokens": 32_000,
+                "usedPercent": 12.5,
+                "maxTokens": 256_000,
+                "compactsAutomatically": true,
+            })),
+        )
+        .unwrap();
+        assert_eq!(preserved["usedTokens"], json!(32_000));
+        assert_eq!(preserved["usedPercent"], json!(12.5));
+        assert_eq!(preserved["maxTokens"], json!(256_000));
+        assert_eq!(preserved["compactsAutomatically"], json!(true));
+        assert_eq!(preserved["totalProcessedTokens"], json!(400));
+        assert_eq!(preserved["inputTokens"], json!(350));
+        assert_eq!(preserved["outputTokens"], json!(50));
+    }
+
+    #[test]
+    fn acp_prompt_usage_snapshot_persists_cursor_token_usage_event_and_activity() {
+        let conn = assistant_completion_test_conn();
+        let live = json!({
+            "sessionUpdate": "usage_update",
+            "size": 1_000,
+            "used": 400,
+        });
+        apply_acp_usage_update(
+            &conn,
+            "thread",
+            "turn-before",
+            "cursor",
+            "cursor-session",
+            Some("gen-prompt-usage"),
+            &live,
+            None,
+            true,
+        )
+        .unwrap();
+        TURN_USAGE.lock().unwrap().remove("turn-before");
+
+        let result = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "totalTokens": 900,
+                "inputTokens": 700,
+                "outputTokens": 150,
+                "thoughtTokens": 50,
+                "cachedReadTokens": 20,
+                "cachedWriteTokens": 5,
+            },
+        });
+        let context =
+            acp_latest_context_usage(&conn, "thread", "cursor-session", Some("gen-prompt-usage"))
+                .expect("latest live context usage");
+        assert_eq!(context["usedTokens"], json!(400));
+
+        assert!(
+            apply_acp_prompt_usage_snapshot(
+                &conn,
+                "thread",
+                "turn-prompt-usage",
+                "cursor",
+                "cursor-session",
+                Some("gen-prompt-usage"),
+                &result,
+                Some(&context),
+            )
+            .unwrap()
+        );
+
+        let rows = context_window_rows(&conn);
+        assert_eq!(rows.len(), 2);
+        let (turn_id, payload) = &rows[1];
+        assert_eq!(turn_id.as_deref(), Some("turn-prompt-usage"));
+        assert_eq!(payload["usedTokens"], json!(400));
+        assert!((payload["usedPercent"].as_f64().unwrap() - 40.0).abs() < 1e-9);
+        assert_eq!(payload["maxTokens"], json!(1_000));
+        assert_eq!(payload["compactsAutomatically"], json!(true));
+        assert_eq!(payload["totalProcessedTokens"], json!(900));
+        assert_eq!(payload["inputTokens"], json!(700));
+        assert_eq!(payload["outputTokens"], json!(150));
+        assert_eq!(payload["reasoningOutputTokens"], json!(50));
+        assert_eq!(payload["cachedInputTokens"], json!(20));
+        assert_eq!(payload["cacheCreationInputTokens"], json!(5));
+        assert_eq!(payload["provider"], json!("cursor"));
+        assert_eq!(payload["usageSessionId"], json!("cursor-session"));
+        assert!(payload.get("costAmount").is_none());
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 2);
+
+        let raw: String = conn
+            .query_row(
+                "SELECT payload_json FROM orchestration_events \
+                 WHERE event_type = 'thread.token-usage.updated' \
+                 ORDER BY sequence DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let event: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(event["usage"]["totalProcessedTokens"], json!(900));
+        assert_eq!(event["usage"]["usedTokens"], json!(400));
+        assert_eq!(event["lifecycleGeneration"], json!("gen-prompt-usage"));
+        assert_eq!(event["raw"]["source"], json!("acp.jsonrpc"));
+        assert_eq!(event["raw"]["method"], json!("session/update"));
+        assert_eq!(event["raw"]["payload"], result);
+
+        // The prompt-usage snapshot is not itself context occupancy; the live
+        // usage_update remains the latest context snapshot for this session.
+        let still_context =
+            acp_latest_context_usage(&conn, "thread", "cursor-session", Some("gen-prompt-usage"))
+                .unwrap();
+        assert_eq!(still_context["usedTokens"], json!(400));
+        assert!(still_context.get("totalProcessedTokens").is_none());
+        assert_eq!(
+            acp_latest_context_usage(&conn, "thread", "cursor-session", Some("gen-other")),
+            None
+        );
+
+        // Identical consecutive prompt snapshots keep the projected activity
+        // deduped while still journaling the runtime usage event upstream.
+        assert!(
+            apply_acp_prompt_usage_snapshot(
+                &conn,
+                "thread",
+                "turn-prompt-usage",
+                "cursor",
+                "cursor-session",
+                Some("gen-prompt-usage"),
+                &result,
+                Some(&context),
+            )
+            .unwrap()
+        );
+        assert_eq!(context_window_rows(&conn).len(), 2);
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 3);
+    }
+
+    #[test]
+    fn acp_prompt_usage_snapshot_ignores_malformed_and_non_cursor_usage() {
+        let conn = assistant_completion_test_conn();
+
+        let malformed = json!({"stopReason": "end_turn", "usage": {"totalTokens": -1}});
+        assert!(
+            !apply_acp_prompt_usage_snapshot(
+                &conn,
+                "thread",
+                "turn-malformed-usage",
+                "cursor",
+                "cursor-session",
+                Some("gen-malformed"),
+                &malformed,
+                None,
+            )
+            .unwrap()
+        );
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 0);
+        assert!(context_window_rows(&conn).is_empty());
+
+        let missing_usage = json!({"stopReason": "end_turn"});
+        assert!(
+            !apply_acp_prompt_usage_snapshot(
+                &conn,
+                "thread",
+                "turn-missing-usage",
+                "cursor",
+                "cursor-session",
+                Some("gen-malformed"),
+                &missing_usage,
+                None,
+            )
+            .unwrap()
+        );
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 0);
+
+        // Non-Cursor ACP adapters never synthesize a token snapshot from the
+        // cumulative PromptResponse usage.
+        let valid = json!({
+            "stopReason": "end_turn",
+            "usage": {"totalTokens": 10, "inputTokens": -1, "outputTokens": 2},
+        });
+        assert!(
+            !apply_acp_prompt_usage_snapshot(
+                &conn,
+                "thread",
+                "turn-devin-usage",
+                "devin",
+                "devin-session",
+                Some("gen-devin"),
+                &valid,
+                None,
+            )
+            .unwrap()
+        );
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 0);
+        assert!(context_window_rows(&conn).is_empty());
+
+        // A zero total still produces a runtime usage snapshot, but it has no
+        // projectable token signal unless live context occupancy is known.
+        let zero = json!({"stopReason": "end_turn", "usage": {"totalTokens": 0}});
+        assert!(
+            apply_acp_prompt_usage_snapshot(
+                &conn,
+                "thread",
+                "turn-zero-usage",
+                "cursor",
+                "cursor-session",
+                Some("gen-malformed"),
+                &zero,
+                None,
+            )
+            .unwrap()
+        );
+        assert_eq!(event_count(&conn, "thread.token-usage.updated"), 1);
+        assert!(context_window_rows(&conn).is_empty());
+        let raw: String = conn
+            .query_row(
+                "SELECT payload_json FROM orchestration_events \
+                 WHERE event_type = 'thread.token-usage.updated' \
+                 ORDER BY sequence DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let event: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            event["usage"],
+            json!({"usedTokens": 0, "totalProcessedTokens": 0})
+        );
+    }
+
+    #[test]
+    fn acp_turn_completed_usage_maps_prompt_response_fields() {
+        assert_eq!(acp_turn_completed_usage(&Value::Null, None, None), None);
+        assert_eq!(
+            acp_turn_completed_usage(&json!(0), None, None),
+            None
+        );
+        let usage = json!({
+            "totalTokens": 42,
+            "inputTokens": 30,
+            "outputTokens": 12,
+        });
+        assert_eq!(
+            acp_turn_completed_usage(&usage, None, Some(0.45)),
+            Some(json!({
+                "usage": usage,
+                "cumulativeCostUsd": 0.45,
+            }))
+        );
+        // JS object truthiness preserves a present but partial/malformed raw
+        // usage object on turn.completed even when it cannot be projected.
+        assert_eq!(
+            acp_turn_completed_usage(&json!({}), None, None),
+            Some(json!({"usage": {}}))
+        );
+        assert_eq!(
+            acp_turn_completed_usage(&json!({"totalTokens": -1}), None, None),
+            Some(json!({"usage": {"totalTokens": -1}}))
+        );
+        let model_usage = json!({"gemini": {"totalTokens": 54}});
+        assert_eq!(
+            acp_turn_completed_usage(&Value::Null, Some(&model_usage), None),
+            Some(json!({"modelUsage": model_usage}))
+        );
+
+        let conn = assistant_completion_test_conn();
+        let activity_usage =
+            acp_turn_completed_usage(&usage, None, Some(0.45)).unwrap();
+        crate::claude_runner::write_turn_completed_activity(
+            &conn,
+            "thread",
+            "turn-prompt-completed",
+            "completed",
+            "cursor",
+            Some(&activity_usage),
+            None,
+        );
+        let payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM projection_thread_activities \
+                 WHERE thread_id = 'thread' AND kind = 'turn.completed' \
+                 ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let payload: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["usage"], usage);
+        assert_eq!(payload["cumulativeCostUsd"], json!(0.45));
     }
 }
