@@ -104,13 +104,15 @@ fn retire_session(session: &Arc<Session>, delete_history: bool) {
             .history
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .reset();
     } else {
-        let history = session
-            .history
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let history = {
+            let mut history = session
+                .history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            history.to_string()
+        };
         let _ = persist_history_now(&session.thread_id, &session.terminal_id, history);
     }
 }
@@ -324,7 +326,7 @@ pub struct Session {
     child: Mutex<Option<Box<dyn portable_pty::Child + Send>>>,
     startup_input: Mutex<StartupInputGate>,
     pid: u32,
-    history: Mutex<String>,
+    history: Mutex<TerminalHistoryBuffer>,
     pending_history_control_sequence: Mutex<String>,
     status: Mutex<&'static str>,
     exit: Mutex<(Option<i64>, Option<i64>)>,
@@ -374,7 +376,11 @@ impl Session {
             child: Mutex::new(None),
             startup_input: Mutex::new(StartupInputGate::default()),
             pid: 0,
-            history: Mutex::new(initial_history.to_string()),
+            history: Mutex::new(TerminalHistoryBuffer::from_string(
+                initial_history,
+                HISTORY_LINE_MAX,
+                HISTORY_MAX,
+            )),
             pending_history_control_sequence: Mutex::new(String::new()),
             status: Mutex::new("error"),
             exit: Mutex::new((None, None)),
@@ -402,13 +408,17 @@ impl Session {
         let _output_guard = self.output_batch.0.lock().unwrap_or_else(|e| e.into_inner());
         let status = *self.status.lock().unwrap_or_else(|e| e.into_inner());
         let (code, signal) = *self.exit.lock().unwrap_or_else(|e| e.into_inner());
+        let history = {
+            let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+            history.to_string()
+        };
         json!({
             "threadId": self.thread_id,
             "terminalId": self.terminal_id,
             "cwd": self.cwd.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             "status": status,
             "pid": if matches!(status, "exited" | "error") { Value::Null } else { json!(self.pid) },
-            "history": self.history.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            "history": history,
             "outputSeq": self.output_seq.load(Ordering::Relaxed),
             "exitCode": code.map(Value::from).unwrap_or(Value::Null),
             "exitSignal": signal.map(Value::from).unwrap_or(Value::Null),
@@ -1321,6 +1331,83 @@ fn cap_history_by_limits(history: &str, max_lines: usize, max_bytes: usize) -> S
     cap_history_lines(&cap_history_bytes(history, max_bytes, 65_536), max_lines)
 }
 
+#[derive(Debug)]
+struct TerminalHistoryBuffer {
+    chunks: Vec<(String, usize)>,
+    total_bytes: usize,
+    cached: Option<String>,
+    max_lines: usize,
+    max_bytes: usize,
+}
+
+impl TerminalHistoryBuffer {
+    fn new(max_lines: usize, max_bytes: usize) -> Self {
+        Self {
+            chunks: Vec::new(),
+            total_bytes: 0,
+            cached: Some(String::new()),
+            max_lines,
+            max_bytes,
+        }
+    }
+
+    fn from_string(text: &str, max_lines: usize, max_bytes: usize) -> Self {
+        let mut buffer = Self::new(max_lines, max_bytes);
+        buffer.append(text);
+        buffer
+    }
+
+    fn append(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let bytes = chunk.len();
+        self.chunks.push((chunk.to_string(), bytes));
+        self.total_bytes += bytes;
+        self.cached = None;
+        while self.chunks.len() > 1 {
+            let front_bytes = self.chunks[0].1;
+            if self.total_bytes - front_bytes < self.max_bytes {
+                break;
+            }
+            self.total_bytes -= front_bytes;
+            self.chunks.remove(0);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.chunks.clear();
+        self.total_bytes = 0;
+        self.cached = Some(String::new());
+    }
+
+    fn to_string(&mut self) -> String {
+        if let Some(cached) = &self.cached {
+            return cached.clone();
+        }
+        let joined = if self.chunks.len() == 1 {
+            self.chunks[0].0.clone()
+        } else {
+            self.chunks
+                .iter()
+                .map(|(chunk, _)| chunk.as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        let capped = cap_history_by_limits(&joined, self.max_lines, self.max_bytes);
+        if capped.is_empty() {
+            self.chunks.clear();
+            self.total_bytes = 0;
+        } else {
+            let bytes = capped.len();
+            self.chunks = vec![(capped.clone(), bytes)];
+            self.total_bytes = bytes;
+        }
+        self.cached = Some(capped.clone());
+        capped
+    }
+}
+
 fn is_csi_final_byte(byte: u8) -> bool {
     (0x40..=0x7e).contains(&byte)
 }
@@ -1715,11 +1802,13 @@ fn write_terminal_history_file(path: &PathBuf, history: &str) -> Result<(), Stri
 }
 
 fn write_pending_history(key: &TerminalHistoryKey, session: &Session) {
-    let history = session
-        .history
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let history = {
+        let mut history = session
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        history.to_string()
+    };
     if let Err(error) = write_terminal_history_file(&terminal_history_path(&key.0, &key.1), &history)
     {
         eprintln!(
@@ -1983,11 +2072,11 @@ fn append_output_history(session: &Arc<Session>, data: &str) {
     if sanitized.visible_text.is_empty() {
         return;
     }
-    let mut history = session.history.lock().unwrap_or_else(|e| e.into_inner());
-    history.push_str(&sanitized.visible_text);
-    let capped = cap_history_by_limits(&history, HISTORY_LINE_MAX, HISTORY_MAX);
-    *history = capped;
-    drop(history);
+    session
+        .history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .append(&sanitized.visible_text);
     queue_history_persist(session);
 }
 
@@ -2267,7 +2356,11 @@ fn spawn(
             pending: Vec::new(),
         }),
         pid,
-        history: Mutex::new(initial_history.to_string()),
+        history: Mutex::new(TerminalHistoryBuffer::from_string(
+            initial_history,
+            HISTORY_LINE_MAX,
+            HISTORY_MAX,
+        )),
         pending_history_control_sequence: Mutex::new(String::new()),
         status: Mutex::new("running"),
         exit: Mutex::new((None, None)),
@@ -2685,7 +2778,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .history
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clear();
+                .reset();
             *session
                 .pending_history_control_sequence
                 .lock()
@@ -2887,6 +2980,76 @@ mod tests {
         let capped = cap_history_by_limits(&frame.repeat(1_000), 10, 64_000);
         assert!(capped.len() <= 64_000);
         assert!(capped.split('\n').filter(|line| !line.is_empty()).count() <= 10);
+    }
+
+    fn eager_cap_history(chunks: &[String], max_lines: usize, max_bytes: usize) -> String {
+        let mut history = String::new();
+        for chunk in chunks {
+            history.push_str(chunk);
+            history = cap_history_by_limits(&history, max_lines, max_bytes);
+        }
+        history
+    }
+
+    #[test]
+    fn terminal_history_buffer_matches_eager_capping_upstream() {
+        let line_chunks: Vec<String> = (0..400).map(|index| format!("line-{index}\n")).collect();
+        let mut buffer = TerminalHistoryBuffer::new(50, HISTORY_MAX);
+        for chunk in &line_chunks {
+            buffer.append(chunk);
+        }
+        assert_eq!(buffer.to_string(), eager_cap_history(&line_chunks, 50, HISTORY_MAX));
+
+        let redraw_chunks: Vec<String> = (0..500)
+            .map(|_| format!("\u{1b}[H\u{1b}[2K{}", "x".repeat(200)))
+            .collect();
+        let mut buffer = TerminalHistoryBuffer::new(5_000, 16_384);
+        for chunk in &redraw_chunks {
+            buffer.append(chunk);
+        }
+        let result = buffer.to_string();
+        assert_eq!(result, eager_cap_history(&redraw_chunks, 5_000, 16_384));
+        assert!(result.len() <= 16_384);
+
+        let mut mixed_chunks = Vec::new();
+        for index in 0..300 {
+            let width = 10 + (index % 7) * 40;
+            mixed_chunks.push(format!(
+                "{}{}",
+                "=".repeat(width),
+                if index % 3 == 0 { "\n" } else { "" }
+            ));
+        }
+        let mut buffer = TerminalHistoryBuffer::new(30, 4_096);
+        for chunk in &mixed_chunks {
+            buffer.append(chunk);
+        }
+        assert_eq!(buffer.to_string(), eager_cap_history(&mixed_chunks, 30, 4_096));
+    }
+
+    #[test]
+    fn terminal_history_buffer_unicode_and_interleaved_reads_match_upstream() {
+        let emoji_chunks = vec!["🙂".to_string(); 1_000];
+        let mut buffer = TerminalHistoryBuffer::new(5_000, 401);
+        for chunk in &emoji_chunks {
+            buffer.append(chunk);
+        }
+        let result = buffer.to_string();
+        assert!(!result.contains('\u{fffd}'));
+        assert_eq!(result, eager_cap_history(&emoji_chunks, 5_000, 401));
+
+        let chunks: Vec<String> = (0..200)
+            .map(|index| format!("row {index} {}\n", "#".repeat(60)))
+            .collect();
+        let mut interleaved = TerminalHistoryBuffer::new(40, 8_192);
+        let mut read_once = TerminalHistoryBuffer::new(40, 8_192);
+        for chunk in &chunks {
+            interleaved.append(chunk);
+            let _ = interleaved.to_string();
+            read_once.append(chunk);
+        }
+        assert_eq!(interleaved.to_string(), read_once.to_string());
+        assert_eq!(read_once.to_string(), eager_cap_history(&chunks, 40, 8_192));
     }
 
     #[test]
