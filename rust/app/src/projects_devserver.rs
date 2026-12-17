@@ -27,7 +27,9 @@ fn err(msg: impl Into<String>) -> WsErr {
 struct DevServer {
     command: String,
     cwd: String,
-    pid: u32,
+    /// Upstream `ProjectDevServer.pid` is `NullOr(PositiveInt)`: a missing PTY
+    /// pid stays null instead of being coerced to 0.
+    pid: Option<u32>,
     started_at: String,
 }
 
@@ -54,11 +56,12 @@ fn parse_dev_server_project_id(thread_id: &str) -> Option<&str> {
 }
 
 fn close_dev_server_terminal(project_id: &str) {
+    // Upstream closes the whole synthetic thread (no terminalId) so a replaced
+    // or stopped run cannot leave another session behind on `dev-server:<id>`.
     let _ = crate::terminal::handle(
         "terminal.close",
         &json!({
             "threadId": dev_server_thread_id(project_id),
-            "terminalId": DEV_SERVER_TERMINAL_ID,
             "deleteHistory": true,
         }),
     );
@@ -102,6 +105,16 @@ fn ensure_terminal_reaper() {
             }
         });
     });
+}
+
+/// Upstream `snapshot.pid` is nullable; keep `null` null and never publish the
+/// sentinel `0` as a real process id.
+fn snapshot_pid(snapshot: &Value) -> Option<u32> {
+    snapshot
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
 }
 
 fn server_json(project_id: &str, s: &DevServer) -> Value {
@@ -215,7 +228,7 @@ pub fn run_dev_server(payload: &Value) -> Result<Value, WsErr> {
         }),
     )?;
 
-    let pid = snapshot.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let pid = snapshot_pid(&snapshot);
     let server = DevServer {
         command,
         cwd: cwd_raw.to_string(),
@@ -349,15 +362,16 @@ fn workspace_root_within(candidate: &str, ancestor: &str) -> bool {
 
 /// Upstream `localServerMatchesRun`: a detected listener belongs to a tracked
 /// run when its pid (or parent pid) is the run pid, or its resolved cwd sits
-/// inside the run cwd.
+/// inside the run cwd. A run without a PTY pid falls back to cwd containment
+/// only, matching the nullable upstream descriptor.
 pub(crate) fn local_server_matches_run(
     server_pid: u32,
     server_ppid: Option<u32>,
     server_cwd: Option<&str>,
-    run_pid: u32,
+    run_pid: Option<u32>,
     run_cwd: &str,
 ) -> bool {
-    if server_pid == run_pid || server_ppid == Some(run_pid) {
+    if run_pid.is_some_and(|run_pid| server_pid == run_pid || server_ppid == Some(run_pid)) {
         return true;
     }
     match server_cwd.map(str::trim).filter(|cwd| !cwd.is_empty()) {
@@ -507,11 +521,8 @@ pub async fn poll_watch(
 }
 
 fn iso_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    crate::projects_fileops::iso8601(secs)
+    // Upstream uses `new Date().toISOString()` — millisecond precision.
+    crate::todo::iso_now_ms()
 }
 
 #[cfg(test)]
@@ -532,6 +543,25 @@ mod tests {
     #[cfg(not(windows))]
     const ECHO_MARKER: &str = "echo devserver-$((40 + 2))";
     const MARKER_OUTPUT: &str = "devserver-42";
+
+    /// `YYYY-MM-DDTHH:MM:SS.mmmZ` — upstream `Date#toISOString` shape.
+    fn is_millisecond_iso(value: &str) -> bool {
+        let bytes = value.as_bytes();
+        bytes.len() == 24
+            && bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[10] == b'T'
+            && bytes[13] == b':'
+            && bytes[16] == b':'
+            && bytes[19] == b'.'
+            && bytes[23] == b'Z'
+            && bytes
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| {
+                    matches!(index, 4 | 7 | 10 | 13 | 16 | 19 | 23) || byte.is_ascii_digit()
+                })
+    }
 
     fn unique_project_id(prefix: &str) -> String {
         format!(
@@ -764,6 +794,60 @@ mod tests {
         assert!(crate::terminal::test_session_probe(&thread_id, "default").is_none());
     }
 
+    fn open_synthetic_session(thread_id: &str, terminal_id: &str) {
+        crate::terminal::handle(
+            "terminal.open",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": terminal_id,
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cols": 80,
+                "rows": 24,
+                "streamOutput": false,
+            }),
+        )
+        .expect("open synthetic session");
+    }
+
+    #[test]
+    fn replacement_and_stop_close_every_session_on_the_synthetic_thread() {
+        let project_id = unique_project_id("devserver-wide-close");
+        let thread_id = dev_server_thread_id(&project_id);
+        let payload = json!({
+            "projectId": project_id,
+            "command": LONG_RUNNING,
+            "cwd": std::env::temp_dir().to_string_lossy(),
+        });
+
+        run_dev_server(&payload).expect("first run");
+        assert!(wait_until(Duration::from_secs(5), || {
+            crate::terminal::test_session_probe(&thread_id, DEV_SERVER_TERMINAL_ID).is_some()
+        }));
+
+        // The no-terminalId close upstream uses for replacement must clear a
+        // second session that landed on the same synthetic thread.
+        open_synthetic_session(&thread_id, "extra");
+        run_dev_server(&payload).expect("second run");
+        assert!(
+            crate::terminal::test_session_probe(&thread_id, "extra").is_none(),
+            "replacement must close the whole synthetic thread, not just `default`"
+        );
+        assert!(
+            crate::terminal::test_session_probe(&thread_id, DEV_SERVER_TERMINAL_ID).is_some()
+        );
+
+        open_synthetic_session(&thread_id, "extra-stop");
+        let stopped = stop_dev_server(&json!({"projectId": project_id})).expect("stop");
+        assert_eq!(stopped["stopped"], true);
+        assert!(
+            crate::terminal::test_session_probe(&thread_id, "extra-stop").is_none(),
+            "stop must close the whole synthetic thread, not just `default`"
+        );
+        assert!(
+            crate::terminal::test_session_probe(&thread_id, DEV_SERVER_TERMINAL_ID).is_none()
+        );
+    }
+
     #[test]
     fn stop_removes_registry_before_closing_and_only_reports_stopped() {
         let project_id = unique_project_id("devserver-stop-order");
@@ -901,13 +985,19 @@ mod tests {
     #[test]
     fn local_server_matches_run_uses_pid_lineage_and_cwd_containment() {
         // Exact pid ownership.
-        assert!(local_server_matches_run(200, None, None, 200, "/repo/app"));
+        assert!(local_server_matches_run(
+            200,
+            None,
+            None,
+            Some(200),
+            "/repo/app"
+        ));
         // The listening child's parent is the tracked run shell.
         assert!(local_server_matches_run(
             200,
             Some(100),
             None,
-            100,
+            Some(100),
             "/repo/app"
         ));
         // Nested listening children fall back to cwd containment.
@@ -915,7 +1005,7 @@ mod tests {
             200,
             Some(9),
             Some("/repo/app/packages/web"),
-            100,
+            Some(100),
             "/repo/app"
         ));
         // Sibling folders sharing a prefix are not contained.
@@ -923,7 +1013,7 @@ mod tests {
             200,
             Some(9),
             Some("/repo/app-other"),
-            100,
+            Some(100),
             "/repo/app"
         ));
         // No pid lineage and no cwd cannot match.
@@ -931,7 +1021,7 @@ mod tests {
             200,
             Some(9),
             None,
-            100,
+            Some(100),
             "/repo/app"
         ));
         // Empty cwd is treated as unknown, never as a match-all.
@@ -939,9 +1029,43 @@ mod tests {
             200,
             None,
             Some("   "),
-            100,
+            Some(100),
             "/repo/app"
         ));
+        // A null run pid only matches through cwd containment.
+        assert!(local_server_matches_run(
+            200,
+            None,
+            Some("/repo/app/web"),
+            None,
+            "/repo/app"
+        ));
+        assert!(!local_server_matches_run(200, None, None, None, "/repo/app"));
+    }
+
+    #[test]
+    fn dev_server_pid_preserves_null_and_positive_values() {
+        assert_eq!(snapshot_pid(&json!({"pid": null})), None);
+        assert_eq!(snapshot_pid(&json!({"pid": 0})), None);
+        assert_eq!(snapshot_pid(&json!({"pid": 4321})), Some(4321));
+
+        let descriptor = DevServer {
+            command: "npm run dev".into(),
+            cwd: "/repo/app".into(),
+            pid: None,
+            started_at: "2026-01-01T00:00:00.000Z".into(),
+        };
+        let value = server_json("project-1", &descriptor);
+        assert!(value["pid"].is_null(), "a missing PTY pid must stay null");
+    }
+
+    #[test]
+    fn dev_server_started_at_has_millisecond_precision() {
+        let stamp = iso_now();
+        assert!(
+            is_millisecond_iso(&stamp),
+            "startedAt must be millisecond ISO, got {stamp}"
+        );
     }
 
     #[test]

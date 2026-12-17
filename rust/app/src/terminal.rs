@@ -36,11 +36,35 @@ const OUTPUT_BATCH_MAX_LATENCY: Duration = Duration::from_millis(50);
 /// never leaves the shell processes behind; history cleanup follows the same
 /// path as an explicit `terminal.close` without the idle guard.
 pub(crate) fn close_thread_sessions(thread_id: &str) {
+    close_thread_sessions_for_thread(thread_id, false);
+}
+
+/// Retire a session and release its PTY tree. Mirrors an explicit
+/// `terminal.close` so a batcher/reader never keeps emitting after removal.
+fn retire_session(session: &Session, delete_history: bool) {
+    session.retired.store(true, Ordering::Relaxed);
+    session.output_ack_paused.store(false, Ordering::Relaxed);
+    session.output_ack_sync.1.notify_all();
+    session.output_batch.1.notify_all();
+    terminate_process_tree(session);
+    if delete_history {
+        session
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+/// Upstream `closeThreadSessions`: close every session for the thread. The
+/// explicit-id form stays a single-session operation; this one is the
+/// no-`terminalId` shape and has no idle guard (the caller validates that).
+fn close_thread_sessions_for_thread(thread_id: &str, delete_history: bool) {
     let prefix = format!("{thread_id}:");
     let keys: Vec<String> = STORE
         .sessions
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .keys()
         .filter(|k| k.starts_with(&prefix))
         .cloned()
@@ -52,7 +76,7 @@ pub(crate) fn close_thread_sessions(thread_id: &str) {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key)
         {
-            terminate_process_tree(&session);
+            retire_session(&session, delete_history);
         }
     }
 }
@@ -99,8 +123,7 @@ pub(crate) fn close_thread_sessions_opened_at_or_before(
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key)
         {
-            session.retired.store(true, Ordering::Relaxed);
-            terminate_process_tree(&session);
+            retire_session(&session, false);
         }
     }
     Ok(())
@@ -254,12 +277,23 @@ fn string_field<'a>(payload: &'a Value, key: &str) -> Result<&'a str, WsErr> {
         .ok_or_else(|| WsErr(format!("{key} is required"), Some("VALIDATION")))
 }
 
-fn session_key(payload: &Value) -> Result<(String, String), WsErr> {
-    let thread_id = string_field(payload, "threadId")?.to_string();
-    let terminal_id = payload
+/// Any non-empty `terminalId`, valid length or not. `close` uses this to keep
+/// an explicit (even malformed) id a per-session operation rather than turning
+/// it into a thread-wide close.
+fn present_terminal_id(payload: &Value) -> Option<&str> {
+    payload
         .get("terminalId")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty() && s.len() <= 128)
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn explicit_terminal_id(payload: &Value) -> Option<&str> {
+    present_terminal_id(payload).filter(|s| s.len() <= 128)
+}
+
+fn session_key(payload: &Value) -> Result<(String, String), WsErr> {
+    let thread_id = string_field(payload, "threadId")?.to_string();
+    let terminal_id = explicit_terminal_id(payload)
         .unwrap_or(DEFAULT_TERMINAL_ID)
         .to_string();
     Ok((thread_id, terminal_id))
@@ -1370,7 +1404,27 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             Ok(None)
         }
         "terminal.close" => {
-            let (thread_id, terminal_id) = session_key(payload)?;
+            let thread_id = string_field(payload, "threadId")?.to_string();
+            let only_if_idle = payload
+                .get("onlyIfIdle")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let delete_history = payload
+                .get("deleteHistory")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            // Upstream `close`: no `terminalId` closes every session the thread
+            // owns; an idle-only close needs one explicit id to inspect.
+            let Some(terminal_id) = present_terminal_id(payload) else {
+                if only_if_idle {
+                    return Err(WsErr(
+                        "An idle-only close requires a terminalId.".to_string(),
+                        Some("VALIDATION"),
+                    ));
+                }
+                close_thread_sessions_for_thread(&thread_id, delete_history);
+                return Ok(None);
+            };
             let key = format!("{thread_id}:{terminal_id}");
             let session = STORE
                 .sessions
@@ -1381,10 +1435,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 return Err(WsErr(format!("Unknown terminal: {key}"), Some("NOT_FOUND")));
             };
             let running = *session.status.lock().unwrap_or_else(|e| e.into_inner()) == "running";
-            let busy = payload
-                .get("onlyIfIdle")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
+            let busy = only_if_idle
                 && running
                 && {
                     let inspection_started = now_ms();
@@ -1394,26 +1445,11 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 STORE
                     .sessions
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .insert(key, Arc::clone(&session));
                 return Err(WsErr("terminal is busy".to_string(), Some("TERMINAL_BUSY")));
             }
-            session.retired.store(true, Ordering::Relaxed);
-            session.output_ack_paused.store(false, Ordering::Relaxed);
-            session.output_ack_sync.1.notify_all();
-            session.output_batch.1.notify_all();
-            terminate_process_tree(&session);
-            if payload
-                .get("deleteHistory")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                session
-                    .history
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-            }
+            retire_session(&session, delete_history);
             Ok(None)
         }
         _ => Err(WsErr(format!("unknown terminal method: {tag}"), None)),
@@ -1563,6 +1599,70 @@ mod tests {
         let mut descendants = descendant_pids(10, &children);
         descendants.sort_unstable();
         assert_eq!(descendants, vec![11, 12, 13]);
+    }
+
+    fn unique_thread_id(prefix: &str) -> String {
+        format!("{prefix}-{}-{}", std::process::id(), now_ms())
+    }
+
+    fn open_test_session(thread_id: &str, terminal_id: &str) {
+        handle(
+            "terminal.open",
+            &json!({
+                "threadId": thread_id,
+                "terminalId": terminal_id,
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cols": 80,
+                "rows": 24,
+                "streamOutput": false,
+            }),
+        )
+        .expect("open test terminal");
+    }
+
+    #[test]
+    fn close_without_terminal_id_closes_every_thread_session() {
+        let thread_id = unique_thread_id("terminal-close-all");
+        open_test_session(&thread_id, "one");
+        open_test_session(&thread_id, "two");
+        assert!(test_session_probe(&thread_id, "one").is_some());
+        assert!(test_session_probe(&thread_id, "two").is_some());
+
+        handle("terminal.close", &json!({"threadId": thread_id})).expect("close thread sessions");
+        assert!(test_session_probe(&thread_id, "one").is_none());
+        assert!(test_session_probe(&thread_id, "two").is_none());
+
+        // Upstream `closeThreadSessions` resolves when the thread has no sessions.
+        handle("terminal.close", &json!({"threadId": thread_id})).expect("close empty thread");
+    }
+
+    #[test]
+    fn close_with_terminal_id_still_closes_only_that_session() {
+        let thread_id = unique_thread_id("terminal-close-one");
+        open_test_session(&thread_id, "one");
+        open_test_session(&thread_id, "two");
+
+        handle(
+            "terminal.close",
+            &json!({"threadId": thread_id, "terminalId": "one", "deleteHistory": true}),
+        )
+        .expect("close one session");
+        assert!(test_session_probe(&thread_id, "one").is_none());
+        assert!(test_session_probe(&thread_id, "two").is_some());
+
+        handle("terminal.close", &json!({"threadId": thread_id})).expect("close leftovers");
+        assert!(test_session_probe(&thread_id, "two").is_none());
+    }
+
+    #[test]
+    fn idle_only_close_requires_an_explicit_terminal_id() {
+        let err = handle(
+            "terminal.close",
+            &json!({"threadId": "terminal-idle-no-id", "onlyIfIdle": true}),
+        )
+        .expect_err("idle-only close without a terminalId must fail");
+        assert_eq!(err.0, "An idle-only close requires a terminalId.");
+        assert_eq!(err.1, Some("VALIDATION"));
     }
 
     #[test]
