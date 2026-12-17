@@ -5003,6 +5003,27 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         events.push(interrupt_ev);
     }
 
+    // An ordinary direct start establishes the same authoritative Claude launch
+    // binding a process restart will later compare its native cursor against.
+    if start_provider.as_deref() == Some("claudeAgent") {
+        let selection = command
+            .get("modelSelection")
+            .filter(|value| value.is_object())
+            .cloned()
+            .or_else(|| {
+                row.model_selection_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .filter(|value| value.is_object())
+            });
+        synchronize_claude_launch_binding(
+            &conn,
+            &thread_id,
+            selection.as_ref(),
+            &iso_now_ms(),
+        )?;
+    }
+
     let seq = commit_events(&conn, &events, command)?;
     if let (Some(resp), Some(index)) = (
         async_response.as_ref().and_then(Value::as_object),
@@ -5588,6 +5609,19 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
     }
     events.push(starting_ev);
     events.push(turn_ev);
+    if provider == "claudeAgent" {
+        let selection = row
+            .model_selection_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(|value| value.is_object());
+        synchronize_claude_launch_binding(
+            &conn,
+            &thread_id,
+            selection.as_ref(),
+            &iso_now_ms(),
+        )?;
+    }
     let seq = commit_events(&conn, &events, command)?;
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_sessions          (thread_id, status, provider_name, provider_session_id, provider_thread_id,           active_turn_id, last_error, updated_at, runtime_mode)          VALUES (?1, 'starting', ?2, NULL, NULL, NULL, NULL, ?3, ?4)",
@@ -12421,6 +12455,9 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
         Value::Object(payload),
     );
     requested.causation_event_id = Some(starting.event_id.clone());
+    if provider_for_start.as_deref() == Some("claudeAgent") {
+        synchronize_claude_launch_binding(&conn, &thread_id, Some(&model_sel), &iso_now_ms())?;
+    }
     let events = vec![starting, requested];
     let seq = commit_events(&conn, &events, command)?;
     conn.execute(
@@ -13683,6 +13720,342 @@ pub(crate) fn provider_session_exited(
          WHERE thread_id = ?1 AND (?3 IS NULL OR lifecycle_generation = ?3)",
         params![thread_id, now, lifecycle_generation],
     );
+}
+
+/// Result of synchronizing an ordinary Claude thread launch with its durable
+/// provider runtime binding. `NotApplicable` means the thread is not launching
+/// a Claude instance; `Authoritative` means the binding row now owns the launch
+/// and carries the compatible native cursor (if any).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeRuntimeBinding {
+    NotApplicable,
+    Authoritative(Option<String>),
+}
+
+fn claude_binding_instance(
+    settings: &Value,
+    model_selection: Option<&Value>,
+) -> Option<crate::provider_instances::ResolvedInstance> {
+    let selection = model_selection?.as_object()?;
+    let provider = selection
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("claudeAgent");
+    if provider != "claudeAgent" {
+        return None;
+    }
+    let instance_id = selection
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(provider);
+    let instance = crate::provider_instances::resolve_instance(
+        settings,
+        Some(instance_id),
+        Some("claudeAgent"),
+    )?;
+    (instance.driver == "claudeAgent").then_some(instance)
+}
+
+fn non_empty_string(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn incompatible_claude_continuation_message(
+    thread_id: &str,
+    previous_instance_id: &str,
+    next_instance_id: &str,
+) -> String {
+    format!(
+        "Cannot continue thread '{thread_id}' from provider instance '{previous_instance_id}' \
+         (claudeAgent) with '{next_instance_id}' (claudeAgent) because their native session \
+         storage is incompatible. Start a new thread or restore the original provider home."
+    )
+}
+
+/// Persist the launch identity a normal Claude start owns, mirroring upstream
+/// `toRuntimePayloadFromSession` with `launchOptionsAuthoritative: true`:
+/// the continuation identity, sanitized continuation-owning provider options,
+/// and credentials fingerprint are authoritative for this binding. An
+/// incompatible persisted launch is rejected before it is overwritten, so a
+/// changed home/config/credential set never inherits another store's cursor.
+/// Runtime environment values are stripped before persistence and only the
+/// opaque fingerprint can be stored for them.
+pub(crate) fn synchronize_claude_launch_binding(
+    conn: &Connection,
+    thread_id: &str,
+    model_selection: Option<&Value>,
+    now: &str,
+) -> Result<ClaudeRuntimeBinding, WsErr> {
+    let settings = crate::server_settings::current();
+    let Some(instance) = claude_binding_instance(&settings, model_selection) else {
+        return Ok(ClaudeRuntimeBinding::NotApplicable);
+    };
+
+    let existing: Option<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = conn
+        .query_row(
+            "SELECT provider_name, adapter_key, runtime_mode, status, resume_cursor_json, \
+                    provider_instance_id, runtime_payload_json \
+             FROM provider_session_runtime WHERE thread_id = ?1",
+            params![thread_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| err(format!("read provider session runtime: {error}")))?;
+
+    let mut provider_changed = false;
+    let mut existing_payload = Map::new();
+    let mut existing_cursor_json: Option<String> = None;
+    let mut stored_instance_id: Option<String> = None;
+    let mut adapter_key = "claudeAgent".to_string();
+    let mut runtime_mode = "full-access".to_string();
+    let mut status = "stopped".to_string();
+    if let Some((
+        provider_name,
+        row_adapter_key,
+        row_runtime_mode,
+        row_status,
+        cursor_json,
+        instance_id,
+        payload_json,
+    )) = existing
+    {
+        provider_changed = provider_name != "claudeAgent";
+        let payload = payload_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        if provider_changed {
+            // Upstream drops the previous provider's runtime payload and cursor
+            // when the binding's driver changes; only the thread projection
+            // fields survive.
+            runtime_mode = row_runtime_mode;
+            status = row_status;
+        } else {
+            adapter_key = row_adapter_key;
+            runtime_mode = row_runtime_mode;
+            status = row_status;
+            stored_instance_id = non_empty_string(instance_id.as_deref())
+                .or_else(|| {
+                    non_empty_string(
+                        payload
+                            .get("providerInstanceId")
+                            .and_then(Value::as_str),
+                    )
+                })
+                .or_else(|| {
+                    non_empty_string(
+                        payload
+                            .get("modelSelection")
+                            .and_then(Value::as_object)
+                            .and_then(|selection| selection.get("instanceId"))
+                            .and_then(Value::as_str),
+                    )
+                });
+            existing_cursor_json = non_empty_string(cursor_json.as_deref());
+            existing_payload = payload;
+        }
+    }
+
+    let has_persisted_launch = existing_payload.contains_key("continuationIdentity")
+        || existing_payload.contains_key("providerOptions")
+        || existing_payload.contains_key("providerOptionsCredentialsFingerprint");
+    let has_cursor = existing_cursor_json.is_some();
+    if !provider_changed && (has_persisted_launch || has_cursor) {
+        let persisted_payload = Value::Object(existing_payload.clone());
+        if !crate::provider_resume::persisted_claude_binding_compatible(
+            Some(&persisted_payload),
+            Some("claudeAgent"),
+            stored_instance_id.as_deref(),
+            &instance,
+        ) {
+            let previous_instance_id = stored_instance_id
+                .as_deref()
+                .unwrap_or(instance.instance_id.as_str());
+            return Err(err(incompatible_claude_continuation_message(
+                thread_id,
+                previous_instance_id,
+                &instance.instance_id,
+            )));
+        }
+    }
+
+    let projection_session: Option<String> = conn
+        .query_row(
+            "SELECT provider_thread_id FROM projection_thread_sessions WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|error| err(format!("read projected provider session: {error}")))?
+        .flatten()
+        .and_then(|value| non_empty_string(Some(&value)));
+
+    // A binding without authoritative launch data is the legacy ordinary
+    // session row. Its native cursor still lives in the projection, so the
+    // first start after this upgrade migrates that cursor instead of silently
+    // dropping the conversation.
+    let mut resume_cursor_json = existing_cursor_json;
+    if !provider_changed && !has_persisted_launch && resume_cursor_json.is_none() {
+        if let Some(projection_session) = projection_session.as_deref() {
+            resume_cursor_json = Some(json!({ "resume": projection_session }).to_string());
+        }
+    }
+    let resume_session_id = resume_cursor_json
+        .as_deref()
+        .and_then(|raw| crate::provider_resume::session_id_from_cursor("claudeAgent", raw));
+
+    let base_env: Vec<(String, String)> = std::env::vars().collect();
+    let home_dir = crate::server_lifecycle::canonical_workspace_roots()
+        .0
+        .to_string_lossy()
+        .into_owned();
+    let identity = crate::usage_limit_binding::claude_continuation_identity_for_instance(
+        crate::usage_limit_binding::current_platform(),
+        &base_env,
+        &home_dir,
+        &instance,
+    );
+    let options = crate::usage_limit_binding::claude_provider_start_options(&instance);
+    let fingerprint = crate::usage_limit_binding::credentials_fingerprint_for_provider(
+        "claudeAgent",
+        options.as_ref(),
+    );
+    let persisted_options = options.as_ref().map(sanitize_provider_options);
+
+    let mut payload = if provider_changed {
+        Map::new()
+    } else {
+        existing_payload
+    };
+    // `launchOptionsAuthoritative` clears the previous launch instead of letting
+    // it survive the runtime-payload merge.
+    for key in [
+        "continuationIdentity",
+        "continuationResetRequested",
+        "providerOptions",
+        "providerOptionsCredentialsFingerprint",
+    ] {
+        payload.remove(key);
+    }
+    if let Some(identity) = identity {
+        payload.insert("continuationIdentity".into(), Value::String(identity));
+    }
+    if let Some(persisted_options) = persisted_options {
+        payload.insert("providerOptions".into(), persisted_options);
+    }
+    if let Some(fingerprint) = fingerprint {
+        payload.insert(
+            "providerOptionsCredentialsFingerprint".into(),
+            Value::String(fingerprint),
+        );
+    }
+    payload.insert(
+        "providerInstanceId".into(),
+        Value::String(instance.instance_id.clone()),
+    );
+    if let Some(selection) = model_selection.and_then(Value::as_object) {
+        payload.insert("modelSelection".into(), Value::Object(selection.clone()));
+    }
+
+    conn.execute(
+        "INSERT INTO provider_session_runtime \
+         (thread_id, provider_name, adapter_key, runtime_mode, status, last_seen_at, \
+          resume_cursor_json, provider_instance_id, runtime_payload_json) \
+         VALUES (?1, 'claudeAgent', ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(thread_id) DO UPDATE SET \
+          provider_name = excluded.provider_name, \
+          adapter_key = excluded.adapter_key, \
+          runtime_mode = excluded.runtime_mode, \
+          status = excluded.status, \
+          last_seen_at = excluded.last_seen_at, \
+          resume_cursor_json = excluded.resume_cursor_json, \
+          provider_instance_id = excluded.provider_instance_id, \
+          runtime_payload_json = excluded.runtime_payload_json",
+        params![
+            thread_id,
+            adapter_key,
+            runtime_mode,
+            status,
+            now,
+            resume_cursor_json,
+            instance.instance_id,
+            Value::Object(payload).to_string(),
+        ],
+    )
+    .map_err(|error| err(format!("persist Claude launch binding: {error}")))?;
+
+    Ok(ClaudeRuntimeBinding::Authoritative(resume_session_id))
+}
+
+/// Record the native session id the Claude CLI reports for the live process.
+/// Only the opaque cursor changes; the authoritative launch payload stays
+/// untouched so restart compatibility still compares the original binding.
+pub(crate) fn record_claude_session_cursor(
+    conn: &Connection,
+    thread_id: &str,
+    session_id: &str,
+    now: &str,
+) -> Result<(), WsErr> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Ok(());
+    }
+    let cursor_json = json!({ "resume": session_id }).to_string();
+    let provider_name: Option<String> = conn
+        .query_row(
+            "SELECT provider_name FROM provider_session_runtime WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| err(format!("read Claude runtime binding: {error}")))?;
+    match provider_name.as_deref() {
+        Some("claudeAgent") => {
+            conn.execute(
+                "UPDATE provider_session_runtime \
+                 SET resume_cursor_json = ?2, last_seen_at = ?3 WHERE thread_id = ?1",
+                params![thread_id, cursor_json, now],
+            )
+            .map_err(|error| err(format!("persist Claude resume cursor: {error}")))?;
+        }
+        Some(_) => {}
+        None => {
+            conn.execute(
+                "INSERT INTO provider_session_runtime \
+                 (thread_id, provider_name, adapter_key, status, last_seen_at, resume_cursor_json) \
+                 VALUES (?1, 'claudeAgent', 'claudeAgent', 'stopped', ?2, ?3)",
+                params![thread_id, now, cursor_json],
+            )
+            .map_err(|error| err(format!("persist Claude resume cursor: {error}")))?;
+        }
+    }
+    Ok(())
 }
 
 /// Shared provider-runner terminal hook. Runners publish the turn's terminal
@@ -22929,3 +23302,359 @@ mod usage_limit_lifecycle_tests;
 #[cfg(test)]
 #[path = "usage_limit_stop_command_tests.rs"]
 mod usage_limit_stop_command_tests;
+
+#[cfg(test)]
+mod claude_runtime_binding_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::MutexGuard;
+
+    const SECRET_A: &str = "sk-claude-binding-primary";
+    const SECRET_B: &str = "sk-claude-binding-changed";
+
+    fn configure_instance(instance_id: &str, config: &Value, secret: &str) {
+        let mut instances = Map::new();
+        instances.insert(
+            instance_id.to_string(),
+            json!({
+                "driver": "claudeAgent",
+                "enabled": true,
+                "config": config,
+                "environment": [
+                    {"name": "ANTHROPIC_API_KEY", "value": secret}
+                ],
+            }),
+        );
+        crate::server_settings::update_settings(&json!({
+            "providerInstances": Value::Object(instances)
+        }))
+        .unwrap();
+    }
+
+    fn config_values(home: &std::path::Path, home_name: &str, config_name: &str) -> Value {
+        json!({
+            "homePath": home.join(home_name).to_string_lossy(),
+            "configDir": home.join(config_name).to_string_lossy(),
+            "secureStorageDir": home.join("secure-a").to_string_lossy(),
+            "binaryPath": "claude",
+        })
+    }
+
+    struct Fixture {
+        _guard: MutexGuard<'static, ()>,
+        home: PathBuf,
+        previous_home: Option<String>,
+        instance_id: String,
+        thread_id: String,
+        project_id: String,
+        model_selection: Value,
+        config_home: Value,
+        config_dir: Value,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Self {
+            let guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous_home = std::env::var("SYNARA_HOME").ok();
+            let home = std::env::temp_dir().join(format!(
+                "synara-claude-binding-{}-{tag}-{}",
+                std::process::id(),
+                uuid_v4()
+            ));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(home.join("userdata")).unwrap();
+            std::fs::create_dir_all(home.join("repo")).unwrap();
+            unsafe {
+                std::env::set_var("SYNARA_HOME", &home);
+            }
+            crate::migrations::run_state_migrations()
+                .map_err(|error| error.0)
+                .unwrap();
+
+            let instance_id = format!("claude_binding_{}", uuid_v4().replace('-', ""));
+            let base_config = config_values(&home, "home-a", "config-a");
+            configure_instance(&instance_id, &base_config, SECRET_A);
+
+            let project_id = format!("project-{tag}-{}", uuid_v4());
+            let thread_id = format!("thread-{tag}-{}", uuid_v4());
+            let conn = open_state_rw().unwrap();
+            conn.execute(
+                "INSERT INTO projection_projects \
+                 (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+                 VALUES (?1, 'project', 'Claude binding test', ?2, '[]', \
+                         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                params![project_id, home.join("repo").to_string_lossy().to_string()],
+            )
+            .unwrap();
+            drop(conn);
+
+            let model_selection = json!({
+                "provider": "claudeAgent",
+                "instanceId": instance_id,
+                "model": "claude-opus-5-5",
+            });
+            let mut command = Map::new();
+            command.insert("type".into(), json!("thread.create"));
+            command.insert("commandId".into(), json!(uuid_v4()));
+            command.insert("threadId".into(), json!(thread_id));
+            command.insert("projectId".into(), json!(project_id));
+            command.insert("title".into(), json!("Claude binding test"));
+            command.insert("createdAt".into(), json!("2026-01-01T00:00:01.000Z"));
+            command.insert("modelSelection".into(), model_selection.clone());
+            thread_create(&command).unwrap();
+
+            Self {
+                _guard: guard,
+                home: home.clone(),
+                previous_home,
+                instance_id,
+                thread_id,
+                project_id,
+                model_selection,
+                config_home: config_values(&home, "home-b", "config-a"),
+                config_dir: config_values(&home, "home-a", "config-b"),
+            }
+        }
+
+        fn config_base(&self) -> Value {
+            config_values(&self.home, "home-a", "config-a")
+        }
+
+        fn set_instance(&self, config: &Value, secret: &str) {
+            configure_instance(&self.instance_id, config, secret);
+        }
+
+        fn conn(&self) -> Connection {
+            open_state_rw().unwrap()
+        }
+
+        fn start_turn(&self) -> Result<Value, WsErr> {
+            let command = json!({
+                "type": "thread.turn.start",
+                "commandId": uuid_v4(),
+                "threadId": self.thread_id,
+                "createdAt": iso_now_ms(),
+                "runtimeMode": "full-access",
+                "interactionMode": "default",
+                "modelSelection": self.model_selection,
+                "message": {
+                    "messageId": uuid_v4(),
+                    "role": "user",
+                    "text": "ordinary claude turn",
+                    "attachments": [],
+                },
+            });
+            set_test_provider_turns_suppressed(true);
+            let result = handle("orchestration.dispatchCommand", &command);
+            set_test_provider_turns_suppressed(false);
+            result
+        }
+
+        fn runtime_row(&self, conn: &Connection) -> (String, Option<String>, Option<String>, Value) {
+            let (provider_name, instance_id, cursor_json, payload_json): (
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = conn
+                .query_row(
+                    "SELECT provider_name, provider_instance_id, resume_cursor_json, runtime_payload_json \
+                     FROM provider_session_runtime WHERE thread_id = ?1",
+                    params![self.thread_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            let payload = payload_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .unwrap_or(Value::Null);
+            (provider_name, instance_id, cursor_json, payload)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let mut cleanup = Map::new();
+            cleanup.insert(self.instance_id.clone(), Value::Null);
+            let _ = crate::server_settings::update_settings(&json!({
+                "providerInstances": Value::Object(cleanup)
+            }));
+            unsafe {
+                match &self.previous_home {
+                    Some(value) => std::env::set_var("SYNARA_HOME", value),
+                    None => std::env::remove_var("SYNARA_HOME"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    #[test]
+    fn ordinary_claude_start_persists_launch_identity_without_secrets() {
+        let fixture = Fixture::new("persist");
+        let _ = fixture.project_id;
+        fixture.start_turn().expect("ordinary claude turn start");
+
+        let conn = fixture.conn();
+        let (provider_name, instance_id, cursor_json, payload) = fixture.runtime_row(&conn);
+        assert_eq!(provider_name, "claudeAgent");
+        assert_eq!(instance_id.as_deref(), Some(fixture.instance_id.as_str()));
+        assert_eq!(cursor_json, None);
+
+        let settings = crate::server_settings::current();
+        let instance = crate::provider_instances::resolve_instance(
+            &settings,
+            Some(&fixture.instance_id),
+            Some("claudeAgent"),
+        )
+        .expect("configured claude instance");
+        let base_env: Vec<(String, String)> = std::env::vars().collect();
+        let home_dir = crate::server_lifecycle::canonical_workspace_roots()
+            .0
+            .to_string_lossy()
+            .into_owned();
+        let expected_identity =
+            crate::usage_limit_binding::claude_continuation_identity_for_instance(
+                crate::usage_limit_binding::current_platform(),
+                &base_env,
+                &home_dir,
+                &instance,
+            )
+            .expect("claude identity");
+        let options = crate::usage_limit_binding::claude_provider_start_options(&instance)
+            .expect("claude start options");
+        let expected_fingerprint =
+            crate::usage_limit_binding::credentials_fingerprint_for_provider(
+                "claudeAgent",
+                Some(&options),
+            )
+            .expect("credentials fingerprint");
+
+        assert_eq!(
+            payload.get("continuationIdentity").and_then(Value::as_str),
+            Some(expected_identity.as_str())
+        );
+        let persisted_environment = payload
+            .pointer("/providerOptions/claudeAgent/environment")
+            .and_then(Value::as_object);
+        assert_eq!(
+            persisted_environment,
+            Some(&Map::new()),
+            "runtime environment values must persist only as an empty redaction marker"
+        );
+        assert_eq!(
+            payload
+                .pointer("/providerOptions/claudeAgent/homePath")
+                .and_then(Value::as_str),
+            fixture.config_base().get("homePath").and_then(Value::as_str)
+        );
+        assert_eq!(
+            payload
+                .get("providerOptionsCredentialsFingerprint")
+                .and_then(Value::as_str),
+            Some(expected_fingerprint.as_str())
+        );
+        assert_eq!(
+            payload.get("providerInstanceId").and_then(Value::as_str),
+            Some(fixture.instance_id.as_str())
+        );
+        let serialized = payload.to_string();
+        assert!(
+            !serialized.contains(SECRET_A),
+            "runtime payload must not contain credential values: {serialized}"
+        );
+    }
+
+    #[test]
+    fn restarted_ordinary_claude_binding_reuses_only_compatible_storage() {
+        let fixture = Fixture::new("compat");
+        fixture.start_turn().expect("ordinary claude turn start");
+        let now = iso_now_ms();
+        let conn = fixture.conn();
+        record_claude_session_cursor(
+            &conn,
+            &fixture.thread_id,
+            "claude-native-ordinary-1",
+            &now,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_thread_sessions SET provider_thread_id = ?2 WHERE thread_id = ?1",
+            params![fixture.thread_id, "claude-native-ordinary-1"],
+        )
+        .unwrap();
+        drop(conn);
+
+        let expected_cursor = ClaudeRuntimeBinding::Authoritative(Some(
+            "claude-native-ordinary-1".to_string(),
+        ));
+        let conn = fixture.conn();
+        assert_eq!(
+            synchronize_claude_launch_binding(
+                &conn,
+                &fixture.thread_id,
+                Some(&fixture.model_selection),
+                &iso_now_ms()
+            )
+            .unwrap(),
+            expected_cursor
+        );
+        let (_, _, _, baseline_payload) = fixture.runtime_row(&conn);
+
+        // Changed homePath affects the continuation-owning launch options.
+        fixture.set_instance(&fixture.config_home, SECRET_A);
+        let error = synchronize_claude_launch_binding(
+            &conn,
+            &fixture.thread_id,
+            Some(&fixture.model_selection),
+            &iso_now_ms(),
+        )
+        .expect_err("changed homePath must not reuse the native cursor");
+        assert!(
+            error.0.contains("native session storage is incompatible"),
+            "unexpected error: {}",
+            error.0
+        );
+        assert_eq!(fixture.runtime_row(&conn).3, baseline_payload);
+
+        // Changed configDir affects both the storage identity and the launch.
+        fixture.set_instance(&fixture.config_dir, SECRET_A);
+        assert!(synchronize_claude_launch_binding(
+            &conn,
+            &fixture.thread_id,
+            Some(&fixture.model_selection),
+            &iso_now_ms(),
+        )
+        .is_err());
+
+        // Changed credential environment affects only the fingerprint.
+        fixture.set_instance(&fixture.config_base(), SECRET_B);
+        let error = synchronize_claude_launch_binding(
+            &conn,
+            &fixture.thread_id,
+            Some(&fixture.model_selection),
+            &iso_now_ms(),
+        )
+        .expect_err("changed credentials must not reuse the native cursor");
+        assert!(error.0.contains("native session storage is incompatible"));
+        assert_eq!(fixture.runtime_row(&conn).3, baseline_payload);
+
+        // Restoring the original launch makes the persisted cursor reusable
+        // again after a restart.
+        fixture.set_instance(&fixture.config_base(), SECRET_A);
+        drop(conn);
+        let restarted = fixture.conn();
+        assert_eq!(
+            synchronize_claude_launch_binding(
+                &restarted,
+                &fixture.thread_id,
+                Some(&fixture.model_selection),
+                &iso_now_ms()
+            )
+            .unwrap(),
+            expected_cursor
+        );
+    }
+}

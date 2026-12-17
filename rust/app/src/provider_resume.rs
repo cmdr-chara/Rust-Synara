@@ -146,6 +146,19 @@ fn current_claude_launch(
     if instance.driver != "claudeAgent" {
         return None;
     }
+    Some(claude_launch_for_instance(
+        &instance,
+        binding_instance_id,
+    ))
+}
+
+/// The launch snapshot upstream compares when an ordinary Claude thread resumes
+/// a persisted native cursor. `binding_instance_id` is the account recorded on
+/// the binding, while the instance supplies the currently resolved launch.
+fn claude_launch_for_instance(
+    instance: &crate::provider_instances::ResolvedInstance,
+    binding_instance_id: String,
+) -> CurrentClaudeLaunch {
     let base_env: Vec<(String, String)> = std::env::vars().collect();
     let home_dir = crate::server_lifecycle::canonical_workspace_roots()
         .0
@@ -155,15 +168,38 @@ fn current_claude_launch(
         crate::usage_limit_binding::current_platform(),
         &base_env,
         &home_dir,
-        &instance,
+        instance,
     );
-    let options = crate::usage_limit_binding::claude_provider_start_options(&instance);
-    Some(CurrentClaudeLaunch {
+    let options = crate::usage_limit_binding::claude_provider_start_options(instance);
+    CurrentClaudeLaunch {
         binding_instance_id,
-        instance_id: instance.instance_id,
+        instance_id: instance.instance_id.clone(),
         identity,
         options,
-    })
+    }
+}
+
+/// Upstream `persistedContinuationMatchesLaunch` / `persistedLaunchMatchesExactly`
+/// for an ordinary (non-imported) Claude binding: the recorded account id, the
+/// continuation-owning launch options, and the credentials fingerprint must all
+/// still describe the currently resolved instance. The persisted options are
+/// sanitized again because the row never contains runtime environment values.
+pub(crate) fn persisted_claude_binding_compatible(
+    payload: Option<&Value>,
+    runtime_provider_name: Option<&str>,
+    stored_instance_id: Option<&str>,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> bool {
+    if instance.driver != "claudeAgent" {
+        return false;
+    }
+    let binding_instance_id = stored_instance_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| instance.instance_id.clone());
+    let launch = claude_launch_for_instance(instance, binding_instance_id);
+    claude_cursor_compatible(payload, runtime_provider_name, Some(&launch))
 }
 
 fn persisted_claude_launch_matches(

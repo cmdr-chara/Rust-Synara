@@ -7533,15 +7533,14 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(|e| err(format!("claude prewarm thread lookup: {e}")))?;
-    let stored_session: Option<String> = conn
+    let projection_session: Option<String> = conn
         .query_row(
             "SELECT provider_thread_id FROM projection_thread_sessions WHERE thread_id = ?1",
             params![thread_id],
             |r| r.get(0),
         )
         .ok()
-        .flatten()
-        .or_else(|| crate::provider_resume::imported_session_id(&conn, thread_id, "claudeAgent"));
+        .flatten();
     let cwd = if !raw_cwd.is_empty() && std::path::Path::new(&raw_cwd).is_dir() {
         raw_cwd
     } else {
@@ -7550,6 +7549,20 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let model_selection = model_selection_json
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or(Value::Null);
+    let stored_session = match crate::orchestration_engine::synchronize_claude_launch_binding(
+        &conn,
+        thread_id,
+        Some(&model_selection),
+        &iso_now_ms(),
+    )? {
+        crate::orchestration_engine::ClaudeRuntimeBinding::NotApplicable => projection_session
+            .or_else(|| {
+                crate::provider_resume::imported_session_id(&conn, thread_id, "claudeAgent")
+            }),
+        crate::orchestration_engine::ClaudeRuntimeBinding::Authoritative(cursor) => {
+            projection_session.or(cursor)
+        }
+    };
     let selected_model = selected_claude_model(&model_selection);
     let selected_effort = selected_claude_effort(&model_selection);
     let selected_settings = selected_claude_settings(&model_selection);
@@ -7828,15 +7841,14 @@ fn run_turn(
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
-    let stored_session: Option<String> = conn
+    let projection_session: Option<String> = conn
         .query_row(
             "SELECT provider_thread_id FROM projection_thread_sessions WHERE thread_id = ?1",
             params![thread_id],
             |r| r.get(0),
         )
         .ok()
-        .flatten()
-        .or_else(|| crate::provider_resume::imported_session_id(&conn, thread_id, "claudeAgent"));
+        .flatten();
     let session_runtime_mode: String = conn
         .query_row(
             "SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1",
@@ -7909,6 +7921,20 @@ fn run_turn(
         .model_selection
         .clone()
         .unwrap_or(stored_model_selection);
+    let stored_session = match crate::orchestration_engine::synchronize_claude_launch_binding(
+        &conn,
+        thread_id,
+        Some(&model_selection),
+        &iso_now_ms(),
+    )? {
+        crate::orchestration_engine::ClaudeRuntimeBinding::NotApplicable => projection_session
+            .or_else(|| {
+                crate::provider_resume::imported_session_id(&conn, thread_id, "claudeAgent")
+            }),
+        crate::orchestration_engine::ClaudeRuntimeBinding::Authoritative(cursor) => {
+            projection_session.or(cursor)
+        }
+    };
     let selected_model = selected_claude_model(&model_selection);
     let selected_effort = selected_claude_effort(&model_selection);
     let selected_settings = selected_claude_settings(&model_selection);
@@ -8428,6 +8454,12 @@ fn run_turn(
                                 Some(&turn_id),
                                 None,
                                 Some(sid),
+                            );
+                            let _ = crate::orchestration_engine::record_claude_session_cursor(
+                                &conn,
+                                thread_id,
+                                sid,
+                                &iso_now_ms(),
                             );
                         }
                     } else if subtype == "api_retry" {
