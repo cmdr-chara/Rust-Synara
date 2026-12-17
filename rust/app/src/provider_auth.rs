@@ -6,7 +6,7 @@
 //! point, so a terminal open carrying `providerAuthInstanceId` can only run
 //! the upstream-defined login command for that account.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::provider_instances::{instance_start_environment, resolve_instance};
 
@@ -153,6 +153,109 @@ fn ensure_private_directory(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_env_name(name: &str) -> String {
+    if cfg!(windows) {
+        name.trim().to_uppercase()
+    } else {
+        name.trim().to_string()
+    }
+}
+
+fn generated_instance_home(driver: &str, instance_id: &str) -> String {
+    let kind = match driver {
+        "antigravity" => "gemini",
+        "droid" => "kilo",
+        "devin" => "devin",
+        other => other,
+    };
+    std::path::Path::new(&crate::todo::state_dir())
+        .join("provider-homes")
+        .join(kind)
+        .join(format!("instance-{}", hex_instance_id(instance_id)))
+        .to_string_lossy()
+        .to_string()
+}
+
+/// Upstream `prepareProviderAuthenticationSettings`: devin/antigravity/droid
+/// instances with a deliberate environment or profile root get their account
+/// home variables saved into settings before login, so probes and later
+/// sessions read the same credentials instead of a terminal-only synthetic
+/// home. Returns the settings patch to apply, or `Ok(None)` when the account
+/// needs no preparation.
+pub(crate) fn prepare_provider_authentication_settings(
+    settings: &Value,
+    instance_id: &str,
+) -> Result<Option<Value>, String> {
+    let instance = resolve_instance(settings, Some(instance_id), None)
+        .filter(|instance| instance.enabled)
+        .ok_or_else(|| "This provider account is missing or disabled.".to_string())?;
+    if instance.driver == "opencode" && trim_config(&instance.config, "serverUrl").is_some() {
+        return Err(
+            "This account uses an external OpenCode server. Authenticate on that server, then refresh status."
+                .to_string(),
+        );
+    }
+    let raw = settings
+        .get("providerInstances")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get(instance_id))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let raw_environment = raw.get("environment").and_then(Value::as_array);
+    let profile_dir = trim_config(&instance.config, "profileDir").unwrap_or_default();
+    if (instance.is_default && profile_dir.is_empty() && raw_environment.is_none())
+        || !matches!(instance.driver.as_str(), "devin" | "antigravity" | "droid")
+    {
+        return Ok(None);
+    }
+    let selected: std::collections::HashMap<String, String> = instance
+        .environment
+        .iter()
+        .map(|(key, value)| (normalize_env_name(key), value.clone()))
+        .collect();
+    let home = if !profile_dir.is_empty() {
+        expand_home_path(&profile_dir, &dirs_home())
+    } else if let Some(value) = selected
+        .get(&normalize_env_name("HOME"))
+        .or_else(|| selected.get(&normalize_env_name("USERPROFILE")))
+    {
+        value.clone()
+    } else {
+        generated_instance_home(&instance.driver, &instance.instance_id)
+    };
+    let mut defaults = auth_home_environment(&home);
+    if instance.driver == "devin" && !cfg!(windows) {
+        defaults.push(("windsurf_api_key".to_string(), String::new()));
+    }
+    let configured: std::collections::HashSet<String> = raw_environment
+        .map(|vars| {
+            vars.iter()
+                .filter_map(|var| var.get("name").and_then(Value::as_str))
+                .map(normalize_env_name)
+                .collect()
+        })
+        .unwrap_or_default();
+    let additions: Vec<Value> = defaults
+        .into_iter()
+        .filter(|(name, _)| !configured.contains(&normalize_env_name(name)))
+        .map(|(name, value)| json!({"name": name, "value": value, "sensitive": false}))
+        .collect();
+    if additions.is_empty() {
+        return Ok(None);
+    }
+    let mut environment = additions;
+    if let Some(vars) = raw_environment {
+        environment.extend(vars.iter().cloned());
+    }
+    Ok(Some(json!({
+        "providerInstances": {
+            instance_id: {
+                "environment": environment,
+            },
+        },
+    })))
+}
+
 /// Resolve the authentication launch for one provider account. Upstream
 /// `resolveProviderAuthenticationLaunch`: the binary comes from the instance
 /// `binaryPath` or the driver CLI lookup, the environment isolates provider
@@ -160,7 +263,14 @@ fn ensure_private_directory(path: &std::path::Path) -> Result<(), String> {
 pub(crate) fn resolve_provider_authentication_launch(
     instance_id: &str,
 ) -> Result<ProviderAuthLaunch, String> {
-    let settings = crate::server_settings::current();
+    // Save the account home variables before login, upstream
+    // `providerAuthResolver`: probes and later sessions must read the same
+    // credentials the sign-in window writes.
+    let current = crate::server_settings::current();
+    let settings = match prepare_provider_authentication_settings(&current, instance_id)? {
+        Some(patch) => crate::server_settings::update_settings(&patch).map_err(|error| error.0)?,
+        None => current,
+    };
     let instance = resolve_instance(&settings, Some(instance_id), None)
         .filter(|instance| instance.enabled)
         .ok_or_else(|| "This provider account is missing or disabled.".to_string())?;
@@ -198,18 +308,9 @@ pub(crate) fn resolve_provider_authentication_launch(
         });
     let generated_home = if configured_home.is_none() && env_home.is_none() && !instance.is_default
     {
-        let kind = match instance.driver.as_str() {
-            "antigravity" => "gemini",
-            "droid" => "kilo",
-            "devin" => "devin",
-            other => other,
-        };
-        let generated = std::path::Path::new(&state_dir)
-            .join("provider-homes")
-            .join(kind)
-            .join(format!("instance-{}", hex_instance_id(&instance.instance_id)));
-        ensure_private_directory(&generated)?;
-        Some(generated.to_string_lossy().to_string())
+        let generated = generated_instance_home(&instance.driver, &instance.instance_id);
+        ensure_private_directory(std::path::Path::new(&generated))?;
+        Some(generated)
     } else {
         None
     };
@@ -357,5 +458,103 @@ mod tests {
         assert_eq!(get("HOMEPATH").as_deref(), Some("\\provider-homes\\gemini\\instance-x"));
         assert!(get("APPDATA").is_some_and(|value| value.ends_with("Roaming")));
         assert!(get("LOCALAPPDATA").is_some_and(|value| value.ends_with("Local")));
+    }
+
+    #[test]
+    fn prepare_skips_default_instance_without_environment_boundary() {
+        let settings = json!({
+            "providerInstances": {
+                "devin": {"driver": "devin", "enabled": true}
+            }
+        });
+        assert!(prepare_provider_authentication_settings(&settings, "devin")
+            .expect("ok")
+            .is_none());
+    }
+
+    #[test]
+    fn prepare_skips_non_native_drivers() {
+        let settings = json!({
+            "providerInstances": {
+                "codex_work": {
+                    "driver": "codex",
+                    "enabled": true,
+                    "environment": [{"name": "X", "value": "y"}]
+                }
+            }
+        });
+        assert!(prepare_provider_authentication_settings(&settings, "codex_work")
+            .expect("ok")
+            .is_none());
+    }
+
+    #[test]
+    fn prepare_saves_generated_home_and_is_idempotent() {
+        let settings = json!({
+            "providerInstances": {
+                "devin_work": {"driver": "devin", "enabled": true}
+            }
+        });
+        let patch = prepare_provider_authentication_settings(&settings, "devin_work")
+            .expect("ok")
+            .expect("patch for a non-default native instance");
+        let environment = patch
+            .pointer("/providerInstances/devin_work/environment")
+            .and_then(Value::as_array)
+            .expect("environment entries");
+        let home = environment
+            .iter()
+            .find(|var| var["name"].as_str() == Some("HOME"))
+            .expect("HOME entry");
+        let home_value = home["value"].as_str().expect("home value");
+        assert!(home_value.contains("provider-homes"), "{home_value}");
+        assert!(home_value.contains("devin"), "{home_value}");
+        assert_eq!(home["sensitive"], json!(false));
+
+        // Applying the patch makes preparation a no-op, upstream's re-entrant
+        // conflict resolution.
+        let mut patched = settings.clone();
+        patched["providerInstances"]["devin_work"]["environment"] =
+            json!(environment.iter().cloned().collect::<Vec<_>>());
+        assert!(prepare_provider_authentication_settings(&patched, "devin_work")
+            .expect("ok")
+            .is_none());
+    }
+
+    #[test]
+    fn prepare_preserves_existing_entries_after_additions() {
+        let settings = json!({
+            "providerInstances": {
+                "agy_team": {
+                    "driver": "antigravity",
+                    "enabled": true,
+                    "environment": [{"name": "CUSTOM", "value": "kept", "sensitive": false}]
+                }
+            }
+        });
+        let patch = prepare_provider_authentication_settings(&settings, "agy_team")
+            .expect("ok")
+            .expect("patch");
+        let environment = patch
+            .pointer("/providerInstances/agy_team/environment")
+            .and_then(Value::as_array)
+            .expect("environment entries");
+        let custom = environment
+            .iter()
+            .position(|var| var["name"].as_str() == Some("CUSTOM"))
+            .expect("existing entry preserved");
+        let home = environment
+            .iter()
+            .position(|var| var["name"].as_str() == Some("HOME"))
+            .expect("HOME added");
+        assert!(home < custom, "additions land ahead of existing entries");
+        // A configured HOME is never duplicated.
+        assert_eq!(
+            environment
+                .iter()
+                .filter(|var| var["name"].as_str() == Some("HOME"))
+                .count(),
+            1
+        );
     }
 }
