@@ -119,6 +119,11 @@ const CODEX_SHARED_CONTINUATION_MARKER_FILE: &str = "synara-shared-continuation-
 const CODEX_SHARED_CONTINUATION_MARKER_VERSION: u64 = 2;
 const CODEX_SHARED_CONTINUATION_DIRECTORIES: &[&str] = &["sessions", "archived_sessions"];
 const CODEX_SHARED_CONTINUATION_FILES: &[&str] = &["history.jsonl", "session_index.jsonl"];
+const CODEX_SHARED_CONTINUATION_V1_PREFIX: &str = "codex:shared-v1:";
+const CODEX_SHARED_CONTINUATION_V2_PREFIX: &str = "codex:shared-v2:";
+const CODEX_IMPORT_CONTINUATION_PREFIX: &str = "codex:import-v1:";
+const CODEX_IMPORT_HOME_NAME: &str = "codex-imports";
+const CODEX_IMPORT_OVERLAYS_DIR: &str = "overlays";
 
 const INHERITED_NATIVE_CAPABILITY_KEYS: &[&str] = &[
     "BUN_OPTIONS",
@@ -482,14 +487,14 @@ fn without_inherited_codex_import_home(
     let overlay_resolved = resolved_logical_path(platform, &overlay);
     let sqlite_resolved = resolved_logical_path(platform, &sqlite_home);
     let basename = |value: &str| value.rsplit('/').next().unwrap_or("").to_string();
-    if basename(&sqlite_resolved) != "codex-imports" {
+    if basename(&sqlite_resolved) != CODEX_IMPORT_HOME_NAME {
         return env;
     }
     let parent = overlay_resolved
         .rsplit_once('/')
         .map(|(parent, _)| parent.to_string())
         .unwrap_or_default();
-    if parent != format!("{sqlite_resolved}/overlays") {
+    if parent != format!("{sqlite_resolved}/{CODEX_IMPORT_OVERLAYS_DIR}") {
         return env;
     }
     let overlay_name = basename(&overlay_resolved);
@@ -864,6 +869,87 @@ fn shared_continuation_generation_is_valid(value: &str) -> bool {
     true
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ParsedCodexSharedContinuationIdentity {
+    V1 {
+        source_identity: String,
+    },
+    V2 {
+        generation: String,
+        source_identity: String,
+        private_import: bool,
+    },
+}
+
+/// Upstream `parseCodexSharedContinuationIdentity`.
+pub(crate) fn parse_codex_shared_continuation_identity(
+    value: &str,
+) -> Option<ParsedCodexSharedContinuationIdentity> {
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(source_identity) = value.strip_prefix(CODEX_SHARED_CONTINUATION_V1_PREFIX) {
+        return (!source_identity.is_empty()).then(|| {
+            ParsedCodexSharedContinuationIdentity::V1 {
+                source_identity: source_identity.to_string(),
+            }
+        });
+    }
+    let private_import = value.starts_with(CODEX_IMPORT_CONTINUATION_PREFIX);
+    let prefix = if private_import {
+        CODEX_IMPORT_CONTINUATION_PREFIX
+    } else if value.starts_with(CODEX_SHARED_CONTINUATION_V2_PREFIX) {
+        CODEX_SHARED_CONTINUATION_V2_PREFIX
+    } else {
+        return None;
+    };
+    let generation_start = prefix.len();
+    let generation_end = value[generation_start..].find(':')? + generation_start;
+    let generation = &value[generation_start..generation_end];
+    let source_identity = &value[generation_end + 1..];
+    if !shared_continuation_generation_is_valid(generation) || source_identity.is_empty() {
+        return None;
+    }
+    Some(ParsedCodexSharedContinuationIdentity::V2 {
+        generation: generation.to_ascii_lowercase(),
+        source_identity: source_identity.to_string(),
+        private_import,
+    })
+}
+
+pub(crate) fn codex_shared_continuation_generation(identity: Option<&str>) -> Option<String> {
+    match parse_codex_shared_continuation_identity(identity?)? {
+        ParsedCodexSharedContinuationIdentity::V2 {
+            generation, ..
+        } => Some(generation),
+        ParsedCodexSharedContinuationIdentity::V1 { .. } => None,
+    }
+}
+
+/// Upstream `codexSharedContinuationIdentityIsSafeMigration`.
+pub(crate) fn codex_shared_continuation_identity_is_safe_migration(
+    persisted_identity: &str,
+    current_identity: Option<&str>,
+) -> bool {
+    let Some(ParsedCodexSharedContinuationIdentity::V1 {
+        source_identity: persisted_source,
+    }) = parse_codex_shared_continuation_identity(persisted_identity)
+    else {
+        return false;
+    };
+    let Some(current_identity) = current_identity else {
+        return false;
+    };
+    match parse_codex_shared_continuation_identity(current_identity) {
+        Some(ParsedCodexSharedContinuationIdentity::V2 {
+            source_identity,
+            private_import,
+            ..
+        }) => !private_import && source_identity == persisted_source,
+        _ => false,
+    }
+}
+
 fn shared_continuation_entry_is_directory(entry_name: &str) -> bool {
     CODEX_SHARED_CONTINUATION_DIRECTORIES.contains(&entry_name)
 }
@@ -1203,6 +1289,213 @@ fn read_codex_shared_continuation_generation(
         Ok(Some(generation))
     })();
     result.unwrap_or(None)
+}
+
+fn resolve_codex_import_overlay_path(import_home: &str, source_home: &str, auth_home: &str) -> String {
+    let source_config = Path::new(source_home).join("config.toml");
+    let auth_file = Path::new(auth_home).join("auth.json");
+    let mut hasher = Sha256::new();
+    hasher.update(source_config.to_string_lossy().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(auth_file.to_string_lossy().as_bytes());
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Path::new(import_home)
+        .join(CODEX_IMPORT_OVERLAYS_DIR)
+        .join(hex)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Upstream `resolveActiveCodexHomeWritePath`: the CODEX_HOME that the app-server
+/// actually writes under for the resolved environment. The import path keeps
+/// its own private overlay keyed by source config and authoritative auth path.
+fn resolve_active_codex_home_write_path(
+    platform: &str,
+    env: &[(String, String)],
+    home_dir: &str,
+    home_path: Option<&str>,
+    shadow_home_path: Option<&str>,
+    account_id: Option<&str>,
+    codex_import_home: Option<&str>,
+) -> String {
+    let source = resolve_base_codex_home(platform, env, home_dir, home_path);
+    let shadow = shadow_home_path
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| resolve_base_codex_home(platform, env, home_dir, Some(value)));
+    let segment = codex_overlay_account_segment(
+        account_id.unwrap_or("").trim(),
+        &source,
+        shadow.as_deref(),
+    );
+    let overlay = resolve_synara_codex_home_overlay_path(
+        platform,
+        env,
+        &source,
+        segment.as_deref(),
+    );
+    if let Some(import_home) = codex_import_home.filter(|value| !value.is_empty()) {
+        let ambient = resolve_base_codex_home(platform, env, home_dir, None);
+        let dedicated = home_path
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_some()
+            && !paths_reference_same_location(platform, &source, &ambient);
+        let auth_home = shadow.unwrap_or_else(|| {
+            if segment.is_some() && !dedicated {
+                overlay.clone()
+            } else {
+                source.clone()
+            }
+        });
+        return resolve_codex_import_overlay_path(import_home, &source, &auth_home);
+    }
+    if resolved_logical_path(platform, &source) == resolved_logical_path(platform, &overlay) {
+        source
+    } else {
+        overlay
+    }
+}
+
+fn resolve_codex_continuation_environment(
+    input: &CodexSharedContinuationInput<'_>,
+) -> Vec<(String, String)> {
+    resolve_codex_process_source_environment(
+        input.platform,
+        input.env.to_vec(),
+        input.home_dir,
+        input.home_path.is_some_and(|value| !value.trim().is_empty()),
+        input
+            .shadow_home_path
+            .is_some_and(|value| !value.trim().is_empty()),
+        input.account_id,
+        input.explicit_codex_home,
+        input.explicit_codex_sqlite_home,
+    )
+}
+
+/// Upstream `providerContinuationIdentity` for Codex. A prepared shared source
+/// resolves to its verified generation even when the selected environment only
+/// carries an inherited parent overlay; the overlay fallback remains per-account
+/// until shared preparation succeeds. The Codex import path reads the prepared
+/// import store directly and refuses an unverified generation.
+fn codex_continuation_identity(input: &CodexSharedContinuationInput<'_>) -> Option<String> {
+    let platform = input.platform;
+    let env = resolve_codex_continuation_environment(input);
+    let source_home = resolve_base_codex_home(platform, &env, input.home_dir, input.home_path);
+    if let Some(import_home) = input.codex_import_home.filter(|value| !value.is_empty()) {
+        let generation =
+            read_prepared_shared_codex_continuation_generation(platform, import_home)?;
+        let storage = serde_json::to_string(&json!([
+            resolve_codex_path_identity(platform, import_home),
+            resolve_codex_path_identity(platform, &source_home),
+        ]))
+        .ok()?;
+        return Some(format!("{CODEX_IMPORT_CONTINUATION_PREFIX}{generation}:{storage}"));
+    }
+    let resolved_input = CodexSharedContinuationInput {
+        platform,
+        env: &env,
+        home_dir: input.home_dir,
+        home_path: input.home_path,
+        shadow_home_path: input.shadow_home_path,
+        account_id: input.account_id,
+        explicit_codex_home: input.explicit_codex_home,
+        explicit_codex_sqlite_home: input.explicit_codex_sqlite_home,
+        codex_import_home: None,
+    };
+    if let Some(generation) = read_codex_shared_continuation_generation(&resolved_input) {
+        return Some(format!(
+            "{CODEX_SHARED_CONTINUATION_V2_PREFIX}{generation}:{}",
+            resolve_codex_path_identity(platform, &source_home)
+        ));
+    }
+    let overlay_home = resolve_active_codex_home_write_path(
+        platform,
+        &env,
+        input.home_dir,
+        input.home_path,
+        input.shadow_home_path,
+        input.account_id,
+        None,
+    );
+    Some(format!(
+        "codex:overlay-v1:{}",
+        resolve_codex_path_identity(platform, &overlay_home)
+    ))
+}
+
+/// Resolve a Codex continuation identity from the current provider instance and
+/// process environment, mirroring upstream `providerStartOptionsFromInstance`
+/// followed by `providerContinuationIdentity`.
+pub(crate) fn codex_continuation_identity_for_instance(
+    platform: &str,
+    base_env: &[(String, String)],
+    home_dir: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<String> {
+    if instance.driver != "codex" {
+        return None;
+    }
+    let config = &instance.config;
+    let home_path_raw = trim_config_string(config, "homePath")
+        .or_else(|| trim_config_string(config, "profileDir"));
+    let home_path = home_path_raw
+        .as_deref()
+        .map(|value| expand_account_home(value, home_dir));
+    let shadow_raw = trim_config_string(config, "shadowHomePath");
+    let shadow_home = shadow_raw
+        .as_deref()
+        .map(|value| expand_account_home(value, home_dir));
+    let account_id = trim_config_string(config, "accountId").or_else(|| {
+        if instance.is_default || shadow_raw.is_some() {
+            None
+        } else {
+            Some(instance.instance_id.clone())
+        }
+    });
+    let selected_env = expand_selected_environment(
+        platform,
+        crate::provider_instances::instance_start_environment(instance),
+        home_dir,
+    );
+    let explicit_codex_home = selected_env
+        .iter()
+        .any(|(key, _)| env_key_equal(platform, key, "CODEX_HOME"));
+    let explicit_codex_sqlite_home = selected_env
+        .iter()
+        .any(|(key, _)| env_key_equal(platform, key, "CODEX_SQLITE_HOME"));
+    let mut env = base_env.to_vec();
+    for (key, value) in &selected_env {
+        env_set(platform, &mut env, key, value.clone());
+    }
+    let input = CodexSharedContinuationInput {
+        platform,
+        env: &env,
+        home_dir,
+        home_path: home_path.as_deref(),
+        shadow_home_path: shadow_home.as_deref(),
+        account_id: account_id.as_deref(),
+        explicit_codex_home,
+        explicit_codex_sqlite_home,
+        codex_import_home: None,
+    };
+    codex_continuation_identity(&input)
+}
+
+pub(crate) fn current_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(windows) {
+        "win32"
+    } else {
+        "unknown"
+    }
 }
 
 /// Upstream `isCodexSharedContinuationStatePrepared`.
@@ -4313,6 +4606,240 @@ mod tests {
                 None,
                 Some(&source_text)
             )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn codex_continuation_identity_parses_upstream_shapes() {
+        let generation = "123e4567-e89b-42d3-a456-426614174000";
+        assert_eq!(
+            parse_codex_shared_continuation_identity(&format!(
+                "codex:shared-v2:{generation}:C:\\Users\\Ada\\.codex"
+            )),
+            Some(ParsedCodexSharedContinuationIdentity::V2 {
+                generation: generation.to_string(),
+                source_identity: r"C:\Users\Ada\.codex".to_string(),
+                private_import: false,
+            })
+        );
+        let uppercase_generation = "123E4567-E89B-42D3-A456-426614174000";
+        assert_eq!(
+            parse_codex_shared_continuation_identity(&format!(
+                "codex:import-v1:{uppercase_generation}:/source"
+            )),
+            Some(ParsedCodexSharedContinuationIdentity::V2 {
+                generation: generation.to_string(),
+                source_identity: "/source".to_string(),
+                private_import: true,
+            })
+        );
+        assert_eq!(
+            parse_codex_shared_continuation_identity("codex:shared-v1:/legacy/source"),
+            Some(ParsedCodexSharedContinuationIdentity::V1 {
+                source_identity: "/legacy/source".to_string(),
+            })
+        );
+        assert!(parse_codex_shared_continuation_identity("codex:shared-v2:bad:/source").is_none());
+        assert!(parse_codex_shared_continuation_identity("codex:shared-v2:123e4567-e89b-42d3-a456-426614174000:").is_none());
+        assert!(parse_codex_shared_continuation_identity("codex:shared-v1:").is_none());
+        assert_eq!(
+            codex_shared_continuation_generation(Some(&format!(
+                "codex:shared-v2:{generation}:/source"
+            ))),
+            Some(generation.to_string())
+        );
+        assert!(codex_shared_continuation_identity_is_safe_migration(
+            "codex:shared-v1:/source",
+            Some(&format!("codex:shared-v2:{generation}:/source")),
+        ));
+        assert!(!codex_shared_continuation_identity_is_safe_migration(
+            "codex:shared-v1:/source",
+            Some(&format!("codex:import-v1:{generation}:/source")),
+        ));
+        assert!(!codex_shared_continuation_identity_is_safe_migration(
+            "codex:shared-v1:/source",
+            Some(&format!("codex:shared-v2:{generation}:/other")),
+        ));
+    }
+
+    #[test]
+    fn codex_continuation_identity_for_instance_maps_codex_start_options() {
+        let fixture = Fixture::new("identity-instance");
+        let settings = codex_settings(&fixture, &fixture.codex_exe);
+        let instance = crate::provider_instances::derive_instances(&settings)
+            .into_iter()
+            .find(|candidate| candidate.driver == "codex" && candidate.is_default)
+            .unwrap();
+        let runtime = fixture.root.join("runtime");
+        let mut base_env = fixture.env();
+        base_env.push((
+            "SYNARA_HOME".to_string(),
+            runtime.to_string_lossy().into_owned(),
+        ));
+        let overlay = runtime.join("codex-home-overlay");
+        let expected = format!(
+            "codex:overlay-v1:{}",
+            resolve_codex_path_identity(host_platform(), overlay.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            codex_continuation_identity_for_instance(
+                host_platform(),
+                &base_env,
+                fixture.home.to_str().unwrap(),
+                &instance,
+            ),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn codex_continuation_identity_resolves_inherited_selected_and_account_overlays() {
+        let (fixture, source, overlay, env) = shared_continuation_fixture("identity-overlay");
+        let source_text = source.to_string_lossy().into_owned();
+        let source_identity = resolve_codex_path_identity(host_platform(), &source_text);
+        let expected_shared = format!("codex:shared-v2:{SHARED_GENERATION}:{source_identity}");
+        assert_eq!(
+            codex_continuation_identity(&continuation_input(
+                &fixture,
+                &env,
+                Some(&source_text),
+                None,
+                None,
+                None
+            ))
+            .as_deref(),
+            Some(expected_shared.as_str())
+        );
+
+        let runtime = overlay.parent().unwrap().to_string_lossy().into_owned();
+        let mut inherited_env = fixture.env();
+        inherited_env.push(("SYNARA_HOME".to_string(), runtime));
+        inherited_env.push((
+            "CODEX_HOME".to_string(),
+            overlay.to_string_lossy().into_owned(),
+        ));
+        inherited_env.push(("CODEX_SQLITE_HOME".to_string(), source_text.clone()));
+        assert_eq!(
+            codex_continuation_identity(&continuation_input(
+                &fixture,
+                &inherited_env,
+                None,
+                None,
+                None,
+                None
+            ))
+            .as_deref(),
+            Some(expected_shared.as_str())
+        );
+
+        fs::remove_file(source.join(CODEX_SHARED_CONTINUATION_MARKER_FILE)).unwrap();
+        let overlay_identity = resolve_codex_path_identity(
+            host_platform(),
+            overlay.to_string_lossy().as_ref(),
+        );
+        let expected_overlay = format!("codex:overlay-v1:{overlay_identity}");
+        assert_eq!(
+            codex_continuation_identity(&continuation_input(
+                &fixture,
+                &env,
+                Some(&source_text),
+                None,
+                None,
+                None
+            ))
+            .as_deref(),
+            Some(expected_overlay.as_str())
+        );
+
+        let fixture = Fixture::new("identity-account");
+        let source = fixture.root.join("source-home");
+        fs::create_dir_all(&source).unwrap();
+        let marker = write_codex_shared_continuation_source(&source, SHARED_GENERATION);
+        write_codex_shared_continuation_marker(&source, &marker);
+        let shadow = fixture.root.join("shadow-home");
+        fs::create_dir_all(&shadow).unwrap();
+        fs::write(shadow.join("auth.json"), codex_auth_json("acct-shadow")).unwrap();
+        let source_text = source.to_string_lossy().into_owned();
+        let shadow_text = shadow.to_string_lossy().into_owned();
+        let segment =
+            codex_overlay_account_segment("work", &source_text, Some(&shadow_text)).unwrap();
+        let runtime = fixture.root.join("runtime");
+        let overlay = runtime
+            .join("codex-home-overlay")
+            .join("accounts")
+            .join(segment);
+        link_codex_shared_overlay(&source, &overlay);
+        let mut env = fixture.env();
+        env.push((
+            "SYNARA_HOME".to_string(),
+            runtime.to_string_lossy().into_owned(),
+        ));
+        let expected = format!(
+            "codex:shared-v2:{SHARED_GENERATION}:{}",
+            resolve_codex_path_identity(host_platform(), &source_text)
+        );
+        assert_eq!(
+            codex_continuation_identity(&continuation_input(
+                &fixture,
+                &env,
+                Some(&source_text),
+                Some(&shadow_text),
+                Some("work"),
+                None
+            ))
+            .as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn codex_continuation_identity_reads_import_home_directly() {
+        let (fixture, source, _overlay, env) = shared_continuation_fixture("identity-import");
+        let source_text = source.to_string_lossy().into_owned();
+        let import_home = fixture.root.join("codex-imports");
+        fs::create_dir_all(&import_home).unwrap();
+        let marker = write_codex_shared_continuation_source(&import_home, SHARED_GENERATION);
+        write_codex_shared_continuation_marker(&import_home, &marker);
+        let import_text = import_home.to_string_lossy().into_owned();
+        let storage = serde_json::to_string(&json!([
+            resolve_codex_path_identity(host_platform(), &import_text),
+            resolve_codex_path_identity(host_platform(), &source_text),
+        ]))
+        .unwrap();
+        let expected = format!("codex:import-v1:{SHARED_GENERATION}:{storage}");
+        let identity = codex_continuation_identity(&continuation_input(
+            &fixture,
+            &env,
+            Some(&source_text),
+            None,
+            None,
+            Some(&import_text),
+        ));
+        assert_eq!(identity.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            parse_codex_shared_continuation_identity(identity.as_deref().unwrap())
+                .and_then(|parsed| match parsed {
+                    ParsedCodexSharedContinuationIdentity::V2 {
+                        generation,
+                        private_import,
+                        ..
+                    } => Some((generation, private_import)),
+                    ParsedCodexSharedContinuationIdentity::V1 { .. } => None,
+                }),
+            Some((SHARED_GENERATION.to_string(), true))
+        );
+
+        fs::remove_file(import_home.join(CODEX_SHARED_CONTINUATION_MARKER_FILE)).unwrap();
+        assert!(
+            codex_continuation_identity(&continuation_input(
+                &fixture,
+                &env,
+                Some(&source_text),
+                None,
+                None,
+                Some(&import_text),
+            ))
             .is_none()
         );
     }
