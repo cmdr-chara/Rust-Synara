@@ -294,13 +294,29 @@ pub(crate) fn authenticate_http(
     Ok(Some(session))
 }
 
+fn unauthorized_request_response() -> Response {
+    json_response(
+        StatusCode::UNAUTHORIZED,
+        json!({"error": "Unauthorized request."}),
+    )
+}
+
+fn authentication_required_response() -> Response {
+    json_response(
+        StatusCode::UNAUTHORIZED,
+        json!({"error": "Authentication required."}),
+    )
+}
+
 fn authenticate_http_required(headers: &HeaderMap) -> Result<AuthenticatedSession, Response> {
+    // Upstream distinguishes an absent credential (401 "Authentication required.")
+    // from a presented but invalid/expired/revoked one (401 "Unauthorized request.").
+    if extract_session_token(headers).is_none() {
+        return Err(authentication_required_response());
+    }
     match authenticate_http(headers) {
         Ok(Some(session)) => Ok(session),
-        Ok(None) => Err(json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"error": "authentication required"}),
-        )),
+        Ok(None) => Err(unauthorized_request_response()),
         Err(response) => Err(response),
     }
 }
@@ -497,7 +513,18 @@ fn iso_millis(text: &str) -> Option<u64> {
 }
 
 fn iso_from_millis(ms: u64) -> String {
-    crate::projects_fileops::iso8601(ms / 1000)
+    // Upstream serializes `DateTime.Utc` with millisecond precision, matching
+    // the ticket's `exp` claim exactly.
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::try_from(ms).unwrap_or(i64::MAX))
+        .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(|| crate::projects_fileops::iso8601(ms / 1000))
+}
+
+fn websocket_token_issue_failure() -> Response {
+    json_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({"error": "Failed to issue websocket token."}),
+    )
 }
 
 pub async fn ws_token(headers: HeaderMap) -> Response {
@@ -508,44 +535,41 @@ pub async fn ws_token(headers: HeaderMap) -> Response {
     if let Some(response) = mutation_origin_rejection(&headers, &session) {
         return response;
     }
-    let session_expires_at_ms = open_state_rw()
+    // Upstream `issueWebSocketToken` re-reads the durable row and refuses to
+    // mint a ticket once the session is gone, revoked, or expired.
+    let session_row: Option<(Option<String>, String)> = open_state_rw()
         .ok()
         .and_then(|conn| {
             conn.query_row(
-                "SELECT expires_at FROM auth_sessions WHERE session_id = ?1",
+                "SELECT revoked_at, expires_at FROM auth_sessions WHERE session_id = ?1",
                 params![session.session_id],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
             )
             .ok()
-        })
-        .and_then(|expires| iso_millis(&expires))
-        .unwrap_or_else(|| {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_millis() as u64)
-                .unwrap_or(0);
-            now_ms + auth_sessions::WEBSOCKET_TOKEN_TTL_MS
         });
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let session_expires_at_ms = match session_row {
+        Some((Some(_), _)) => return websocket_token_issue_failure(),
+        Some((None, expires_at)) => match iso_millis(&expires_at) {
+            Some(expires_ms) if expires_ms > now_ms => expires_ms,
+            _ => return websocket_token_issue_failure(),
+        },
+        None => return websocket_token_issue_failure(),
+    };
     let (token, expires_at_ms) =
         match auth_sessions::issue_websocket_ticket(&session.session_id, session_expires_at_ms) {
             Ok(issued) => issued,
-            Err(auth_sessions::WebSocketTicketIssueError::Capacity { active }) => {
+            Err(auth_sessions::WebSocketTicketIssueError::Capacity { .. }) => {
                 return json_response(
                     StatusCode::TOO_MANY_REQUESTS,
-                    json!({
-                        "error": "Outstanding websocket ticket capacity exceeded.",
-                        "scope": "websocket-tickets",
-                        "active": active,
-                        "limit": auth_sessions::MAX_OUTSTANDING_WEBSOCKET_TICKETS_PER_SESSION,
-                        "retryAfterSeconds": 1,
-                    }),
+                    json!({"error": "Outstanding websocket ticket capacity exceeded."}),
                 );
             }
             Err(auth_sessions::WebSocketTicketIssueError::SigningUnavailable) => {
-                return json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": "ticket issuance failed"}),
-                );
+                return websocket_token_issue_failure();
             }
         };
     json_response(
@@ -636,14 +660,24 @@ pub async fn logout(headers: HeaderMap) -> Response {
         return response;
     }
     let revoked = match open_state_rw() {
-        Ok(conn) => conn
-            .execute(
-                "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id = ?1 AND revoked_at IS NULL",
-                params![session.session_id, now_iso()],
-            )
-            .map(|rows| rows > 0)
-            .unwrap_or(false),
-        Err(_) => false,
+        Ok(conn) => match conn.execute(
+            "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id = ?1 AND revoked_at IS NULL",
+            params![session.session_id, now_iso()],
+        ) {
+            Ok(rows) => rows > 0,
+            Err(_) => {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "Failed to log out authenticated session."}),
+                );
+            }
+        },
+        Err(_) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "Failed to log out authenticated session."}),
+            );
+        }
     };
     if revoked {
         crate::auth_sessions::clear_websocket_tickets(&[session.session_id.clone()]);
@@ -928,34 +962,36 @@ pub async fn clients_revoke_others(headers: HeaderMap) -> Response {
     if let Some(response) = owner_manage_network_access_rejection(&session) {
         return response;
     }
-    let revoked_count = match open_state_rw() {
-        Ok(conn) => {
-            let stmt = conn.prepare(
-                "SELECT session_id FROM auth_sessions WHERE session_id != ?1 AND revoked_at IS NULL",
-            );
-            let revoked_ids: Vec<String> = stmt
-                .ok()
-                .and_then(|mut statement| {
-                    statement
-                        .query_map(params![session.session_id], |row| row.get::<_, String>(0))
-                        .ok()
-                        .map(|rows| rows.filter_map(Result::ok).collect())
-                })
-                .unwrap_or_default();
-            let updated = conn
-                .execute(
-                    "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id != ?1 AND revoked_at IS NULL",
-                    params![session.session_id, now_iso()],
-                )
-                .unwrap_or(revoked_ids.len());
-            if !revoked_ids.is_empty() {
-                crate::auth_sessions::clear_websocket_tickets(&revoked_ids);
-                crate::auth_connections::interrupt_sessions(&revoked_ids);
-            }
-            updated
-        }
-        Err(_) => 0,
+    let revoke_others_failure = || {
+        json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": "Failed to revoke other client sessions."}),
+        )
     };
+    let Ok(conn) = open_state_rw() else {
+        return revoke_others_failure();
+    };
+    // Single UPDATE ... RETURNING matches upstream `revokeAllExcept` and keeps
+    // the returned IDs exactly the rows this call revoked.
+    let revoked_ids: Vec<String> = match conn
+        .prepare(
+            "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id <> ?1 AND revoked_at IS NULL RETURNING session_id",
+        )
+        .and_then(|mut statement| {
+            let rows = statement.query_map(
+                params![session.session_id, now_iso()],
+                |row| row.get::<_, String>(0),
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()
+        }) {
+        Ok(ids) => ids,
+        Err(_) => return revoke_others_failure(),
+    };
+    if !revoked_ids.is_empty() {
+        crate::auth_sessions::clear_websocket_tickets(&revoked_ids);
+        crate::auth_connections::interrupt_sessions(&revoked_ids);
+    }
+    let revoked_count = revoked_ids.len();
     json_response(StatusCode::OK, json!({ "revokedCount": revoked_count }))
 }
 
@@ -1205,7 +1241,7 @@ mod tests {
             .await
             .unwrap();
         let parsed: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(parsed["error"], "authentication required");
+        assert_eq!(parsed["error"], "Authentication required.");
 
         let release_guard = crate::remote_sessions::register_admission_guard(
             crate::remote_sessions::AdmissionGuard::new("https://account.example", || true),
@@ -1414,7 +1450,7 @@ mod tests {
         assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             response_json(unauthenticated).await["error"],
-            "authentication required"
+            "Authentication required."
         );
 
         let token = seed_session(
@@ -1443,6 +1479,161 @@ mod tests {
 
         let state = response_json(session_state(cookie_headers(&token)).await).await;
         assert_eq!(state["authenticated"], false);
+
+        // A revoked session token is a presented-but-invalid credential.
+        let second = logout(bearer_headers(&token)).await;
+        assert_eq!(second.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response_json(second).await,
+            json!({ "error": "Unauthorized request." })
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticated_mutations_distinguish_missing_and_invalid_credentials() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-mutation-auth-errors");
+        let invalid = bearer_headers("not-a-valid-token");
+
+        for response in [
+            ws_token(HeaderMap::new()).await,
+            logout(HeaderMap::new()).await,
+            clients_revoke_others(HeaderMap::new()).await,
+        ] {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response_json(response).await,
+                json!({ "error": "Authentication required." })
+            );
+        }
+        for response in [
+            ws_token(invalid.clone()).await,
+            logout(invalid.clone()).await,
+            clients_revoke_others(invalid.clone()).await,
+        ] {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response_json(response).await,
+                json!({ "error": "Unauthorized request." })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_token_response_shape_and_expiry_precision_match_upstream() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-ws-token-shape");
+        let token = seed_session(
+            "ws-token-shape",
+            "ws-user",
+            "owner",
+            "bearer-session-token",
+            "local",
+        );
+        let response = ws_token(bearer_headers(&token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body.as_object().unwrap().len(), 2);
+        let expires_at = body["expiresAt"].as_str().expect("expiresAt");
+        // DateTime.Utc serializes with millisecond precision.
+        assert_eq!(expires_at.len(), 24, "{expires_at}");
+        assert!(expires_at.ends_with('Z'));
+        assert_eq!(&expires_at[19..20], ".");
+        let ticket = body["token"].as_str().expect("token");
+        let (payload, _) = ticket.split_once('.').expect("two-part ticket");
+        let claims: Value =
+            serde_json::from_slice(&auth_sessions::base64url_decode(payload).unwrap()).unwrap();
+        assert_eq!(
+            claims["exp"].as_u64().unwrap(),
+            iso_millis(expires_at).unwrap(),
+            "response expiresAt must match ticket exp claim"
+        );
+
+        // The ticket expiry is capped by the session's own expiry.
+        let session_expires = iso_plus_ms(60_000);
+        {
+            let conn = open_state_rw().unwrap();
+            conn.execute(
+                "UPDATE auth_sessions SET expires_at = ?2 WHERE session_id = ?1",
+                params!["ws-token-shape", session_expires],
+            )
+            .unwrap();
+        }
+        let response = ws_token(bearer_headers(&token)).await;
+        let status = response.status();
+        let body = response_json(response).await;
+        assert_eq!(status, StatusCode::OK, "body={body} session_expires={session_expires}");
+        let expires_at = body["expiresAt"].as_str().expect("expiresAt");
+        assert!(
+            iso_millis(expires_at).unwrap() <= iso_millis(&session_expires).unwrap(),
+            "ticket expiry {expires_at} must not outlive session {session_expires}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_token_capacity_error_uses_exact_upstream_shape() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-ws-token-capacity");
+        let token = seed_session(
+            "ws-token-capacity",
+            "capacity-user",
+            "owner",
+            "bearer-session-token",
+            "local",
+        );
+        let limit = auth_sessions::MAX_OUTSTANDING_WEBSOCKET_TICKETS_PER_SESSION;
+        for _ in 0..limit {
+            let response = ws_token(bearer_headers(&token)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let response = ws_token(bearer_headers(&token)).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response_json(response).await,
+            json!({ "error": "Outstanding websocket ticket capacity exceeded." })
+        );
+    }
+
+    #[tokio::test]
+    async fn revoke_others_counts_expired_unrevoked_sessions_like_upstream() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let _home = HomeGuard::new("synara-auth-revoke-others-expired");
+        let owner_token = seed_session(
+            "revoke-owner",
+            "owner-user",
+            "owner",
+            "bearer-session-token",
+            "local",
+        );
+        seed_session(
+            "revoke-expired",
+            "expired-user",
+            "client",
+            "browser-session-cookie",
+            "local",
+        );
+        {
+            let conn = open_state_rw().unwrap();
+            conn.execute(
+                "UPDATE auth_sessions SET expires_at = '2000-01-01T00:00:00.000Z' WHERE session_id = 'revoke-expired'",
+                [],
+            )
+            .unwrap();
+        }
+        let response = clients_revoke_others(bearer_headers(&owner_token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await,
+            json!({ "revokedCount": 1 })
+        );
     }
 
     #[tokio::test]
