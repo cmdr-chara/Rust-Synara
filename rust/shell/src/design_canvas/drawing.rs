@@ -49,6 +49,7 @@ impl CanvasEditorState {
     pub(super) fn set_tool(&mut self, tool: &str) {
         self.inspector.resize = None;
         self.drawing = None;
+        self.selection.marquee = None;
         self.tool = tool.into();
     }
 
@@ -64,10 +65,6 @@ impl CanvasEditorState {
             return;
         }
         if !matches!(self.tool.as_str(), "frame" | "rectangle" | "text") {
-            if matches!(drag.phase, Phase::Down) && self.tool == "select" {
-                self.selected_frame_id = None;
-                self.selected_layer_id = None;
-            }
             if self.tool == "hand" {
                 apply_stage_pan(self, drag.phase, drag.dx, drag.dy);
             }
@@ -204,8 +201,7 @@ impl CanvasEditorState {
                 locked: false,
             });
         }
-        self.selected_frame_id = Some(id);
-        self.selected_layer_id = None;
+        self.selection.set(Some(Item { frame: id, layer: None }));
     }
 
     fn insert_layer(&mut self, frame_id: String, tag: &str, style: String) {
@@ -243,8 +239,7 @@ impl CanvasEditorState {
             style,
             children,
         });
-        self.selected_frame_id = Some(frame_id);
-        self.selected_layer_id = Some(id);
+        self.selection.set(Some(Item { frame: frame_id, layer: Some(id) }));
     }
 
     pub(super) fn edit_layer(&self, frame: &str, operation: Value) {

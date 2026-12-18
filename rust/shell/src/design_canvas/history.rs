@@ -28,7 +28,7 @@ mod tests {
         assert!(!cs.can_replay(false));
         cs.replay(true);
         cs.restored(&doc);
-        assert_eq!(cs.selected_frame_id.as_deref(), Some("a"));
+        assert!(cs.selection.contains("a", None));
         doc["work"]["pages"][0]["frames"][0]["title"] = json!("External edit");
         cs.load_document(&doc);
         assert!(!cs.can_replay(false));
@@ -250,13 +250,7 @@ impl CanvasEditorState {
             if let Some(next) = from.pop() {
                 to.push(std::mem::replace(&mut state.current, next));
                 let frames = &state.current;
-                if !frames
-                    .iter()
-                    .any(|frame| Some(&frame.id) == self.selected_frame_id.as_ref())
-                {
-                    self.selected_frame_id = frames.last().map(|f| f.id.clone());
-                }
-                self.selected_layer_id = None;
+                self.selection.sync(frames, false);
                 self.pages[self.active_page_idx].frames = frames.clone();
             }
             return;
@@ -309,10 +303,9 @@ impl CanvasEditorState {
         self.history.document = response["work"].clone();
         self.load_document(response);
         if self.active_page().is_some_and(|p| p.id == page) && entry.frame.is_some() {
-            if self.selected_frame_id.as_ref() != Some(&entry.id) {
-                self.selected_layer_id = None;
+            if !self.selection.items.iter().any(|item| item.frame == entry.id) {
+                self.selection.set(Some(Item::new(&entry.id, None)));
             }
-            self.selected_frame_id = Some(entry.id);
         }
     }
 }

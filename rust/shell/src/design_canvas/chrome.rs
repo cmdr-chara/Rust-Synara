@@ -19,11 +19,11 @@ pub fn selection_chip(s: &ShellState, t: &crate::theme::Synara) -> Option<El> {
         return None;
     }
     let cs = &s.canvas;
-    let selected = cs.chat_selection()?;
-    let frame = cs.active_page()?.frames.iter().find(|f| f.id == selected)?;
+    let items = cs.chat_selection();
+    let first = items.first()?;
+    let frame = cs.active_page()?.frames.iter().find(|f| f.id == first.frame)?;
     let frame = cs.display_frame(frame);
-    let layer = cs
-        .selected_layer_id
+    let layer = first.layer
         .as_ref()
         .and_then(|id| frame.layers.nodes.iter().find(|node| node.id() == id));
     let (name, subtitle) = match layer {
@@ -35,6 +35,11 @@ pub fn selection_chip(s: &ShellState, t: &crate::theme::Synara) -> Option<El> {
             frame.title.clone(),
             format!("Canvas frame · {}", cs.active_work_title),
         ),
+    };
+    let name = if items.len() > 1 {
+        format!("{name} + {} more", items.len() - 1)
+    } else {
+        name
     };
     Some(
         row()

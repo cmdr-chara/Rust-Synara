@@ -12,10 +12,13 @@ pub mod chrome;
 mod icons;
 mod inspector;
 mod preview;
+mod selection;
 mod effects;
+mod color_filters;
 mod flex;
 mod history;
 pub(crate) mod images;
+use selection::Item;
 use crate::state::ShellState;
 use crate::type_scale::type_;
 use rune::{Color, El, col, el, row, text};
@@ -66,6 +69,8 @@ pub struct DesignLayerTree {
     pub nodes: Vec<DesignLayer>,
     names: std::collections::HashMap<String, String>,
     images: std::collections::HashMap<String, images::LayerImage>,
+    hidden: std::collections::HashSet<String>,
+    locked: std::collections::HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -121,8 +126,7 @@ pub struct CanvasEditorState {
     pub project_id: Option<String>,
     pub chat_id: Option<String>,
     pub chat_ids: Vec<String>,
-    dismissed: std::collections::HashMap<Option<String>, preview::Selection>,
-    measured_layer: Option<(String, String, [f32; 4])>,
+    dismissed: std::collections::HashMap<Option<String>, (String, Vec<Item>)>,
     stage_origin: [f32; 2],
     pub prompt: rune::TextEdit,
     pub attachments: Vec<String>,
@@ -136,8 +140,7 @@ pub struct CanvasEditorState {
     pub active_work_title: String,
     pub pages: Vec<CanvasPage>,
     pub active_page_idx: usize,
-    pub selected_frame_id: Option<String>,
-    pub selected_layer_id: Option<String>,
+    selection: selection::Selection,
     pub left_tab: String,
     pub tool: String,
     pub status_msg: String,
@@ -158,8 +161,6 @@ impl CanvasEditorState {
     /// layers, zoom/pan, inspector edits, pages, and comments immediately.
     pub fn starter_workspace() -> Self {
         let hero_layers = DesignLayerTree {
-            names: Default::default(),
-            images: Default::default(),
             roots: vec!["l-badge".into(), "l-title".into(), "l-sub".into(), "l-cta-row".into()],
             nodes: vec![
                 DesignLayer::Element {
@@ -207,11 +208,10 @@ impl CanvasEditorState {
                 },
                 DesignLayer::Text { id: "l-btn-sec-t".into(), text: "Inspect tokens".into() },
             ],
+            ..Default::default()
         };
 
         let card_layers = DesignLayerTree {
-            names: Default::default(),
-            images: Default::default(),
             roots: vec!["c-hdr".into(), "c-metric".into(), "c-bar".into()],
             nodes: vec![
                 DesignLayer::Element {
@@ -236,6 +236,7 @@ impl CanvasEditorState {
                 },
                 DesignLayer::Text { id: "c-bar-t".into(), text: "Native Rune renderer".into() },
             ],
+            ..Default::default()
         };
 
         let page1 = CanvasPage {
@@ -288,7 +289,6 @@ impl CanvasEditorState {
             chat_id: None,
             chat_ids: Vec::new(),
             dismissed: Default::default(),
-            measured_layer: None,
             stage_origin: [0.0; 2],
             prompt: Default::default(),
             attachments: Vec::new(),
@@ -302,8 +302,7 @@ impl CanvasEditorState {
             active_work_title: "Synara Design Workspace".into(),
             pages: vec![page1],
             active_page_idx: 0,
-            selected_frame_id: Some("frame-hero".into()),
-            selected_layer_id: None,
+            selection: Default::default(),
             left_tab: "layers".into(),
             tool: "select".into(),
             status_msg: String::new(),
@@ -312,6 +311,7 @@ impl CanvasEditorState {
             drag_pan_origin: None,
             drag_frame_origin: None,
         };
+        editor.selection.set(Some(Item::new("frame-hero", None)));
         editor.init_preview();
         editor
     }
@@ -342,7 +342,6 @@ impl CanvasEditorState {
             self.menu = None;
             self.chat_id = None;
             self.dismissed.clear();
-            self.measured_layer = None;
             self.prompt = Default::default();
             self.attachments.clear();
             self.sending = false;
@@ -367,18 +366,7 @@ impl CanvasEditorState {
         }
         self.active_page_idx = page_idx.unwrap_or(0);
         let page = &pages[self.active_page_idx];
-        let selection_exists = page_idx.is_some() && page.frames.iter()
-            .any(|f| Some(&f.id) == self.selected_frame_id.as_ref());
-        if !selection_exists && (page_idx.is_none() || self.selected_frame_id.is_some()) {
-            self.selected_frame_id = page.frames.first().map(|f| f.id.clone());
-            self.selected_layer_id = None;
-        }
-        if let Some(id) = &self.selected_layer_id {
-            if !page.frames.iter().any(|f| Some(&f.id) == self.selected_frame_id.as_ref()
-                && f.layers.nodes.iter().any(|node| node.id() == id)) {
-                self.selected_layer_id = None;
-            }
-        }
+        self.selection.sync(&page.frames, page_idx.is_none());
         self.active_work_id = id.to_owned();
         self.active_work_title = title;
         images::bind(&work["work"], &self.pages, &mut pages);
@@ -393,6 +381,10 @@ impl CanvasEditorState {
             ev.is_command(ch) || (ev.mods.ctrl && matches!(&ev.key,
                 rune::Key::Text(key) if key.eq_ignore_ascii_case(&ch.to_string())))
         };
+        if !ev.mods.alt && shortcut('a') {
+            self.select_siblings(ev.mods.shift);
+            return true;
+        }
         if !ev.mods.alt && !self.read_only {
             if !ev.mods.shift && shortcut('v') {
                 self.place_image(None, None);
@@ -407,7 +399,12 @@ impl CanvasEditorState {
             return false;
         }
         let tool = match &ev.key {
-            rune::Key::Escape => "select",
+            rune::Key::Escape => {
+                if self.tool == "select" && self.inspector.resize.is_none() {
+                    self.clear_selection();
+                }
+                "select"
+            }
             rune::Key::Text(ch) => match ch.to_ascii_lowercase().as_str() {
                 "f" => "frame",
                 "r" => "rectangle",
@@ -450,8 +447,7 @@ impl CanvasEditorState {
         self.active_page_idx = idx;
         self.inspector = Default::default();
         self.place_camera();
-        self.selected_frame_id = self.pages[idx].frames.first().map(|f| f.id.clone());
-        self.selected_layer_id = None;
+        self.selection.sync(&self.pages[idx].frames, true);
     }
 
     pub fn add_page(&mut self) {
@@ -478,8 +474,7 @@ impl CanvasEditorState {
         });
         self.active_page_idx = idx;
         self.init_preview();
-        self.selected_frame_id = None;
-        self.selected_layer_id = None;
+        self.selection = Default::default();
     }
 }
 
@@ -614,6 +609,8 @@ fn parse_layer_tree(v: Option<&Value>) -> DesignLayerTree {
     let Some(v) = v else { return DesignLayerTree::default() };
     let mut names = std::collections::HashMap::new();
     let mut images = std::collections::HashMap::new();
+    let mut hidden = std::collections::HashSet::new();
+    let mut locked = std::collections::HashSet::new();
     let roots = v
         .get("roots")
         .and_then(Value::as_array)
@@ -632,6 +629,12 @@ fn parse_layer_tree(v: Option<&Value>) -> DesignLayerTree {
                             text: n.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
                         }),
                         "element" => {
+                            if n["attributes"]["data-hidden"] == "true" {
+                                hidden.insert(id.clone());
+                            }
+                            if n["attributes"]["data-locked"] == "true" {
+                                locked.insert(id.clone());
+                            }
                             if let Some(name) = n["attributes"]["data-name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                                 names.insert(id.clone(), name.to_owned());
                             }
@@ -660,7 +663,7 @@ fn parse_layer_tree(v: Option<&Value>) -> DesignLayerTree {
                 .collect()
         })
         .unwrap_or_default();
-    DesignLayerTree { roots, nodes, names, images }
+    DesignLayerTree { roots, nodes, names, images, hidden, locked }
 }
 
 /// Lightweight inline CSS parser for frame & layer rendering.
@@ -670,7 +673,7 @@ struct InlineStyle {
     border_color: Option<Color>,
     shadows: Vec<rune::Shadow>,
     blur: f32,
-    brightness: Option<f32>,
+    filters: Vec<color_filters::Filter>,
     opacity: Option<f32>,
     absolute: bool,
     left: Option<f32>,
@@ -699,7 +702,8 @@ fn parse_px(raw: &str) -> Option<f32> {
 impl InlineStyle {
     fn effects(&self, mut element: El, zoom: f32) -> El {
         if let Some(width) = self.border_width {
-            element = element.border(width.max(0.0) * zoom, self.border_color.unwrap_or(crate::theme::c("#000000")));
+            let border = self.border_color.unwrap_or(Color::BLACK);
+            element = element.border(width.max(0.0) * zoom, color_filters::color(border, &self.filters));
         }
         for shadow in &self.shadows {
             element = element.box_shadow(rune::Shadow {
@@ -707,11 +711,9 @@ impl InlineStyle {
                 y: shadow.y * zoom,
                 blur: shadow.blur * zoom,
                 spread: shadow.spread * zoom,
+                color: color_filters::color(shadow.color, &self.filters),
                 ..*shadow
             });
-        }
-        if let Some(factor) = self.brightness {
-            element = element.brightness(factor);
         }
         element.blur(self.blur * zoom)
     }
@@ -791,10 +793,11 @@ fn render_layer_node(
     inherited_fg: Color,
     inherited_size: f32,
     inherited_weight: f32,
+    inherited_filters: &[color_filters::Filter],
     depth: usize,
-    measure: Option<&str>,
+    measure: bool,
 ) -> Option<El> {
-    if depth > 24 {
+    if depth > 24 || frame.layers.hidden.contains(id) {
         return None;
     }
     let node = frame.layers.nodes.iter().find(|n| n.id() == id)?;
@@ -804,17 +807,18 @@ fn render_layer_node(
                 .child(
                     text(body.clone())
                         .font(rune::TextStyle::new((inherited_size * zoom).max(7.0), inherited_weight))
-                        .color(inherited_fg),
+                        .color(color_filters::color(inherited_fg, inherited_filters)),
                 ),
         ),
         DesignLayer::Element { id, style, children, .. } => {
-            let st = parse_inline_style(style);
+            let mut st = parse_inline_style(style);
+            st.filters.extend_from_slice(inherited_filters);
             let fg = st.fg.unwrap_or(inherited_fg);
             let fsize = st.font_size.unwrap_or(inherited_size);
             let fweight = st.font_weight.unwrap_or(inherited_weight);
             let mut box_el = st.container().key(format!("dl-el-{id}"));
             if let Some(image) = frame.layers.images.get(id) {
-                box_el = box_el.pixels_fit(&image.pixels, rune::SurfaceFit::Fill);
+                box_el = box_el.pixels_fit(&image.display(&st.filters), rune::SurfaceFit::Fill);
             }
             if st.row_dir && !st.flex {
                 box_el = box_el.items_center();
@@ -832,7 +836,7 @@ fn render_layer_node(
                 box_el = box_el.h(height.max(0.0) * zoom);
             }
             if let Some(bg) = st.bg {
-                box_el = box_el.fill(bg);
+                box_el = box_el.fill(color_filters::color(bg, &st.filters));
             }
             if let Some(r) = st.radius {
                 box_el = box_el.radius((r * zoom).min(999.0));
@@ -847,15 +851,16 @@ fn render_layer_node(
                 box_el = box_el.gap(gap * zoom);
             }
             for cid in children {
-                if let Some(ch) = render_layer_node(frame, cid, zoom, fg, fsize, fweight, depth + 1, measure) {
+                if let Some(ch) = render_layer_node(frame, cid, zoom, fg, fsize, fweight, &st.filters, depth + 1, measure) {
                     box_el = box_el.child(ch);
                 }
             }
-            if measure == Some(id.as_str()) {
+            if measure {
                 let frame_id = frame.id.clone();
                 let layer_id = id.clone();
                 box_el = box_el.on_layout(move |s: &mut ShellState, rect| {
-                    s.canvas.measured_layer = Some((frame_id.clone(), layer_id.clone(), rect));
+                    s.canvas.selection.bounds.entry(frame_id.clone()).or_default()
+                        .insert(layer_id.clone(), rect);
                 });
             }
             Some(st.effects(box_el.into(), zoom))
@@ -864,10 +869,10 @@ fn render_layer_node(
 }
 
 pub fn frame_content(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, k: &Kit) -> El {
-    render_frame(f, sw, sh, zoom_f, k.c.layer_01, k.c.text_base, None)
+    render_frame(f, sw, sh, zoom_f, k.c.layer_01, k.c.text_base, false)
 }
 
-fn render_frame(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, background: Color, foreground: Color, measure: Option<&str>) -> El {
+fn render_frame(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, background: Color, foreground: Color, measure: bool) -> El {
     let fst = parse_inline_style(&f.style);
     let radius = fst.radius.unwrap_or(0.0) * zoom_f;
     let mut content = fst.container().key(format!("dc-frame-content-{}", f.id))
@@ -879,7 +884,7 @@ fn render_frame(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, background: Colo
         .clip_rounded(radius);
 
     for rid in &f.layers.roots {
-        if let Some(child_el) = render_layer_node(f, rid, zoom_f, foreground, 13.0, 400.0, 0, measure) {
+        if let Some(child_el) = render_layer_node(f, rid, zoom_f, foreground, 13.0, 400.0, &fst.filters, 0, measure) {
             content = content.child(child_el);
         }
     }
@@ -889,7 +894,7 @@ fn render_frame(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, background: Colo
         .size(sw, sh)
         .radius(radius)
         .opacity(fst.opacity.unwrap_or(1.0))
-        .fill(fst.bg.unwrap_or(background))
+        .fill(color_filters::color(fst.bg.unwrap_or(background), &fst.filters))
         .child(content);
     fst.effects(frame_box.into(), zoom_f)
 }
@@ -914,7 +919,7 @@ fn frame_effects_and_spacing_reach_the_rendered_pixels() {
         |frame: &DesignFrame, _: &mut rune::Cx<_>| {
             let white = crate::theme::c("#ffffff");
             el().key("shadow-test").w_full().h_full().fill(white)
-                .child(render_frame(frame, 100.0, 100.0, 1.0, white, white, None)
+                .child(render_frame(frame, 100.0, 100.0, 1.0, white, white, false)
                     .pin(Some(32.0), Some(32.0), None, None))
         },
         (164.0, 164.0),
@@ -1001,8 +1006,7 @@ pub fn apply_frame_drag(
 ) {
     match phase {
         rune::Phase::Down => {
-            cs.selected_frame_id = Some(frame_id.to_string());
-            cs.selected_layer_id = None;
+            cs.selection.set(Some(Item::new(frame_id, None)));
             if cs.read_only { return; }
             if let Some(pg) = cs.active_page() {
                 if let Some(f) = pg.frames.iter().find(|x| x.id == frame_id && !x.locked) {
@@ -1026,8 +1030,10 @@ pub fn apply_frame_drag(
             }
         }
         rune::Phase::Up => {
-            if let Some((id, _, _)) = cs.drag_frame_origin.take() {
-                cs.persist_frame(&id);
+            if let Some((id, x, y)) = cs.drag_frame_origin.take() {
+                if cs.active_page().is_some_and(|p| p.frames.iter().any(|f| f.id == id && (f.x, f.y) != (x, y))) {
+                    cs.persist_frame(&id);
+                }
             }
         }
     }
@@ -1129,7 +1135,7 @@ pub fn export_page_png(
                 if f.hidden {
                     continue;
                 }
-                let fbox = render_frame(f, f.width as f32, f.height as f32, 1.0, layer, fg, None)
+                let fbox = render_frame(f, f.width as f32, f.height as f32, 1.0, layer, fg, false)
                     .pin(Some((f.x - ox) as f32), Some((f.y - oy) as f32), None, None);
                 root = root.child(fbox);
             }
@@ -1407,7 +1413,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
         }
         _ => {
             for f in &page.frames {
-                let selected = cs.selected_frame_id.as_deref() == Some(f.id.as_str());
+                let selected = cs.selection.contains(&f.id, None);
                 let fid = f.id.clone();
                 let fid_vis = f.id.clone();
                 left_body = left_body.child(
@@ -1440,9 +1446,8 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
                                     s.canvas.persist_frame(&fid_vis);
                                 }),
                         )
-                        .on_press(move |s: &mut ShellState| {
-                            s.canvas.selected_frame_id = Some(fid.clone());
-                            s.canvas.selected_layer_id = None;
+                        .on_press_tx(move |s: &mut ShellState, tx| {
+                            s.canvas.pick_row(Item::new(&fid, None), tx.mods());
                         }),
                 );
                 for root_id in &f.layers.roots {
@@ -1450,7 +1455,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
                         let name = f.layer_name(id, tag);
                         let fid2 = f.id.clone();
                         let lid2 = id.clone();
-                        let lsel = selected && cs.selected_layer_id.as_deref() == Some(id.as_str());
+                        let lsel = cs.selection.contains(&f.id, Some(id));
                         left_body = left_body.child(
                             row().key(format!("dc-lyr-n-{}-{}", f.id, id))
                                 .role("button")
@@ -1462,9 +1467,8 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
                                 .radius(5.0)
                                 .fill(if lsel { k.c.layer_02 } else { Color::TRANSPARENT })
                                 .child(text(name).font(type_::body()).color(k.c.text_muted).truncate())
-                                .on_press(move |s: &mut ShellState| {
-                                    s.canvas.selected_frame_id = Some(fid2.clone());
-                                    s.canvas.selected_layer_id = Some(lid2.clone());
+                                .on_press_tx(move |s: &mut ShellState, tx| {
+                                    s.canvas.pick_row(Item::new(&fid2, Some(&lid2)), tx.mods());
                                 }),
                         );
                     }
@@ -1500,8 +1504,12 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
             s.canvas.stage_size = [rect[2] as f64, rect[3] as f64];
             s.canvas.place_camera();
         })
-        .on_drag(|s: &mut ShellState, drag: &mut rune::Drag, _tx: &mut rune::Tx| {
-            s.canvas.stage_drag(drag);
+        .on_drag(|s: &mut ShellState, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+            if s.canvas.tool == "select" {
+                s.canvas.marquee(drag, tx.mods());
+            } else {
+                s.canvas.stage_drag(drag);
+            }
         })
         .on_wheel(|s: &mut ShellState, ev: rune::WheelEvent, tx: &mut rune::Tx| {
             if s.canvas.drawing.is_some() { return true; }
@@ -1519,6 +1527,8 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
             .child(text("Press F to draw a frame, or ask the agent in the chat.")
                 .font(type_::body()).color(k.c.text_muted).wrap()));
     }
+    let mut outlines = Vec::new();
+    let mut bounds = Vec::new();
     for f in &page.frames {
         if f.hidden {
             continue;
@@ -1528,11 +1538,10 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
         let sy = (vp.y + f.y * vp.zoom) as f32;
         let sw = (f.width * vp.zoom).max(1.0) as f32;
         let sh = (f.height * vp.zoom).max(1.0) as f32;
-        let selected = cs.selected_frame_id.as_deref() == Some(f.id.as_str()) && cs.selected_layer_id.is_none();
+        let selected = cs.selection.contains(&f.id, None);
         let fid_sel = f.id.clone();
-
-        let measure = cs.selected_layer_id.as_deref().filter(|_| cs.selected_frame_id.as_ref() == Some(&f.id));
-        let frame_box = render_frame(f, sw, sh, zoom_f, k.c.layer_01, k.c.text_base, measure);
+        let locked = f.locked;
+        let frame_box = render_frame(f, sw, sh, zoom_f, k.c.layer_01, k.c.text_base, true);
 
         let fid_drag = f.id.clone();
         let frame_wrap = col().key(format!("dc-frame-{}", f.id))
@@ -1549,18 +1558,28 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
                     .pin(None, Some(-21.0), Some(0.0), None)
             }))
             .child(frame_box)
-            .on_drag(move |s: &mut ShellState, drag: &mut rune::Drag, _tx: &mut rune::Tx| {
-                apply_frame_drag(&mut s.canvas, &fid_drag, drag.phase, drag.dx, drag.dy);
+            .on_drag(move |s: &mut ShellState, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+                s.canvas.drag_on_frame(&fid_drag, drag, tx.mods());
             })
-            .on_press(move |s: &mut ShellState| {
-                s.canvas.selected_frame_id = Some(fid_sel.clone());
-                s.canvas.selected_layer_id = None;
+            .on_press_tx(move |s: &mut ShellState, tx| {
+                // Keyboard and accessibility activation have no pointer gesture.
+                if !locked && !tx.mods().shift && !tx.mods().cmd && !tx.mods().ctrl && !tx.mods().logo {
+                    s.canvas.selection.set(Some(Item::new(&fid_sel, None)));
+                }
             });
 
         stage = stage.child(frame_wrap);
-        if cs.selected_frame_id.as_deref() == Some(&f.id) {
-            stage = stage.children(inspector::selection(cs, f, [sx, sy, sw, sh], zoom_f, accent));
+        if cs.tool == "select" {
+            for item in cs.selection.items.iter().filter(|item| item.frame == f.id) {
+                let (outline, rect) = inspector::selection(cs, f, item, [sx, sy, sw, sh], zoom_f, accent);
+                outlines.push(outline);
+                bounds.push(rect);
+            }
         }
+    }
+    stage = stage.children(outlines);
+    if cs.selection.marquee.is_none() {
+        stage = stage.children(inspector::group_bounds(&bounds, zoom_f, accent));
     }
 
     if matches!(cs.tool.as_str(), "frame" | "rectangle" | "text" | "hand") {
@@ -1573,6 +1592,10 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
         stage = stage.child(drawing.preview(accent));
     }
 
+    if let Some([x, y, w, h]) = cs.selection.marquee {
+        stage = stage.child(el().key("dc-marquee").absolute(x, y).size(w, h)
+            .border(1.0, accent).fill(accent.alpha(0.1)));
+    }
     let toolbar = chrome::toolbar(cs, k);
     stage = stage.child(
         row().key("dc-toolbar-wrap")
@@ -1583,10 +1606,8 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
     );
 
     // Right inspector
-    let selected_frame = cs
-        .selected_frame_id
-        .as_deref()
-        .and_then(|id| page.frames.iter().find(|f| f.id == id))
+    let selected_frame = cs.selection.single()
+        .and_then(|item| page.frames.iter().find(|f| f.id == item.frame))
         .map(|frame| cs.display_frame(frame));
 
     let mut inspector = col().key("dc-inspector")
@@ -1599,7 +1620,9 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
         .gap(10.0)
         .fill(surface_bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
-        .child(text(if selected_frame.is_some() {"Layout"} else {"Page"})
+        .child(text(if cs.selection.items.len() > 1 {
+            format!("{} selected", cs.selection.items.len())
+        } else if selected_frame.is_some() { "Layout".into() } else { "Page".into() })
             .font(type_::body()).color(k.c.text_muted));
 
     if let Some(fr) = selected_frame {
@@ -1608,7 +1631,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
             inspector = inspector.child(chrome::export_button(k));
         }
     }
-    if let Some(fr) = selected_frame.filter(|_| cs.selected_layer_id.is_none()) {
+    if let Some(fr) = selected_frame.filter(|_| cs.selection.layer().is_none()) {
         let fid_del = fr.id.clone();
         inspector = inspector
             .child(
@@ -1637,11 +1660,10 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
                             pg.frames.retain(|x| x.id != fid_del);
                         }
                         s.canvas.record_preview();
-                        s.canvas.selected_frame_id = None;
-                        s.canvas.selected_layer_id = None;
+                        s.canvas.clear_selection();
                     }),
             );
-    } else if selected_frame.is_none() {
+    } else if cs.selection.items.is_empty() {
         inspector = inspector.child(
             row().key("dc-page-fill").w_full().h(24.0).radius(6.0).px(6.0).gap(7.0)
                 .fill(k.c.layer_02).items_center()

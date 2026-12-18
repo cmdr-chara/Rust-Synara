@@ -1864,6 +1864,9 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::CanvasLoadImage { work, asset, hash, pixels } => {
                     if let Err(error) = crate::design_canvas::images::load(&client, work, asset, hash, pixels) {
                         canvas_error(&handle, "canvas.getAsset", error);
+                    } else {
+                        // Filtered layers need a view rebuild to derive pixels from the loaded source.
+                        handle.update(|_, _| {});
                     }
                 }
                 ShellCommand::CanvasSaveLayout(payload) => canvas_write(&client, &handle, "canvas.layout", payload),
@@ -6693,8 +6696,7 @@ pub(crate) fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, meth
             }
             if method == "canvas.changePages" {
                 s.canvas.select_page(s.canvas.pages.len() - 1);
-                s.canvas.selected_frame_id = None;
-                s.canvas.selected_layer_id = None;
+                s.canvas.clear_selection();
             }
             s.canvas.status_msg = "Saved".into();
         }),

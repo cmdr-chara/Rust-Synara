@@ -80,15 +80,7 @@ pub fn submit(s: &mut ShellState) {
         );
         return;
     }
-    let items = cs
-        .chat_selection()
-        .into_iter()
-        .map(|id| {
-            json!({
-                "frameId": id, "layerId":cs.selected_layer_id
-            })
-        })
-        .collect();
+    let items = cs.chat_items();
     let request = Request {
         work: cs.active_work_id.clone(),
         project: project.map(|p| p.id.clone()),

@@ -107,23 +107,25 @@ impl CanvasEditorState {
                     .child_text(id)
                     .map(|(_, body)| (id.clone(), body.to_owned()))
             });
-        self.selected_frame_id = Some(frame_id);
-        self.selected_layer_id = layer;
         self.status_msg = "Saved".into();
-        if let Some((id, body)) = text_layer {
-            self.selected_layer_id = Some(id);
+        let layer = text_layer.as_ref().map(|(id, _)| id.clone()).or(layer);
+        self.selection.set(Some(Item {
+            frame: frame_id,
+            layer,
+        }));
+        if let Some((_, body)) = text_layer {
             self.begin_edit("Text", body, tx);
         }
     }
 
     fn begin_edit(&mut self, key: &'static str, value: String, tx: &mut rune::Tx) {
-        let Some(id) = self.selected_frame_id.clone() else {
+        let Some(item) = self.selection.single() else {
             return;
         };
         let mut input = rune::TextEdit::new(value);
         input.set_selection(0, input.text.len());
         self.inspector = Editor {
-            target: Some((id, self.selected_layer_id.clone(), key)),
+            target: Some((item.frame.clone(), item.layer.clone(), key)),
             input,
             resize: None,
         };
@@ -283,7 +285,8 @@ fn style_value(
             "border",
             format!("{} solid #000000", pixels(number?.clamp(0.0, 128.0))),
         ),
-        "Shadow" | "Inner shadow" | "Blur" | "Brightness" => effects::edit(field, number?, style),
+        "Shadow" | "Inner shadow" | "Blur" => effects::edit(field, number?, style),
+        _ if color_filters::function(field).is_some() => effects::edit(field, number?, style),
         "Opacity" => ("opacity", (number?.clamp(0.0, 100.0) / 100.0).to_string()),
         "Size" => ("font-size", pixels(number?.clamp(1.0, 512.0))),
         "Fill" | "Color" => {
@@ -314,7 +317,7 @@ fn field(
         .target
         .as_ref()
         .is_some_and(|(id, layer, key)| {
-            id == &frame.id && layer == &cs.selected_layer_id && *key == label
+            id == &frame.id && layer.as_deref() == cs.selection.layer() && *key == label
         });
     let control = row()
         .key(format!("dc-field-{label}"))
@@ -381,7 +384,7 @@ fn field(
 }
 
 pub(super) fn fields(cs: &CanvasEditorState, frame: &DesignFrame, k: &Kit) -> El {
-    let layer = cs.selected_layer_id.as_deref();
+    let layer = cs.selection.layer();
     let [x, y, w, h] = cs.selection_geometry(frame).map(|v| format!("{v:.0}"));
     let mut result = col().key("dc-fields").gap(8.0).w_full();
     for (a, b) in [(("X", x), ("Y", y)), (("W", w), ("H", h))] {
@@ -479,7 +482,7 @@ pub(super) fn fields(cs: &CanvasEditorState, frame: &DesignFrame, k: &Kit) -> El
             k,
         ));
     }
-    result
+    result = result
         .child(section("Border"))
         .child(field(
             cs,
@@ -512,27 +515,37 @@ pub(super) fn fields(cs: &CanvasEditorState, frame: &DesignFrame, k: &Kit) -> El
                 .to_string(),
             k,
         ))
-        .child(section("Filters"))
-        .child(
-            row()
-                .key("dc-filters")
-                .gap(8.0)
-                .w_full()
-                .child(el().grow(1.0).w(0.0).child(field(
-                    cs,
-                    frame,
-                    "Blur",
-                    css.blur.to_string(),
-                    k,
-                )))
-                .child(el().grow(1.0).w(0.0).child(field(
-                    cs,
-                    frame,
-                    "Brightness",
-                    format!("{:.0}", css.brightness.unwrap_or(1.0) * 100.0),
-                    k,
-                ))),
-        )
+        .child(section("Filters"));
+    for pair in [
+        ["Blur", "Brightness"],
+        ["Contrast", "Saturate"],
+        ["Grayscale", "Invert"],
+        ["Sepia", "Hue rotate"],
+    ] {
+        let mut controls = row()
+            .key(format!("dc-filters-{}", pair[0]))
+            .gap(8.0)
+            .w_full();
+        for label in pair {
+            let amount = if label == "Blur" {
+                css.blur
+            } else {
+                css.filters
+                    .iter()
+                    .find(|f| f.label == label)
+                    .map_or_else(|| color_filters::initial(label), |f| f.amount)
+            };
+            controls = controls.child(el().grow(1.0).w(0.0).child(field(
+                cs,
+                frame,
+                label,
+                amount.to_string(),
+                k,
+            )));
+        }
+        result = result.child(controls);
+    }
+    result
 }
 
 // The drag edits a temporary frame. Commit a single change on release, so
@@ -547,13 +560,12 @@ impl CanvasEditorState {
             return;
         };
         let zoom = page.viewport.zoom.max(DESIGN_CANVAS_MIN_ZOOM) as f32;
-        let layer = self.selected_layer_id.clone();
+        let Some(item) = self.selection.single() else {
+            return;
+        };
+        let layer = item.layer.clone();
         if drag.phase == rune::Phase::Down {
-            let Some(frame) = page
-                .frames
-                .iter()
-                .find(|f| Some(&f.id) == self.selected_frame_id.as_ref() && !f.locked)
-            else {
+            let Some(frame) = page.frames.iter().find(|f| f.id == item.frame && !f.locked) else {
                 return;
             };
             drag.set_data_rect(self.selection_geometry(frame).map(|n| n as f32));
@@ -563,7 +575,7 @@ impl CanvasEditorState {
         let Some(mut frame) = self.inspector.resize.take() else {
             return;
         };
-        if Some(&frame.id) != self.selected_frame_id.as_ref() {
+        if frame.id != item.frame {
             return;
         }
         let [x, y, w, h] = drag.data_rect();
@@ -615,16 +627,14 @@ impl CanvasEditorState {
 pub(super) fn selection(
     cs: &CanvasEditorState,
     f: &DesignFrame,
+    item: &Item,
     rect: [f32; 4],
     zoom: f32,
     accent: Color,
-) -> Option<El> {
-    if cs.tool != "select" || cs.read_only {
-        return None;
-    }
+) -> (El, [f32; 4]) {
     let [mut x, mut y, mut w, mut h] = rect;
-    let layer = cs.selected_layer_id.as_deref();
-    let [left, top, width, height] = cs.selection_geometry(f);
+    let layer = item.layer.as_deref();
+    let [left, top, width, height] = cs.geometry_for(f, layer);
     if layer.is_some() {
         x += left as f32 * zoom;
         y += top as f32 * zoom;
@@ -632,11 +642,15 @@ pub(super) fn selection(
         h = height as f32 * zoom;
     }
     let mut outline = el()
-        .key("dc-selection")
+        .key(format!(
+            "dc-selection-{}-{}",
+            item.frame,
+            layer.unwrap_or_default()
+        ))
         .pin(Some(x), Some(y), None, None)
         .size(w, h)
         .border(1.0, accent);
-    if !f.locked {
+    if !cs.read_only && !f.locked && cs.selection.single().is_some() {
         for (index, (dx, dy)) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)]
             .into_iter()
             .enumerate()
@@ -662,19 +676,46 @@ pub(super) fn selection(
                     }),
             );
         }
-        outline = outline.child(
-            row()
-                .key("dc-dimensions")
-                .pin(Some(0.0), Some(h + 8.0), Some(0.0), None)
-                .justify_center()
-                .child(
-                    el().px(4.0).py(1.0).radius(3.0).fill(accent).child(
-                        text(format!("{width:.0} × {height:.0}"))
-                            .font(type_::ui_sm())
-                            .color(crate::theme::c("#ffffff")),
-                    ),
-                ),
-        );
+        outline = outline.child(dimensions(h, width, height, accent));
     }
-    Some(outline)
+    (outline, [x, y, x + w, y + h])
+}
+
+fn dimensions(bottom: f32, width: f64, height: f64, accent: Color) -> El {
+    row()
+        .key("dc-dimensions")
+        .pin(Some(0.0), Some(bottom + 7.0), Some(0.0), None)
+        .justify_center()
+        .child(
+            el().px(4.0).py(1.0).radius(3.0).fill(accent).child(
+                text(format!("{width:.0} × {height:.0}"))
+                    .font(type_::ui_sm())
+                    .color(crate::theme::c("#ffffff")),
+            ),
+        )
+        .into()
+}
+
+pub(super) fn group_bounds(rects: &[[f32; 4]], zoom: f32, accent: Color) -> Option<El> {
+    if rects.len() < 2 {
+        return None;
+    }
+    let [x, y, right, bottom] = rects
+        .iter()
+        .copied()
+        .reduce(|[x, y, r, b], [l, t, x2, y2]| [x.min(l), y.min(t), r.max(x2), b.max(y2)])?;
+    let w = right - x;
+    let h = bottom - y;
+    Some(
+        el().key("dc-group-bounds")
+            .pin(Some(x), Some(y), None, None)
+            .size(w, h)
+            .border(1.0, accent.alpha(0.6))
+            .child(dimensions(
+                h,
+                f64::from(w / zoom),
+                f64::from(h / zoom),
+                accent,
+            )),
+    )
 }

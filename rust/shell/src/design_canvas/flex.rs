@@ -35,7 +35,7 @@ pub(super) fn controls(
 ) -> El {
     let button = |title: &'static str, selected: bool, patch: Value| {
         let id = frame.id.clone();
-        let layer = cs.selected_layer_id.clone();
+        let layer = cs.selection.layer().map(str::to_owned);
         el().key(format!("dc-flex-{title}"))
             .role("button")
             .label(title)
@@ -62,7 +62,7 @@ pub(super) fn controls(
             })
     };
     let mut group = col().key("dc-flex").w_full().gap(6.0);
-    if cs.selected_layer_id.is_some() && parse_inline_style(&frame.style).flex {
+    if cs.selection.layer().is_some() && parse_inline_style(&frame.style).flex {
         group = group.child(if css.absolute {
             button(
                 "Move into flow",

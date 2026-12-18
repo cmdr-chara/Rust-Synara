@@ -14,6 +14,13 @@ pub(super) struct LayerImage {
     asset: String,
     hash: String,
     pub(super) pixels: Pixels,
+    filtered: std::sync::Arc<std::sync::Mutex<Option<Filtered>>>,
+}
+
+struct Filtered {
+    source: (u64, u64),
+    filters: Vec<color_filters::Filter>,
+    pixels: Pixels,
 }
 
 impl LayerImage {
@@ -22,7 +29,36 @@ impl LayerImage {
             asset: asset.into(),
             hash: String::new(),
             pixels: Pixels::new(),
+            filtered: Default::default(),
         }
+    }
+
+    pub(super) fn display(&self, filters: &[color_filters::Filter]) -> Pixels {
+        if filters.is_empty() || self.pixels.size().0 == 0 {
+            return self.pixels.clone();
+        }
+        let source = self.pixels.signature();
+        let mut cache = self.filtered.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(hit) = cache.as_ref() {
+            if hit.source == source && hit.filters == filters {
+                return hit.pixels.clone();
+            }
+        }
+        let Some((width, height, mut rgba)) = self.pixels.to_rgba() else {
+            return self.pixels.clone();
+        };
+        for pixel in rgba.chunks_exact_mut(4) {
+            let input = [pixel[0], pixel[1], pixel[2]].map(|v| f32::from(v) / 255.0);
+            let rgb = color_filters::rgb(input, filters).map(|v| (v * 255.0).round() as u8);
+            pixel[..3].copy_from_slice(&rgb);
+        }
+        let pixels = Pixels::from_rgba(width, height, rgba);
+        *cache = Some(Filtered {
+            source,
+            filters: filters.to_vec(),
+            pixels: pixels.clone(),
+        });
+        pixels
     }
 }
 
@@ -344,6 +380,22 @@ impl Placement {
         json!({"workId":self.work,"pageId":self.page,"title":self.title,"style":"background:#ffffff",
             "x":self.x,"y":self.y,"width":w.max(16),"height":h.max(16),"html":html})
     }
+}
+
+#[test]
+fn filtered_pixels_refresh_when_source_or_effect_changes() {
+    let layer = LayerImage::new("photo");
+    let invert = parse_inline_style("filter:invert(100%)").filters;
+    let gray = parse_inline_style("filter:grayscale(1)").filters;
+    assert_eq!(layer.display(&invert).size().0, 0);
+    layer.pixels.set(1, 1, vec![255, 0, 0, 255]);
+    let cyan = layer.display(&invert);
+    assert_eq!(cyan.rgba(), [0, 255, 255, 255]);
+    assert_eq!(layer.display(&invert).signature(), cyan.signature());
+    assert_eq!(layer.display(&gray).rgba(), [54, 54, 54, 255]);
+    assert_eq!(layer.display(&[]).rgba(), [255, 0, 0, 255]);
+    layer.pixels.set(1, 1, vec![0, 255, 0, 255]);
+    assert_eq!(layer.display(&gray).rgba(), [182, 182, 182, 255]);
 }
 
 #[test]

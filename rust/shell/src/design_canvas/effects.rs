@@ -60,15 +60,14 @@ pub(super) fn shadows(value: &str) -> Vec<rune::Shadow> {
 
 pub(super) fn filters(value: &str, css: &mut InlineStyle) {
     css.blur = 0.0;
-    css.brightness = None;
+    css.filters.clear();
     for entry in parts(value, ' ') {
         let Some((name, arg)) = entry.strip_suffix(')').and_then(|s| s.split_once('(')) else {
             continue;
         };
         match name {
             "blur" => css.blur = parse_px(arg).unwrap_or(0.0).max(0.0),
-            "brightness" => css.brightness = ratio(arg).map(|v| v.max(0.0)),
-            _ => {}
+            _ => css.filters.extend(color_filters::Filter::parse(name, arg)),
         }
     }
 }
@@ -85,46 +84,53 @@ pub(super) fn edit(field: &str, number: f64, style: &str) -> (&'static str, Stri
         .find(|(key, _)| key.trim().eq_ignore_ascii_case(property))
         .map_or("", |(_, value)| value);
     let mut entries: Vec<_> = parts(current, separator).map(str::to_owned).collect();
-    let index = entries.iter().position(|entry| match field {
-        "Blur" => entry.starts_with("blur("),
-        "Brightness" => entry.starts_with("brightness("),
-        _ => entry.split_whitespace().any(|part| part == "inset") == inset,
+    let function = color_filters::function(field);
+    let index = entries.iter().position(|entry| {
+        if shadow {
+            entry.split_whitespace().any(|part| part == "inset") == inset
+        } else {
+            entry
+                .split_once('(')
+                .is_some_and(|(key, _)| key == function.unwrap_or("blur"))
+        }
     });
     let radius = number.clamp(0.0, 256.0);
-    let replacement = match field {
-        "Brightness" if number == 100.0 => None,
-        "Brightness" => Some(format!("brightness({}%)", number.clamp(0.0, 1000.0))),
-        _ if radius == 0.0 => None,
-        "Blur" => Some(format!("blur({radius}px)")),
-        _ => {
-            let mut tokens = index
-                .map(|i| {
-                    parts(&entries[i], ' ')
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_else(|| {
-                    let mut defaults = vec!["0px".into(), "4px".into(), "#00000040".into()];
-                    if inset {
-                        defaults.insert(0, "inset".into());
-                    }
-                    defaults
-                });
-            let mut lengths = tokens
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| parse_px(t).is_some())
-                .map(|(i, _)| i);
-            let second = lengths.nth(1);
-            let third = lengths.next();
-            let value = format!("{radius}px");
-            if let Some(i) = third {
-                tokens[i] = value;
-            } else if let Some(i) = second {
-                tokens.insert(i + 1, value);
-            }
-            Some(tokens.join(" "))
+    let replacement = if let Some(name) = function {
+        let amount = color_filters::limit(field, number as f32);
+        let unit = if name == "hue-rotate" { "deg" } else { "%" };
+        (amount != color_filters::initial(field)).then(|| format!("{name}({amount}{unit})"))
+    } else if radius == 0.0 {
+        None
+    } else if field == "Blur" {
+        Some(format!("blur({radius}px)"))
+    } else {
+        let mut tokens = index
+            .map(|i| {
+                parts(&entries[i], ' ')
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| {
+                let mut defaults = vec!["0px".into(), "4px".into(), "#00000040".into()];
+                if inset {
+                    defaults.insert(0, "inset".into());
+                }
+                defaults
+            });
+        let mut lengths = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| parse_px(t).is_some())
+            .map(|(i, _)| i);
+        let second = lengths.nth(1);
+        let third = lengths.next();
+        let value = format!("{radius}px");
+        if let Some(i) = third {
+            tokens[i] = value;
+        } else if let Some(i) = second {
+            tokens.insert(i + 1, value);
         }
+        Some(tokens.join(" "))
     };
     if let Some(i) = index {
         entries.remove(i);
@@ -157,7 +163,15 @@ fn effect_edits_preserve_other_shadows_and_filters() {
     let (_, next) = edit("Blur", 4.0, &format!("filter:{original}"));
     let style = format!("filter:{next}");
     let css = parse_inline_style(&style);
-    assert_eq!(css.brightness, Some(0.8));
+    assert_eq!(css.filters[1].amount, 80.0);
+    assert_eq!(
+        edit("Contrast", 100.0, &style).1,
+        "drop-shadow(0 2px 3px #fff) brightness(80%) blur(4px)"
+    );
+    assert_eq!(
+        edit("Grayscale", 65.0, &style).1,
+        format!("{next} grayscale(65%)")
+    );
     assert_eq!(css.blur, 4.0);
     assert_eq!(edit("Blur", 0.0, &style).1, original);
 }
