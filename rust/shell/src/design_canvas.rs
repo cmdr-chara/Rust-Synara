@@ -7,12 +7,15 @@
 //! - Multi-page works (`CanvasPage`, `CanvasWork`), pinned comments, and live inspector
 //! - Non-blocking WS-RPC sync (`canvas.list`, `canvas.get`, `canvas.create`, `canvas.layout`)
 
+mod blend;
 mod drawing;
 pub mod chrome;
 mod icons;
 mod inspector;
 mod preview;
 mod selection;
+mod movement;
+pub use movement::apply_frame_drag;
 mod effects;
 mod color_filters;
 mod flex;
@@ -41,7 +44,7 @@ impl Default for DesignViewport {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Hash, PartialEq)]
 pub enum DesignLayer {
     Element {
         id: String,
@@ -147,7 +150,7 @@ pub struct CanvasEditorState {
     pub next_id: u64,
     viewport_due: Option<f64>,
     pub drag_pan_origin: Option<(f64, f64)>,
-    pub drag_frame_origin: Option<(String, f64, f64)>,
+    pub(crate) drag_frame_origin: Option<movement::FrameDrag>,
 }
 
 impl Default for CanvasEditorState {
@@ -325,16 +328,27 @@ impl CanvasEditorState {
     }
 
     pub fn load_document(&mut self, work: &Value) -> bool {
-        self.load_edit(work, None)
+        self.load_edit(work, &[])
     }
 
-    pub(crate) fn load_edit(&mut self, work: &Value, edited: Option<&str>) -> bool {
+    pub(crate) fn load_edit(&mut self, work: &Value, edited: &[&str]) -> bool {
         let Some(id) = work.pointer("/work/id").and_then(Value::as_str) else { return false };
         let Some((title, mut pages)) = parse_canvas_work(work) else { return false };
         if pages.is_empty() {
             return false;
         }
         let same_work = self.active_work_id == id;
+        images::bind(&work["work"], &self.pages, &mut pages);
+        // A delayed camera acknowledgement can arrive between press and release.
+        // Invalidate the preview only if its source frames changed.
+        if self.drag_frame_origin.is_some() {
+            let unchanged = same_work && self.active_page().is_some_and(|current| {
+                pages.iter().any(|page| page.id == current.id && page.frames == current.frames)
+            });
+            if !unchanged || !edited.is_empty() {
+                self.drag_frame_origin = None;
+            }
+        }
         self.history.sync(&work["work"], edited);
         self.inspector.resize = None;
         if !same_work {
@@ -354,11 +368,13 @@ impl CanvasEditorState {
         let page_idx = current.and_then(|p| pages.iter().position(|page| page.id == p.id));
         self.read_only = work["work"]["readOnly"].as_bool().unwrap_or(false);
         if page_idx.is_none() || self.read_only {
+            self.drag_frame_origin = None;
             self.set_tool("select");
             self.viewport_due = None;
-            self.drag_frame_origin = None;
             self.drag_pan_origin = None;
-        } else if self.viewport_due.is_some() || self.drag_pan_origin.is_some() || self.drawing.is_some() {
+        } else if self.viewport_due.is_some() || self.drag_pan_origin.is_some()
+            || self.drawing.is_some() || self.drag_frame_origin.is_some()
+        {
             // A live edit arriving during a gesture must not reset the local camera.
             if let (Some(idx), Some(current)) = (page_idx, self.active_page()) {
                 pages[idx].viewport = current.viewport.clone();
@@ -369,7 +385,6 @@ impl CanvasEditorState {
         self.selection.sync(&page.frames, page_idx.is_none());
         self.active_work_id = id.to_owned();
         self.active_work_title = title;
-        images::bind(&work["work"], &self.pages, &mut pages);
         self.pages = pages;
         self.place_camera();
         true
@@ -400,6 +415,9 @@ impl CanvasEditorState {
         }
         let tool = match &ev.key {
             rune::Key::Escape => {
+                if self.cancel_frame_drag() {
+                    return true;
+                }
                 if self.tool == "select" && self.inspector.resize.is_none() {
                     self.clear_selection();
                 }
@@ -442,6 +460,7 @@ impl CanvasEditorState {
     }
 
     pub fn select_page(&mut self, idx: usize) {
+        self.drag_frame_origin = None;
         self.flush_viewport();
         self.set_tool("select");
         self.active_page_idx = idx;
@@ -674,6 +693,7 @@ struct InlineStyle {
     shadows: Vec<rune::Shadow>,
     blur: f32,
     filters: Vec<color_filters::Filter>,
+    blend: tiny_skia::BlendMode,
     opacity: Option<f32>,
     absolute: bool,
     left: Option<f32>,
@@ -736,6 +756,7 @@ fn parse_inline_style(css: &str) -> InlineStyle {
             }
             "box-shadow" => out.shadows = effects::shadows(val),
             "filter" => effects::filters(val, &mut out),
+            "mix-blend-mode" => out.blend = blend::mode(val),
             "opacity" => out.opacity = parse_px(val).map(|v| v.clamp(0.0, 1.0)),
             "position" => out.absolute = val == "absolute",
             "left" => out.left = parse_px(val),
@@ -796,14 +817,17 @@ fn render_layer_node(
     inherited_filters: &[color_filters::Filter],
     depth: usize,
     measure: bool,
+    pass: Option<&blend::Pass>,
 ) -> Option<El> {
     if depth > 24 || frame.layers.hidden.contains(id) {
         return None;
     }
     let node = frame.layers.nodes.iter().find(|n| n.id() == id)?;
+    let paint = pass.is_none_or(|pass| pass.contains(id));
     match node {
         DesignLayer::Text { id, text: body } => Some(
             el().key(format!("dl-txt-{id}"))
+                .opacity(if paint { 1.0 } else { 0.0 })
                 .child(
                     text(body.clone())
                         .font(rune::TextStyle::new((inherited_size * zoom).max(7.0), inherited_weight))
@@ -817,13 +841,13 @@ fn render_layer_node(
             let fsize = st.font_size.unwrap_or(inherited_size);
             let fweight = st.font_weight.unwrap_or(inherited_weight);
             let mut box_el = st.container().key(format!("dl-el-{id}"));
-            if let Some(image) = frame.layers.images.get(id) {
+            if let Some(image) = frame.layers.images.get(id).filter(|_| paint) {
                 box_el = box_el.pixels_fit(&image.display(&st.filters), rune::SurfaceFit::Fill);
             }
             if st.row_dir && !st.flex {
                 box_el = box_el.items_center();
             }
-            if let Some(opacity) = st.opacity {
+            if let Some(opacity) = st.opacity.filter(|_| pass.is_none()) {
                 box_el = box_el.opacity(opacity);
             }
             if st.absolute {
@@ -835,7 +859,7 @@ fn render_layer_node(
             if let Some(height) = st.height {
                 box_el = box_el.h(height.max(0.0) * zoom);
             }
-            if let Some(bg) = st.bg {
+            if let Some(bg) = st.bg.filter(|_| paint) {
                 box_el = box_el.fill(color_filters::color(bg, &st.filters));
             }
             if let Some(r) = st.radius {
@@ -851,7 +875,7 @@ fn render_layer_node(
                 box_el = box_el.gap(gap * zoom);
             }
             for cid in children {
-                if let Some(ch) = render_layer_node(frame, cid, zoom, fg, fsize, fweight, &st.filters, depth + 1, measure) {
+                if let Some(ch) = render_layer_node(frame, cid, zoom, fg, fsize, fweight, &st.filters, depth + 1, measure, pass) {
                     box_el = box_el.child(ch);
                 }
             }
@@ -863,6 +887,12 @@ fn render_layer_node(
                         .insert(layer_id.clone(), rect);
                 });
             }
+            if !paint {
+                // Keep the layout in every pass, including the border's occupied space.
+                st.shadows.clear();
+                st.blur = 0.0;
+                st.border_color = Some(Color::TRANSPARENT);
+            }
             Some(st.effects(box_el.into(), zoom))
         }
     }
@@ -872,30 +902,42 @@ pub fn frame_content(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, k: &Kit) ->
     render_frame(f, sw, sh, zoom_f, k.c.layer_01, k.c.text_base, false)
 }
 
-fn render_frame(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, background: Color, foreground: Color, measure: bool) -> El {
-    let fst = parse_inline_style(&f.style);
-    let radius = fst.radius.unwrap_or(0.0) * zoom_f;
+fn frame_layers(f: &DesignFrame, fst: &InlineStyle, sw: f32, sh: f32, zoom_f: f32, foreground: Color, measure: bool, pass: Option<&blend::Pass>) -> El {
     let mut content = fst.container().key(format!("dc-frame-content-{}", f.id))
         .w(sw)
         .h(sh)
         .px(fst.px.unwrap_or(0.0) * zoom_f)
         .py(fst.py.unwrap_or(0.0) * zoom_f)
         .gap(fst.gap.unwrap_or(0.0) * zoom_f)
-        .clip_rounded(radius);
+        .clip_rounded(fst.radius.unwrap_or(0.0) * zoom_f);
 
     for rid in &f.layers.roots {
-        if let Some(child_el) = render_layer_node(f, rid, zoom_f, foreground, 13.0, 400.0, &fst.filters, 0, measure) {
+        if let Some(child_el) = render_layer_node(f, rid, zoom_f, foreground, 13.0, 400.0, &fst.filters, 0, measure, pass) {
             content = content.child(child_el);
         }
     }
 
+    content
+}
+
+fn render_frame(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, background: Color, foreground: Color, measure: bool) -> El {
+    let fst = parse_inline_style(&f.style);
+    let radius = fst.radius.unwrap_or(0.0) * zoom_f;
+    let fill = color_filters::color(fst.bg.unwrap_or(background), &fst.filters);
+    let content = || frame_layers(f, &fst, sw, sh, zoom_f, foreground, measure, None);
     // Clip the children at the frame edge while letting the shadow extend beyond it.
-    let frame_box = col().key(format!("dc-frame-box-{}", f.id))
+    let mut frame_box = col().key(format!("dc-frame-box-{}", f.id))
         .size(sw, sh)
         .radius(radius)
-        .opacity(fst.opacity.unwrap_or(1.0))
-        .fill(color_filters::color(fst.bg.unwrap_or(background), &fst.filters))
-        .child(content);
+        .opacity(fst.opacity.unwrap_or(1.0));
+    if let Some(pixels) = blend::composite(f, fill, foreground) {
+        // Keep the native layout callbacks and accessibility tree for layer selection.
+        let image = el().size(sw, sh).clip_rounded(radius)
+            .pixels_fit(&pixels, rune::SurfaceFit::Fill);
+        frame_box = frame_box.child(image.children(measure.then(|| content().opacity(0.0))));
+    } else {
+        frame_box = frame_box.fill(fill).child(content());
+    }
     fst.effects(frame_box.into(), zoom_f)
 }
 
@@ -989,52 +1031,13 @@ impl CanvasEditorState {
 
     pub fn poll_viewport(&mut self, clock: f64, tx: &mut rune::Tx) {
         let Some(due) = self.viewport_due else { return };
+        if self.drag_frame_origin.is_some() {
+            return;
+        }
         if clock >= due {
             self.persist_viewport();
         } else {
             tx.wake_after(std::time::Duration::from_secs_f64(due - clock));
-        }
-    }
-}
-
-pub fn apply_frame_drag(
-    cs: &mut CanvasEditorState,
-    frame_id: &str,
-    phase: rune::Phase,
-    dx: f32,
-    dy: f32,
-) {
-    match phase {
-        rune::Phase::Down => {
-            cs.selection.set(Some(Item::new(frame_id, None)));
-            if cs.read_only { return; }
-            if let Some(pg) = cs.active_page() {
-                if let Some(f) = pg.frames.iter().find(|x| x.id == frame_id && !x.locked) {
-                    cs.drag_frame_origin = Some((frame_id.to_string(), f.x, f.y));
-                }
-            }
-        }
-        rune::Phase::Move => {
-            let Some((orig_id, ox, oy)) = cs.drag_frame_origin.clone() else {
-                return;
-            };
-            if orig_id != frame_id {
-                return;
-            }
-            if let Some(pg) = cs.active_page_mut() {
-                let z = pg.viewport.zoom.max(DESIGN_CANVAS_MIN_ZOOM);
-                if let Some(f) = pg.frames.iter_mut().find(|x| x.id == frame_id && !x.locked) {
-                    f.x = ox + (dx as f64) / z;
-                    f.y = oy + (dy as f64) / z;
-                }
-            }
-        }
-        rune::Phase::Up => {
-            if let Some((id, x, y)) = cs.drag_frame_origin.take() {
-                if cs.active_page().is_some_and(|p| p.frames.iter().any(|f| f.id == id && (f.x, f.y) != (x, y))) {
-                    cs.persist_frame(&id);
-                }
-            }
         }
     }
 }
@@ -1091,12 +1094,14 @@ pub fn apply_stage_wheel(
     }
 }
 
-/// Render the active canvas page natively at 2x Retina into a PNG file on disk.
+/// Match Alto's page export bounds, independent of the display's scale and theme.
 pub fn export_page_png(
     page: &CanvasPage,
-    dark: bool,
     out_path: &std::path::Path,
 ) -> Result<(u32, u32), String> {
+    const PADDING: f64 = 32.0;
+    const MAX_SIDE: f64 = 8192.0;
+    const MAX_PIXELS: f64 = 16_000_000.0;
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -1110,39 +1115,39 @@ pub fn export_page_png(
         max_x = max_x.max(f.x + f.width);
         max_y = max_y.max(f.y + f.height);
     }
-    if !min_x.is_finite() {
-        min_x = 0.0;
-        min_y = 0.0;
-        max_x = 800.0;
-        max_y = 500.0;
-    }
-    let pad = 32.0;
-    let logical_w = ((max_x - min_x) + pad * 2.0).clamp(320.0, 2400.0) as f32;
-    let logical_h = ((max_y - min_y) + pad * 2.0).clamp(240.0, 1800.0) as f32;
-    let page_clone = page.clone();
-    let ox = min_x - pad;
-    let oy = min_y - pad;
+    let (ox, oy, width, height) = if min_x.is_finite() {
+        (min_x - PADDING, min_y - PADDING, max_x - min_x + 2.0 * PADDING, max_y - min_y + 2.0 * PADDING)
+    } else {
+        (0.0, 0.0, 800.0, 600.0)
+    };
+    let scale = 1.0_f64
+        .min(MAX_SIDE / width.max(height))
+        .min((MAX_PIXELS / (width * height)).sqrt());
+    let logical_w = (width * scale).floor().max(1.0) as f32;
+    let logical_h = (height * scale).floor().max(1.0) as f32;
 
     let mut rt = rune::Runtime::new(
-        (page_clone, dark, ox, oy),
-        |state: &(CanvasPage, bool, f64, f64), _cx: &mut rune::Cx<_>| {
-            let (pg, is_dark, ox, oy) = state;
-            let bg = crate::theme::c(if *is_dark { "#0e0e0e" } else { "#ebebeb" });
-            let fg = crate::theme::c(if *is_dark { "#f5f5f5" } else { "#111111" });
-            let layer = crate::theme::c(if *is_dark { "#161616" } else { "#ffffff" });
+        (page.clone(), [ox, oy, scale]),
+        |(pg, transform): &(CanvasPage, [f64; 3]), _cx: &mut rune::Cx<_>| {
+            let [ox, oy, scale] = *transform;
+            let bg = crate::theme::c("#f5f5f4");
+            let fg = crate::theme::c("#111111");
+            let layer = crate::theme::c("#ffffff");
             let mut root = el().key("dc-export-root").w_full().h_full().fill(bg);
             for f in &pg.frames {
                 if f.hidden {
                     continue;
                 }
-                let fbox = render_frame(f, f.width as f32, f.height as f32, 1.0, layer, fg, false)
-                    .pin(Some((f.x - ox) as f32), Some((f.y - oy) as f32), None, None);
+                let w = (f.width * scale) as f32;
+                let h = (f.height * scale) as f32;
+                let fbox = render_frame(f, w, h, scale as f32, layer, fg, false)
+                    .pin(Some(((f.x - ox) * scale) as f32), Some(((f.y - oy) * scale) as f32), None, None);
                 root = root.child(fbox);
             }
             root
         },
         (logical_w, logical_h),
-        rune::Env::new(dark, 2.0),
+        rune::Env::new(false, 1.0),
     );
     for font in crate::bundled_fonts() {
         rt.add_font(*font);
@@ -1512,7 +1517,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
             }
         })
         .on_wheel(|s: &mut ShellState, ev: rune::WheelEvent, tx: &mut rune::Tx| {
-            if s.canvas.drawing.is_some() { return true; }
+            if s.canvas.drawing.is_some() || s.canvas.drag_frame_origin.is_some() { return true; }
             let moved = apply_stage_wheel(&mut s.canvas, ev.dx, ev.dy, ev.x, ev.y, ev.mods.ctrl || ev.mods.cmd);
             if moved && s.canvas.can_persist() {
                 s.canvas.viewport_due = Some(tx.clock() + 0.2);
@@ -1578,7 +1583,8 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
         }
     }
     stage = stage.children(outlines);
-    if cs.selection.marquee.is_none() {
+    let moving = cs.drag_frame_origin.as_ref().is_some_and(movement::FrameDrag::in_motion);
+    if cs.selection.marquee.is_none() && !moving {
         stage = stage.children(inspector::group_bounds(&bounds, zoom_f, accent));
     }
 

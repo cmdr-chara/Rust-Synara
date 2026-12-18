@@ -13,7 +13,7 @@ mod tests {
         let mut doc = json!({"work":{"id":"work","pages":[{"id":"page","frames":[]}]}});
         cs.load_document(&doc);
         doc["work"]["pages"][0]["frames"] = json!([{"id":"a","style":"background:#ffffff"}]);
-        cs.load_edit(&doc, Some("a"));
+        cs.load_edit(&doc, &["a"]);
         cs.load_document(&doc);
         assert!(cs.can_replay(false));
         cs.replay(false);
@@ -31,6 +31,40 @@ mod tests {
         assert!(cs.selection.contains("a", None));
         doc["work"]["pages"][0]["frames"][0]["title"] = json!("External edit");
         cs.load_document(&doc);
+        assert!(!cs.can_replay(false));
+    }
+
+    #[test]
+    fn group_replay_preserves_frame_order_and_invalidates_on_external_edit() {
+        let mut cs = CanvasEditorState::default();
+        let original = json!({"work":{"id":"work","pages":[{"id":"page","frames":[
+            {"id":"a","x":0.0,"y":1.0},{"id":"b","x":15.0,"y":2.0},{"id":"c","x":40.0,"y":3.0}
+        ]}]}});
+        let mut moved = original.clone();
+        moved["work"]["pages"][0]["frames"][0]["x"] = json!(10.0);
+        moved["work"]["pages"][0]["frames"][2]["x"] = json!(50.0);
+        cs.load_document(&original);
+        cs.load_edit(&moved, &["a", "c"]);
+        let step = &cs.history.pages["page"].past[0];
+        let payload = step.restore_payload(&moved["work"]["pages"][0]).unwrap();
+        assert_eq!(
+            payload["frames"],
+            json!([
+                original["work"]["pages"][0]["frames"][0],
+                original["work"]["pages"][0]["frames"][2]
+            ])
+        );
+        cs.replay(false);
+        cs.restored(&original);
+        assert!(!cs.can_replay(false));
+        assert!(cs.can_replay(true));
+        cs.replay(true);
+        cs.restored(&moved);
+        assert_eq!(cs.pages[0].frames[1].id, "b");
+        assert_eq!(cs.selection.items.len(), 2);
+        assert!(cs.can_replay(false));
+        moved["work"]["pages"][0]["frames"][2]["title"] = json!("External");
+        cs.load_document(&moved);
         assert!(!cs.can_replay(false));
     }
 
@@ -95,10 +129,71 @@ fn entries(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
+// The only multi-frame operation is a translation. Store coordinates, not
+// copies of every layer tree for each drag in the 200-step history.
+#[derive(Clone)]
+enum Step {
+    Frame(Entry),
+    Move(Vec<(String, f64, f64)>),
+}
+
+impl Step {
+    fn snapshot(page: &Value, ids: &[&str]) -> Option<Self> {
+        match ids {
+            [] => None,
+            [id] => Some(Self::Frame(Entry::snapshot(page, id))),
+            _ => {
+                let mut points = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    let frame = entries(&page["frames"]).iter().find(|f| f["id"] == id)?;
+                    points.push((id.to_owned(), frame["x"].as_f64()?, frame["y"].as_f64()?));
+                }
+                Some(Self::Move(points))
+            }
+        }
+    }
+
+    fn ids(&self) -> Vec<&str> {
+        match self {
+            Self::Frame(entry) => vec![entry.id.as_str()],
+            Self::Move(points) => points.iter().map(|(id, _, _)| id.as_str()).collect(),
+        }
+    }
+
+    fn restore_payload(&self, page: &Value) -> Option<Value> {
+        let mut payload = json!({"frames": [], "removeFrameIds": []});
+        match self {
+            Self::Frame(entry) => {
+                if let Some(frame) = &entry.frame {
+                    payload["frames"] = json!([frame]);
+                    payload["comments"] = json!(entry.comments);
+                    payload["insertAt"] = json!(entry.index);
+                } else {
+                    payload["removeFrameIds"] = json!([entry.id]);
+                }
+            }
+            Self::Move(points) => {
+                let mut frames = Vec::with_capacity(points.len());
+                for (id, x, y) in points {
+                    let mut frame = entries(&page["frames"])
+                        .iter()
+                        .find(|f| f["id"] == *id)?
+                        .clone();
+                    frame["x"] = json!(x);
+                    frame["y"] = json!(y);
+                    frames.push(frame);
+                }
+                payload["frames"] = Value::Array(frames);
+            }
+        }
+        Some(payload)
+    }
+}
+
 #[derive(Clone, Default)]
 struct Stack {
-    past: Vec<Entry>,
-    future: Vec<Entry>,
+    past: Vec<Step>,
+    future: Vec<Step>,
 }
 
 #[derive(Clone, Default)]
@@ -109,7 +204,7 @@ struct Preview {
 }
 
 impl Stack {
-    fn steps(&mut self, redo: bool) -> &mut Vec<Entry> {
+    fn steps(&mut self, redo: bool) -> &mut Vec<Step> {
         if redo {
             &mut self.future
         } else {
@@ -127,9 +222,13 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn updated_at(&self) -> &Value {
+        &self.document["updatedAt"]
+    }
+
     // Only commands issued by this editor produce a history step. A refresh
     // from another writer invalidates steps touching the same frame.
-    pub(super) fn sync(&mut self, work: &Value, edited: Option<&str>) {
+    pub(super) fn sync(&mut self, work: &Value, edited: &[&str]) {
         if self.document["id"] != work["id"] {
             *self = Self::default();
         }
@@ -149,18 +248,21 @@ impl History {
             let stack = self.pages.entry(page_id.into()).or_default();
             let before = entries(&old["frames"]);
             let after = entries(&page["frames"]);
-            let unchanged = |entry: &Entry| {
-                let matches = |f: &&Value| f["id"] == entry.id;
-                Some(entry.id.as_str()) == edited
-                    || before.iter().find(matches) == after.iter().find(matches)
+            let changed = |id: &str| {
+                let matches = |f: &&Value| f["id"] == id;
+                before.iter().find(matches) != after.iter().find(matches)
+            };
+            let unchanged = |step: &Step| {
+                step.ids()
+                    .into_iter()
+                    .all(|id| edited.contains(&id) || !changed(id))
             };
             stack.past.retain(unchanged);
             stack.future.retain(unchanged);
-            let Some(id) = edited else { continue };
-            let prior = Entry::snapshot(old, id);
-            if prior.frame.as_ref() == after.iter().find(|f| f["id"] == id) {
+            let ids: Vec<_> = edited.iter().copied().filter(|id| changed(id)).collect();
+            let Some(prior) = Step::snapshot(old, &ids) else {
                 continue;
-            }
+            };
             stack.future.clear();
             if stack.past.len() >= LIMIT {
                 stack.past.remove(0);
@@ -263,18 +365,16 @@ impl CanvasEditorState {
         else {
             return;
         };
-        let mut payload = json!({
-            "workId": self.active_work_id, "pageId": page,
-            "expectedUpdatedAt": self.history.document["updatedAt"],
-            "frames": [], "removeFrameIds": []
-        });
-        if let Some(frame) = &entry.frame {
-            payload["frames"] = json!([frame]);
-            payload["comments"] = json!(entry.comments);
-            payload["insertAt"] = json!(entry.index);
-        } else {
-            payload["removeFrameIds"] = json!([entry.id]);
-        }
+        let Some(mut payload) = entries(&self.history.document["pages"])
+            .iter()
+            .find(|p| p["id"] == page)
+            .and_then(|p| entry.restore_payload(p))
+        else {
+            return;
+        };
+        payload["workId"] = json!(self.active_work_id);
+        payload["pageId"] = json!(page);
+        payload["expectedUpdatedAt"] = self.history.document["updatedAt"].clone();
         self.history.pending = Some((page, redo));
         crate::commands::send(crate::commands::ShellCommand::CanvasRestore(payload));
     }
@@ -296,15 +396,39 @@ impl CanvasEditorState {
         else {
             return;
         };
-        let Some(entry) = stack.steps(redo).pop() else {
+        let Some(step) = stack.steps(redo).pop() else {
             return;
         };
-        stack.steps(!redo).push(Entry::snapshot(old, &entry.id));
+        if let Some(inverse) = Step::snapshot(old, &step.ids()) {
+            stack.steps(!redo).push(inverse);
+        }
         self.history.document = response["work"].clone();
         self.load_document(response);
-        if self.active_page().is_some_and(|p| p.id == page) && entry.frame.is_some() {
-            if !self.selection.items.iter().any(|item| item.frame == entry.id) {
-                self.selection.set(Some(Item::new(&entry.id, None)));
+        if self.active_page().is_some_and(|p| p.id == page) {
+            match step {
+                Step::Frame(entry)
+                    if entry.frame.is_some()
+                        && !self
+                            .selection
+                            .items
+                            .iter()
+                            .any(|item| item.frame == entry.id) =>
+                {
+                    self.selection.set(Some(Item::new(&entry.id, None)));
+                }
+                Step::Move(points) => {
+                    if !points
+                        .iter()
+                        .all(|(id, _, _)| self.selection.contains(id, None))
+                    {
+                        self.selection.set(None);
+                        self.selection.items = points
+                            .into_iter()
+                            .map(|(frame, _, _)| Item { frame, layer: None })
+                            .collect();
+                    }
+                }
+                _ => {}
             }
         }
     }

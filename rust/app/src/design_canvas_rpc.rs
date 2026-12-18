@@ -807,6 +807,11 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| err("canvas.layout missing pageId"))?;
             let mut work = load_editable_work(work_id)?;
+            if let Some(expected) = payload.get("expectedUpdatedAt").and_then(Value::as_str) {
+                if work.updated_at != expected {
+                    return Err(err("Canvas changed before the layout could be saved."));
+                }
+            }
             let page = work
                 .pages
                 .iter_mut()
@@ -2757,6 +2762,53 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.0, "This canvas change is no longer in history.");
+        });
+    }
+
+    #[test]
+    fn layout_moves_frames_together_and_rejects_stale_positions() {
+        with_home(|| {
+            let created = handle("canvas.create", &json!({"title": "Group"})).unwrap();
+            let work = &created["work"]["id"];
+            let page = &created["work"]["pages"][0]["id"];
+            let add = |title: &str| {
+                handle("canvas.putFrame", &json!({
+                    "workId":work, "pageId":page, "title":title,
+                    "html":"<div>hello</div>", "width":100, "height":100,
+                })).unwrap()["frame"]["id"].clone()
+            };
+            let a = add("A");
+            let b = add("B");
+            let read = || handle("canvas.get", &json!({"id":work})).unwrap()["work"].clone();
+            let mut payload = json!({
+                "workId":work, "pageId":page, "expectedUpdatedAt":read()["updatedAt"],
+                "frames":[{"id":a,"x":-12.0,"y":5.0},{"id":b,"x":150.0,"y":5.0}]
+            });
+            handle("canvas.layout", &payload).unwrap();
+            let saved = read();
+            let frames = &saved["pages"][0]["frames"];
+            assert_eq!(frames[0]["x"], json!(-12.0));
+            assert_eq!(frames[1]["x"], json!(150.0));
+            payload["frames"][0]["x"] = json!(90.0);
+            assert!(handle("canvas.layout", &payload).is_err());
+            assert_eq!(read(), saved);
+
+            // Two editors submit different layouts based on the same snapshot.
+            payload["expectedUpdatedAt"] = saved["updatedAt"].clone();
+            let mut other = payload.clone();
+            other["frames"][0]["x"] = json!(-10.0);
+            other["frames"][1]["x"] = json!(50.0);
+            let accepted = std::thread::scope(|scope| {
+                let first = scope.spawn(|| handle("canvas.layout", &payload).is_ok());
+                let second = scope.spawn(|| handle("canvas.layout", &other).is_ok());
+                (first.join().unwrap(), second.join().unwrap())
+            });
+            assert_ne!(accepted.0, accepted.1);
+            let winner = if accepted.0 { payload } else { other };
+            let result = read();
+            for i in 0..2 {
+                assert_eq!(result["pages"][0]["frames"][i]["x"], winner["frames"][i]["x"]);
+            }
         });
     }
 

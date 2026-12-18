@@ -211,6 +211,13 @@ impl CanvasEditorState {
     }
 
     pub(super) fn display_frame<'a>(&'a self, frame: &'a DesignFrame) -> &'a DesignFrame {
+        if let Some(moved) = self
+            .drag_frame_origin
+            .as_ref()
+            .and_then(|drag| drag.preview(frame))
+        {
+            return moved;
+        }
         self.inspector
             .resize
             .as_ref()
@@ -448,13 +455,25 @@ pub(super) fn fields(cs: &CanvasEditorState, frame: &DesignFrame, k: &Kit) -> El
             k,
         ))
         .child(section("Blending"))
-        .child(field(
-            cs,
-            frame,
-            "Opacity",
-            format!("{:.0}", css.opacity.unwrap_or(1.0) * 100.0),
-            k,
-        ));
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(field(
+                    cs,
+                    frame,
+                    "Opacity",
+                    format!("{:.0}", css.opacity.unwrap_or(1.0) * 100.0),
+                    k,
+                ))
+                .children(layer.map(|id| {
+                    chrome::blend_picker(
+                        css.blend,
+                        cs.read_only || frame.locked || frame.layers.locked.contains(id),
+                        k,
+                    )
+                })),
+        );
     if let Some((_, body)) = layer.and_then(|id| frame.child_text(id)) {
         result = result
             .child(section("Text"))

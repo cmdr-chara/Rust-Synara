@@ -1121,14 +1121,21 @@ fn design_canvas_camera_parser_and_headless_editor_render() {
     assert!(payload["frames"][0]["height"].is_i64());
     assert_eq!(payload["frames"].as_array().unwrap().len(), 1);
 
-    // Native 2x PNG export writes valid PNG bytes.
+    // Page PNG uses the visible union with 32px padding on each side.
     let out_png = std::env::temp_dir().join("synara-design-export-test.png");
     let _ = std::fs::remove_file(&out_png);
-    let (w, h) = crate::design_canvas::export_page_png(&cs.pages[0], true, &out_png)
+    let (w, h) = crate::design_canvas::export_page_png(&cs.pages[0], &out_png)
         .expect("export_page_png succeeds");
-    assert!(w >= 640 && h >= 480);
+    assert_eq!((w, h), (704, 354));
     let bytes = std::fs::read(&out_png).expect("png file exists");
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let png = image::load_from_memory(&bytes).unwrap().to_rgba8();
+    assert_eq!(png.get_pixel(0, 0).0, [245, 245, 244, 255]);
+    cs.pages[0].frames[1].x = 12_000.0;
+    let (width, _) = crate::design_canvas::export_page_png(&cs.pages[0], &out_png).unwrap();
+    assert_eq!(width, 8192);
+    let wide = image::open(&out_png).unwrap().to_rgba8();
+    assert_eq!(wide.get_pixel(width - 60, 80).0, [24, 24, 24, 255]);
     let _ = std::fs::remove_file(&out_png);
 }
 

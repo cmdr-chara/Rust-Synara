@@ -4766,6 +4766,7 @@ dependencies = [
  "serde",
  "serde_json",
  "synara-claude-cache",
+ "tiny-skia",
  "tokio",
  "tungstenite",
  "ureq",

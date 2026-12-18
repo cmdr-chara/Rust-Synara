@@ -142,10 +142,7 @@ pub enum ShellCommand {
     CanvasPlaceImage(crate::design_canvas::images::Placement),
     CanvasLoadImage { work: String, asset: String, hash: Option<String>, pixels: rune_image::Pixels },
     CanvasSaveLayout(serde_json::Value),
-    CanvasExportPng {
-        page: crate::design_canvas::CanvasPage,
-        dark: bool,
-    },
+    CanvasExportPng(crate::design_canvas::CanvasPage),
     PasteClipboardImage,
     BrowserNavigate(String),
     BrowserOpenNative(String),
@@ -1562,6 +1559,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     canvas_error(&handle, "canvas.create", "Server disconnected.".into());
                 } else if matches!(cmd, ShellCommand::CanvasRestore(_)) {
                     canvas_error(&handle, "canvas.restoreFrames", "Server disconnected.".into());
+                } else if matches!(cmd, ShellCommand::CanvasSaveLayout(_)) {
+                    canvas_error(&handle, "canvas.layout", "Server disconnected.".into());
                 } else if matches!(cmd, ShellCommand::CanvasPlaceImage(_)) {
                     canvas_error(&handle, "canvas.importImage", "Server disconnected.".into());
                 }
@@ -1870,7 +1869,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     }
                 }
                 ShellCommand::CanvasSaveLayout(payload) => canvas_write(&client, &handle, "canvas.layout", payload),
-                ShellCommand::CanvasExportPng { page, dark } => canvas_export_png(&handle, page, dark),
+                ShellCommand::CanvasExportPng(page) => canvas_export_png(&handle, page),
                 ShellCommand::PasteClipboardImage => {
                     if let Some(name) = crate::composer::paste_clipboard_image() {
                         handle.update(move |s, _tx| {
@@ -6582,6 +6581,9 @@ fn canvas_error(handle: &AppHandle<ShellState>, method: &'static str, error: Str
         if method == "canvas.restoreFrames" {
             s.canvas.restore_failed();
         }
+        if method == "canvas.layout" {
+            s.canvas.drag_frame_origin = None;
+        }
         if creation {
             s.canvas_library.creating = false;
             s.space_creator_error = error;
@@ -6631,7 +6633,7 @@ fn canvas_get(client: &Client, handle: &AppHandle<ShellState>, id: String, open:
                 Some(CanvasCreated::Frame(id) | CanvasCreated::Layer(id, _) | CanvasCreated::Edited(id)) => Some(id.as_str()),
                 None => None,
             };
-            if !s.canvas.load_edit(&v, edited) {
+            if !s.canvas.load_edit(&v, edited.as_slice()) {
                 push_error_toast(s, "Canvas sync failed", "Invalid document.");
                 return;
             }
@@ -6656,7 +6658,9 @@ fn canvas_get(client: &Client, handle: &AppHandle<ShellState>, id: String, open:
 
 pub(crate) fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, method: &'static str, payload: Value) {
     let work_id = payload["workId"].as_str().unwrap_or_default().to_owned();
-    let target = payload["frameId"].as_str().or_else(|| payload.pointer("/frames/0/id")?.as_str()).map(str::to_owned);
+    let target = payload["frameId"].as_str().map(str::to_owned);
+    let layout_ids: Vec<_> = payload["frames"].as_array().into_iter().flatten()
+        .filter_map(|frame| frame["id"].as_str().map(str::to_owned)).collect();
     match client.call_result(method, payload) {
         Ok(Some(v)) if method == "canvas.editLayers" => {
             let created = target.map(|frame| match v.pointer("/createdNodeIds/0").and_then(Value::as_str) {
@@ -6685,7 +6689,9 @@ pub(crate) fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, meth
                 s.canvas.restored(&v);
                 return;
             }
-            if !s.canvas.load_edit(&v, target.as_deref()) {
+            let edited: Vec<_> = layout_ids.iter().map(String::as_str).collect();
+            if !s.canvas.load_edit(&v, &edited) {
+                s.canvas.drag_frame_origin = None;
                 push_error_toast(s, "Canvas sync failed", "Invalid document.");
                 return;
             }
@@ -6700,6 +6706,10 @@ pub(crate) fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, meth
             }
             s.canvas.status_msg = "Saved".into();
         }),
+        Err(error) if method == "canvas.layout" => {
+            canvas_error(handle, method, error);
+            canvas_get(client, handle, work_id, false, None);
+        }
         Err(error) => canvas_error(handle, method, error),
         Ok(None) => canvas_error(handle, method, "Missing save confirmation.".into()),
     }
@@ -6708,7 +6718,6 @@ pub(crate) fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, meth
 fn canvas_export_png(
     handle: &AppHandle<ShellState>,
     page: crate::design_canvas::CanvasPage,
-    dark: bool,
 ) {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let slug: String = page
@@ -6720,7 +6729,7 @@ fn canvas_export_png(
     let out_path = std::path::PathBuf::from(home)
         .join("Desktop")
         .join(format!("synara-design-{}-{}.png", slug.trim_matches('-'), ts));
-    match crate::design_canvas::export_page_png(&page, dark, &out_path) {
+    match crate::design_canvas::export_page_png(&page, &out_path) {
         Ok((w, h)) => {
             let label = format!("Exported {w}×{h} → {}", out_path.display());
             handle.update(move |s, _tx| {

@@ -47,6 +47,7 @@ impl Drawing {
 
 impl CanvasEditorState {
     pub(super) fn set_tool(&mut self, tool: &str) {
+        self.cancel_frame_drag();
         self.inspector.resize = None;
         self.drawing = None;
         self.selection.marquee = None;

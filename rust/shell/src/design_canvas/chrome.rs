@@ -4,6 +4,7 @@ use rune_theme_opencode::icons::CHEVRON_DOWN;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Menu {
+    Blend,
     Chats,
     Pages,
     Zoom,
@@ -134,6 +135,27 @@ fn button(label: &'static str, k: &Kit) -> El {
         .hover_fill(k.c.layer_02)
 }
 
+pub(super) fn blend_picker(mode: tiny_skia::BlendMode, disabled: bool, k: &Kit) -> El {
+    let title = blend::MODES
+        .iter()
+        .find(|entry| entry.2 == mode)
+        .map(|entry| entry.1)
+        .unwrap_or("Normal");
+    button("Blend mode", k)
+        .disabled(disabled)
+        .h(24.0)
+        .fill(k.c.layer_02)
+        .child(
+            text(title)
+                .font(type_::ui_sm())
+                .color(k.c.text_base)
+                .truncate()
+                .shrink(),
+        )
+        .child(rune::icon(&CHEVRON_DOWN, 12.0).color(k.c.text_muted))
+        .on_press(toggle(Menu::Blend))
+}
+
 pub(super) fn chat_picker(cs: &CanvasEditorState, title: &str, k: &Kit) -> El {
     button("Canvas chats", k)
         .min_w(0.0)
@@ -259,10 +281,14 @@ pub fn menu(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> Option<El> {
             }
         }
         Menu::Zoom => win_w - 298.0,
-        Menu::More => win_w - 215.0,
+        Menu::More | Menu::Blend => win_w - 215.0,
     }
     .clamp(4.0, (win_w - 198.0).max(4.0));
-    let top = if menu == Menu::Chats { 118.0 } else { 40.0 };
+    let top = match menu {
+        Menu::Chats => 118.0,
+        Menu::Blend => (win_h - 504.0).clamp(40.0, 310.0),
+        _ => 40.0,
+    };
     let mut choices = col()
         .key("dc-menu")
         .pin(Some(left), Some(top), None, None)
@@ -276,6 +302,31 @@ pub fn menu(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> Option<El> {
         .border(1.0, k.c.border_base)
         .shadow(5.0, 15.0, crate::theme::c("#000000").alpha(0.16));
     match menu {
+        Menu::Blend => {
+            for &(css, title, _) in blend::MODES {
+                choices = choices.child(
+                    button(title, k)
+                        .child(text(title).font(type_::body()).color(k.c.text_base))
+                        .on_press(move |s: &mut ShellState| {
+                            let cs = &mut s.canvas;
+                            cs.menu = None;
+                            let Some(Item {
+                                frame,
+                                layer: Some(layer),
+                            }) = cs.selection.single().cloned()
+                            else {
+                                return;
+                            };
+                            let value = (css != "normal").then_some(css);
+                            cs.apply_styles(
+                                &frame,
+                                Some(layer),
+                                serde_json::json!({"mix-blend-mode":value}),
+                            );
+                        }),
+                );
+            }
+        }
         Menu::Chats => {
             for id in &s.canvas.chat_ids {
                 let Some(thread) = s
@@ -395,10 +446,7 @@ pub(super) fn export_button(k: &Kit) -> El {
             s.canvas.menu = None;
             if let Some(page) = s.canvas.active_page().cloned() {
                 s.canvas.status_msg = "Exporting PNG…".into();
-                crate::commands::send(crate::commands::ShellCommand::CanvasExportPng {
-                    page,
-                    dark: s.ui_dark_theme(),
-                });
+                crate::commands::send(crate::commands::ShellCommand::CanvasExportPng(page));
             }
         })
 }

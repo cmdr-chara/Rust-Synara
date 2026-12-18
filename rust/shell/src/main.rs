@@ -1706,7 +1706,7 @@ fn render_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     }
     // Only build overlays that are actually open instead of allocating 19 empty overlay trees per frame.
     let mut overlays: Vec<El> = Vec::new();
-    if design_canvas::chrome::active(s) {
+    if s.surface == "design" && !s.canvas_library.visible {
         overlays.extend(design_canvas::chrome::menu(s, &k, win_w, win_h));
     }
     if win_w < COMPACT_WIDTH && s.compact_rail_open {

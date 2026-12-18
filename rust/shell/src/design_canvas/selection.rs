@@ -285,7 +285,7 @@ impl CanvasEditorState {
 
     pub(super) fn drag_on_frame(&mut self, id: &str, drag: &rune::Drag, mods: rune::Mods) {
         if drag.phase == rune::Phase::Down {
-            self.drag_frame_origin = None;
+            self.cancel_frame_drag();
             let Some(frame) = self
                 .active_page()
                 .and_then(|page| page.frames.iter().find(|f| f.id == id && !f.locked))
@@ -322,18 +322,10 @@ impl CanvasEditorState {
             }
         }
         if drag.cancelled() {
-            if let Some((fid, x, y)) = self.drag_frame_origin.take() {
-                if let Some(f) = self
-                    .active_page_mut()
-                    .and_then(|page| page.frames.iter_mut().find(|f| f.id == fid))
-                {
-                    f.x = x;
-                    f.y = y;
-                }
-            }
+            self.cancel_frame_drag();
             return;
         }
-        apply_frame_drag(self, id, drag.phase, drag.dx, drag.dy);
+        self.move_frames(id, drag.phase, drag.dx, drag.dy, mods.shift);
     }
 
     pub(super) fn marquee(&mut self, drag: &mut rune::Drag, mods: rune::Mods) {
