@@ -8,7 +8,8 @@ use crate::bridge::trim_terminal_scrollback;
 use crate::composer::display_name;
 use crate::hero_scene::{bayer, blur_luma, build_hero_scene, QuietZone};
 use crate::visuals::{path_links, render_block};
-use crate::{parse_iso, truncate_chars};
+use crate::automations::truncate_chars;
+use crate::transcript_view::parse_iso;
 use serde_json::json;
 
 struct Rng(u64);
@@ -509,11 +510,12 @@ fn regression_shell_text_inputs_wire_on_edit() {
         composer_src.contains(".on_edit("),
         "composer.rs text_input must wire .on_edit()"
     );
-    let main_src = include_str!("main.rs");
-    let term_idx = main_src
-        .find("el().key(input_key)")
+    let (_, terminal_input) = include_str!("terminal_workspace.rs")
+        .split_once("el().key(input_key)")
         .expect("terminal input custom surface");
-    let window = &main_src[term_idx..term_idx + 12_000];
+    let (window, _) = terminal_input
+        .split_once("terminal_el.child(terminal_shell)")
+        .expect("terminal surface assembly");
     assert!(
         window.contains(".on_key("),
         "terminal-input custom surface must wire .on_key()"
@@ -6213,7 +6215,8 @@ fn model_chip_tooltip_test_state() -> crate::state::ShellState {
 #[test]
 fn model_chip_shortcut_label_uses_custom_binding_and_upstream_fallback() {
     let state = model_chip_tooltip_test_state();
-    assert_eq!(crate::composer::model_picker_shortcut_label(&state), "Ctrl+Alt+P");
+    let custom = if cfg!(target_os = "macos") { "⌃⌥P" } else { "Ctrl+Alt+P" };
+    assert_eq!(crate::composer::model_picker_shortcut_label(&state), custom);
 
     let empty = crate::state::ShellState::default();
     let expected = if cfg!(target_os = "macos") { "⇧⌘M" } else { "Ctrl+Shift+M" };

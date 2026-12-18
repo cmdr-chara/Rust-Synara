@@ -2055,6 +2055,7 @@ dependencies = [
  "sha1",
  "sha2",
  "staticassets-rs",
+ "synara-claude-cache",
  "synara-shellenv",
  "sysinfo",
  "tidy",
@@ -4619,6 +4620,10 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
+
+[[package]]
+name = "synara-claude-cache"
+version = "0.1.0"
 
 [[package]]
 name = "synara-shellenv"

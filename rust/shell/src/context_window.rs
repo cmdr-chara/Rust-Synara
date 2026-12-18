@@ -450,52 +450,24 @@ pub(crate) fn assess_claude_cache(
     let Some(observation) = observation else {
         return ClaudeCacheAssessment { state: "unknown", idle_seconds: None };
     };
-    let now_ms = now_ms as i64;
-    let observed_at = timestamp_ms(Some(observation.observed_at.as_str()));
-    let last_response_at = observation
-        .last_response_at
-        .as_deref()
-        .and_then(|value| timestamp_ms(Some(value)));
-    let cache_reference_at = observation
-        .cache_reference_at
-        .as_deref()
-        .and_then(|value| timestamp_ms(Some(value)))
-        .or(last_response_at);
-    let clock_valid = observed_at.is_some_and(|observed_at| {
-        now_ms >= observed_at
-            && last_response_at.is_none_or(|last_response_at| last_response_at <= observed_at)
-            && cache_reference_at
-                .is_none_or(|cache_reference_at| cache_reference_at <= last_response_at.unwrap_or(observed_at))
-    });
-    let Some(observed_at) = observed_at.filter(|_| clock_valid) else {
-        return ClaudeCacheAssessment { state: "unknown", idle_seconds: None };
+    let state = match observation.state.as_str() {
+        "likely-warm" => "likely-warm",
+        "likely-expired" => "likely-expired",
+        _ => "unknown",
     };
-    let idle_seconds = last_response_at.map(|last_response_at| ((now_ms - last_response_at) / 1_000).max(0) as u64);
-    let cache_age_seconds = cache_reference_at.map(|cache_reference_at| ((now_ms - cache_reference_at) / 1_000).max(0) as u64);
-    let state = if observation.state == "likely-expired" {
-        "likely-expired"
-    } else if cache_age_seconds.is_some() && observation.ttl_seconds.is_some() {
-        let cache_age_seconds = cache_age_seconds.unwrap_or_default();
-        if observation.ttl_seconds.is_some_and(|ttl| cache_age_seconds as f64 >= ttl) {
-            "likely-expired"
-        } else if observation
-            .partial_ttl_seconds
-            .is_some_and(|partial| cache_age_seconds as f64 >= partial)
-        {
-            "unknown"
-        } else {
-            "likely-warm"
-        }
-    } else if now_ms == observed_at {
-        match observation.state.as_str() {
-            "likely-warm" => "likely-warm",
-            "likely-expired" => "likely-expired",
-            _ => "unknown",
-        }
-    } else {
-        "unknown"
-    };
-    ClaudeCacheAssessment { state, idle_seconds }
+    let assessment = synara_claude_cache::Observation {
+        state,
+        observed_at: timestamp_ms(Some(&observation.observed_at)),
+        last_response_at: timestamp_ms(observation.last_response_at.as_deref()),
+        cache_reference_at: timestamp_ms(observation.cache_reference_at.as_deref()),
+        ttl_seconds: observation.ttl_seconds,
+        partial_ttl_seconds: observation.partial_ttl_seconds,
+    }
+    .assess(now_ms as i64);
+    ClaudeCacheAssessment {
+        state: assessment.state,
+        idle_seconds: assessment.idle_seconds.map(|seconds| seconds as u64),
+    }
 }
 
 pub(crate) fn format_cache_duration(seconds: u64) -> String {

@@ -1408,7 +1408,11 @@ fn resolve_upstream_path(input: &str) -> PathBuf {
                 .unwrap_or_else(|_| PathBuf::from(format!("{drive}{input}")));
         }
     }
-    std::path::absolute(input).unwrap_or_else(|_| PathBuf::from(input))
+    let absolute = std::path::absolute(input).unwrap_or_else(|_| PathBuf::from(input));
+    // Unlike Node path.resolve, Unix absolute() retains parent components.
+    #[cfg(unix)]
+    let absolute = crate::path_utils::lexically_normalize_path(&absolute);
+    absolute
 }
 
 fn home_dir() -> String {

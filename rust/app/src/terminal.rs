@@ -4315,9 +4315,10 @@ mod tests {
 
     #[test]
     fn terminal_write_auto_renames_generic_thread_once() {
+        let state = crate::orchestration_engine::TestState::new("terminal-title");
         let thread_id = unique_thread_id("terminal-title-rename");
         reset_terminal_title_buffer(&thread_id, None);
-        let conn = crate::orchestration_engine::open_state_rw_pub().expect("open state");
+        let conn = state.conn();
         conn.execute(
             "INSERT INTO projection_threads \
              (thread_id, project_id, title, created_at, updated_at) \
@@ -4338,18 +4339,6 @@ mod tests {
             )
             .expect("read renamed title");
         assert_eq!(title, "git push");
-        let _ = conn.execute(
-            "DELETE FROM projection_threads WHERE thread_id = ?1",
-            rusqlite::params![thread_id],
-        );
-        let _ = conn.execute(
-            "DELETE FROM orchestration_events WHERE stream_id = ?1",
-            rusqlite::params![thread_id],
-        );
-        let _ = conn.execute(
-            "DELETE FROM orchestration_command_receipts WHERE aggregate_id = ?1",
-            rusqlite::params![thread_id],
-        );
         reset_terminal_title_buffer(&thread_id, None);
     }
 

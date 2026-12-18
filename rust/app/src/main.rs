@@ -103,6 +103,7 @@ mod pi_runner;
 mod pr_command_detection;
 mod process_command;
 mod process_argument_redaction;
+mod path_utils;
 mod project_agent;
 mod project_imports;
 mod projects_devserver;

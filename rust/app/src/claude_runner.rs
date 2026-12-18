@@ -10238,7 +10238,22 @@ mod subagent_tests {
             ]),
         );
         assert!(plan.account_boundary);
-        assert!(plan.home_path.is_some(), "explicit environment needs an isolated home");
+        let assert_isolated = |plan: &super::ClaudeAccountPlan| {
+            if cfg!(target_os = "macos") {
+                let isolated = crate::claude_environment::isolated_home_path(
+                    &crate::todo::state_dir(),
+                    Some("claudeAgent"),
+                );
+                let config = std::path::Path::new(&isolated).join(".claude");
+                assert!(plan.home_path.is_none());
+                for key in ["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"] {
+                    assert_eq!(super::environment_value(&plan.environment, key), config.to_str());
+                }
+            } else {
+                assert!(plan.home_path.is_some() && plan.home_is_isolated);
+            }
+        };
+        assert_isolated(&plan);
         let aws_key = if cfg!(windows) { "AWS_PROFILE" } else { "Aws_Profile" };
         assert_eq!(
             super::environment_value(&plan.environment, aws_key),
@@ -10255,7 +10270,7 @@ mod subagent_tests {
             Some(Vec::new()),
         );
         assert!(empty.account_boundary);
-        assert!(empty.home_path.is_some(), "explicit empty environment is still isolation");
+        assert_isolated(&empty);
         let absent = super::claude_account_plan_with_environment(Some("claudeAgent"), None, None);
         assert_ne!(
             empty.environment_fingerprint, absent.environment_fingerprint,

@@ -4741,6 +4741,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "synara-claude-cache"
+version = "0.1.0"
+
+[[package]]
 name = "synara-shell"
 version = "0.1.0"
 dependencies = [
@@ -4760,6 +4764,7 @@ dependencies = [
  "rune-theme-opencode",
  "serde",
  "serde_json",
+ "synara-claude-cache",
  "tokio",
  "tungstenite",
  "ureq",

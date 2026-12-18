@@ -7608,7 +7608,7 @@ mod tests {
         remove_directory_link(&overlay.join("sessions"));
         fs::create_dir_all(overlay.join("sessions")).unwrap();
         assert!(read().is_none());
-        remove_directory_link(&overlay.join("sessions"));
+        fs::remove_dir(overlay.join("sessions")).unwrap();
         symlink_directory(&source.join("sessions"), &overlay.join("sessions"));
         assert_eq!(read().as_deref(), Some(SHARED_GENERATION));
 

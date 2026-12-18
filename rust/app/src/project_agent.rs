@@ -3,6 +3,7 @@
 //! persistence/Layers/ProjectAgentRepository.ts (Synara impl; contracts only
 //! set the wire shapes). Write/runtime methods stay relayed.
 use crate::orchestration_snapshot::open_state_copy;
+use crate::path_utils::lexically_normalize_path;
 use crate::todo::{WsErr, state_dir};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
@@ -6916,20 +6917,6 @@ fn resolve_library_root(project_id: &str, library_path: Option<String>) -> Resul
         .join("project-context")
         .join(project_id)
         .join("library"))
-}
-
-fn lexically_normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            _ => normalized.push(component.as_os_str()),
-        }
-    }
-    normalized
 }
 
 fn canonicalize_library_location(path: &Path) -> PathBuf {
