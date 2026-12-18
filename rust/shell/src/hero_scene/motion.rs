@@ -1,4 +1,4 @@
-//! The worker owns one bitmap. Dropping the last sender when the chat is
+//! The worker keeps a scratch bitmap while animating. Dropping the last sender when the chat is
 //! hidden or resized stops it, and each replacement has its own Pixels handle.
 use super::{
     bayer, dot_coverage_lut, gradient_density, gradient_opacity, paper_row, GradientCell,
@@ -124,7 +124,7 @@ struct Painter {
 impl Painter {
     fn new(scene: HeroScene, field: Field, scale: usize, dark: bool) -> Self {
         let radius = if dark { 1.6 } else { 2. };
-        let count = scene.rgba.len() / (4 * scale * scale);
+        let count = (scene.width as usize / scale) * (scene.height as usize / scale);
         let mut previous = vec![(0, 0); count];
         match &field {
             Field::Temple { dots, .. } => {
@@ -190,18 +190,33 @@ impl Painter {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            let rect = self.paint(seconds);
-            pixels.update_rects(
-                self.scene.width,
-                self.scene.height,
-                &self.scene.rgba,
-                &[rect],
-            );
+            self.draw(seconds, &pixels);
             next = now
                 + interval(
                     now.duration_since(last_input).as_secs_f64(),
                     !self.ripples.is_empty(),
                 );
+        }
+    }
+
+    fn draw(&mut self, seconds: f64, pixels: &rune::Pixels) {
+        // Only keep a second full-size bitmap while the background is moving.
+        // The temple can wait indefinitely between clicks, unlike the gradient.
+        if self.scene.rgba.is_empty() {
+            let Some((_, _, rgba)) = pixels.to_rgba() else {
+                return;
+            };
+            self.scene.rgba = rgba;
+        }
+        let rect = self.paint(seconds);
+        pixels.update_rects(
+            self.scene.width,
+            self.scene.height,
+            &self.scene.rgba,
+            &[rect],
+        );
+        if self.ripples.is_empty() && matches!(self.field, Field::Temple { .. }) {
+            self.scene.rgba = Vec::new();
         }
     }
 
@@ -343,7 +358,8 @@ mod tests {
     fn finishing_ripple_restores_temple_in_both_themes() {
         for dark in [true, false] {
             let mut scene = build_hero_scene_themed(400., 300., (199, 70, 20), &[], dark, 4);
-            let original = scene.rgba.clone();
+            let original = std::mem::take(&mut scene.rgba);
+            let pixels = rune::Pixels::from_rgba(scene.width, scene.height, original.clone());
             let field = scene.field.take().unwrap();
             let mut painter = Painter::new(scene, field, 4, dark);
             painter.ripples.push(Ripple {
@@ -353,11 +369,12 @@ mod tests {
                 phase_a: 0.,
                 phase_b: 0.,
             });
-            assert!(painter.paint(0.2)[3] > 0);
-            assert!(painter.scene.rgba != original);
-            painter.paint(LIFETIME);
+            painter.draw(0.2, &pixels);
+            assert!(pixels.to_rgba().unwrap().2 != original);
+            painter.draw(LIFETIME, &pixels);
             assert!(painter.ripples.is_empty());
-            assert!(painter.scene.rgba == original);
+            assert!(painter.scene.rgba.capacity() == 0);
+            assert!(pixels.to_rgba().unwrap().2 == original);
         }
     }
 }

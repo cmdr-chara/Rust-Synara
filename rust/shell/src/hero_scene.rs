@@ -105,7 +105,7 @@ fn scene_rgb() -> &'static image::RgbImage {
         let bytes = include_bytes!("../assets/empty-chat-scene.jpg");
         image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
             .expect("scene jpeg")
-            .to_rgb8()
+            .into_rgb8()
     })
 }
 

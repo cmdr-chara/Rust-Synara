@@ -360,17 +360,16 @@ fn hero_pixels(backdrop: &Backdrop, pane_w: f64, pane_h: f64, dark: bool, env_sc
         },
     ];
     let accent = if dark { (0xf2, 0x61, 0x2d) } else { (0xc7, 0x46, 0x14) };
-    let scene = if style == 1 {
+    let mut scene = if style == 1 {
         hero_scene::build_gradient_scene_themed(w, h, accent, &zones, dark, px_per_cell)
     } else {
         hero_scene::build_hero_scene_themed(w, h, accent, &zones, dark, px_per_cell)
     };
-    let (pixels, animation) = if backdrop.reduced_motion.get() {
-        (rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba), None)
+    let pixels = rune::Pixels::from_rgba(scene.width, scene.height, std::mem::take(&mut scene.rgba));
+    let animation = if backdrop.reduced_motion.get() {
+        None
     } else {
-        let pixels = rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba.clone());
-        let animation = hero_scene::Animation::start(scene, px_per_cell, dark, pixels.clone());
-        (pixels, animation)
+        hero_scene::Animation::start(scene, px_per_cell, dark, pixels.clone())
     };
     *guard = Some(HeroCache { dark, style, dims, scale: px_per_cell, pixels: pixels.clone(), animation });
     pixels
@@ -3344,6 +3343,7 @@ fn main() {
     // and sidebar-toggle share the exact same vertical center (22px).
     let initial_state = init_state();
     let app = App::new(spec)
+        .frame_latency(1)
         .font_smoothing(preferences::font_smoothing(&initial_state))
         .chrome(rune::Chrome {
             full_size_content: true,
