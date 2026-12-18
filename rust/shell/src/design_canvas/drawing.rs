@@ -102,6 +102,7 @@ impl CanvasEditorState {
                 }
                 drawing.end = point;
                 self.commit_drawing(drawing);
+                self.record_preview();
                 self.set_tool("select");
             }
         }

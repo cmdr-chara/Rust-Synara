@@ -428,7 +428,8 @@ pub(super) fn toolbar(cs: &CanvasEditorState, k: &Kit) -> El {
                     .fill(k.c.border_base),
             );
         }
-        let disabled = matches!(tool, "undo" | "redo" | "image")
+        let disabled = (tool == "undo" && !cs.can_replay(false))
+            || (tool == "redo" && !cs.can_replay(true))
             || (cs.read_only && !matches!(tool, "hand" | "select" | "comment"));
         let active = cs.tool == tool;
         toolbar = toolbar.child(
@@ -454,7 +455,26 @@ pub(super) fn toolbar(cs: &CanvasEditorState, k: &Kit) -> El {
                 } else {
                     k.c.text_muted
                 }))
-                .on_press(move |s: &mut ShellState| {
+                .on_press_tx(move |s: &mut ShellState, tx| {
+                    if tool == "image" {
+                        let options = rune::FileDialogOptions::new()
+                            .filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);
+                        let work = s.canvas.active_work_id.clone();
+                        let page = s.canvas.active_page().map(|p| p.id.clone());
+                        tx.open_file(options, move |s: &mut ShellState, result, _| {
+                            if work != s.canvas.active_work_id || page.as_ref() != s.canvas.active_page().map(|p| &p.id) {
+                                return;
+                            }
+                            if let Ok(Some(path)) = result {
+                                s.canvas.place_image(Some(path), None);
+                            }
+                        });
+                        return;
+                    }
+                    if matches!(tool, "undo" | "redo") {
+                        s.canvas.replay(tool == "redo");
+                        return;
+                    }
                     s.canvas.set_tool(tool);
                     if tool == "comment" {
                         s.canvas.left_tab = "comments".into();

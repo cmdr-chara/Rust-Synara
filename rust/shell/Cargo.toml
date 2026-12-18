@@ -24,7 +24,7 @@ tungstenite = "0.26"
 ureq = { version = "2", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 browserhost-rs = { path = "../browserhost-rs" }
 keybindingrules-rs = { path = "../keybindingrules-rs" }
 tokio = { version = "1", features = ["rt-multi-thread"] }

@@ -51,7 +51,17 @@ pub struct Library {
 
 impl Library {
     pub fn load(&mut self, data: &serde_json::Value) {
-        self.works = crate::design_canvas::parse_canvas_list(data);
+        let mut works = crate::design_canvas::parse_canvas_list(data);
+        let mut previous: std::collections::HashMap<_, _> = self.works.drain(..)
+            .map(|work| (work.id.clone(), work)).collect();
+        for work in &mut works {
+            if let Some(old) = previous.remove(&work.id) {
+                if work.updated_at == old.updated_at && work.preview == old.preview {
+                    work.preview = old.preview;
+                }
+            }
+        }
+        self.works = works;
         self.folders = data["folders"]
             .as_array()
             .into_iter()
@@ -292,7 +302,7 @@ fn work_card(work: &CanvasWorkSummary, width: f32, list: bool, k: &Kit) -> El {
         .radius(6.0)
         .center()
         .fill(k.c.layer_02)
-        .child(image);
+        .child(crate::design_canvas::images::library_cover(work, image));
     let updated = if work.updated_at.is_empty() {
         format!("{} frames", work.frame_count)
     } else {

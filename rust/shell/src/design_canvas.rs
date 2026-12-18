@@ -14,6 +14,8 @@ mod inspector;
 mod preview;
 mod effects;
 mod flex;
+mod history;
+pub(crate) mod images;
 use crate::state::ShellState;
 use crate::type_scale::type_;
 use rune::{Color, El, col, el, row, text};
@@ -63,6 +65,7 @@ pub struct DesignLayerTree {
     pub roots: Vec<String>,
     pub nodes: Vec<DesignLayer>,
     names: std::collections::HashMap<String, String>,
+    images: std::collections::HashMap<String, images::LayerImage>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -125,6 +128,7 @@ pub struct CanvasEditorState {
     pub attachments: Vec<String>,
     pub sending: bool,
     inspector: inspector::Editor,
+    history: history::History,
     stage_size: [f64; 2],
     pub unlocked_local: bool,
     pub read_only: bool,
@@ -155,6 +159,7 @@ impl CanvasEditorState {
     pub fn starter_workspace() -> Self {
         let hero_layers = DesignLayerTree {
             names: Default::default(),
+            images: Default::default(),
             roots: vec!["l-badge".into(), "l-title".into(), "l-sub".into(), "l-cta-row".into()],
             nodes: vec![
                 DesignLayer::Element {
@@ -206,6 +211,7 @@ impl CanvasEditorState {
 
         let card_layers = DesignLayerTree {
             names: Default::default(),
+            images: Default::default(),
             roots: vec!["c-hdr".into(), "c-metric".into(), "c-bar".into()],
             nodes: vec![
                 DesignLayer::Element {
@@ -275,7 +281,7 @@ impl CanvasEditorState {
             }],
         };
 
-        Self {
+        let mut editor = Self {
             drawing: None,
             menu: None,
             project_id: None,
@@ -288,6 +294,7 @@ impl CanvasEditorState {
             attachments: Vec::new(),
             sending: false,
             inspector: Default::default(),
+            history: Default::default(),
             stage_size: [0.0; 2],
             unlocked_local: false,
             read_only: false,
@@ -304,7 +311,9 @@ impl CanvasEditorState {
             viewport_due: None,
             drag_pan_origin: None,
             drag_frame_origin: None,
-        }
+        };
+        editor.init_preview();
+        editor
     }
 
     pub fn active_page(&self) -> Option<&CanvasPage> {
@@ -316,12 +325,17 @@ impl CanvasEditorState {
     }
 
     pub fn load_document(&mut self, work: &Value) -> bool {
+        self.load_edit(work, None)
+    }
+
+    pub(crate) fn load_edit(&mut self, work: &Value, edited: Option<&str>) -> bool {
         let Some(id) = work.pointer("/work/id").and_then(Value::as_str) else { return false };
         let Some((title, mut pages)) = parse_canvas_work(work) else { return false };
         if pages.is_empty() {
             return false;
         }
         let same_work = self.active_work_id == id;
+        self.history.sync(&work["work"], edited);
         self.inspector.resize = None;
         if !same_work {
             self.left_tab = "chat".into();
@@ -367,12 +381,28 @@ impl CanvasEditorState {
         }
         self.active_work_id = id.to_owned();
         self.active_work_title = title;
+        images::bind(&work["work"], &self.pages, &mut pages);
         self.pages = pages;
         self.place_camera();
         true
     }
 
     pub fn handle_key(&mut self, ev: &rune::KeyEvent) -> bool {
+        // Rune sends Command for the platform accelerator, Text for raw Ctrl on macOS.
+        let shortcut = |ch: char| {
+            ev.is_command(ch) || (ev.mods.ctrl && matches!(&ev.key,
+                rune::Key::Text(key) if key.eq_ignore_ascii_case(&ch.to_string())))
+        };
+        if !ev.mods.alt && !self.read_only {
+            if !ev.mods.shift && shortcut('v') {
+                self.place_image(None, None);
+                return true;
+            }
+            if shortcut('z') || shortcut('y') {
+                self.replay(ev.mods.shift || shortcut('y'));
+                return true;
+            }
+        }
         if ev.mods.logo || ev.mods.ctrl || ev.mods.alt || self.read_only {
             return false;
         }
@@ -447,6 +477,7 @@ impl CanvasEditorState {
             comments: Vec::new(),
         });
         self.active_page_idx = idx;
+        self.init_preview();
         self.selected_frame_id = None;
         self.selected_layer_id = None;
     }
@@ -582,6 +613,7 @@ fn parse_frame(f: &Value, id: String) -> DesignFrame {
 fn parse_layer_tree(v: Option<&Value>) -> DesignLayerTree {
     let Some(v) = v else { return DesignLayerTree::default() };
     let mut names = std::collections::HashMap::new();
+    let mut images = std::collections::HashMap::new();
     let roots = v
         .get("roots")
         .and_then(Value::as_array)
@@ -604,6 +636,11 @@ fn parse_layer_tree(v: Option<&Value>) -> DesignLayerTree {
                                 names.insert(id.clone(), name.to_owned());
                             }
                             let tag = n.get("tag").and_then(Value::as_str).unwrap_or("div").to_string();
+                            if tag == "img" {
+                                if let Some(asset) = n["attributes"]["src"].as_str().and_then(|src| src.strip_prefix("synara-asset:")) {
+                                    images.insert(id.clone(), images::LayerImage::new(asset));
+                                }
+                            }
                             let style = n
                                 .get("attributes")
                                 .and_then(|a| a.get("style"))
@@ -623,7 +660,7 @@ fn parse_layer_tree(v: Option<&Value>) -> DesignLayerTree {
                 .collect()
         })
         .unwrap_or_default();
-    DesignLayerTree { roots, nodes, names }
+    DesignLayerTree { roots, nodes, names, images }
 }
 
 /// Lightweight inline CSS parser for frame & layer rendering.
@@ -776,6 +813,9 @@ fn render_layer_node(
             let fsize = st.font_size.unwrap_or(inherited_size);
             let fweight = st.font_weight.unwrap_or(inherited_weight);
             let mut box_el = st.container().key(format!("dl-el-{id}"));
+            if let Some(image) = frame.layers.images.get(id) {
+                box_el = box_el.pixels_fit(&image.pixels, rune::SurfaceFit::Fill);
+            }
             if st.row_dir && !st.flex {
                 box_el = box_el.items_center();
             }
@@ -912,7 +952,8 @@ impl CanvasEditorState {
         }))
     }
 
-    fn persist_frame(&self, id: &str) {
+    fn persist_frame(&mut self, id: &str) {
+        self.record_preview();
         if self.can_persist() {
             if let Some(payload) = self.frame_patch(id) {
                 crate::commands::send(crate::commands::ShellCommand::CanvasSaveLayout(payload));
@@ -1448,6 +1489,12 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
         .min_w(0.0)
         .clip_rounded(0.0)
         .fill(canvas_bg)
+        .on_drop_files(|s: &mut ShellState, paths, tx| {
+            if let Some(file) = paths.first() {
+                let point = tx.drop_point().map(|pt| [pt.x as f64, pt.y as f64]);
+                s.canvas.place_image(Some(file.clone()), point);
+            }
+        })
         .on_layout(|s: &mut ShellState, rect| {
             s.canvas.stage_origin = [rect[0], rect[1]];
             s.canvas.stage_size = [rect[2] as f64, rect[3] as f64];
@@ -1589,6 +1636,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
                         if let Some(pg) = s.canvas.active_page_mut() {
                             pg.frames.retain(|x| x.id != fid_del);
                         }
+                        s.canvas.record_preview();
                         s.canvas.selected_frame_id = None;
                         s.canvas.selected_layer_id = None;
                     }),

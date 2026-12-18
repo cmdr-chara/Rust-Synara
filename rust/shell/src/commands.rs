@@ -138,6 +138,9 @@ pub enum ShellCommand {
     CanvasAddPage(Value),
     CanvasPutFrame(Value),
     CanvasEditLayers(Value),
+    CanvasRestore(Value),
+    CanvasPlaceImage(crate::design_canvas::images::Placement),
+    CanvasLoadImage { work: String, asset: String, hash: Option<String>, pixels: rune_image::Pixels },
     CanvasSaveLayout(serde_json::Value),
     CanvasExportPng {
         page: crate::design_canvas::CanvasPage,
@@ -1557,6 +1560,10 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     request.failed(&handle, "Server disconnected.".into());
                 } else if matches!(cmd, ShellCommand::CanvasCreate { .. }) {
                     canvas_error(&handle, "canvas.create", "Server disconnected.".into());
+                } else if matches!(cmd, ShellCommand::CanvasRestore(_)) {
+                    canvas_error(&handle, "canvas.restoreFrames", "Server disconnected.".into());
+                } else if matches!(cmd, ShellCommand::CanvasPlaceImage(_)) {
+                    canvas_error(&handle, "canvas.importImage", "Server disconnected.".into());
                 }
                 continue;
             };
@@ -1848,6 +1855,17 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::CanvasAddPage(payload) => canvas_write(&client, &handle, "canvas.changePages", payload),
                 ShellCommand::CanvasPutFrame(payload) => canvas_write(&client, &handle, "canvas.putFrame", payload),
                 ShellCommand::CanvasEditLayers(payload) => canvas_write(&client, &handle, "canvas.editLayers", payload),
+                ShellCommand::CanvasRestore(payload) => canvas_write(&client, &handle, "canvas.restoreFrames", payload),
+                ShellCommand::CanvasPlaceImage(request) => {
+                    if let Err(error) = request.run(&client, &handle) {
+                        canvas_error(&handle, "canvas.importImage", error);
+                    }
+                }
+                ShellCommand::CanvasLoadImage { work, asset, hash, pixels } => {
+                    if let Err(error) = crate::design_canvas::images::load(&client, work, asset, hash, pixels) {
+                        canvas_error(&handle, "canvas.getAsset", error);
+                    }
+                }
                 ShellCommand::CanvasSaveLayout(payload) => canvas_write(&client, &handle, "canvas.layout", payload),
                 ShellCommand::CanvasExportPng { page, dark } => canvas_export_png(&handle, page, dark),
                 ShellCommand::PasteClipboardImage => {
@@ -6555,9 +6573,12 @@ fn billing_redirect(client: &Arc<Client>, handle: &AppHandle<ShellState>, tag: &
     }
 }
 
-fn canvas_error(handle: &AppHandle<ShellState>, method: &str, error: String) {
+fn canvas_error(handle: &AppHandle<ShellState>, method: &'static str, error: String) {
     let creation = matches!(method, "canvas.create" | "canvas.createFolder");
     handle.update(move |s, _| {
+        if method == "canvas.restoreFrames" {
+            s.canvas.restore_failed();
+        }
         if creation {
             s.canvas_library.creating = false;
             s.space_creator_error = error;
@@ -6594,6 +6615,7 @@ fn canvas_list(client: &Client, handle: &AppHandle<ShellState>, section: crate::
 enum CanvasCreated {
     Frame(String),
     Layer(String, String),
+    Edited(String),
 }
 
 fn canvas_get(client: &Client, handle: &AppHandle<ShellState>, id: String, open: bool, created: Option<CanvasCreated>) {
@@ -6602,7 +6624,11 @@ fn canvas_get(client: &Client, handle: &AppHandle<ShellState>, id: String, open:
             if !open && (s.canvas_library.visible || s.canvas.active_work_id != id) {
                 return;
             }
-            if !s.canvas.load_document(&v) {
+            let edited = match &created {
+                Some(CanvasCreated::Frame(id) | CanvasCreated::Layer(id, _) | CanvasCreated::Edited(id)) => Some(id.as_str()),
+                None => None,
+            };
+            if !s.canvas.load_edit(&v, edited) {
                 push_error_toast(s, "Canvas sync failed", "Invalid document.");
                 return;
             }
@@ -6616,7 +6642,7 @@ fn canvas_get(client: &Client, handle: &AppHandle<ShellState>, id: String, open:
             let (frame, layer) = match created {
                 Some(CanvasCreated::Frame(frame)) => (frame, None),
                 Some(CanvasCreated::Layer(frame, layer)) => (frame, Some(layer)),
-                None => return,
+                None | Some(CanvasCreated::Edited(_)) => return,
             };
             s.canvas.select_created(frame, layer, tx);
         }),
@@ -6625,13 +6651,15 @@ fn canvas_get(client: &Client, handle: &AppHandle<ShellState>, id: String, open:
     }
 }
 
-fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, method: &'static str, payload: Value) {
+pub(crate) fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, method: &'static str, payload: Value) {
     let work_id = payload["workId"].as_str().unwrap_or_default().to_owned();
-    let target = payload["frameId"].as_str().map(str::to_owned);
+    let target = payload["frameId"].as_str().or_else(|| payload.pointer("/frames/0/id")?.as_str()).map(str::to_owned);
     match client.call_result(method, payload) {
         Ok(Some(v)) if method == "canvas.editLayers" => {
-            let created = target.zip(v.pointer("/createdNodeIds/0").and_then(Value::as_str))
-                .map(|(frame, layer)| CanvasCreated::Layer(frame, layer.into()));
+            let created = target.map(|frame| match v.pointer("/createdNodeIds/0").and_then(Value::as_str) {
+                Some(layer) => CanvasCreated::Layer(frame, layer.into()),
+                None => CanvasCreated::Edited(frame),
+            });
             canvas_get(client, handle, work_id, false, created);
         }
         Ok(Some(v)) if method == "canvas.putFrame" => {
@@ -6650,7 +6678,11 @@ fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, method: &'stati
             } else if s.canvas.active_work_id != work_id {
                 return;
             }
-            if !s.canvas.load_document(&v) {
+            if method == "canvas.restoreFrames" {
+                s.canvas.restored(&v);
+                return;
+            }
+            if !s.canvas.load_edit(&v, target.as_deref()) {
                 push_error_toast(s, "Canvas sync failed", "Invalid document.");
                 return;
             }

@@ -159,6 +159,7 @@ impl CanvasEditorState {
                 frame.layers.nodes.iter_mut().find(|n| n.id() == node)
             {
                 *text = value;
+                self.record_preview();
             }
             return;
         }
@@ -203,6 +204,7 @@ impl CanvasEditorState {
             self.edit_layer(id, operation);
         } else {
             frame.patch_styles(layer.as_deref(), &styles);
+            self.record_preview();
         }
     }
 

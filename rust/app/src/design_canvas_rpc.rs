@@ -1236,6 +1236,11 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 parsed_comments.push(thread);
             }
             let mut work = load_editable_work(work_id)?;
+            if let Some(expected) = payload.get("expectedUpdatedAt").and_then(Value::as_str) {
+                if work.updated_at != expected {
+                    return Err(err("Canvas changed before the edit could be restored."));
+                }
+            }
             {
                 let page = work
                     .pages
@@ -1256,6 +1261,8 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                     validate_frame(&frame)?;
                     if let Some(pos) = page.frames.iter().position(|f| f.id == frame.id) {
                         page.frames[pos] = frame;
+                    } else if let Some(index) = payload.get("insertAt").and_then(Value::as_u64) {
+                        page.frames.insert((index as usize).min(page.frames.len()), frame);
                     } else {
                         page.frames.push(frame);
                     }
@@ -2609,6 +2616,19 @@ mod tests {
             assert_eq!(event["pageId"], json!(page_id));
             assert_eq!(event["updatedAt"], restored["work"]["updatedAt"]);
             assert_eq!(event["previousUpdatedAt"], before_restore_at);
+
+            let stale = handle("canvas.restoreFrames", &json!({
+                "workId": work_id, "pageId": page_id, "frames": [],
+                "removeFrameIds": [frame_id], "expectedUpdatedAt": before_restore_at
+            })).unwrap_err();
+            assert!(stale.0.contains("Canvas changed"));
+            let mut other = snapshot.clone();
+            other["id"] = json!("inserted");
+            let ordered = handle("canvas.restoreFrames", &json!({
+                "workId": work_id, "pageId": page_id, "frames": [other],
+                "insertAt": 0, "removeFrameIds": [], "expectedUpdatedAt": restored["work"]["updatedAt"]
+            })).unwrap();
+            assert_eq!(ordered["work"]["pages"][0]["frames"][1]["id"], frame_id);
 
             let missing = handle(
                 "canvas.restoreFrames",
