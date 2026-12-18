@@ -3415,6 +3415,19 @@ fn main() {
         start_terminal_font_metric_watch(handle.clone());
         initial_state
     });
+    #[cfg(target_os = "macos")]
+    let app = app.on_ready(|_| {
+        // on_ready runs at submission. Give the compositor and the initial
+        // workspace load time to release their buffers before trimming once.
+        let _ = std::thread::Builder::new().spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            unsafe extern "C" {
+                fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+            }
+            // SAFETY: macOS defines NULL as all zones and zero as maximum relief.
+            unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+        });
+    });
     rune::set_app_id("dev.synara.shell");
     #[cfg(target_os = "windows")]
     rune::set_app_icon_resource(1);

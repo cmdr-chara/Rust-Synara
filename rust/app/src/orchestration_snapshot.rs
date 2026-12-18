@@ -1,6 +1,5 @@
-//! `orchestration.getSnapshot` â€” the OrchestrationReadModel rebuilt natively
-//! from a byte copy of `state.sqlite` (the upstream process holds an exclusive
-//! lock). Column names in the projection tables mirror the wire fields in
+//! `orchestration.getSnapshot` rebuilds the OrchestrationReadModel from the
+//! live WAL database. Column names in the projection tables mirror the wire fields in
 //! snake_case; `*_json` columns embed JSON sub-objects, INTEGER 0/1 columns
 //! are booleans on the wire.
 
@@ -43,6 +42,80 @@ pub(crate) fn open_state_copy() -> Option<StateCopy> {
     let db = PathBuf::from(state_dir()).join("state.sqlite");
     let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     Some(StateCopy { conn })
+}
+
+/// Polling subscribers read the same database many times per second. Keep
+/// SQLite's parsed schema between polls, but never hold a read transaction
+/// across calls or hold the pool lock while running SQL.
+pub(crate) fn with_state_reader<T>(read: impl FnOnce(&Connection) -> T) -> Option<T> {
+    #[cfg(unix)]
+    {
+        static READERS: readers::Pool = readers::Pool::new();
+        READERS.read(&PathBuf::from(state_dir()).join("state.sqlite"), read)
+    }
+    #[cfg(not(unix))]
+    {
+        // In particular, don't retain handles that block file replacement on Windows.
+        Some(read(&open_state_copy()?.conn))
+    }
+}
+
+#[cfg(unix)]
+mod readers {
+    use super::{Connection, OpenFlags};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    struct Reader {
+        path: PathBuf,
+        device: u64,
+        inode: u64,
+        conn: Connection,
+    }
+
+    pub(super) struct Pool(Mutex<Vec<Reader>>);
+
+    impl Pool {
+        pub(super) const fn new() -> Self {
+            Self(Mutex::new(Vec::new()))
+        }
+
+        pub(super) fn read<T>(
+            &self,
+            path: &Path,
+            read: impl FnOnce(&Connection) -> T,
+        ) -> Option<T> {
+            // A restored database can have the same path as the previous one.
+            let meta = path.metadata().ok()?;
+            let cached = self.0.lock().ok()?.pop();
+            let cached =
+                cached.filter(|r| r.path == path && r.device == meta.dev() && r.inode == meta.ino());
+            let reader = match cached {
+                Some(reader) => reader,
+                None => {
+                    let conn =
+                        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+                    conn.pragma_update(None, "cache_size", -256).ok()?;
+                    Reader {
+                        path: path.to_owned(),
+                        device: meta.dev(),
+                        inode: meta.ino(),
+                        conn,
+                    }
+                }
+            };
+            let value = read(&reader.conn);
+            // Shell, domain and thread subscriptions can wake concurrently.
+            if reader.conn.is_autocommit()
+                && let Ok(mut idle) = self.0.lock()
+                && idle.len() < 3
+            {
+                idle.push(reader);
+            }
+            Some(value)
+        }
+    }
 }
 
 fn snake_to_camel(s: &str) -> String {
@@ -97,11 +170,22 @@ pub(crate) fn query_objects(
     json_cols: &[&str],
     bool_cols: &[&str],
 ) -> Vec<Value> {
+    query_objects_with_params(conn, sql, [], renames, json_cols, bool_cols)
+}
+
+fn query_objects_with_params(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    renames: &[(&str, &str)],
+    json_cols: &[&str],
+    bool_cols: &[&str],
+) -> Vec<Value> {
     let Ok(mut stmt) = conn.prepare(sql) else {
         return Vec::new();
     };
     let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
-    let Ok(mut rows) = stmt.query([]) else {
+    let Ok(mut rows) = stmt.query(params) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -920,6 +1004,14 @@ fn project_activity(row: &Value) -> Value {
 }
 
 fn load_threads(conn: &Connection, link_turn_requests: bool) -> Vec<Value> {
+    load_threads_filtered(conn, link_turn_requests, None)
+}
+
+fn load_threads_filtered(
+    conn: &Connection,
+    link_turn_requests: bool,
+    thread_id: Option<&str>,
+) -> Vec<Value> {
     let cols = "thread_id AS id, project_id, title, branch, worktree_path, latest_turn_id, \
         runtime_mode, interaction_mode, model_selection_json, handoff_json, env_mode, \
         fork_source_thread_id, fork_source_message_id, associated_worktree_path, \
@@ -940,7 +1032,13 @@ fn load_threads(conn: &Connection, link_turn_requests: bool) -> Vec<Value> {
           WHERE project_import_origins.thread_id = projection_threads.thread_id \
             AND project_import_origins.status = 'completed' \
         ) AS is_project_import";
-    let sql = format!("SELECT {cols} FROM projection_threads ORDER BY created_at, thread_id");
+    let (filter, preview_filter) = if thread_id.is_some() {
+        ("WHERE thread_id = ?1", "AND threads.thread_id = ?1")
+    } else {
+        ("", "")
+    };
+    let sql =
+        format!("SELECT {cols} FROM projection_threads {filter} ORDER BY created_at, thread_id");
     // Newest settled assistant reply per live, unarchived thread: one indexed
     // seek for the message, then only the bounded head needed for the preview.
     // A streaming reply is skipped so the preview moves at message boundaries,
@@ -965,7 +1063,7 @@ fn load_threads(conn: &Connection, link_turn_requests: bool) -> Vec<Value> {
              LIMIT 1 \
            ) AS message_id \
            FROM projection_threads AS threads \
-           WHERE threads.deleted_at IS NULL AND threads.archived_at IS NULL \
+           WHERE threads.deleted_at IS NULL AND threads.archived_at IS NULL {preview_filter} \
          ) AS latest \
          CROSS JOIN projection_thread_messages AS messages \
          WHERE messages.thread_id = latest.thread_id \
@@ -976,7 +1074,7 @@ fn load_threads(conn: &Connection, link_turn_requests: bool) -> Vec<Value> {
         encoded_after = THREAD_LATEST_REPLY_PREVIEW_ENCODED_SOURCE_LENGTH + 1,
     );
     if let Ok(mut stmt) = conn.prepare(&preview_sql)
-        && let Ok(mut rows) = stmt.query([])
+        && let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(thread_id))
     {
         while let Ok(Some(row)) = rows.next() {
             let Ok(thread_id) = row.get::<_, String>(0) else {
@@ -1010,9 +1108,10 @@ fn load_threads(conn: &Connection, link_turn_requests: bool) -> Vec<Value> {
             }
         }
     }
-    let mut threads = query_objects(
+    let mut threads = query_objects_with_params(
         conn,
         &sql,
+        rusqlite::params_from_iter(thread_id),
         // Keep the raw counts in the output (pendingApprovalCount /
         // pendingUserInputCount) â€” the loop below derives hasPendingApprovals /
         // hasPendingUserInput from them, and the shell can show the numbers.
@@ -1219,7 +1318,7 @@ impl ProjectionStateIncomplete {
 
 fn projection_state_rows(conn: &Connection) -> Result<Vec<(String, i64)>, WsErr> {
     let mut stmt = conn
-        .prepare("SELECT projector, last_applied_sequence FROM projection_state")
+        .prepare_cached("SELECT projector, last_applied_sequence FROM projection_state")
         .map_err(|e| err(e.to_string()))?;
     let rows = stmt
         .query_map([], |row| {
@@ -1492,10 +1591,13 @@ static SHELL_SNAPSHOT_CACHE: std::sync::Mutex<Option<(i64, std::sync::Arc<String
 static SHELL_SNAPSHOT_REBUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn shell_snapshot_cached() -> Result<Option<(i64, std::sync::Arc<String>)>, WsErr> {
-    let Some(copy) = open_state_copy() else {
-        return Ok(None);
-    };
-    let sequence = snapshot_sequence(&copy.conn)?;
+    with_state_reader(cached_snapshot_from_connection).unwrap_or(Ok(None))
+}
+
+fn cached_snapshot_from_connection(
+    conn: &Connection,
+) -> Result<Option<(i64, std::sync::Arc<String>)>, WsErr> {
+    let sequence = snapshot_sequence(conn)?;
     if let Ok(cache) = SHELL_SNAPSHOT_CACHE.lock() {
         if let Some((cached_sequence, json)) = cache.as_ref() {
             if *cached_sequence == sequence {
@@ -1516,7 +1618,7 @@ pub fn shell_snapshot_cached() -> Result<Option<(i64, std::sync::Arc<String>)>, 
             }
         }
     }
-    let snapshot = build_shell_snapshot(&copy.conn, false)?;
+    let snapshot = build_shell_snapshot(conn, false)?;
     let serialized = serde_json::to_string(&snapshot).map_err(|e| err(e.to_string()))?;
     let shared = std::sync::Arc::new(serialized);
     if let Ok(mut cache) = SHELL_SNAPSHOT_CACHE.lock() {
@@ -3230,7 +3332,7 @@ pub fn get_shell_snapshot() -> Result<Value, WsErr> {
 }
 
 fn thread_detail_snapshot(conn: &Connection, thread_id: &str) -> Result<Value, WsErr> {
-    for thread in load_threads(conn, true) {
+    for thread in load_threads_filtered(conn, true, Some(thread_id)) {
         if get(&thread, "deletedAt").is_null() && get(&thread, "id").as_str() == Some(thread_id) {
             let sequence = snapshot_sequence(conn)?;
             let mut thread = thread;
@@ -3256,10 +3358,8 @@ pub fn get_thread_detail_snapshot(payload: &Value) -> Result<Value, WsErr> {
     if thread_id.is_empty() {
         return Err(err("threadId is required"));
     }
-    let Some(copy) = open_state_copy() else {
-        return Err(err("state.sqlite is unavailable"));
-    };
-    thread_detail_snapshot(&copy.conn, &thread_id)
+    with_state_reader(|conn| thread_detail_snapshot(conn, &thread_id))
+        .ok_or_else(|| err("state.sqlite is unavailable"))?
 }
 
 const SEARCH_MAX_EXCERPT: usize = 320;
@@ -3793,6 +3893,41 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn polling_readers_see_new_commits_and_replaced_databases() {
+        let dir = std::env::temp_dir().join(crate::os_random::uuid_v4());
+        std::fs::create_dir(&dir).unwrap();
+        let live = dir.join("live");
+        std::fs::create_dir(&live).unwrap();
+        let path = live.join("state.sqlite");
+        let pool = readers::Pool::new();
+        let value = |conn: &Connection| {
+            conn.query_row("SELECT n FROM numbers", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE numbers(n); INSERT INTO numbers VALUES (1)",
+            )
+            .unwrap();
+        assert_eq!(pool.read(&path, value), Some(1));
+        writer.execute("UPDATE numbers SET n = 2", []).unwrap();
+        assert_eq!(pool.read(&path, value), Some(2));
+        drop(writer);
+        // Like migration recovery, move the DB and its WAL/SHM files together.
+        std::fs::rename(&live, dir.join("previous")).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE numbers(n); INSERT INTO numbers VALUES (3)")
+            .unwrap();
+        assert_eq!(pool.read(&path, value), Some(3));
+        drop(pool);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn state_fixture() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!("../gate/schema.sql"))
@@ -3871,6 +4006,10 @@ mod tests {
         };
 
         let live = find("thread-live");
+        assert_eq!(
+            load_threads_filtered(&conn, false, Some("thread-live")),
+            std::slice::from_ref(live)
+        );
         assert_eq!(live.get("messages").unwrap().as_array().unwrap().len(), 1);
         assert_eq!(live.get("activities").unwrap().as_array().unwrap().len(), 1);
         assert_eq!(

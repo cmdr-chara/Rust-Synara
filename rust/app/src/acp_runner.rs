@@ -310,7 +310,9 @@ pub(crate) fn append_event(
     occurred_at: &str,
     payload: Value,
 ) -> Result<(), WsErr> {
-    append_event_with_command(conn, thread_id, event_type, occurred_at, payload, None).map(|_| ())
+    append_event_with_command(conn, thread_id, event_type, occurred_at, payload, None)?;
+    crate::orchestration_reads::notify_domain_event();
+    Ok(())
 }
 
 fn append_event_with_command(
@@ -376,7 +378,6 @@ fn append_event_with_command(
             .map_err(|e| err(format!("shell snapshot invalidation: {e}")))?;
         }
     }
-    crate::orchestration_reads::notify_domain_event();
     Ok(event_sequence)
 }
 
@@ -639,8 +640,17 @@ fn append_assistant_streaming_delta(
     if let Some(sequence) = segment_sequence {
         payload["segmentSequence"] = json!(sequence);
     }
-    append_event(&tx, thread_id, "thread.message-sent", created_at, payload)?;
+    // A warm reader can finish its poll before commit and miss the wakeup.
+    append_event_with_command(
+        &tx,
+        thread_id,
+        "thread.message-sent",
+        created_at,
+        payload,
+        None,
+    )?;
     tx.commit().map_err(|e| err(e.to_string()))?;
+    crate::orchestration_reads::notify_domain_event();
     Ok(())
 }
 
@@ -1039,6 +1049,7 @@ fn complete_assistant_message_with_options(
     .map_err(|e| err(format!("assistant completion receipt: {e}")))?;
     tx.commit()
         .map_err(|e| err(format!("assistant completion commit: {e}")))?;
+    crate::orchestration_reads::notify_domain_event();
     Ok(())
 }
 

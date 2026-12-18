@@ -1,5 +1,5 @@
-//! Read-only `orchestration.*` methods served from the same byte copy of
-//! `state.sqlite` used by `orchestration_snapshot`: event replay, stored
+//! Read-only `orchestration.*` methods served from the same WAL database
+//! used by `orchestration_snapshot`: event replay, stored
 //! checkpoint diffs, and provider-delivery blocker evidence.
 
 use std::sync::OnceLock;
@@ -8,7 +8,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use crate::orchestration_snapshot::open_state_copy;
+use crate::orchestration_snapshot::{open_state_copy, with_state_reader};
 use crate::todo::WsErr;
 
 static DOMAIN_EVENT_NOTIFY: OnceLock<Notify> = OnceLock::new();
@@ -83,23 +83,19 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
 }
 
 /// Thread-stream events after `after_seq`: (sequence, wire event) pairs,
-/// for `subscribeThread` polling. New state copy per call.
+/// for `subscribeThread` polling.
 pub(crate) fn thread_events_after(
     thread_id: &str,
     after_seq: i64,
 ) -> Result<Vec<(i64, Value)>, WsErr> {
-    let Some(copy) = open_state_copy() else {
-        return Err(err("state.sqlite is unavailable"));
-    };
-    events_after(&copy.conn, Some(thread_id), after_seq)
+    with_state_reader(|conn| events_after(conn, Some(thread_id), after_seq))
+        .ok_or_else(|| err("state.sqlite is unavailable"))?
 }
 
 /// All-domain events after `after_seq`, for `subscribeDomainEvents` polling.
 pub(crate) fn domain_events_after(after_seq: i64) -> Result<Vec<(i64, Value)>, WsErr> {
-    let Some(copy) = open_state_copy() else {
-        return Err(err("state.sqlite is unavailable"));
-    };
-    events_after(&copy.conn, None, after_seq)
+    with_state_reader(|conn| events_after(conn, None, after_seq))
+        .ok_or_else(|| err("state.sqlite is unavailable"))?
 }
 
 fn events_after(
@@ -127,7 +123,7 @@ fn events_after(
             vec![after_seq.to_string()],
         )
     };
-    let mut stmt = conn.prepare(&sql).map_err(|e| err(e.to_string()))?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(|e| err(e.to_string()))?;
     let mut rows = stmt
         .query(rusqlite::params_from_iter(args.iter()))
         .map_err(|e| err(e.to_string()))?;

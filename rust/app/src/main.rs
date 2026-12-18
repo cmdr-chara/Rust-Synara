@@ -677,17 +677,14 @@ async fn health() -> axum::Json<serde_json::Value> {
 }
 
 fn orchestration_high_water_sequence() -> i64 {
-    let db = std::path::PathBuf::from(todo::state_dir()).join("state.sqlite");
-    let Ok(conn) =
-        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-    else {
-        return 0;
-    };
-    conn.query_row(
-        "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events",
-        [],
-        |row| row.get(0),
-    )
+    orchestration_snapshot::with_state_reader(|conn| {
+        conn.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0)
+    })
     .unwrap_or(0)
 }
 

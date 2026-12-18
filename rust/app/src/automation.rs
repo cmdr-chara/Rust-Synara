@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
 use crate::orchestration_engine::open_state_rw;
-use crate::orchestration_snapshot::open_state_copy;
+use crate::orchestration_snapshot::with_state_reader;
 use crate::todo::WsErr;
 
 fn err(message: impl Into<String>) -> WsErr {
@@ -138,10 +138,7 @@ fn with_state_copy<T>(
     message: &'static str,
     f: impl FnOnce(&Connection) -> Result<T, WsErr>,
 ) -> Result<T, WsErr> {
-    let Some(copy) = open_state_copy() else {
-        return Err(err(message));
-    };
-    f(&copy.conn)
+    with_state_reader(f).ok_or_else(|| err(message))?
 }
 
 fn json_col(row: &rusqlite::Row, idx: usize) -> Value {
