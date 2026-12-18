@@ -784,7 +784,8 @@ fn run_command_capture(
             if now >= deadline {
                 cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                 if let Some(pid) = pid {
-                    terminate_process_id(pid);
+                    // Descendants can keep the capture pipes open after the shell exits.
+                    terminate_process_tree_id(pid);
                     if let Ok(CommandProbeEvent::Finished(mut result)) =
                         rx.recv_timeout(std::time::Duration::from_secs(2))
                     {

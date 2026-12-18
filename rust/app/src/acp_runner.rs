@@ -19,9 +19,10 @@ use std::sync::{Arc, LazyLock, Mutex};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::process_command::{executable_on_path, is_executable_file, resolve_executable_on_path};
+#[cfg(windows)]
 use crate::process_command::{
-    executable_on_path, is_executable_file, parse_provider_windows_path_extensions,
-    provider_executable_file_with_extensions, resolve_executable_on_path,
+    parse_provider_windows_path_extensions, provider_executable_file_with_extensions,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
