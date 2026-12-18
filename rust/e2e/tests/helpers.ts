@@ -19,3 +19,9 @@ export async function waitRail(screen: any, timeout = 45000) {
   const { expect } = await import('e2e');
   await expect(screen.getByRole('button', 'Toggle sidebar')).toBeVisible({ timeout });
 }
+
+// Secondary destinations move into the rail for as long as they are active.
+export async function openFromMore(screen: any, surface: string) {
+  await screen.getByRole('button', 'More').tap();
+  await screen.getByRole('button', surface).tap();
+}

@@ -282,7 +282,7 @@ fn custom_models_settings_row(s: &ShellState, k: &Kit) -> El {
     let mut title = row().key("custom-models-title-row")
         .gap(4.0)
         .items_center()
-        .child(text("Saved model slugs".to_string()).font(type_::LABEL).color(k.c.text_base));
+        .child(text("Saved model slugs".to_string()).font(type_::body()).color(k.c.text_base));
     if !saved_rows.is_empty() {
         title = title.child(
             el().key("custom-models-reset")
@@ -337,7 +337,7 @@ fn custom_models_settings_row(s: &ShellState, k: &Kit) -> El {
                     .min_w(0.0)
                     .child(
                         text(provider_label.to_string())
-                            .font(type_::LABEL)
+                            .font(type_::body())
                             .color(k.c.text_base)
                             .truncate(),
                     ),
@@ -355,7 +355,7 @@ fn custom_models_settings_row(s: &ShellState, k: &Kit) -> El {
         let edit_provider = active_string.clone();
         let change_provider = active_string.clone();
         let submit_provider = active_string.clone();
-        let input = rune::text_input(input_state, type_::UI_SM)
+        let input = rune::text_input(input_state, type_::ui_sm())
             .key("custom-model-slug-input")
             .single_line()
             .label("Custom model slug")
@@ -398,7 +398,7 @@ fn custom_models_settings_row(s: &ShellState, k: &Kit) -> El {
             .border(1.0, k.c.border_base)
             .hover_fill(k.c.layer_02)
             .child(rune::icon(&rune_theme_opencode::icons::PLUS, 14.0).color(k.c.text_base))
-            .child(text("Add".to_string()).font(type_::LABEL_MEDIUM).color(k.c.text_base))
+            .child(text("Add".to_string()).font(type_::label_medium()).color(k.c.text_base))
             .on_press(move |s: &mut ShellState| add_custom_model(s, &add_provider));
 
         content = content.child(
@@ -413,7 +413,7 @@ fn custom_models_settings_row(s: &ShellState, k: &Kit) -> El {
     } else {
         content = content.child(
             text("Enable a provider in Settings → Providers to add custom models.".to_string())
-                .font(type_::LABEL)
+                .font(type_::body())
                 .color(k.c.text_muted),
         );
     }
@@ -423,7 +423,7 @@ fn custom_models_settings_row(s: &ShellState, k: &Kit) -> El {
             content = content.child(
                 text(error.clone())
                     .key("custom-model-error")
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(crate::theme::c("#e5484d")),
             );
         }
@@ -462,7 +462,7 @@ fn custom_models_settings_row(s: &ShellState, k: &Kit) -> El {
                             .w(88.0)
                             .child(
                                 text(provider_display_name(provider).to_string())
-                                    .font(type_::LABEL)
+                                    .font(type_::body())
                                     .color(k.c.text_muted)
                                     .truncate(),
                             ),
@@ -513,7 +513,7 @@ fn custom_models_settings_row(s: &ShellState, k: &Kit) -> El {
                     .tab_always(true)
                     .px(2.0)
                     .py(2.0)
-                    .child(text(label).font(type_::LABEL).color(k.c.text_muted))
+                    .child(text(label).font(type_::body()).color(k.c.text_muted))
                     .on_press(|s: &mut ShellState| {
                         s.custom_models_show_all = !s.custom_models_show_all;
                     }),
@@ -530,7 +530,7 @@ fn custom_models_settings_row(s: &ShellState, k: &Kit) -> El {
             text("Add custom model slugs for supported providers.".to_string())
                 .w(480.0)
                 .wrap()
-                .font(type_::MONO_CAPTION)
+                .font(type_::mono_caption())
                 .color(k.c.text_muted),
         )
         .child(content)
@@ -580,13 +580,16 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
             ("about", "About", "Version and releases.", &crate::central_icons::CI_CIRCLE_INFO, false),
         ]),
     ];
-    let settings_nav_bg = crate::theme::c(if s.ui_dark_theme() { "#151515" } else { "#ffffff" });
+    let settings_nav_bg = crate::theme::of(s.ui_dark_theme()).sidebar;
     let mut nav = col().key("settings-nav")
-        .w(220.0)
+        .w(crate::SIDEBAR_WIDTH)
+        .scroll(rune::ScrollSpec::default())
         .h_full()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-        .px(10.0)
-        .py(12.0)
+        .pl(7.0)
+        .pr(6.0)
+        .pt(6.0)
+        .pb(12.0)
         .gap(2.0);
     if !translucent_sidebar_on(s) {
         nav = nav.fill(settings_nav_bg);
@@ -595,28 +598,33 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
         .child(
             el().key("settings-title")
                 .w_full()
-                .px(8.0)
-                .pb(6.0)
+                .px(10.0)
+                .h(32.0)
+                .items_center()
+                .mb(9.0)
                 .child(
-                    text("Settings").font(rune::TextStyle::new(20.0, 700.0)).color(k.c.text_base),
+                    text("Settings").font(crate::display_font(17.0).lh(25.5)).color(k.c.text_base),
                 ),
         )
         .child(
             el().key("settings-search")
-                .w_full()
-                .px(8.0)
-                .py(4.0)
+                .w(236.0)
+                .ml(4.0)
+                .min_h(28.0)
+                .px(14.0)
+                .py(5.0)
+                .items_center()
                 .radius(9999.0)
-                .fill(k.c.layer_01)
+                .fill(k.c.text_base.alpha(0.03))
                 .border(1.0, if s.settings_search_input.focused { k.c.border_focus } else { k.c.border_base })
                 .child(
                     row().key("settings-search-row")
                         .w_full()
-                        .gap(6.0)
+                        .gap(9.0)
                         .items_center()
-                        .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0).color(k.c.text_faint))
+                        .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 14.0).color(k.c.text_faint))
                         .child(
-                            rune::text_input(&s.settings_search_input, type_::LABEL)
+                            rune::text_input(&s.settings_search_input, type_::ui_sm())
                                 .key("settings-search-input")
                                 .label("Search settings")
                                 .placeholder("Search settings\u{2026}", k.c.text_faint)
@@ -627,7 +635,7 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
                         ),
                 ),
         )
-        .child(el().key("settings-nav-gap").h(8.0));
+        .child(el().key("settings-nav-gap").h(7.0));
     let settings_query = s.settings_search_input.text.trim();
     let settings_results = ranked_settings_search_entries(settings_query)
         .into_iter()
@@ -637,7 +645,7 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
         if settings_results.is_empty() {
             nav = nav.child(
                 text("No matching settings".to_string())
-                    .font(type_::UI_XS)
+                    .font(type_::ui_xs())
                     .color(k.c.text_faint),
             );
         }
@@ -663,7 +671,7 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
                             .items_center()
                             .hover_fill(k.c.layer_01)
                             .child(rune::icon(settings_section_icon(entry.section), 14.0).color(k.c.text_muted))
-                            .child(text(entry.section_label.to_string()).font(type_::LABEL).color(k.c.text_muted))
+                            .child(text(entry.section_label.to_string()).font(type_::body()).color(k.c.text_muted))
                             .on_press_tx(select_section),
                     )
                     .child(
@@ -677,7 +685,7 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
                             .radius(6.0)
                             .items_center()
                             .hover_fill(k.c.layer_01)
-                            .child(text(entry.title.to_string()).font(type_::LABEL).color(k.c.text_base).truncate())
+                            .child(text(entry.title.to_string()).font(type_::body()).color(k.c.text_base).truncate())
                             .on_press_tx(select_section_title),
                     ),
             );
@@ -686,15 +694,16 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
         for (group_label, items) in groups {
             if !group_label.is_empty() {
                 nav = nav
-                    .child(el().key(format!("sg-{group_label}-gap")).h(10.0))
+                    .child(el().key(format!("sg-{group_label}-gap")).h(11.0))
                     .child(
-                        text(group_label.to_string())
-                            .font(type_::SECTION)
-                            .color(k.c.text_faint),
-                    )
-                    .child(el().key(format!("sg-{group_label}-gap2")).h(2.0));
+                        el().key(format!("sg-{group_label}-title")).pl(8.0).pt(1.5).mb(1.5)
+                            .child(text(group_label.to_string()).font(type_::body()).color(k.c.text_muted)),
+                    );
             }
             for (id, label, _desc, icon, beta) in *items {
+                if *id == "alto" && !s.billing_available && s.settings_section != "alto" {
+                    continue;
+                }
                 let idstr = id.to_string();
                 let active = s.settings_section == *id;
                 let mut rowel = el().key(format!("settings-nav-{id}"))
@@ -706,29 +715,30 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
                     .radius(6.0)
                     .child(
                         row().key(format!("settings-navrow-{id}"))
+                            .pl(2.0)
                             .w_full()
                             .gap(8.0 * density_scale)
                             .items_center()
-                            .child(rune::icon(*icon, 14.0).color(if active { k.c.text_base } else { k.c.text_muted }))
+                            .child(rune::icon(*icon, 14.0).color(k.c.text_base))
                             .child(
                                 text(label.to_string())
-                                    .font(type_::LABEL)
-                                    .color(if active { k.c.text_base } else { k.c.text_muted }),
+                                    .font(type_::body())
+                                    .color(k.c.text_base),
                             )
                             .child(el().key(format!("settings-navsp-{id}")).grow(1.0))
                             .child(if *beta {
                                 el().key(format!("settings-beta-{id}"))
-                                    .px(4.0)
-                                    .py(1.0)
-                                    .radius(4.0)
-                                    .fill(k.c.layer_02)
-                                    .child(text("Beta".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
+                                    .px(6.0)
+                                    .radius(8.0)
+                                    .border(1.0, k.c.border_base)
+                                    .fill(k.c.layer_01)
+                                    .child(text("Beta".to_string()).font(type_::ui_xs()).color(k.c.text_muted))
                             } else {
                                 el().key(format!("settings-beta-none-{id}"))
                             }),
                     );
                 if active {
-                    rowel = rowel.fill(k.c.layer_02);
+                    rowel = rowel.fill(k.c.text_base.alpha(0.03));
                 }
                 nav = nav.child(rowel.on_press(move |s: &mut ShellState| {
                     s.settings_section = idstr.clone();
@@ -753,7 +763,7 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
         }
     }
     let nav = if translucent_sidebar_on(s) {
-        wrap_vibrant_sidebar("settings-nav-vibrant", 220.0, s.ui_dark_theme(), [0.0; 4], nav)
+        wrap_vibrant_sidebar("settings-nav-vibrant", crate::SIDEBAR_WIDTH, s.ui_dark_theme(), [0.0; 4], nav)
     } else {
         nav
     };
@@ -779,7 +789,11 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
-                .child(nav)
+                .child(if s.sidebar_hidden {
+                    el().key("settings-nav-hidden").w(0.0)
+                } else {
+                    nav
+                })
                 .child(
                     col().key("settings-content-scroll")
                         .grow(1.0)
@@ -790,27 +804,19 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
                         .items_center()
                         .child(
                             col().key("settings-content")
-                                .w(676.0)
+                                .w_full()
+                                .max_w(672.0)
                                 .px(24.0)
-                                .pt(38.0)
+                                .pt(32.0)
                                 .pb(24.0)
-                                .gap(8.0)
-                                .child(
-                                    row().key("settings-eyebrow")
-                                        .w_full()
-                                        .pb(6.0)
-                                        .gap(5.0)
-                                        .items_center()
-                                        .child(text("Settings for").font(type_::MONO_CAPTION).color(k.c.text_muted))
-                                        .child(text("This computer").font(type_::MONO_CAPTION).color(k.c.text_base)),
-                                )
+                                .gap(6.0)
                                 .child(
                                     row().key("settings-title-row")
                                         .w_full()
                                         .items_center()
                                         .child(
                                             text(title.to_string())
-                                                .font(rune::TextStyle::new(22.0, 500.0))
+                                                .font(rune::TextStyle::new(20.0, 500.0).lh(28.0).tracking(-0.5))
                                                 .color(k.c.text_base),
                                         )
                                         .child(el().key("settings-title-spacer").grow(1.0))
@@ -840,17 +846,17 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                                         .gap(5.0)
                                                         .items_center()
                                                         .child(rune::icon(&rune_theme_opencode::icons::RESET, 10.0).color(k.c.text_muted))
-                                                        .child(text(header_action_label.to_string()).font(type_::LABEL).color(k.c.text_base)),
+                                                        .child(text(header_action_label.to_string()).font(type_::ui_xs()).color(k.c.text_base)),
                                                 )
                                                 .into()
                                         }),
                                 )
                                 .child(
                                     text(desc.to_string())
-                                        .font(type_::LABEL)
+                                        .font(type_::body().lh(s.chat_font_size_px as f32 * 1.625))
                                         .color(k.c.text_muted),
                                 )
-                                .child(el().key("settings-gap").h(22.0))
+                                .child(el().key("settings-gap").h(19.5))
                                 .child(if s.settings_section == "alto" {
                                     settings_alto_body(s, k)
                                 } else if s.settings_section == "archive" {
@@ -875,7 +881,7 @@ fn archive_button(key: String, label: String, destructive: bool, k: &Kit) -> El 
         .fill(if destructive { crate::theme::c("#3a1717") } else { k.c.layer_02 })
         .child(
             text(label)
-                .font(type_::LABEL)
+                .font(type_::body())
                 .color(if destructive { crate::theme::c("#f0a6a6") } else { k.c.text_base }),
         )
         .into()
@@ -938,8 +944,8 @@ fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
                             .border(1.0, k.c.border_base)
                             .child(rune::icon(&rune_theme_opencode::icons::TRASH, 14.0).color(k.c.text_muted)),
                     )
-                    .child(text("No archived threads".to_string()).font(type_::LABEL).color(k.c.text_base))
-                    .child(text("Archived threads will appear here and can be restored to the sidebar.".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).w(360.0).wrap()),
+                    .child(text("No archived threads".to_string()).font(type_::body()).color(k.c.text_base))
+                    .child(text("Archived threads will appear here and can be restored to the sidebar.".to_string()).font(type_::mono_caption()).color(k.c.text_muted).w(360.0).wrap()),
             )
             .child(set_subhead("Automatic archiving", k))
             .child(set_card("sb-archive-auto", k, density_scale, vec![
@@ -979,7 +985,7 @@ fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
             .border(1.0, k.c.border_base)
             .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 12.0).color(k.c.text_faint))
             .child(
-                rune::text_input(&s.archive_search_input, type_::LABEL)
+                rune::text_input(&s.archive_search_input, type_::body())
                     .key("archive-search")
                     .label("Search archived threads")
                     .placeholder("Search archived threads", k.c.text_faint)
@@ -1003,7 +1009,7 @@ fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
             .px(2.0)
             .py(4.0)
             .items_center()
-            .child(text(count_label).font(type_::MONO_CAPTION).color(k.c.text_muted))
+            .child(text(count_label).font(type_::mono_caption()).color(k.c.text_muted))
             .child(el().key("sb-archive-count-spacer").grow(1.0))
             .child(if query.is_empty() {
                 archive_button(
@@ -1035,7 +1041,7 @@ fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
                 .center()
                 .child(
                     text(format!("No archived threads match “{}”.", s.archive_search_input.text.trim()))
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(k.c.text_muted),
                 ),
         );
@@ -1078,10 +1084,10 @@ fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(2.0)
-                            .child(text(t.title.clone()).font(type_::LABEL).color(k.c.text_base).truncate())
+                            .child(text(t.title.clone()).font(type_::body()).color(k.c.text_base).truncate())
                             .child(
                                 text(format!("Archived {}", crate::commands::relative_time_pub(stamp)))
-                                    .font(type_::MONO_CAPTION)
+                                    .font(type_::mono_caption())
                                     .color(k.c.text_muted),
                             ),
                     )
@@ -1123,9 +1129,9 @@ fn set_card(key: &str, k: &Kit, density_scale: f32, children: Vec<El>) -> El {
     // rounded-xl (12px), 1px border, soft fill, and 1px hairline dividers between rows.
     let mut c = col().key(key.to_string())
         .w_full()
-        .mb(16.0)
+        .mb(20.0)
         .radius(12.0)
-        .fill(k.c.layer_01)
+        .fill(if k.c.bg_base == crate::theme::dark().background { crate::theme::c("#161616") } else { k.c.layer_01 })
         .border(1.0, k.c.border_base);
     for (idx, ch) in children.into_iter().enumerate() {
         if idx > 0 {
@@ -1139,7 +1145,7 @@ fn set_card(key: &str, k: &Kit, density_scale: f32, children: Vec<El>) -> El {
         c = c.child(
             el().key(format!("{key}-row-{idx}"))
                 .w_full()
-                .px(14.0)
+                .px(13.0)
                 .py(10.0 * density_scale)
                 .child(ch),
         );
@@ -1148,12 +1154,12 @@ fn set_card(key: &str, k: &Kit, density_scale: f32, children: Vec<El>) -> El {
 }
 
 fn set_subhead(label: &str, k: &Kit) -> El {
-    // Electron SETTINGS_SECTION_LABEL_CLASS_NAME: px-2 py-1 text-ui-xs muted.
-    el().key(format!("ssub-{label}")).px(8.0).pt(10.0).pb(4.0).child(
-        text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted),
-    ).into()
+    el().key(format!("ssub-{label}"))
+        .px(8.0)
+        .py(4.0)
+        .mb(4.0)
+        .child(text(label.to_string()).font(type_::body()).color(k.c.text_muted))
 }
-
 
 fn set_tog_slim(key: &'static str, label: &str, icon_key: &str, k: &Kit, toggles: &std::collections::HashMap<String, bool>) -> El {
     let on = toggles.get(key).copied().unwrap_or(false);
@@ -1167,7 +1173,7 @@ fn set_tog_slim(key: &'static str, label: &str, icon_key: &str, k: &Kit, toggles
     }
     r.child(
             el().key(format!("sts-{key}-l")).grow(1.0).child(
-                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                text(label.to_string()).font(type_::body()).color(k.c.text_base),
             ),
         )
         .child(
@@ -1245,7 +1251,7 @@ fn set_effort_display_row(k: &Kit, toggles: &std::collections::HashMap<String, b
                 .hover_fill(k.c.layer_02)
                 .child(
                     text(option.to_string())
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(if active { k.c.text_base } else { k.c.text_muted }),
                 )
                 .on_key(move |s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
@@ -1278,10 +1284,10 @@ fn set_effort_display_row(k: &Kit, toggles: &std::collections::HashMap<String, b
             row().key("effort-display-title-row")
                 .gap(6.0)
                 .items_center()
-                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text(label.to_string()).font(type_::body()).color(k.c.text_base))
                 .child(reset),
         )
-        .child(text(caption.to_string()).w(430.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted));
+        .child(text(caption.to_string()).w(430.0).wrap().font(type_::mono_caption()).color(k.c.text_muted));
 
     row().key(setting_row_anchor_id(label))
         .w_full()
@@ -1303,7 +1309,7 @@ fn set_tog(key: &'static str, label: &str, caption: &str, k: &Kit, toggles: &std
                 .w_full()
                 .items_center()
                 .child(el().key(format!("st-{key}-l")).grow(1.0).child(
-                    text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                    text(label.to_string()).font(type_::body()).color(k.c.text_base),
                 ))
                 .child(
                     rune_kit::Switch::new(on).hide_label()
@@ -1313,7 +1319,7 @@ fn set_tog(key: &'static str, label: &str, caption: &str, k: &Kit, toggles: &std
                         .build(k),
                 ),
         )
-        .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
+        .child(text(caption.to_string()).w(480.0).wrap().font(type_::mono_caption()).color(k.c.text_muted))
         .into()
 }
 
@@ -1349,26 +1355,26 @@ fn keybindings_file_row(s: &ShellState, k: &Kit) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text("Keybindings".to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text("Keybindings".to_string()).font(type_::body()).color(k.c.text_base))
                 .child(
                     text("Open the persisted `keybindings.json` file to edit advanced bindings directly.".to_string())
                         .w(420.0)
                         .wrap()
-                        .font(type_::MONO_CAPTION)
+                        .font(type_::mono_caption())
                         .color(k.c.text_muted),
                 )
                 .child(
                     text(path_label)
                         .w(420.0)
                         .wrap()
-                        .font(type_::MONO_CAPTION)
+                        .font(type_::mono_caption())
                         .color(k.c.text_base),
                 )
                 .child(
                     text(status)
                         .w(420.0)
                         .wrap()
-                        .font(type_::MONO_CAPTION)
+                        .font(type_::mono_caption())
                         .color(status_color),
                 ),
         )
@@ -1385,7 +1391,7 @@ fn keybindings_file_row(s: &ShellState, k: &Kit) -> El {
                 .hover_fill(k.c.layer_02)
                 .opacity(if disabled { 0.45 } else { 1.0 })
                 .disabled(disabled)
-                .child(text(control_label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text(control_label.to_string()).font(type_::body()).color(k.c.text_base))
                 .on_press(move |s: &mut ShellState| {
                     s.keybindings_file_opening = true;
                     s.keybindings_file_error.clear();
@@ -1542,7 +1548,7 @@ fn default_new_chat_account_row(s: &ShellState, k: &Kit) -> El {
     let mut title = row().key("default-account-title-row")
         .gap(4.0)
         .items_center()
-        .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base));
+        .child(text(label.to_string()).font(type_::label_medium()).color(k.c.text_base));
     if dirty {
         title = title.child(
             el().key("default-account-reset")
@@ -1578,12 +1584,12 @@ fn default_new_chat_account_row(s: &ShellState, k: &Kit) -> El {
         .role("button")
         .label("Agent and account")
         .w(176.0)
-        .h(30.0)
+        .h(32.0)
         .px(12.0)
         .gap(8.0)
         .radius(8.0)
         .items_center()
-        .fill(k.c.bg_base)
+        .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
         .hover_fill(k.c.layer_02)
         .opacity(if disabled { 0.45 } else { 1.0 })
@@ -1598,7 +1604,7 @@ fn default_new_chat_account_row(s: &ShellState, k: &Kit) -> El {
                 .min_w(0.0)
                 .child(
                     text(value_label)
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(if selected.is_some() { k.c.text_base } else { k.c.text_muted })
                         .truncate(),
                 ),
@@ -1614,7 +1620,7 @@ fn default_new_chat_account_row(s: &ShellState, k: &Kit) -> El {
 
     row().key(setting_row_anchor_id(label))
         .w_full()
-        .gap(16.0)
+        .gap(10.0)
         .items_center()
         .child(
             col().key("default-account-left")
@@ -1622,7 +1628,7 @@ fn default_new_chat_account_row(s: &ShellState, k: &Kit) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(title)
-                .child(text(caption.to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                .child(text(caption.to_string()).w_full().wrap().font(type_::body()).color(k.c.text_muted)),
         )
         .child(trigger)
         .into()
@@ -1630,29 +1636,32 @@ fn default_new_chat_account_row(s: &ShellState, k: &Kit) -> El {
 
 fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
     // Electron SettingsRow + SettingsSelectControl / Button outline:
-    // h-8 (30px) px-3 (12px) rounded-lg (8px) border-border bg-background.
+    // h-8 px-3 rounded-lg border-border bg-background.
     row().key(setting_row_anchor_id(label))
         .w_full()
-        .gap(16.0)
+        .gap(10.0)
         .items_center()
         .child(
             col().key(format!("src-{label}-l"))
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
-                .child(text(caption.to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                .child(text(label.to_string()).font(type_::label_medium()).color(k.c.text_base))
+                .child(text(caption.to_string()).w_full().wrap().font(type_::body()).color(k.c.text_muted)),
         )
         .child(
             row().key(format!("src-{label}-c"))
-                .h(30.0)
+                .w(if label == "Time format" { 160.0 } else { 176.0 })
+                .h(32.0)
                 .px(12.0)
                 .radius(8.0)
                 .items_center()
-                .fill(k.c.bg_base)
+                .fill(k.c.layer_01)
                 .border(1.0, k.c.border_base)
                 .hover_fill(k.c.layer_02)
-                .child(text(control.to_string()).font(type_::LABEL).color(k.c.text_base)),
+                .child(text(control.to_string()).font(type_::body()).color(k.c.text_base).truncate())
+                .child(el().key(format!("src-{label}-spacer")).grow(1.0))
+                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(k.c.text_muted)),
         )
         .into()
 }
@@ -1660,28 +1669,28 @@ fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
 fn set_row_action(label: &str, caption: &str, control: &str, k: &Kit, action: fn(&mut ShellState)) -> El {
     row().key(setting_row_anchor_id(label))
         .w_full()
-        .gap(16.0)
+        .gap(10.0)
         .items_center()
         .child(
             col().key(format!("src-{label}-l"))
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
-                .child(text(caption.to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                .child(text(label.to_string()).font(type_::label_medium()).color(k.c.text_base))
+                .child(text(caption.to_string()).w_full().wrap().font(type_::body()).color(k.c.text_muted)),
         )
         .child(
             row().key(format!("src-{label}-c"))
                 .role("button")
                 .label(control)
-                .h(30.0)
+                .h(32.0)
                 .px(12.0)
                 .radius(8.0)
                 .items_center()
-                .fill(k.c.bg_base)
+                .fill(k.c.layer_01)
                 .border(1.0, k.c.border_base)
                 .hover_fill(k.c.layer_02)
-                .child(text(control.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text(control.to_string()).font(type_::body()).color(k.c.text_base))
                 .on_press(action),
         )
         .into()
@@ -1715,27 +1724,28 @@ fn set_row_segmented_with_status(
                 .hover_fill(k.c.layer_02)
                 .child(
                     text(opt.to_string())
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(if on { k.c.text_base } else { k.c.text_muted }),
                 ),
         );
     }
     let mut left = col().key(format!("srs-{label}-l"))
+        .pt(if status.is_some() { 1.0 } else { 0.0 })
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
-        .child(text(caption.to_string()).w(380.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted));
+        .child(text(label.to_string()).font(type_::label_medium()).color(k.c.text_base))
+        .child(text(caption.to_string()).w_full().wrap().font(type_::body()).color(k.c.text_muted));
     if let Some(st) = status {
         left = left.child(
             el().key(format!("srs-{label}-status")).pt(2.0).child(
-                text(st.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
+                text(st.to_string()).font(type_::ui_sm().lh(21.0)).color(k.c.text_muted),
             ),
         );
     }
     row().key(setting_row_anchor_id(label))
         .w_full()
-        .gap(16.0)
+        .gap(10.0)
         .items_center()
         .child(left)
         .child(seg)
@@ -1758,7 +1768,7 @@ fn conn_item(idx: usize, name: &str, desc: &str, k: &Kit) -> El {
             rune::icon(ic, 15.0).color(color).into()
         }
         None => text(name.chars().next().unwrap_or('?').to_string())
-            .font(type_::LABEL)
+            .font(type_::body())
             .color(k.c.text_base)
             .into(),
     };
@@ -1782,12 +1792,12 @@ fn conn_item(idx: usize, name: &str, desc: &str, k: &Kit) -> El {
                 .gap(1.0)
                 .child(
                     text(name.to_string())
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(k.c.text_base),
                 )
                 .child(
                     text(desc.to_string())
-                        .font(type_::MONO_CAPTION)
+                        .font(type_::mono_caption())
                         .color(k.c.text_muted)
                         .w(250.0)
                         .wrap(),
@@ -1862,7 +1872,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                 c.into()
             };
             let subhead = |label: &str| -> El {
-                text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).into()
+                text(label.to_string()).font(type_::mono_caption()).color(k.c.text_muted).into()
             };
             let title_with_reset = |key: &str, label: &str, visible: bool, group: &str| -> El {
                 let base = el().key(format!("{key}-reset"))
@@ -1877,6 +1887,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                         .child(rune::icon(&rune_theme_opencode::icons::RESET, 10.0).color(k.c.text_muted))
                         .on_press(move |s: &mut ShellState| {
                             match action.as_str() {
+                                "fontsize" => s.chat_font_size_px = crate::type_scale::DEFAULT_SIZE,
                                 "density" => s.appearance_density = 1,
                                 "chatwidth" => s.appearance_chat_width = 0,
                                 "bgstyle" => s.appearance_bg_style = 0,
@@ -1903,7 +1914,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                 row().key(format!("{key}-title-row"))
                     .gap(6.0)
                     .items_center()
-                    .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .child(text(label.to_string()).font(type_::body()).color(k.c.text_base))
                     .child(reset)
                     .into()
             };
@@ -1920,7 +1931,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                             .radius(9999.0)
                             .border(1.0, if active { k.c.bg_accent } else { k.c.border_base })
                             .fill(if active { k.c.surface_weak } else { k.c.layer_01 })
-                            .child(text(o.to_string()).font(type_::LABEL).color(if active { k.c.text_accent } else { k.c.text_muted }))
+                            .child(text(o.to_string()).font(type_::body()).color(if active { k.c.text_accent } else { k.c.text_muted }))
                             .on_press(move |s: &mut ShellState| {
                                 match g.as_str() {
                                     "density" => s.appearance_density = i,
@@ -1946,7 +1957,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                             ))
                             .child(btns),
                     )
-                    .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .child(text(caption.to_string()).w(480.0).wrap().font(type_::mono_caption()).color(k.c.text_muted))
                     .into()
             };
             let tog = |key: &str, label: &str, caption: &str| -> El {
@@ -1961,17 +1972,22 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                             .w_full()
                             .items_center()
                             .child(el().key(format!("at-{key}-l")).grow(1.0).child(
-                                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                                text(label.to_string()).font(type_::body()).color(k.c.text_base),
                             ))
                             .child(
-                                rune_kit::Switch::new(on).hide_label()
-                                    .on_toggle(move |s: &mut ShellState| {
+                                rune_kit::Switch::new(on).label(label).hide_label()
+                                    .on_toggle_tx(move |s: &mut ShellState, tx| {
                                         toggle_setting_key(s, &kk);
+                                        if kk == "system-ui-font" {
+                                            s.applied_font_slot = None;
+                                        } else if kk == "font-smoothing" {
+                                            tx.set_font_smoothing(crate::preferences::font_smoothing(s));
+                                        }
                                     })
                                     .build(k),
                             ),
                     )
-                    .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .child(text(caption.to_string()).w(480.0).wrap().font(type_::mono_caption()).color(k.c.text_muted))
                     .into()
             };
             let intensity_slider = |key: &str, label: &str, caption: &str| -> El {
@@ -2058,15 +2074,15 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                                     )
                                     .child(
                                         text(format!("{value}%"))
-                                            .font(type_::MONO_CAPTION)
+                                            .font(type_::mono_caption())
                                             .color(if enabled { k.c.text_muted } else { k.c.text_faint }),
                                     ),
                             ),
                     )
-                    .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .child(text(caption.to_string()).w(480.0).wrap().font(type_::mono_caption()).color(k.c.text_muted))
                     .into()
             };
-            let terminal_row = |key: &str, label: &str, caption: &str, control: El, modified: bool, group: &str| -> El {
+            let typography_row = |key: &str, label: &str, caption: &str, control: El, modified: bool, group: &str| -> El {
                 col().key(setting_row_anchor_id(label))
                     .w_full()
                     .py(6.0 * density_scale)
@@ -2080,9 +2096,31 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                             ))
                             .child(control),
                     )
-                    .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .child(text(caption.to_string()).w(480.0).wrap().font(type_::mono_caption()).color(k.c.text_muted))
                     .into()
             };
+            let font_step = |step: i32, label: &'static str, glyph: &'static str| {
+                let next = crate::type_scale::normalize_size(i32::from(s.chat_font_size_px) + step);
+                el().key(format!("font-step-{step}"))
+                    .role("button")
+                    .label(label)
+                    .disabled(next == s.chat_font_size_px)
+                    .size(28.0, 28.0)
+                    .radius(6.0)
+                    .hover_fill(k.c.layer_02)
+                    .center()
+                    .child(text(glyph).font(type_::body()).color(k.c.text_base))
+                    .on_press(move |s: &mut ShellState| {
+                        s.chat_font_size_px = next;
+                        save_appearance_settings(s);
+                    })
+            };
+            let font_size_control = row().key("base-font-size-control")
+                .gap(6.0)
+                .items_center()
+                .child(font_step(-1, "Decrease base font size", "−"))
+                .child(text(format!("{} px", s.chat_font_size_px)).font(type_::body()).color(k.c.text_base))
+                .child(font_step(1, "Increase base font size", "+"));
             let terminal_font_size_control = row().key("terminal-font-size-control")
                 .gap(6.0)
                 .items_center()
@@ -2104,7 +2142,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                             s.terminal_font_size_input.amend_text(current.to_string());
                         })
                         .child(
-                            rune::text_input(&s.terminal_font_size_input, type_::LABEL)
+                            rune::text_input(&s.terminal_font_size_input, type_::body())
                                 .key("terminal-font-size-input")
                                 .single_line()
                                 .w_full()
@@ -2155,7 +2193,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                                 }),
                         ),
                 )
-                .child(text("px".to_string()).font(type_::LABEL).color(k.c.text_muted));
+                .child(text("px".to_string()).font(type_::body()).color(k.c.text_muted));
             let font_query = s.terminal_font_family_input.text.trim().to_ascii_lowercase();
             let font_suggestions: Vec<&'static str> = [
                 "JetBrains Mono",
@@ -2189,7 +2227,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                         .py(6.0)
                         .child(
                             text("No matching suggested fonts.".to_string())
-                                .font(type_::MONO_CAPTION)
+                                .font(type_::mono_caption())
                                 .color(k.c.text_muted),
                         ),
                 );
@@ -2204,7 +2242,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                             .py(5.0)
                             .radius(6.0)
                             .hover_fill(k.c.layer_02)
-                            .child(text(suggestion.to_string()).font(type_::LABEL).color(k.c.text_base))
+                            .child(text(suggestion.to_string()).font(type_::body()).color(k.c.text_base))
                             .on_press(move |s: &mut ShellState| {
                                 s.terminal_font_family_input = TextEdit::new(suggestion);
                                 save_appearance_settings(s);
@@ -2224,7 +2262,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                         .fill(k.c.layer_01)
                         .border(1.0, k.c.border_base)
                         .child(
-                            rune::text_input(&s.terminal_font_family_input, type_::LABEL)
+                            rune::text_input(&s.terminal_font_family_input, type_::body())
                                 .key("terminal-font-family-input")
                                 .single_line()
                                 .w_full()
@@ -2257,21 +2295,20 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
             let mode_lc = s.theme_mode.to_ascii_lowercase();
             let active_slot = if s_dark_theme { "Dark theme" } else { "Light theme" };
             let sep_color = if s_dark_theme { crate::theme::c("#222222") } else { k.c.border_base };
-            let panel_bg = if s_dark_theme { crate::theme::c("#141414") } else { crate::theme::c("#ffffff") };
+            let panel_bg = if s_dark_theme { crate::theme::c("#161616") } else { crate::theme::c("#ffffff") };
             let preview_bg = if s_dark_theme { crate::theme::c("#111111") } else { crate::theme::c("#f6f7f8") };
-            let accent_hex = "#0169CC";
+            let accent_hex = if s_dark_theme { "#F2612D" } else { "#C74614" };
             let bg_hex = if s_dark_theme { "#111111" } else { "#FFFFFF" };
-            let fg_hex = if s_dark_theme { "#FCFCFC" } else { "#111111" };
+            let fg_hex = if s_dark_theme { "#FCFCFC" } else { "#0D0D0D" };
             col().key("sb-appearance")
-                .gap(12.0)
+                .gap(6.0)
                 .child(
                     row().key("sr-theme-head")
-                        .w_full()
+                        .w_full().px(8.0).pt(4.0).pb(5.0)
                         .items_center()
                         .child(el().key("sr-th-l").grow(1.0).child(
-                            text("Theme".to_string()).font(type_::LABEL).color(k.c.text_muted),
-                        ))
-                        .child(rune::icon(&rune_theme_opencode::icons::RESET, 11.0).color(k.c.text_muted)),
+                            text("Theme".to_string()).font(type_::body()).color(k.c.text_muted),
+                        )),
                 )
                 .child(
                     row().key(setting_row_anchor_id("Theme"))
@@ -2279,7 +2316,9 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                         .pb(6.0)
                         .child(
                             row().key("sr-theme-choices")
-                                .gap(16.0)
+                                .w_full()
+                                .ml(0.5)
+                                .gap(12.0)
                                 .child(theme_thumb("System", mode_lc == "system", s_dark_theme, k))
                                 .child(theme_thumb("Light", mode_lc == "light", s_dark_theme, k))
                                 .child(theme_thumb("Dark", mode_lc == "dark", s_dark_theme, k)),
@@ -2295,99 +2334,81 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                         .child(
                             col().key("sr-tc-head")
                                 .w_full()
-                                .px(16.0)
-                                .py(14.0)
-                                .gap(10.0)
+                                .px(17.0)
+                                .pt(15.0)
+                                .pb(11.5)
+                                .gap(14.0)
                                 .child(
                                     row().key("sr-lighttheme")
                                         .w_full()
                                         .items_center()
-                                        .gap(10.0)
-                                        .child(text(active_slot.to_string()).font(type_::LABEL).color(k.c.text_base))
-                                        .child(text("Reset".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                        .gap(18.0)
+                                        .child(text(active_slot.to_string()).font(type_::ui_lg()).color(k.c.text_base))
                                         .child(el().key("sr-lt-sp").grow(1.0))
-                                        .child(text("Import".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
-                                        .child(text("Copy".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                        .child(text("Import".to_string()).font(type_::body()).color(k.c.text_muted))
+                                        .child(text("Copy".to_string()).font(type_::body()).color(k.c.text_muted))
                                         .child(
                                             row().key("sr-lt-preset")
-                                                .w(176.0)
+                                                .w(208.0)
                                                 .h(28.0)
                                                 .px(8.0)
                                                 .gap(8.0)
                                                 .radius(8.0)
                                                 .items_center()
-                                                .fill(preview_bg)
+                                                .fill(panel_bg)
                                                 .border(1.0, sep_color)
                                                 .child(
                                                     el().key("sr-lt-aa")
                                                         .size(18.0, 18.0)
                                                         .radius(9999.0)
-                                                        .fill(crate::theme::c("#0b2440"))
+                                                        .fill(preview_bg)
+                                                        .border(1.0, sep_color)
                                                         .center()
-                                                        .child(text("Aa").font(rune::TextStyle::new(9.0, 600.0)).color(crate::theme::c("#4fa3ff"))),
+                                                        .child(text("Aa").font(rune::TextStyle::new(9.0, 600.0)).color(crate::theme::c(accent_hex))),
                                                 )
-                                                .child(text("Codex".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                                                .child(text("Synara".to_string()).font(type_::ui_lg_regular()).color(k.c.text_base)),
                                         ),
                                 )
-                                .child(text("This is the active theme right now.").font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                .child(text(match (mode_lc.as_str(), s_dark_theme) {
+                                    ("system", true) => "System is currently using this dark slot.",
+                                    ("system", false) => "System is currently using this light slot.",
+                                    _ => "This is the active theme right now.",
+                                }).font(type_::ui_sm()).color(k.c.text_muted))
                                 .child(
                                     row().key("sr-accent-preview")
+                                        .mt(-2.5)
                                         .w_full()
-                                        .px(12.0)
-                                        .py(10.0)
+                                        .px(13.0)
+                                        .h(52.0)
                                         .radius(10.0)
                                         .fill(preview_bg)
                                         .border(1.0, sep_color)
                                         .items_center()
                                         .child(
                                             el().key("sr-ap-l").grow(1.0).child(
-                                                text("Codex".to_string()).font(type_::LABEL).color(k.c.text_base),
+                                                text("Synara".to_string()).font(type_::ui_lg_regular()).color(k.c.text_base),
                                             ),
                                         )
                                         .child(
                                             el().key("sr-ap-pill")
-                                                .px(10.0)
+                                                .px(12.0)
                                                 .py(4.0)
                                                 .radius(6.0)
-                                                .fill(crate::theme::c("#0169cc").alpha(0.18))
-                                                .child(text("Accent preview".to_string()).font(type_::MONO_CAPTION).color(crate::theme::c("#3b9eff"))),
+                                                .fill(crate::theme::c(accent_hex).alpha(0.08))
+                                                .child(text("Accent preview".to_string()).font(type_::body().lh(type_::body().size * 1.375)).color(crate::theme::c(accent_hex))),
                                         ),
                                 ),
                         )
                         .child(el().key("sr-tc-d1").w_full().h(1.0).fill(sep_color))
-                        .child(el().key("sr-cap-accent-w").w_full().px(16.0).py(10.0).child(color_capsule("sr-cap-accent", "Accent", accent_hex, true, k)))
+                        .child(el().key("sr-cap-accent-w").w_full().px(12.0).py(10.0).child(color_capsule("sr-cap-accent", "Accent", accent_hex, true, k)))
                         .child(el().key("sr-tc-d2").w_full().h(1.0).fill(sep_color))
-                        .child(el().key("sr-cap-bg-w").w_full().px(16.0).py(10.0).child(color_capsule("sr-cap-bg", "Background", bg_hex, s_dark_theme, k)))
+                        .child(el().key("sr-cap-bg-w").w_full().px(12.0).py(10.0).child(color_capsule("sr-cap-bg", "Background", bg_hex, s_dark_theme, k)))
                         .child(el().key("sr-tc-d3").w_full().h(1.0).fill(sep_color))
-                        .child(el().key("sr-cap-fg-w").w_full().px(16.0).py(10.0).child(color_capsule("sr-cap-fg", "Foreground", fg_hex, !s_dark_theme, k)))
+                        .child(el().key("sr-cap-fg-w").w_full().px(12.0).py(10.0).child(color_capsule("sr-cap-fg", "Foreground", fg_hex, !s_dark_theme, k)))
                         .child(el().key("sr-tc-d4").w_full().h(1.0).fill(sep_color))
-                        .child(
-                            row().key("sr-ui-font")
-                                .w_full()
-                                .px(16.0)
-                                .py(12.0)
-                                .items_center()
-                                .child(el().key("sr-uf-l").grow(1.0).child(
-                                    text("UI font".to_string()).font(type_::LABEL).color(k.c.text_base),
-                                ))
-                                .child(
-                                    col().key("sr-uf-r")
-                                        .gap(4.0)
-                                        .child(
-                                            el().key("sr-uf-input")
-                                                .w(176.0)
-                                                .h(30.0)
-                                                .px(10.0)
-                                                .radius(8.0)
-                                                .fill(preview_bg)
-                                                .border(1.0, sep_color)
-                                                .child(row().key("sr-uf-in-r").h_full().items_center().child(
-                                                    text("System default".to_string()).font(type_::LABEL).color(k.c.text_muted),
-                                                )),
-                                        )
-                                        .child(text("Use system UI font is on; theme fonts are not applied.").font(type_::MONO_CAPTION).color(k.c.text_muted)),
-                                ),
-                        ),
+                        .child(theme_font_row(s, k, false))
+                        .child(el().key("sr-font-divider").w_full().h(1.0).fill(sep_color))
+                        .child(theme_font_row(s, k, true)),
                 )
                 .child(subhead("Appearance effects"))
                 .child(card("sb-ae-card", vec![
@@ -2401,8 +2422,15 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                     tog("system-ui-font", "Use system UI font", "Ignore the theme's custom UI font and render interface text in the platform default."),
                     seg("sb-density", "UI density", "Control spacing in the sidebar, composer, chat gutters and lists.", &["Compact", "Comfortable", "Spacious"], s.appearance_density, "density", 1),
                     seg("sb-chatwidth", "Chat width", "Control how wide the chat column grows. Wide and full give tables more room.", &["Standard", "Wide", "Full"], s.appearance_chat_width, "chatwidth", 0),
-                    settings_row("Base font size", "13 px", k),
-                    terminal_row(
+                    typography_row(
+                        "sb-base-font-size",
+                        "Base font size",
+                        "Adjust text size across the app and chat.",
+                        font_size_control.into(),
+                        s.chat_font_size_px != crate::type_scale::DEFAULT_SIZE,
+                        "fontsize",
+                    ),
+                    typography_row(
                         "sb-terminal-font-size",
                         "Terminal font size",
                         "Adjust terminal text independently from the app and chat font size.",
@@ -2410,7 +2438,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                         s.terminal_font_size_px != crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE,
                         "termfontsize",
                     ),
-                    terminal_row(
+                    typography_row(
                         "sb-terminal-font",
                         "Terminal font",
                         "Type any monospace font installed on this device (e.g. Fira Code). Leave empty for the default. Fonts that aren't installed fall back to the system monospace.",
@@ -2491,7 +2519,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                         .items_center()
                         .child(
                             text("\u{2261}".to_string())
-                                .font(type_::LABEL)
+                                .font(type_::body())
                                 .color(k.c.text_faint),
                         )
                         .child({
@@ -2509,9 +2537,9 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                             col().key(format!("prov-{prov}-text"))
                                 .grow(1.0)
                                 .gap(2.0)
-                                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                                .child(text(label.to_string()).font(type_::body()).color(k.c.text_base))
                                 .child(
-                                    text(status).font(type_::MONO_CAPTION).color(if failed { k.c.text_faint } else { k.c.text_muted }),
+                                    text(status).font(type_::mono_caption()).color(if failed { k.c.text_faint } else { k.c.text_muted }),
                                 ),
                         )
                         .child(
@@ -2535,7 +2563,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                                 .fill(k.c.layer_02)
                                 .child(
                                     text("Sign in".to_string())
-                                        .font(type_::MONO_CAPTION)
+                                        .font(type_::mono_caption())
                                         .color(k.c.text_base),
                                 )
                                 .on_press(move |_s: &mut ShellState| {
@@ -2562,7 +2590,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                                 .fill(k.c.layer_02)
                                 .child(
                                     text("Update".to_string())
-                                        .font(type_::MONO_CAPTION)
+                                        .font(type_::mono_caption())
                                         .color(k.c.text_base),
                                 )
                                 .on_press(move |s: &mut ShellState| {
@@ -2602,7 +2630,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                                 .radius(7.0)
                                 .child(
                                     text("Refresh status".to_string())
-                                        .font(type_::MONO_CAPTION)
+                                        .font(type_::mono_caption())
                                         .color(k.c.text_muted),
                                 )
                                 .on_press(|_s: &mut ShellState| {
@@ -2818,7 +2846,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                         .items_center()
                         .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0).color(k.c.text_faint))
                         .child(
-                            rune::text_input(&s.shortcuts_search_input, type_::LABEL)
+                            rune::text_input(&s.shortcuts_search_input, type_::body())
                                 .key("shortcuts-search-input")
                                 .label("Search shortcuts")
                                 .placeholder("Search shortcuts", k.c.text_faint)
@@ -2831,7 +2859,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
             if rows.is_empty() {
                 panel = panel.child(
                     text(format!("No shortcuts match \"{query}\""))
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(k.c.text_faint),
                 );
             } else {
@@ -2851,11 +2879,11 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                     .child(
                         col().key("usage-tab-overview")
                             .gap(3.0)
-                            .child(text("Overview".to_string()).font(type_::LABEL).color(k.c.text_base))
+                            .child(text("Overview".to_string()).font(type_::body()).color(k.c.text_base))
                             .child(el().key("usage-tab-ov-line").h(2.0).w(44.0).fill(crate::theme::c(if s_dark_theme { "#f5f5f5" } else { "#0e0e0e" }))),
                     )
                     .child(
-                        text("Analytics".to_string()).font(type_::LABEL).color(k.c.text_faint),
+                        text("Analytics".to_string()).font(type_::body()).color(k.c.text_faint),
                     ),
             )
             .child(set_subhead("Sidebar · up to 4 accounts", k))
@@ -2907,7 +2935,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                     .py(5.0)
                     .items_center()
                     .child(
-                        text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                        text(label.to_string()).font(type_::body()).color(k.c.text_base),
                     )
                     .child(el().key(format!("lt-sp-{key}")).grow(1.0))
                     .child(
@@ -2922,7 +2950,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
             };
             let eyebrow = |txt: &'static str, key: &'static str| -> El {
                 el().key(format!("leye-{key}")).pt(10.0).pb(4.0).child(
-                    text(txt.to_string()).font(type_::SECTION).color(k.c.text_faint),
+                    text(txt.to_string()).font(type_::section()).color(k.c.text_faint),
                 )
             };
             let card = |key: &'static str, children: Vec<El>| -> El {
@@ -2941,7 +2969,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
             };
             let subhead = |txt: &'static str, key: &'static str| -> El {
                 el().key(format!("lsub-{key}")).pt(8.0).pb(2.0).child(
-                    text(txt.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
+                    text(txt.to_string()).font(type_::mono_caption()).color(k.c.text_faint),
                 )
             };
             let grid2 = |rows: &[(&'static str, &'static str)], key: &'static str| -> El {
@@ -2959,7 +2987,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                                     .py(5.0)
                                     .gap(10.0)
                                     .items_center()
-                                    .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                                    .child(text(label.to_string()).font(type_::body()).color(k.c.text_base))
                                     .child(
                                         rune_kit::Switch::new(on)
                                             .label(*label)
@@ -2980,7 +3008,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                 trow("env-open-default", "Open by default"),
                 el().key("lenv-cap").w_full().pb(4.0).child(
                     text("Open the chat Environment panel automatically on normal threads. When off, the panel stays closed until you open it. Your last open/close also updates this preference.".to_string()).w(560.0).wrap()
-                        .font(type_::MONO_CAPTION)
+                        .font(type_::mono_caption())
                         .color(k.c.text_muted),
                 ),
                 subhead("Code and status", "cs"),
@@ -2999,19 +3027,19 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                 trow("topbar-thread-tabs", "Thread tabs"),
                 el().key("ltb-cap1").w_full().pb(4.0).child(
                     text("Show open threads as tabs in the chat header. Turn off to show only the current thread's title.".to_string()).w(560.0).wrap()
-                        .font(type_::MONO_CAPTION)
+                        .font(type_::mono_caption())
                         .color(k.c.text_muted),
                 ),
                 trow("topbar-handoff", "Hand off"),
                 el().key("ltb-cap2").w_full().pb(4.0).child(
                     text("Show the Hand off button in the chat top bar. Handoff stays available from a thread's sidebar menu and the composer's model picker.".to_string()).w(560.0).wrap()
-                        .font(type_::MONO_CAPTION)
+                        .font(type_::mono_caption())
                         .color(k.c.text_muted),
                 ),
                 trow("topbar-project-actions", "Project actions"),
                 el().key("ltb-cap3").w_full().pb(4.0).child(
                     text("Show the selected project's actions in the chat top bar. When off, actions still run from their keybindings and the Environment panel's Actions section.".to_string()).w(560.0).wrap()
-                        .font(type_::MONO_CAPTION)
+                        .font(type_::mono_caption())
                         .color(k.c.text_muted),
                 ),
             ]);
@@ -3207,7 +3235,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                         .w_full()
                         .py(6.0)
                         .items_center()
-                        .child(text("~/.synara/skills").font(type_::MONO_CAPTION).color(k.c.text_muted))
+                        .child(text("~/.synara/skills").font(type_::mono_caption()).color(k.c.text_muted))
                         .child(el().key("sb-skills-sp").grow(1.0))
                         .child(
                             el().key("sb-skills-open-library")
@@ -3218,7 +3246,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                                 .radius(6.0)
                                 .fill(crate::theme::c("#0169cc").alpha(0.20))
                                 .border(1.0, crate::theme::c("#0169cc"))
-                                .child(text("Open Plugin Library →").font(type_::MONO_CAPTION).color(k.c.text_base))
+                                .child(text("Open Plugin Library →").font(type_::mono_caption()).color(k.c.text_base))
                                 .on_press(|s: &mut ShellState| {
                                     s.plugins_provider_filter = plugin_library_preferred_provider(s);
                                     s.surface = "plugins".into();
@@ -3281,7 +3309,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
         _ => col().key(format!("sb-{section}"))
             .child(
                 text("Nothing here yet.".to_string())
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(k.c.text_faint),
             )
             .into(),
@@ -3293,99 +3321,162 @@ fn color_capsule(key: &str, label: &str, hex: &str, dark_fill: bool, k: &Kit) ->
     let text_col = if dark_fill { crate::theme::c("#f5f5f5") } else { crate::theme::c("#141414") };
     row().key(key)
         .w_full()
-        .py(6.0)
+        .px(1.0)
         .items_center()
         .child(
             el().key(format!("{key}-l")).grow(1.0).child(
-                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                text(label.to_string()).font(type_::body()).color(k.c.text_base),
             ),
         )
         .child(
             row().key(format!("{key}-cap"))
                 .w(176.0)
-                .h(30.0)
+                .h(32.0)
                 .px(10.0)
                 .gap(8.0)
                 .radius(8.0)
                 .items_center()
                 .fill(swatch)
-                .border(1.0, k.c.border_base)
+                .border(1.0, text_col.alpha(0.32))
                 .child(
                     el().key(format!("{key}-dot"))
-                        .size(14.0, 14.0)
+                        .size(19.0, 19.0)
                         .radius(9999.0)
                         .border(1.0, text_col.alpha(0.35)),
                 )
                 .child(
-                    text(hex.to_string())
-                        .font(type_::MONO_CAPTION)
+                    text(hex.to_ascii_uppercase())
+                        .font(type_::body())
                         .color(text_col),
                 ),
         )
         .into()
 }
 
+fn theme_font_row(s: &ShellState, k: &Kit, code: bool) -> El {
+    let slot = usize::from(s.ui_dark_theme());
+    let fonts = &s.theme_fonts[slot];
+    let (key, label, placeholder, input) = if code {
+        ("code", "Code font", "\"JetBrains Mono\"", &fonts.code)
+    } else {
+        ("ui", "UI font", "System default", &fonts.ui)
+    };
+    let system_ui = s.settings_toggles.get("system-ui-font") == Some(&true);
+    let mut control = col().key(format!("theme-{key}-control"))
+        .items_end()
+        .gap(4.0)
+        .child(
+            el().key(format!("theme-{key}-box"))
+                .w(224.0)
+                .h(32.0)
+                .px(10.0)
+                .radius(8.0)
+                .items_center()
+                .border(1.0, if input.focused { k.c.border_focus } else { k.c.border_base })
+                .child(
+                    rune::text_input(input, type_::body())
+                        .key(format!("theme-{key}-input"))
+                        .label(label)
+                        .placeholder(placeholder, k.c.text_faint)
+                        .color(k.c.text_base)
+                        .w_full()
+                        .on_edit(move |s: &mut ShellState| {
+                            let fonts = &mut s.theme_fonts[slot];
+                            if code { &mut fonts.code } else { &mut fonts.ui }
+                        })
+                        .on_input_change(|s: &mut ShellState, _tx| {
+                            s.applied_font_slot = None;
+                            save_appearance_settings(s);
+                        }),
+                ),
+        );
+    if !code && system_ui {
+        control = control.child(
+            text("Use system UI font is on; theme fonts are not applied.")
+                .font(type_::ui_sm())
+                .color(k.c.text_muted)
+                .max_w(400.0)
+                .wrap(),
+        );
+    }
+    row().key(format!("theme-{key}-row"))
+        .w_full()
+        .items_center()
+        .px(13.0)
+        .py(10.0)
+        .child(el().key(format!("theme-{key}-label")).grow(1.0)
+            .child(text(label).font(type_::body()).color(k.c.text_base)))
+        .child(control)
+        .into()
+}
+
 fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
-    let active_border = if current_dark { crate::theme::c("#f5f5f5") } else { crate::theme::c("#171717") };
-    let light_outer = crate::theme::c("#ececec");
+    let active_border = if current_dark { crate::theme::c("#fcfcfc") } else { crate::theme::c("#171717") };
+    let light_outer = crate::theme::c("#e9e9e9");
     let light_card = crate::theme::c("#ffffff");
-    let light_line = crate::theme::c("#d4d4d4");
-    let dark_outer = crate::theme::c("#565656");
-    let dark_card = crate::theme::c("#2d2d2d");
+    let light_line = crate::theme::c("#e3e3e3");
+    let dark_outer = crate::theme::c("#5f5f5f");
+    let dark_card = crate::theme::c("#2c2c2c");
     let dark_inner = crate::theme::c("#3a3a3a");
     let dark_line = crate::theme::c("#686868");
-    let mock_pane = |outer: Color, card: Color, inner: Color, line: Color, key: &str, w: f32| -> El {
-        el().key(format!("tt-{key}"))
-            .w(w)
-            .h_full()
+    // The System thumbnail splits a single window down the middle.
+    let half = |dark: bool, left: bool| -> El {
+        let side = if left { "left" } else { "right" };
+        let key = format!("tt-{kind}-{side}");
+        let (outer, card, inner, line) = if dark {
+            (dark_outer, dark_card, dark_inner, dark_line)
+        } else {
+            (light_outer, crate::theme::c("#f6f6f6"), light_card, light_line)
+        };
+        let inset = |width| if left { (width, 0.0) } else { (0.0, width) };
+        let (pl, pr) = inset(15.0);
+        let (tl, tr) = inset(10.0);
+        let (inner_left, inner_right) = inset(14.0);
+        col().key(key.clone())
+            .grow(1.0)
+            .min_w(0.0)
             .fill(outer)
-            .pt(14.0)
-            .px(14.0)
+            .pt(18.0).pl(pl).pr(pr)
             .child(
-                col().key(format!("tt-{key}-win"))
-                    .w_full()
-                    .h_full()
-                    .corners([10.0, 10.0, 0.0, 0.0])
+                col().key(format!("{key}-window"))
+                    .grow(1.0)
+                    .corners([tl, tr, 0.0, 0.0])
                     .fill(card)
-                    .px(14.0)
-                    .pt(14.0)
-                    .gap(10.0)
+                    .pt(15.0).pl(inner_left).pr(inner_right)
+                    .gap(4.0)
                     .child(
-                        col().key(format!("tt-{key}-hdr"))
-                            .items_center()
-                            .gap(4.0)
-                            .child(el().key(format!("tt-{key}-h1")).h(3.0).w((w * 0.30).min(56.0)).radius(1.5).fill(line))
-                            .child(el().key(format!("tt-{key}-h2")).h(2.5).w((w * 0.42).min(78.0)).radius(1.25).fill(inner)),
+                        row().key(format!("{key}-title"))
+                            .children(left.then(|| el().key(format!("{key}-space")).grow(1.0)))
+                            .child(el().key(format!("{key}-title-line")).w(30.0).h(4.0).fill(if dark { crate::theme::c("#a6a6a6") } else { crate::theme::c("#cfcfcf") })),
                     )
                     .child(
-                        col().key(format!("tt-{key}-body"))
-                            .w_full()
+                        row().key(format!("{key}-rule"))
+                            .children(left.then(|| el().key(format!("{key}-indent")).grow(1.0)))
+                            .child(el().key(format!("{key}-rule-line")).w(44.0).h(3.0)
+                                .fill(if dark { crate::theme::c("#7c7c7c") } else { crate::theme::c("#e0e0e0") })),
+                    )
+                    .child(
+                        col().key(format!("{key}-body"))
+                            .mt(7.0).pt(9.0).pl(if left { 13.0 } else { 15.0 })
                             .grow(1.0)
-                            .corners([6.0, 6.0, 0.0, 0.0])
+                            .corners([tl, tr, 0.0, 0.0])
                             .fill(inner)
-                            .px(12.0)
-                            .pt(12.0)
-                            .gap(9.0)
-                            .child(el().key(format!("tt-{key}-l1")).h(3.0).w((w * 0.28).min(48.0)).radius(1.5).fill(line))
-                            .child(el().key(format!("tt-{key}-l2")).h(3.0).w((w * 0.24).min(42.0)).radius(1.5).fill(line))
-                            .child(el().key(format!("tt-{key}-l3")).h(3.0).w((w * 0.26).min(46.0)).radius(1.5).fill(line))
-                            .child(el().key(format!("tt-{key}-l4")).h(3.0).w((w * 0.22).min(38.0)).radius(1.5).fill(line)),
+                            .gap(17.5)
+                            .children((0..3).filter(|_| left || kind == "System").map(|i| {
+                                el().key(format!("{key}-line-{i}"))
+                                    .w(38.0).h(4.0).radius(2.0).fill(line)
+                            })),
                     ),
             )
-            .into()
     };
-    let body: El = match kind {
-        "Light" => mock_pane(light_outer, light_card, crate::theme::c("#f6f6f6"), light_line, "light", 190.0),
-        "Dark" => mock_pane(dark_outer, dark_card, dark_inner, dark_line, "dark", 190.0),
-        _ => row().key("tt-system")
-            .w(190.0)
-            .h_full()
-            .child(mock_pane(light_outer, light_card, crate::theme::c("#f6f6f6"), light_line, "sysl", 95.0))
-            .child(mock_pane(dark_outer, dark_card, dark_inner, dark_line, "sysd", 95.0))
-            .into(),
-    };
+    let body = row().key(format!("tt-preview-{kind}"))
+        .w_full().h_full()
+        .clip_rounded(9.0)
+        .child(half(kind == "Dark", true))
+        .child(half(kind != "Light", false));
     let kind_owned = kind.to_string();
     let card = el().key(format!("tt-card-{kind}"))
+        .w(0.0).grow(1.0).min_w(0.0)
         .role("button")
         .label(format!("{kind} theme"))
         .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
@@ -3393,18 +3484,18 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
         });
     card.child(
         col().key(format!("tt-col-{kind}"))
-            .gap(8.0)
+            .w_full().gap(6.0)
             .child(
                 el().key(format!("tt-frame-{kind}"))
-                    .size(200.0, 134.0)
+                    .w_full().h(143.0).px(5.0).py(5.0)
                     .radius(12.0)
-                    .border(if active { 2.0 } else { 1.0 }, if active { active_border } else { k.c.border_base })
+                    .border(2.0, if active { active_border } else { Color::TRANSPARENT })
                     .center()
                     .child(body),
             )
             .child(
-                row().key(format!("tt-label-{kind}")).w(200.0).center().child(
-                    text(kind.to_string()).font(type_::LABEL).color(if active { k.c.text_base } else { k.c.text_muted }),
+                row().key(format!("tt-label-{kind}")).w_full().center().child(
+                    text(kind.to_string()).font(type_::body().lh(type_::body().size * 1.375)).color(if active { k.c.text_base } else { k.c.text_muted }),
                 ),
             ),
     )
@@ -3417,11 +3508,11 @@ fn settings_row(label: &str, value: &str, k: &Kit) -> El {
         .items_center()
         .child(
             el().key(format!("sr-{label}-l")).grow(1.0).child(
-                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                text(label.to_string()).font(type_::body()).color(k.c.text_base),
             ),
         )
         .child(
-            text(value.to_string()).font(type_::LABEL).color(k.c.text_muted),
+            text(value.to_string()).font(type_::body()).color(k.c.text_muted),
         )
         .into()
 }
@@ -3431,7 +3522,7 @@ fn settings_caption(label: &str, k: &Kit) -> El {
         .w_full()
         .pb(6.0)
         .child(
-            text(label.to_string()).w(560.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted),
+            text(label.to_string()).w(560.0).wrap().font(type_::mono_caption()).color(k.c.text_muted),
         )
         .into()
 }
@@ -3487,8 +3578,8 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
                         col().key(format!("sb-alto-plan-{interval}-txt"))
                             .grow(1.0)
                             .gap(2.0)
-                            .child(text(title.to_string()).font(type_::LABEL).color(k.c.text_base))
-                            .child(text(price).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                            .child(text(title.to_string()).font(type_::body()).color(k.c.text_base))
+                            .child(text(price).font(type_::mono_caption()).color(k.c.text_muted)),
                     )
                     .child(
                         el().key(format!("sb-alto-sub-{interval}"))
@@ -3500,7 +3591,7 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
                             .fill(k.c.text_base)
                             .child(
                                 text(if s.billing_busy { "Opening…" } else { "Subscribe" }.to_string())
-                                    .font(type_::LABEL)
+                                    .font(type_::body())
                                     .color(k.c.bg_base),
                             )
                             .on_press(move |_s: &mut ShellState| {
@@ -3527,8 +3618,8 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
                         col().key(format!("sb-alto-plan-{interval}-txt"))
                             .grow(1.0)
                             .gap(2.0)
-                            .child(text(title.to_string()).font(type_::LABEL).color(k.c.text_base))
-                            .child(text(desc.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                            .child(text(title.to_string()).font(type_::body()).color(k.c.text_base))
+                            .child(text(desc.to_string()).font(type_::mono_caption()).color(k.c.text_muted)),
                     )
                     .child(
                         el().key(format!("sb-alto-sub-{interval}"))
@@ -3541,7 +3632,7 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
                             .border(1.0, k.c.border_base)
                             .child(
                                 text(if s.billing_busy { "Opening…" } else { "Subscribe" }.to_string())
-                                    .font(type_::LABEL)
+                                    .font(type_::body())
                                     .color(k.c.text_base),
                             )
                             .on_press(move |_s: &mut ShellState| {
@@ -3570,7 +3661,7 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
             .px(12.0)
             .py(10.0)
             .items_center()
-            .child(text(status_copy).font(type_::LABEL).color(k.c.text_base))
+            .child(text(status_copy).font(type_::body()).color(k.c.text_base))
             .child(el().key("sb-alto-spacer").grow(1.0))
             .child(
                 el().key("sb-alto-manage-btn")
@@ -3580,7 +3671,7 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
                     .py(5.0)
                     .radius(8.0)
                     .fill(k.c.text_base)
-                    .child(text("Manage billing").font(type_::LABEL).color(k.c.bg_base))
+                    .child(text("Manage billing").font(type_::body()).color(k.c.bg_base))
                     .on_press(|_s: &mut ShellState| {
                         crate::commands::send(crate::commands::ShellCommand::BillingPortal);
                     }),
@@ -3593,7 +3684,7 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
             .py(10.0)
             .gap(8.0)
             .items_center()
-            .child(text("Sign in to subscribe").font(type_::LABEL).color(k.c.text_base))
+            .child(text("Sign in to subscribe").font(type_::body()).color(k.c.text_base))
             .child(el().key("sb-alto-spacer").grow(1.0))
             .child(
                 el().key("sb-alto-refresh-btn")
@@ -3603,7 +3694,7 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
                     .py(5.0)
                     .radius(8.0)
                     .fill(k.c.layer_02)
-                    .child(text("Refresh").font(type_::LABEL).color(k.c.text_muted))
+                    .child(text("Refresh").font(type_::body()).color(k.c.text_muted))
                     .on_press(|_s: &mut ShellState| {
                         crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
                     }),
@@ -3616,7 +3707,7 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
                     .py(5.0)
                     .radius(8.0)
                     .fill(k.c.text_base)
-                    .child(text("Sign in").font(type_::LABEL).color(k.c.bg_base))
+                    .child(text("Sign in").font(type_::body()).color(k.c.bg_base))
                     .on_press(|s: &mut ShellState| {
                         s.account_popover_open = true;
                     }),
@@ -3635,7 +3726,7 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
                 } else {
                     "Check live subscription status"
                 })
-                .font(type_::LABEL)
+                .font(type_::body())
                 .color(k.c.text_base),
             )
             .child(el().key("sb-alto-spacer").grow(1.0))
@@ -3647,7 +3738,7 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
                     .py(5.0)
                     .radius(8.0)
                     .fill(k.c.text_base)
-                    .child(text("Refresh").font(type_::LABEL).color(k.c.bg_base))
+                    .child(text("Refresh").font(type_::body()).color(k.c.bg_base))
                     .on_press(|_s: &mut ShellState| {
                         crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
                     }),
@@ -3718,7 +3809,7 @@ pub(super) fn default_account_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     el().key(format!("default-account-option-label-{key_id}"))
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(text(label.clone()).font(type_::LABEL).color(k.c.text_base).truncate()),
+                        .child(text(label.clone()).font(type_::body()).color(k.c.text_base).truncate()),
                 )
                 .on_press(move |s: &mut ShellState| {
                     set_default_new_chat_account(s, &provider, &instance_id);
@@ -3781,7 +3872,7 @@ pub(super) fn custom_model_provider_menu_overlay(s: &ShellState, k: &Kit) -> El 
                 .items_center()
                 .fill(if selected { k.c.layer_02 } else { rune::Color::TRANSPARENT })
                 .hover_fill(k.c.layer_02)
-                .child(text(label).font(type_::LABEL).color(k.c.text_base))
+                .child(text(label).font(type_::body()).color(k.c.text_base))
                 .on_press(move |s: &mut ShellState| {
                     s.custom_model_provider = provider.to_string();
                     s.custom_model_provider_menu_open = false;
@@ -3825,7 +3916,7 @@ pub(super) fn settings_restore_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
             .gap(12.0),
     )
         .child(text("Restore default settings?".to_string()).font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
-        .child(text(body).wrap().font(type_::LABEL).color(k.c.text_muted))
+        .child(text(body).wrap().font(type_::body()).color(k.c.text_muted))
         .child(
             row().key("settings-restore-actions")
                 .w_full()
@@ -3842,7 +3933,7 @@ pub(super) fn settings_restore_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
                         .px(12.0)
                         .py(5.0)
                         .radius(7.0)
-                        .child(text("No".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text("No".to_string()).font(type_::body()).color(k.c.text_base))
                         .on_press(|s: &mut ShellState| {
                             s.settings_restore_confirm = false;
                         }),
@@ -3865,10 +3956,9 @@ pub(super) fn settings_restore_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
                         .py(5.0)
                         .radius(7.0)
                         .fill(k.c.text_accent)
-                        .child(text("Yes".to_string()).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+                        .child(text("Yes".to_string()).font(type_::body()).color(crate::theme::c("#ffffff")))
                         .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
-                            restore_default_settings(s);
-                            tx.set_color_scheme(rune::ColorScheme::System);
+                            restore_default_settings(s, tx);
                         }),
                 ),
         );

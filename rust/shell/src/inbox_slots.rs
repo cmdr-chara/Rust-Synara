@@ -99,7 +99,7 @@ pub fn slot_columns(s: &ShellState, k: &Kit) -> El {
                         .justify_between()
                         .child(
                             text(caption_label)
-                                .font(type_::MONO_CAPTION)
+                                .font(type_::mono_caption())
                                 .color(if is_now { k.c.text_base } else { quiet }),
                         )
                         .child(
@@ -108,7 +108,7 @@ pub fn slot_columns(s: &ShellState, k: &Kit) -> El {
                                 prompts,
                                 if prompts == 1 { "prompt" } else { "prompts" }
                             ))
-                            .font(type_::MONO_CAPTION)
+                            .font(type_::mono_caption())
                             .color(quiet),
                         ),
                 )

@@ -33,12 +33,18 @@ fn persisted_upstream_keys_override_defaults() {
     object.insert("defaultProvider".into(), serde_json::json!("claudeAgent"));
     object.insert("defaultProviderInstanceId".into(), serde_json::json!("account-2"));
     object.insert("terminalFontSizePx".into(), serde_json::json!(16));
+    object.insert("chatFontSizePx".into(), serde_json::json!(19));
+    object.insert("darkThemeFonts".into(), serde_json::json!({"code": "Menlo"}));
     let mut state = ShellState::default();
     apply_settings_object(&mut state, &object);
     assert_eq!(state.appearance_density, 0);
     assert_eq!(state.default_provider, "claudeAgent");
     assert_eq!(state.default_provider_instance_id, "account-2");
     assert_eq!(state.terminal_font_size_px, 16);
+    assert_eq!(state.chat_font_size_px, 18);
+    assert_eq!(state.theme_fonts[1].code.text, "Menlo");
+    assert!(state.theme_fonts[0].code.text.is_empty());
+    assert!(settings_restore_changed_labels(&state).contains(&"Theme fonts"));
     let toggles = state.settings_toggles;
     assert_eq!(toggles.get("chats-confirm-archive"), Some(&true));
     assert_eq!(toggles.get("chats-fold"), Some(&false));

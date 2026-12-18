@@ -73,7 +73,7 @@ pub(super) fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
                 .items_center()
                 .child(
                     el().key("provider-signin-title").grow(1.0).child(
-                        text(format!("Sign in to {}", d.label)).font(type_::TITLE).color(k.c.text_base),
+                        text(format!("Sign in to {}", d.label)).font(type_::title()).color(k.c.text_base),
                     ),
                 )
                 .child(
@@ -93,7 +93,7 @@ pub(super) fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
                 ),
         )
         .child(
-            text(instructions.to_string()).font(type_::LABEL).color(k.c.text_muted),
+            text(instructions.to_string()).font(type_::body()).color(k.c.text_muted),
         );
     if !d.url.is_empty() {
         let url_copy = d.url.clone();
@@ -105,7 +105,7 @@ pub(super) fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
                 .gap(8.0)
                 .child(
                     el().key("provider-signin-url-text").grow(1.0).child(
-                        text(d.url.clone()).font(type_::MONO_CAPTION).color(k.c.text_accent),
+                        text(d.url.clone()).font(type_::mono_caption()).color(k.c.text_accent),
                     ),
                 )
                 .child(
@@ -119,7 +119,7 @@ pub(super) fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
                         .border(1.0, k.c.border_base)
                         .fill(k.c.layer_02)
                         .child(
-                            text("Copy".to_string()).font(type_::MONO_CAPTION).color(k.c.text_base),
+                            text("Copy".to_string()).font(type_::mono_caption()).color(k.c.text_base),
                         )
                         .on_press(move |_s: &mut ShellState| {
                             crate::commands::send(crate::commands::ShellCommand::CopyText(url_copy.clone()));
@@ -136,7 +136,7 @@ pub(super) fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
                         .border(1.0, k.c.border_base)
                         .fill(k.c.layer_02)
                         .child(
-                            text("Open in browser".to_string()).font(type_::MONO_CAPTION).color(k.c.text_base),
+                            text("Open in browser".to_string()).font(type_::mono_caption()).color(k.c.text_base),
                         )
                         .on_press(move |_s: &mut ShellState| {
                             crate::commands::send(crate::commands::ShellCommand::OpenExternalUrl(url_open.clone()));
@@ -153,7 +153,7 @@ pub(super) fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
                 .items_center()
                 .gap(8.0)
                 .child(
-                    rune::text_input(&s.provider_sign_in_code_input, type_::LABEL)
+                    rune::text_input(&s.provider_sign_in_code_input, type_::body())
                         .key("provider-signin-code-input")
                         .grow(1.0)
                         .color(k.c.text_base)
@@ -171,7 +171,7 @@ pub(super) fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
                         .radius(7.0)
                         .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
                         .child(
-                            text("Submit".to_string()).font(type_::LABEL).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })),
+                            text("Submit".to_string()).font(type_::body()).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })),
                         )
                         .on_press(move |s: &mut ShellState| {
                             let code = s.provider_sign_in_code_input.text.trim().to_string();
@@ -186,7 +186,7 @@ pub(super) fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
     }
     if !status_line.is_empty() {
         card = card.child(
-            text(status_line).font(type_::MONO_CAPTION).color(if d.failed {
+            text(status_line).font(type_::mono_caption()).color(if d.failed {
                 k.c.text_accent
             } else if d.connected {
                 crate::theme::c("#10b981")
@@ -222,7 +222,7 @@ pub(super) fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
                 .border(1.0, k.c.border_base)
                 .fill(k.c.layer_02)
                 .child(
-                    text("Show sign-in options".to_string()).font(type_::MONO_CAPTION).color(k.c.text_base),
+                    text("Show sign-in options".to_string()).font(type_::mono_caption()).color(k.c.text_base),
                 )
                 .on_press(move |s: &mut ShellState| {
                     if let Some(dialog) = s.provider_sign_in.as_mut() {
@@ -247,7 +247,7 @@ pub(super) fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
                 .radius(7.0)
                 .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
                 .child(
-                    text("Try again".to_string()).font(type_::LABEL).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })),
+                    text("Try again".to_string()).font(type_::body()).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })),
                 )
                 .on_press(|_s: &mut ShellState| {
                     crate::commands::send(crate::commands::ShellCommand::RetryProviderSignIn);
@@ -265,7 +265,7 @@ pub(super) fn provider_sign_in_overlay(s: &ShellState, k: &Kit, win_w: f32, win_
             .border(1.0, k.c.border_base)
             .fill(k.c.layer_02)
             .child(
-                text("Close".to_string()).font(type_::LABEL).color(k.c.text_base),
+                text("Close".to_string()).font(type_::body()).color(k.c.text_base),
             )
             .on_press(|_s: &mut ShellState| {
                 crate::commands::send(crate::commands::ShellCommand::CloseProviderSignIn);

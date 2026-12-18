@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub enum ShellCommand {
     OpenThread(String),
+    CreateHub(crate::hubs::HubRequest),
     OpenProviderSignIn(String, String, String),
     OpenExternalUrl(String),
     CopyText(String),
@@ -1557,6 +1558,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
             };
             match cmd {
                 ShellCommand::OpenThread(tid) => open_thread(&client, &handle, tid),
+                ShellCommand::CreateHub(request) => create_hub(&client, &handle, request),
                 ShellCommand::RefreshKeybindings => refresh_keybindings(&client, &handle),
                 ShellCommand::EditKeybindings(edits) => edit_keybindings(&client, &handle, edits),
                 ShellCommand::NewThread => {
@@ -4505,6 +4507,9 @@ fn refresh_keybindings(client: &Client, handle: &AppHandle<ShellState>) {
             .unwrap_or_default()
             .trim()
             .to_string();
+        let editor_label = crate::commands::preferred_editor_label(&config);
+        let groups_root = config.get("groupsWorkspaceRoot")
+            .and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
         let chat_workspace_root = config
             .get("chatWorkspaceRoot")
             .and_then(Value::as_str)
@@ -4518,6 +4523,8 @@ fn refresh_keybindings(client: &Client, handle: &AppHandle<ShellState>) {
             s.keybindings_config_path = keybindings_config_path;
             s.server_cwd = server_cwd;
             s.home_dir = home_dir;
+            s.preferred_editor = editor_label;
+            s.groups_workspace_root = groups_root;
             s.chat_workspace_root = chat_workspace_root;
         });
     }
@@ -4585,22 +4592,49 @@ fn resolve_and_persist_preferred_editor(available: &[String]) -> Option<String> 
     Some(selected)
 }
 
+fn available_editors(config: &Value) -> Vec<String> {
+    config["availableEditors"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn preferred_editor_label(config: &Value) -> Option<String> {
+    let stored = std::fs::read_to_string(preferred_editor_path()).ok();
+    let id = choose_preferred_editor(stored.as_deref().map(str::trim), &available_editors(config))?;
+    let label = match id.as_str() {
+        "vscode" => "VS Code",
+        "vscode-insiders" => "VS Code Insiders",
+        "vscodium" => "VSCodium",
+        "sublime" => "Sublime Text",
+        "iterm" => "iTerm",
+        "idea" => "IntelliJ IDEA",
+        "webstorm" => "WebStorm",
+        "pycharm" => "PyCharm",
+        "phpstorm" => "PhpStorm",
+        "goland" => "GoLand",
+        "clion" => "CLion",
+        "rubymine" => "RubyMine",
+        "datagrip" => "DataGrip",
+        "rustrover" => "RustRover",
+        "android-studio" => "Android Studio",
+        "file-manager" => "File Manager",
+        "system-default" => "System Default",
+        "xcode" => "Xcode",
+        _ => {
+            let mut chars = id.chars();
+            return Some(format!("{}{}", chars.next()?.to_uppercase(), chars.as_str()));
+        }
+    };
+    Some(label.to_owned())
+}
+
 fn open_editor_target(client: &Arc<Client>, target: String) -> Result<(), String> {
     let config = client
         .call_result("server.getConfig", json!({}))
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "The backend returned an empty config reply.".to_string())?;
-    let available = config
-        .get("availableEditors")
-        .and_then(Value::as_array)
-        .map(|editors| {
-            editors
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let available = available_editors(&config);
     let editor = resolve_and_persist_preferred_editor(&available)
         .ok_or_else(|| "No available editors found.".to_string())?;
     client
@@ -6230,6 +6264,39 @@ pub fn open_project_folder_dialog(tx: &mut rune::Tx) {
     });
 }
 
+/// Configure the coordinator only after the project exists. A retry can resume at either step.
+fn create_hub(client: &Arc<Client>, handle: &AppHandle<ShellState>, mut request: crate::hubs::HubRequest) {
+    let result = (|| -> Result<String, String> {
+        if !request.created {
+            client.call_result("orchestration.dispatchCommand", request.project.clone())?
+                .ok_or("Empty reply while creating the hub.")?;
+            request.created = true;
+        }
+        let overview = client.call_result("projectAgent.configure", request.config.clone())?
+            .ok_or("Empty reply while configuring the hub.")?;
+        overview.pointer("/config/coordinatorThreadId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "The hub coordinator is not ready yet.".into())
+    })();
+    if request.created {
+        refresh_shell_snapshot(client, handle);
+    }
+    handle.update(move |s, _tx| {
+        s.hub_form.saving = false;
+        match result {
+            Ok(thread) => {
+                crate::project_menu::close_space_creator(s);
+                send(ShellCommand::OpenThread(thread));
+            }
+            Err(error) => {
+                s.space_creator_error = error;
+                s.hub_form.attempt = Some(request);
+            }
+        }
+    });
+}
+
 /// Create a project through the orchestration engine, same command bots use.
 fn create_project_at_path(client: &Arc<Client>, handle: &AppHandle<ShellState>, path: String) {
     let title = std::path::Path::new(&path)
@@ -6754,13 +6821,12 @@ pub fn parse_provider_quota_tile(v: &Value) -> Option<(String, String, String)> 
 
 fn fetch_provider_usage(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     if let Ok(Some(v)) = client.call_result("server.listProviderUsage", json!({})) {
-        if let Some((title, value, detail)) = parse_provider_quota_tile(&v) {
-            handle.update(move |s, _tx| {
-                s.quota_title = title;
-                s.quota_value = value;
-                s.quota_detail = detail;
-            });
-        }
+        let (title, value, detail) = parse_provider_quota_tile(&v).unwrap_or_default();
+        handle.update(move |s, _tx| {
+            s.quota_title = title;
+            s.quota_value = value;
+            s.quota_detail = detail;
+        });
     }
 }
 

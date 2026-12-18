@@ -253,7 +253,7 @@ pub fn render_node(mod_id: &str, node: &Value, dark: bool, key_prefix: &str) -> 
                 .py(2.0)
                 .radius(9999.0)
                 .fill(bg)
-                .child(text(label.to_string()).font(type_::MONO_CAPTION).color(col_fg))
+                .child(text(label.to_string()).font(type_::mono_caption()).color(col_fg))
                 .into()
         }
         "progress" => {
@@ -311,7 +311,7 @@ pub fn render_node(mod_id: &str, node: &Value, dark: bool, key_prefix: &str) -> 
                 .radius(6.0)
                 .fill(code_bg)
                 .border(1.0, border)
-                .child(text(val.to_string()).font(type_::MONO_CAPTION).color(muted))
+                .child(text(val.to_string()).font(type_::mono_caption()).color(muted))
                 .into()
         }
         "button" => {
@@ -334,7 +334,7 @@ pub fn render_node(mod_id: &str, node: &Value, dark: bool, key_prefix: &str) -> 
                 .fill(bg)
                 .border(1.0, border)
                 .hover_fill(if dark { crate::theme::c("#ffffff1c") } else { crate::theme::c("#00000014") })
-                .child(text(label).font(type_::MONO_CAPTION).color(col_fg))
+                .child(text(label).font(type_::mono_caption()).color(col_fg))
                 .on_press(move |_s: &mut ShellState| {
                     send(ShellCommand::ModDispatchAction {
                         mod_id: mid.clone(),
@@ -349,12 +349,12 @@ pub fn render_node(mod_id: &str, node: &Value, dark: bool, key_prefix: &str) -> 
             let tone = node.get("tone").and_then(|v| v.as_str()).unwrap_or("normal");
             let (font, color) = match tone {
                 "strong" => (rune::TextStyle::new(13.0, 600.0), fg),
-                "muted" => (type_::LABEL, muted),
-                "mono" => (type_::MONO_CAPTION, muted),
-                "accent" => (type_::LABEL, tone_colors("accent", dark).1),
-                "warn" => (type_::LABEL, tone_colors("warn", dark).1),
-                "danger" => (type_::LABEL, tone_colors("danger", dark).1),
-                _ => (type_::LABEL, fg),
+                "muted" => (type_::body(), muted),
+                "mono" => (type_::mono_caption(), muted),
+                "accent" => (type_::body(), tone_colors("accent", dark).1),
+                "warn" => (type_::body(), tone_colors("warn", dark).1),
+                "danger" => (type_::body(), tone_colors("danger", dark).1),
+                _ => (type_::body(), fg),
             };
             text(val.to_string()).font(font).color(color).into()
         }
@@ -461,7 +461,7 @@ pub fn render_mods_dock_pane(s: &ShellState, k: &Kit) -> El {
                         .fill(k.c.layer_02)
                         .child(
                             text(format!("{} active", s.mods.iter().filter(|m| m.enabled).count()))
-                                .font(type_::MONO_CAPTION)
+                                .font(type_::mono_caption())
                                 .color(k.c.text_muted),
                         ),
                 )
@@ -475,7 +475,7 @@ pub fn render_mods_dock_pane(s: &ShellState, k: &Kit) -> El {
                         .radius(6.0)
                         .fill(k.c.layer_02)
                         .hover_fill(k.c.layer_03)
-                        .child(text("Refresh").font(type_::MONO_CAPTION).color(k.c.text_base))
+                        .child(text("Refresh").font(type_::mono_caption()).color(k.c.text_base))
                         .on_press(|_s: &mut ShellState| {
                             send(ShellCommand::ModsRefresh);
                         }),
@@ -492,10 +492,10 @@ pub fn render_mods_dock_pane(s: &ShellState, k: &Kit) -> El {
                 .fill(card_bg)
                 .border(1.0, card_border)
                 .gap(4.0)
-                .child(text("No dock panes active").font(type_::LABEL).color(k.c.text_base))
+                .child(text("No dock panes active").font(type_::body()).color(k.c.text_base))
                 .child(
                     text("Enable a mod with `ui.dock_pane` in Plugins & Skills → Mods.")
-                        .font(type_::MONO_CAPTION)
+                        .font(type_::mono_caption())
                         .color(k.c.text_muted),
                 ),
         );
@@ -554,10 +554,10 @@ pub fn render_mods_catalog(s: &ShellState, k: &Kit, query: &str) -> El {
                 .py(40.0)
                 .center()
                 .gap(6.0)
-                .child(text("No matching mods").font(type_::LABEL).color(k.c.text_base))
+                .child(text("No matching mods").font(type_::body()).color(k.c.text_base))
                 .child(
                     text("Drop a manifest in ~/.synara-rune/mods/<id>/mod.json and refresh.")
-                        .font(type_::MONO_CAPTION)
+                        .font(type_::mono_caption())
                         .color(k.c.text_muted),
                 ),
         );
@@ -586,7 +586,7 @@ pub fn render_mods_catalog(s: &ShellState, k: &Kit, query: &str) -> El {
                         .py(2.0)
                         .radius(5.0)
                         .fill(k.c.layer_02)
-                        .child(text(cap.clone()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                        .child(text(cap.clone()).font(type_::mono_caption()).color(k.c.text_muted)),
                 );
             }
             if m.capabilities.len() > 2 {
@@ -598,7 +598,7 @@ pub fn render_mods_catalog(s: &ShellState, k: &Kit, query: &str) -> El {
                         .fill(k.c.layer_02)
                         .child(
                             text(format!("+{}", m.capabilities.len() - 2))
-                                .font(type_::MONO_CAPTION)
+                                .font(type_::mono_caption())
                                 .color(k.c.text_faint),
                         ),
                 );
@@ -643,7 +643,7 @@ pub fn render_mods_catalog(s: &ShellState, k: &Kit, query: &str) -> El {
                                 .fill(k.c.layer_02)
                                 .child(
                                     text(format!("v{}", m.version))
-                                        .font(type_::MONO_CAPTION)
+                                        .font(type_::mono_caption())
                                         .color(k.c.text_muted),
                                 ),
                         )
@@ -676,7 +676,7 @@ pub fn render_mods_catalog(s: &ShellState, k: &Kit, query: &str) -> El {
                 )
                 .child(
                     text(m.description.clone())
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(k.c.text_muted)
                         .wrap(),
                 )
@@ -686,11 +686,11 @@ pub fn render_mods_catalog(s: &ShellState, k: &Kit, query: &str) -> El {
                         .w_full()
                         .gap(8.0)
                         .items_center()
-                        .child(text(m.author.clone()).font(type_::MONO_CAPTION).color(k.c.text_faint))
+                        .child(text(m.author.clone()).font(type_::mono_caption()).color(k.c.text_faint))
                         .child(el().key(format!("mod-foot-sp-{}", m.id)).grow(1.0))
                         .child(
                             text(cmd_summary)
-                                .font(type_::MONO_CAPTION)
+                                .font(type_::mono_caption())
                                 .color(k.c.text_muted),
                         ),
                 );

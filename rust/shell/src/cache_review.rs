@@ -162,9 +162,9 @@ fn choice_row(
                         .key(format!("{key}-label-row"))
                         .items_center()
                         .gap(6.0)
-                        .child(text(label).font(type_::LABEL_MEDIUM).color(label_color)),
+                        .child(text(label).font(type_::label_medium()).color(label_color)),
                 )
-                .child(text(description).w_full().wrap().font(type_::UI_SM).color(t.muted_foreground)),
+                .child(text(description).w_full().wrap().font(type_::ui_sm()).color(t.muted_foreground)),
         );
     el()
         .key(key)
@@ -318,7 +318,7 @@ pub(crate) fn panel(s: &ShellState, t: &Synara) -> El {
                 .key("claude-cache-review-body-wrap")
                 .w_full()
                 .pt(6.0)
-                .child(text(body).w_full().wrap().font(type_::BODY).color(t.muted_foreground)),
+                .child(text(body).w_full().wrap().font(type_::body()).color(t.muted_foreground)),
         );
     if !error_text.is_empty() {
         card = card.child(
@@ -326,7 +326,7 @@ pub(crate) fn panel(s: &ShellState, t: &Synara) -> El {
                 .key("claude-cache-review-error-wrap")
                 .w_full()
                 .pt(8.0)
-                .child(text(error_text).w_full().wrap().font(type_::BODY).color(destructive)),
+                .child(text(error_text).w_full().wrap().font(type_::body()).color(destructive)),
         );
     }
     card = card.child(choices);

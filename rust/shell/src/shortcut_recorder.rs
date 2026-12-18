@@ -341,7 +341,7 @@ pub(super) fn set_row_shortcut(
                         .radius(7.0)
                         .border(1.0, k.c.border_base)
                         .fill(k.c.layer_01)
-                        .child(text("Unassigned".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                        .child(text("Unassigned".to_string()).font(type_::mono_caption()).color(k.c.text_muted)),
                 )
                 .child(
                     el().key(format!("skc-{row_key}-assign"))
@@ -385,7 +385,7 @@ pub(super) fn set_row_shortcut(
                         .radius(7.0)
                         .border(1.0, k.c.border_base)
                         .fill(k.c.layer_01)
-                        .child(text(keys).font(type_::MONO_CAPTION).color(k.c.text_base)),
+                        .child(text(keys).font(type_::mono_caption()).color(k.c.text_base)),
                 )
                 .child(
                     el().key(format!("skc-{row_key}-{index}-edit"))
@@ -478,8 +478,8 @@ pub(super) fn set_row_shortcut(
             col().key(format!("skc-{row_key}-l"))
                 .grow(1.0)
                 .gap(2.0)
-                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
-                .child(text(caption.to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                .child(text(label.to_string()).font(type_::body()).color(k.c.text_base))
+                .child(text(caption.to_string()).w(420.0).wrap().font(type_::mono_caption()).color(k.c.text_muted)),
         )
         .child(keys_col)
         .into()
@@ -771,7 +771,7 @@ fn shortcut_recorder_status_row(
             text(body)
                 .w(if has_icon { 316.0 } else { 330.0 })
                 .wrap()
-                .font(type_::UI_SM)
+                .font(type_::ui_sm())
                 .color(body_color),
         )
         .into()
@@ -937,7 +937,7 @@ pub(super) fn shortcut_recorder_overlay(s: &ShellState, k: &Kit, win_w: f32, win
     } else {
         keycaps = keycaps.child(
             text("Type a shortcut".to_string())
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(k.c.text_faint),
         );
     }
@@ -970,7 +970,7 @@ pub(super) fn shortcut_recorder_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .grow(1.0)
                         .gap(2.0)
                         .child(text(title).font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
-                        .child(text(instructions.to_string()).w(292.0).wrap().font(type_::UI_SM).color(k.c.text_muted)),
+                        .child(text(instructions.to_string()).w(292.0).wrap().font(type_::ui_sm()).color(k.c.text_muted)),
                 ),
         )
         .child(
@@ -1018,7 +1018,7 @@ pub(super) fn shortcut_recorder_overlay(s: &ShellState, k: &Kit, win_w: f32, win
         .radius(7.0)
         .child(
             text(reset_label.to_string())
-                .font(type_::UI_SM)
+                .font(type_::ui_sm())
                 .color(k.c.text_base),
         )
         .disabled(recorder.saving)
@@ -1073,7 +1073,7 @@ pub(super) fn shortcut_recorder_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                 .radius(7.0)
                 .border(1.0, k.c.border_base)
                 .fill(k.c.layer_02)
-                .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text("Cancel".to_string()).font(type_::body()).color(k.c.text_base))
                 .disabled(recorder.saving)
                 .on_press(|s: &mut ShellState| {
                     if !s.shortcut_recorder.as_ref().map(|recorder| recorder.saving).unwrap_or(false) {
@@ -1094,7 +1094,7 @@ pub(super) fn shortcut_recorder_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                 .fill(if can_save { k.c.text_accent } else { k.c.layer_02 })
                 .child(
                     text("Save".to_string())
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(if can_save { crate::theme::c("#ffffff") } else { k.c.text_faint }),
                 )
                 .disabled(!can_save)
@@ -1148,7 +1148,7 @@ pub(super) fn shortcut_reset_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h:
         .child(
             text("Every shortcut you changed, added, or removed goes back to what Synara ships with. Project script shortcuts are kept.".to_string())
                 .wrap()
-                .font(type_::LABEL)
+                .font(type_::body())
                 .color(k.c.text_muted),
         )
         .child(
@@ -1167,7 +1167,7 @@ pub(super) fn shortcut_reset_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h:
                         .px(12.0)
                         .py(5.0)
                         .radius(7.0)
-                        .child(text("No".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text("No".to_string()).font(type_::body()).color(k.c.text_base))
                         .on_press(|s: &mut ShellState| {
                             s.shortcut_reset_all_confirm = false;
                             s.shortcut_reset_focus_pending = false;
@@ -1191,7 +1191,7 @@ pub(super) fn shortcut_reset_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h:
                         .py(5.0)
                         .radius(7.0)
                         .fill(k.c.text_accent)
-                        .child(text("Yes".to_string()).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+                        .child(text("Yes".to_string()).font(type_::body()).color(crate::theme::c("#ffffff")))
                         .on_press(|s: &mut ShellState| {
                             s.shortcut_reset_all_confirm = false;
                             s.shortcut_reset_focus_pending = false;

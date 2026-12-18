@@ -64,12 +64,12 @@ fn render_stats(block: &Value, key: &str, k: &Kit) -> El {
             tiles = tiles.child(
                 col().key(format!("{key}-stat-{i}"))
                     .gap(2.0)
-                    .child(text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).truncate())
+                    .child(text(label.to_string()).font(type_::mono_caption()).color(k.c.text_muted).truncate())
                     .child(
                         row().key(format!("{key}-stat-{i}-val")).gap(4.0).items_center()
                             .child(text(format!("{arrow}{value}")).font(rune::TextStyle::new(18.0, 600.0)).color(if tone == "neutral" { k.c.text_base } else { tone_color(tone, k) })),
                     )
-                    .child(text(detail.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint).truncate()),
+                    .child(text(detail.to_string()).font(type_::mono_caption()).color(k.c.text_faint).truncate()),
             );
         }
     }
@@ -128,7 +128,7 @@ fn render_table(block: &Value, key: &str, k: &Kit) -> El {
         if !title.is_empty() {
             grid = grid.child(
                 el().key(format!("{key}-table-title")).pb(4.0)
-                    .child(text(title.to_string()).font(type_::LABEL).color(k.c.text_base)),
+                    .child(text(title.to_string()).font(type_::body()).color(k.c.text_base)),
             );
         }
     }
@@ -136,7 +136,7 @@ fn render_table(block: &Value, key: &str, k: &Kit) -> El {
     for (ci, c) in columns.iter().enumerate() {
         header = header.child(
             el().key(format!("{key}-th-{ci}")).w(col_w)
-                .child(text((*c).to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).truncate()),
+                .child(text((*c).to_string()).font(type_::mono_caption()).color(k.c.text_muted).truncate()),
         );
     }
     grid = grid.child(header);
@@ -147,7 +147,7 @@ fn render_table(block: &Value, key: &str, k: &Kit) -> El {
             let cell = r.get(ci).map(fmt_cell).unwrap_or_default();
             tr = tr.child(
                 el().key(format!("{key}-td-{ri}-{ci}")).w(col_w)
-                    .child(text(cell).font(type_::LABEL).color(k.c.text_base).truncate()),
+                    .child(text(cell).font(type_::body()).color(k.c.text_base).truncate()),
             );
         }
         grid = grid.child(tr);
@@ -163,7 +163,7 @@ fn render_list(block: &Value, key: &str, k: &Kit) -> El {
     let mut list = col().key(format!("{key}-list")).gap(4.0).py(2.0);
     if let Some(title) = block.get("title").and_then(Value::as_str) {
         if !title.is_empty() {
-            list = list.child(text(title.to_string()).font(type_::LABEL).color(k.c.text_base));
+            list = list.child(text(title.to_string()).font(type_::body()).color(k.c.text_base));
         }
     }
     if let Some(items) = block.get("items").and_then(Value::as_array) {
@@ -190,17 +190,17 @@ fn render_list(block: &Value, key: &str, k: &Kit) -> El {
             let mut line = row().key(format!("{key}-li-{i}-row")).gap(8.0).items_center();
             line = line.child(
                 el().key(format!("{key}-li-{i}-mark")).w(14.0)
-                    .child(text(marker).font(type_::LABEL).color(k.c.text_muted)),
+                    .child(text(marker).font(type_::body()).color(k.c.text_muted)),
             );
             line = line.child(
                 el().key(format!("{key}-li-{i}-txt")).w(640.0)
-                    .child(text(title.to_string()).font(type_::LABEL).color(color).wrap()),
+                    .child(text(title.to_string()).font(type_::body()).color(color).wrap()),
             );
             item_col = item_col.child(line);
             if !detail.is_empty() {
                 item_col = item_col.child(
                     row().key(format!("{key}-li-{i}-detail")).pl(22.0)
-                        .child(el().w(640.0).child(text(detail.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint).wrap())),
+                        .child(el().w(640.0).child(text(detail.to_string()).font(type_::mono_caption()).color(k.c.text_faint).wrap())),
                 );
             }
             list = list.child(item_col);
@@ -222,9 +222,9 @@ fn render_callout(block: &Value, key: &str, k: &Kit) -> El {
         .radius(8.0)
         .fill(k.c.layer_01);
     if !title.is_empty() {
-        card = card.child(text(title.to_string()).font(type_::LABEL).color(accent));
+        card = card.child(text(title.to_string()).font(type_::body()).color(accent));
     }
-    card = card.child(el().w(660.0).child(text(body.to_string()).font(type_::LABEL).color(k.c.text_base).wrap()));
+    card = card.child(el().w(660.0).child(text(body.to_string()).font(type_::body()).color(k.c.text_base).wrap()));
     card.into()
 }
 
@@ -250,9 +250,9 @@ fn render_compare(block: &Value, key: &str, k: &Kit) -> El {
             } else {
                 card = card.border(1.0, k.c.border_base);
             }
-            card = card.child(text(title.to_string()).font(type_::LABEL).color(k.c.text_base));
+            card = card.child(text(title.to_string()).font(type_::body()).color(k.c.text_base));
             if !subtitle.is_empty() {
-                card = card.child(text(subtitle.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted));
+                card = card.child(text(subtitle.to_string()).font(type_::mono_caption()).color(k.c.text_muted));
             }
             if let Some(points) = opt.get("points").and_then(Value::as_array) {
                 for (pi, p) in points.iter().enumerate() {
@@ -261,8 +261,8 @@ fn render_compare(block: &Value, key: &str, k: &Kit) -> El {
                         .or_else(|| p.get("value").map(|v| fmt_cell(v))).unwrap_or_default();
                     card = card.child(
                         row().key(format!("{key}-cmp-{oi}-p{pi}")).w_full().items_center()
-                            .child(el().w(label_w).child(text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).truncate()))
-                            .child(text(value).font(type_::MONO_CAPTION).color(k.c.text_base)),
+                            .child(el().w(label_w).child(text(label.to_string()).font(type_::mono_caption()).color(k.c.text_muted).truncate()))
+                            .child(text(value).font(type_::mono_caption()).color(k.c.text_base)),
                     );
                 }
             }
@@ -276,7 +276,7 @@ fn render_choices(block: &Value, key: &str, k: &Kit) -> El {
     let mut wrap = col().key(format!("{key}-choices")).gap(6.0).py(4.0);
     if let Some(prompt) = block.get("prompt").and_then(Value::as_str) {
         if !prompt.is_empty() {
-            wrap = wrap.child(text(prompt.to_string()).font(type_::LABEL).color(k.c.text_muted));
+            wrap = wrap.child(text(prompt.to_string()).font(type_::body()).color(k.c.text_muted));
         }
     }
     if let Some(options) = block.get("options").and_then(Value::as_array) {
@@ -292,7 +292,7 @@ fn render_choices(block: &Value, key: &str, k: &Kit) -> El {
                     .py(5.0)
                     .radius(9999.0)
                     .border(1.0, k.c.border_base)
-                    .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .child(text(label.to_string()).font(type_::body()).color(k.c.text_base))
                     .on_press(move |_s: &mut ShellState| {
                         crate::commands::send(crate::commands::ShellCommand::SendMessage(message.clone(), Vec::new()));
                     }),
@@ -314,7 +314,7 @@ fn render_calculator(block: &Value, key: &str, k: &Kit) -> El {
         .fill(k.c.layer_01);
     if let Some(title) = block.get("title").and_then(Value::as_str) {
         if !title.is_empty() {
-            card = card.child(text(title.to_string()).font(type_::LABEL).color(k.c.text_base));
+            card = card.child(text(title.to_string()).font(type_::body()).color(k.c.text_base));
         }
     }
     if let Some(inputs) = block.get("inputs").and_then(Value::as_array) {
@@ -324,8 +324,8 @@ fn render_calculator(block: &Value, key: &str, k: &Kit) -> El {
             let unit = input.get("unit").and_then(Value::as_str).unwrap_or("");
             card = card.child(
                 row().key(format!("{key}-calc-in-{ii}")).w_full().items_center()
-                    .child(el().w(300.0).child(text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).truncate()))
-                    .child(text(format!("{value}{unit}")).font(type_::LABEL).color(k.c.text_base)),
+                    .child(el().w(300.0).child(text(label.to_string()).font(type_::mono_caption()).color(k.c.text_muted).truncate()))
+                    .child(text(format!("{value}{unit}")).font(type_::body()).color(k.c.text_base)),
             );
         }
     }
@@ -336,8 +336,8 @@ fn render_calculator(block: &Value, key: &str, k: &Kit) -> El {
             let unit = out.get("unit").and_then(Value::as_str).unwrap_or("");
             card = card.child(
                 row().key(format!("{key}-calc-out-{oi}")).w_full().items_center()
-                    .child(el().w(300.0).child(text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).truncate()))
-                    .child(text(format!("{prefix}…{unit}")).font(type_::LABEL).color(k.c.text_accent)),
+                    .child(el().w(300.0).child(text(label.to_string()).font(type_::mono_caption()).color(k.c.text_muted).truncate()))
+                    .child(text(format!("{prefix}…{unit}")).font(type_::body()).color(k.c.text_accent)),
             );
         }
     }
@@ -370,7 +370,7 @@ fn render_tabs(block: &Value, key: &str, s: &ShellState, k: &Kit, depth: usize) 
                 .py(4.0)
                 .radius(7.0)
                 .fill(if is_active { k.c.layer_02 } else { Color::TRANSPARENT })
-                .child(text(label.to_string()).font(type_::LABEL).color(if is_active { k.c.text_base } else { k.c.text_muted }))
+                .child(text(label.to_string()).font(type_::body()).color(if is_active { k.c.text_base } else { k.c.text_muted }))
                 .on_press(move |s: &mut ShellState| {
                     s.visual_tab_active.insert(akey.clone(), ti);
                 }),
@@ -408,7 +408,7 @@ fn render_block_depth(block: &Value, key: &str, s: &ShellState, k: &Kit, depth: 
         "choices" => render_choices(block, key, k),
         "tabs" => render_tabs(block, key, s, k, depth),
         _ => el().key(format!("{key}-unknown"))
-            .child(text(format!("Unsupported visual block: {ty}")).font(type_::MONO_CAPTION).color(k.c.text_faint))
+            .child(text(format!("Unsupported visual block: {ty}")).font(type_::mono_caption()).color(k.c.text_faint))
             .into(),
     }
 }
@@ -423,7 +423,7 @@ pub fn render_visual(spec_source: &str, format: &str, key: &str, s: &ShellState,
             .py(8.0)
             .radius(8.0)
             .fill(k.c.layer_01)
-            .child(text("Interactive visual — available in the web app.".to_string()).font(type_::LABEL).color(k.c.text_muted))
+            .child(text("Interactive visual — available in the web app.".to_string()).font(type_::body()).color(k.c.text_muted))
             .into();
     }
     let parsed: Result<Value, _> = serde_json::from_str(spec_source);
@@ -438,7 +438,7 @@ pub fn render_visual(spec_source: &str, format: &str, key: &str, s: &ShellState,
             wrap.into()
         }
         Err(_) => el().key(format!("{key}-badvisual"))
-            .child(text("Visual could not be parsed.".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
+            .child(text("Visual could not be parsed.".to_string()).font(type_::mono_caption()).color(k.c.text_faint))
             .into(),
     }
 }

@@ -1474,6 +1474,9 @@ pub fn start(handle: AppHandle<ShellState>) {
                     .unwrap_or_default()
                     .trim()
                     .to_string();
+                let editor_label = crate::commands::preferred_editor_label(&config);
+                let groups_root = config.get("groupsWorkspaceRoot")
+                    .and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
                 let chat_workspace_root = config
                     .get("chatWorkspaceRoot")
                     .and_then(serde_json::Value::as_str)
@@ -1487,6 +1490,8 @@ pub fn start(handle: AppHandle<ShellState>) {
                     s.keybindings_config_path = keybindings_config_path;
                     s.server_cwd = server_cwd;
                     s.home_dir = home_dir;
+                    s.preferred_editor = editor_label;
+                    s.groups_workspace_root = groups_root;
                     s.chat_workspace_root = chat_workspace_root;
                 });
             }

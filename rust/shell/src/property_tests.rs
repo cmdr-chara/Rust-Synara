@@ -863,10 +863,11 @@ fn prop_motion_builders_and_headless_frame_layout() {
     rt.frame(0.0);
     rt.frame(0.35);
 
-    // Sidebar thread status indicator must stay strictly inside the 290px (50 rail + 240 sidebar) right edge.
+    // Compare with the actual sidebar bounds, including the rail offset.
+    let sidebar = rt.presented("sidebar").expect("sidebar presented").0;
     let status = rt.presented("tstatus-t1").expect("tstatus-t1 presented").0;
     assert!(
-        status[0] + status[2] <= 290.5,
+        status[0] >= sidebar[0] && status[0] + status[2] <= sidebar[0] + sidebar[2] + 0.5,
         "sidebar status slot clipped past sidebar right edge: {:?}",
         status
     );

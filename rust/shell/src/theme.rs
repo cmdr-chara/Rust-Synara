@@ -1,4 +1,4 @@
-//! Synara's exact palette, extracted from upstream apps/web/src/index.css.
+//! Runtime Synara colors from the web theme seeds and resolved CSS variables.
 //! Dark-first. Colors use rune's hex constructor (sRGB in, linear out).
 
 use rune::Color;
@@ -11,6 +11,9 @@ pub fn c(hex: &str) -> Color {
 pub struct Synara {
     pub background: Color,
     pub foreground: Color,
+    pub chrome: Color,
+    pub sidebar: Color,
+    pub faint: Color,
     pub card: Color,
     pub muted_foreground: Color,
     pub border: Color,
@@ -24,16 +27,15 @@ pub struct Synara {
 pub fn dark() -> Synara {
     static DARK: std::sync::OnceLock<Synara> = std::sync::OnceLock::new();
     *DARK.get_or_init(|| Synara {
-        // Electron measured inner canvas: #111111
         background: c("#111111"),
-        // neutral-100
-        foreground: c("#f5f5f5"),
-        // Electron measured composer & floating card surface: #171717
+        foreground: c("#fcfcfc"),
+        chrome: c("#1d1d1d"),
+        sidebar: c("#1d1d1d"),
         card: c("#171717"),
-        // Electron muted text: #8a8a8a
-        muted_foreground: c("#8a8a8a"),
-        // crisp subtle 1px card border (~#282828 on #171717)
-        border: c("#ffffff14"),
+        // Precomposite secondary and tertiary ink over the canvas. Rune blends in linear RGB.
+        muted_foreground: c("#a0a5ac"),
+        faint: c("#5a5c60"),
+        border: c("#fcfcfc12"),
         // input border
         input_border: c("#ffffff18"),
         // coral accent
@@ -47,11 +49,13 @@ pub fn dark() -> Synara {
 pub fn light() -> Synara {
     static LIGHT: std::sync::OnceLock<Synara> = std::sync::OnceLock::new();
     *LIGHT.get_or_init(|| Synara {
-        // upstream light: near-white background, dark ink text
-        background: c("#fafafa"),
-        foreground: c("#171717"),
+        background: c("#ffffff"),
+        foreground: c("#0d0d0d"),
+        chrome: c("#f7f7f7"),
+        sidebar: c("#fbfbfb"),
         card: c("#ffffff"),
-        muted_foreground: c("#525252"),
+        muted_foreground: c("#5f6266"),
+        faint: c("#85878b"),
         border: c("#00000014"),
         input_border: c("#0000001a"),
         accent_blue: c("#c74614"),
@@ -73,7 +77,7 @@ impl Synara {
     /// upstream composer outer container: a near-white gray inset behind the input pill.
     pub fn composer_outer_fill(&self, dark: bool) -> Color {
         static FILLS: std::sync::OnceLock<(Color, Color)> = std::sync::OnceLock::new();
-        let (d, l) = *FILLS.get_or_init(|| (c("#232323"), c("#f5f5f5")));
+        let (d, l) = *FILLS.get_or_init(|| (c("#232323"), c("#f9f9f9")));
         if dark { d } else { l }
     }
 }

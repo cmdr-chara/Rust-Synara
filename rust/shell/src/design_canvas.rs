@@ -856,8 +856,8 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
         .fill(surface_bg)
         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
         .child(text(cs.active_work_title.clone()).font(rune::TextStyle::new(13.0, 600.0)).color(k.c.text_base))
-        .child(text("/").font(type_::LABEL).color(k.c.text_faint))
-        .child(text(page.title.clone()).font(type_::LABEL).color(k.c.text_muted))
+        .child(text("/").font(type_::body()).color(k.c.text_faint))
+        .child(text(page.title.clone()).font(type_::body()).color(k.c.text_muted))
         .child(
             if cs.status_msg.is_empty() {
                 el().key("dc-tb-status-empty")
@@ -867,7 +867,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                     .py(2.0)
                     .radius(6.0)
                     .fill(k.c.layer_01)
-                    .child(text(cs.status_msg.clone()).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .child(text(cs.status_msg.clone()).font(type_::mono_caption()).color(k.c.text_muted))
             },
         )
         .child(el().key("dc-tb-sp1").grow(1.0))
@@ -880,7 +880,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                 .radius(7.0)
                 .fill(k.c.layer_02)
                 .hover_fill(k.c.border_base)
-                .child(text("+ Frame").font(type_::LABEL).color(k.c.text_base))
+                .child(text("+ Frame").font(type_::body()).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
                     s.canvas.add_frame();
                     persist_layout(&s.canvas);
@@ -896,7 +896,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_base)
                 .hover_fill(k.c.layer_02)
-                .child(text("Export PNG").font(type_::LABEL).color(k.c.text_base))
+                .child(text("Export PNG").font(type_::body()).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
                     if let Some(pg) = s.canvas.active_page().cloned() {
                         s.canvas.status_msg = "Exporting PNG…".into();
@@ -924,14 +924,14 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                         .py(2.0)
                         .radius(5.0)
                         .hover_fill(k.c.layer_02)
-                        .child(text("-").font(type_::LABEL).color(k.c.text_base))
+                        .child(text("-").font(type_::body()).color(k.c.text_base))
                         .on_press(|s: &mut ShellState| {
                             if let Some(p) = s.canvas.active_page_mut() {
                                 p.viewport = zoom_design_canvas(&p.viewport, 320.0, 240.0, p.viewport.zoom * 0.85);
                             }
                         }),
                 )
-                .child(text(format!("{zoom_pct}%")).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                .child(text(format!("{zoom_pct}%")).font(type_::mono_caption()).color(k.c.text_muted))
                 .child(
                     el().key("dc-zoom-in")
                         .role("button")
@@ -940,7 +940,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                         .py(2.0)
                         .radius(5.0)
                         .hover_fill(k.c.layer_02)
-                        .child(text("+").font(type_::LABEL).color(k.c.text_base))
+                        .child(text("+").font(type_::body()).color(k.c.text_base))
                         .on_press(|s: &mut ShellState| {
                             if let Some(p) = s.canvas.active_page_mut() {
                                 p.viewport = zoom_design_canvas(&p.viewport, 320.0, 240.0, p.viewport.zoom * 1.15);
@@ -955,7 +955,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                         .py(2.0)
                         .radius(5.0)
                         .hover_fill(k.c.layer_02)
-                        .child(text("Fit").font(type_::MONO_CAPTION).color(k.c.text_base))
+                        .child(text("Fit").font(type_::mono_caption()).color(k.c.text_base))
                         .on_press(|s: &mut ShellState| {
                             if let Some(p) = s.canvas.active_page_mut() {
                                 p.viewport = fit_design_canvas(&p.frames, 640.0, 560.0, 48.0);
@@ -977,7 +977,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                 .py(4.0)
                 .radius(6.0)
                 .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
-                .child(text(tlabel).font(type_::MONO_CAPTION).color(if active { k.c.text_base } else { k.c.text_muted }))
+                .child(text(tlabel).font(type_::mono_caption()).color(if active { k.c.text_base } else { k.c.text_muted }))
                 .on_press(move |s: &mut ShellState| {
                     s.canvas.left_tab = tid_s.clone();
                 }),
@@ -998,7 +998,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                         .py(6.0)
                         .radius(6.0)
                         .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
-                        .child(text(pg.title.clone()).font(type_::LABEL).color(if active { k.c.text_base } else { k.c.text_muted }))
+                        .child(text(pg.title.clone()).font(type_::body()).color(if active { k.c.text_base } else { k.c.text_muted }))
                         .on_press(move |s: &mut ShellState| {
                             s.canvas.active_page_idx = idx;
                         }),
@@ -1012,7 +1012,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                     .py(6.0)
                     .radius(6.0)
                     .hover_fill(k.c.layer_02)
-                    .child(text("+ New page").font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .child(text("+ New page").font(type_::mono_caption()).color(k.c.text_muted))
                     .on_press(|s: &mut ShellState| {
                         s.canvas.add_page();
                     }),
@@ -1020,7 +1020,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
         }
         "comments" => {
             if page.comments.is_empty() {
-                left_body = left_body.child(text("No comments on this page").font(type_::MONO_CAPTION).color(k.c.text_faint));
+                left_body = left_body.child(text("No comments on this page").font(type_::mono_caption()).color(k.c.text_faint));
             } else {
                 for cmt in &page.comments {
                     let cid = cmt.id.clone();
@@ -1037,7 +1037,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                                 row().key(format!("dc-cmt-h-{}", cmt.id))
                                     .w_full()
                                     .items_center()
-                                    .child(text(cmt.author.clone()).font(type_::MONO_CAPTION).color(accent))
+                                    .child(text(cmt.author.clone()).font(type_::mono_caption()).color(accent))
                                     .child(el().key(format!("dc-cmt-sp-{}", cmt.id)).grow(1.0))
                                     .child(
                                         el().key(format!("dc-cmt-res-{}", cmt.id))
@@ -1047,7 +1047,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                                             .py(1.0)
                                             .radius(4.0)
                                             .fill(k.c.layer_02)
-                                            .child(text(if cmt.resolved { "Resolved" } else { "Resolve" }).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                            .child(text(if cmt.resolved { "Resolved" } else { "Resolve" }).font(type_::mono_caption()).color(k.c.text_muted))
                                             .on_press(move |s: &mut ShellState| {
                                                 if let Some(pg) = s.canvas.active_page_mut() {
                                                     if let Some(c) = pg.comments.iter_mut().find(|x| x.id == cid) {
@@ -1061,7 +1061,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                                 text(cmt.text.clone())
                                     .w(188.0)
                                     .wrap()
-                                    .font(type_::LABEL)
+                                    .font(type_::body())
                                     .color(k.c.text_base),
                             ),
                     );
@@ -1084,15 +1084,15 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                         .radius(6.0)
                         .items_center()
                         .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
-                        .child(text("#").font(type_::MONO_CAPTION).color(if selected { accent } else { k.c.text_faint }))
-                        .child(text(f.title.clone()).font(type_::LABEL).color(if f.hidden { k.c.text_faint } else { k.c.text_base }))
+                        .child(text("#").font(type_::mono_caption()).color(if selected { accent } else { k.c.text_faint }))
+                        .child(text(f.title.clone()).font(type_::body()).color(if f.hidden { k.c.text_faint } else { k.c.text_base }))
                         .child(el().key(format!("dc-lyr-sp-{}", f.id)).grow(1.0))
                         .child(
                             el().key(format!("dc-lyr-eye-{}", f.id))
                                 .role("button")
                                 .label("Toggle visibility")
                                 .px(4.0)
-                                .child(text(if f.hidden { "off" } else { "on" }).font(type_::MONO_CAPTION).color(k.c.text_faint))
+                                .child(text(if f.hidden { "off" } else { "on" }).font(type_::mono_caption()).color(k.c.text_faint))
                                 .on_press(move |s: &mut ShellState| {
                                     if let Some(pg) = s.canvas.active_page_mut() {
                                         if let Some(fr) = pg.frames.iter_mut().find(|x| x.id == fid_vis) {
@@ -1121,7 +1121,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                                 .py(4.0)
                                 .radius(5.0)
                                 .fill(if lsel { k.c.layer_02 } else { Color::TRANSPARENT })
-                                .child(text(format!("<{tag}>")).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                .child(text(format!("<{tag}>")).font(type_::mono_caption()).color(k.c.text_muted))
                                 .on_press(move |s: &mut ShellState| {
                                     s.canvas.selected_frame_id = Some(fid2.clone());
                                     s.canvas.selected_layer_id = Some(lid2.clone());
@@ -1190,7 +1190,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
             .pin(Some(sx), Some(sy), None, None)
             .child(
                 text(format!("{}  {}×{}", f.title, f.width as i32, f.height as i32))
-                    .font(type_::MONO_CAPTION)
+                    .font(type_::mono_caption())
                     .color(if selected { accent } else { k.c.text_muted }),
             )
             .child(frame_box)
@@ -1230,7 +1230,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                 .py(5.0)
                 .radius(8.0)
                 .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
-                .child(text(label).font(type_::MONO_CAPTION).color(if active { k.c.text_base } else { k.c.text_muted }))
+                .child(text(label).font(type_::mono_caption()).color(if active { k.c.text_base } else { k.c.text_muted }))
                 .on_press(move |s: &mut ShellState| {
                     s.canvas.tool = tid.clone();
                     if tid == "frame" {
@@ -1272,15 +1272,15 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
             .child(
                 col().key("dc-insp-meta")
                     .gap(4.0)
-                    .child(text(fr.title.clone()).font(type_::LABEL).color(k.c.text_base))
+                    .child(text(fr.title.clone()).font(type_::body()).color(k.c.text_base))
                     .child(
                         text(format!("X {} · Y {}", fr.x as i32, fr.y as i32))
-                            .font(type_::MONO_CAPTION)
+                            .font(type_::mono_caption())
                             .color(k.c.text_muted),
                     )
                     .child(
                         text(format!("W {} · H {}", fr.width as i32, fr.height as i32))
-                            .font(type_::MONO_CAPTION)
+                            .font(type_::mono_caption())
                             .color(k.c.text_muted),
                     ),
             )
@@ -1295,7 +1295,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                             .py(4.0)
                             .radius(6.0)
                             .fill(k.c.layer_02)
-                            .child(text("W +40").font(type_::MONO_CAPTION).color(k.c.text_base))
+                            .child(text("W +40").font(type_::mono_caption()).color(k.c.text_base))
                             .on_press(move |s: &mut ShellState| {
                                 if let Some(pg) = s.canvas.active_page_mut() {
                                     if let Some(f) = pg.frames.iter_mut().find(|x| x.id == fid_w) {
@@ -1313,7 +1313,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                             .py(4.0)
                             .radius(6.0)
                             .fill(k.c.layer_02)
-                            .child(text("H +40").font(type_::MONO_CAPTION).color(k.c.text_base))
+                            .child(text("H +40").font(type_::mono_caption()).color(k.c.text_base))
                             .on_press(move |s: &mut ShellState| {
                                 if let Some(pg) = s.canvas.active_page_mut() {
                                     if let Some(f) = pg.frames.iter_mut().find(|x| x.id == fid_h) {
@@ -1327,7 +1327,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
             .child(
                 col().key("dc-insp-fills")
                     .gap(5.0)
-                    .child(text("Surface fill").font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .child(text("Surface fill").font(type_::mono_caption()).color(k.c.text_muted))
                     .child({
                         let mut swatches = row().key("dc-insp-swatches").gap(6.0);
                         for hex in ["#161616", "#1e1b2e", "#14221d", "#261a14", "#f5f5f5"] {
@@ -1362,7 +1362,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                     .radius(7.0)
                     .fill(k.c.layer_01)
                     .border(1.0, k.c.border_base)
-                    .child(text("Delete frame").font(type_::MONO_CAPTION).color(accent))
+                    .child(text("Delete frame").font(type_::mono_caption()).color(accent))
                     .on_press(move |s: &mut ShellState| {
                         if let Some(pg) = s.canvas.active_page_mut() {
                             pg.frames.retain(|x| x.id != fid_del);
@@ -1374,7 +1374,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
     } else {
         inspector = inspector.child(
             text("Select a frame on the canvas to inspect size, fill, and layers.")
-                .font(type_::MONO_CAPTION)
+                .font(type_::mono_caption())
                 .color(k.c.text_faint),
         );
     }

@@ -54,11 +54,11 @@ fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
                 row().key(format!("kanban-col-{i}-header"))
                     .gap(6.0)
                     .items_center()
-                    .child(text(name.to_string()).font(type_::TITLE).color(k.c.text_base))
-                    .child(text(format!("{}", cards.len())).font(type_::LABEL).color(k.c.text_muted)),
+                    .child(text(name.to_string()).font(type_::title()).color(k.c.text_base))
+                    .child(text(format!("{}", cards.len())).font(type_::body()).color(k.c.text_muted)),
             );
         if cards.is_empty() {
-            c = c.child(text("No tasks".to_string()).font(type_::LABEL).color(k.c.text_muted));
+            c = c.child(text("No tasks".to_string()).font(type_::body()).color(k.c.text_muted));
         } else {
             for (id, title, _, _) in cards.iter() {
                 c = c.child(
@@ -69,7 +69,7 @@ fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
                         .radius(8.0)
                         .fill(k.c.bg_base)
                         .border(1.0, k.c.border_base)
-                        .child(text(title.clone()).font(type_::LABEL).color(k.c.text_base)),
+                        .child(text(title.clone()).font(type_::body()).color(k.c.text_base)),
                 );
             }
         }
@@ -95,7 +95,7 @@ fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
                         .radius(6.0)
                         .center()
                         .hover_fill(k.c.layer_02)
-                        .child(text("‹".to_string()).font(type_::TITLE).color(k.c.text_muted))
+                        .child(text("‹".to_string()).font(type_::title()).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.kanban_project_id = None;
                         }),
@@ -103,14 +103,14 @@ fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
                 .child(
                     el().key("kanban-project-title").shrink().min_w(0.0).child(
                         text(project.name.clone())
-                            .font(type_::TITLE)
+                            .font(type_::title())
                             .color(k.c.text_base)
                             .truncate(),
                     ),
                 )
                 .child(
                     text(format!("{total} tasks"))
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(k.c.text_muted),
                 ),
         );
@@ -157,7 +157,7 @@ fn todo_rows(s: &ShellState, k: &Kit) -> El {
                 .child(task_circle_glyph(*d, k))
                 .child(
                     text(title.clone())
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(k.c.text_base),
                 ),
         );
@@ -177,8 +177,9 @@ fn todo_rows(s: &ShellState, k: &Kit) -> El {
                     .border(1.5, k.c.border_base),
             )
             .child(
-                rune::text_input(&s.task_input, type_::LABEL)
+                rune::text_input(&s.task_input, type_::body())
                     .key("task-input")
+                    .label("New task")
                     .grow(1.0)
                     .placeholder("Add a task, or press Tab to hand it to an agent", k.c.text_faint)
                     .on_edit(|s: &mut ShellState| &mut s.task_input)
@@ -213,7 +214,7 @@ fn todo_rows(s: &ShellState, k: &Kit) -> El {
                     .child(task_circle_glyph(true, k))
                     .child(
                         text(title.clone())
-                            .font(type_::LABEL)
+                            .font(type_::body())
                             .color(k.c.text_muted),
                     ),
             );
@@ -243,6 +244,8 @@ pub(super) fn tasks_surface(s: &ShellState, k: &Kit) -> El {
         .fill(k.c.bg_base)
         .child(
             col().key("tasks-column")
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec::default())
                 .grow(1.0)
                 .w_full()
                 .items_center()
@@ -260,7 +263,7 @@ pub(super) fn tasks_surface(s: &ShellState, k: &Kit) -> El {
                                 .child(text("Tasks").font(rune::TextStyle::new(24.0, 600.0).lh(32.0).tracking(-0.6)).color(k.c.text_base))
                                 .child(
                                     text(caption)
-                                        .font(type_::LABEL)
+                                        .font(type_::body())
                                         .color(k.c.text_muted),
                                 ),
                         )

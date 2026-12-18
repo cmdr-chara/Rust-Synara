@@ -28,28 +28,34 @@ test('sidebar toggle keeps the icon rail and stays operable', async ({ screen })
   await expect(screen.getByRole('button', 'Home')).toBeVisible({ timeout: 5000 });
 });
 
-test('git actions control is exposed and labeled', async ({ screen }) => {
+test('workspace and account actions are exposed and help opens settings', async ({ screen }) => {
   await waitRail(screen);
-  // gpui-component dropdown buttons do not expose AX press; presence + correct
-  // labeling is what the accessibility tree can guarantee today
-  await expect(screen.getByRole('button', 'Git actions')).toBeVisible();
-  await expect(screen.getByRole('button', 'New chat or terminal')).toBeVisible();
-  await expect(screen.getByRole('button', 'Account')).toBeVisible();
-  await expect(screen.getByRole('button', 'Help')).toBeVisible();
+  for (const action of ['New thread in this workspace', 'Account', 'Report a bug']) {
+    await expect(screen.getByRole('button', action)).toBeVisible();
+  }
+  await screen.getByRole('button', 'Help').tap();
+  await screen.getByRole('button', 'Keyboard shortcuts').tap();
+  await expect(screen.getByRole('textbox', 'Search settings')).toBeVisible();
+  await screen.getByRole('button', 'Close settings').tap();
+  await expect(screen.getByRole('textbox', 'Message composer')).toBeVisible();
 });
 
 test('environment panel toggles', async ({ screen }) => {
   await waitRail(screen);
-  await screen.getByRole('button', 'Environment panel').tap();
-  await new Promise(r => setTimeout(r, 800));
-  await expect(screen.getByRole('button', 'Environment panel')).toBeVisible();
+  const toggle = screen.getByRole('button', 'Toggle environment panel');
+  await toggle.tap();
+  await expect(screen.getByRole('button', 'Local Servers')).toBeVisible();
+  await toggle.tap();
+  await expect(screen.getByRole('button', 'Local Servers')).not.toBeVisible();
 });
 
-test('changes panel toggles', async ({ screen }) => {
+test('right sidebar opens the panel chooser and a browser tab', async ({ screen }) => {
   await waitRail(screen);
-  await screen.getByRole('button', 'Changes panel').tap();
-  await new Promise(r => setTimeout(r, 800));
-  await expect(screen.getByRole('button', 'Changes panel')).toBeVisible();
+  await screen.getByRole('button', 'Toggle right sidebar').tap();
+  await screen.getByRole('button', 'Open Browser').tap();
+  await expect(screen.getByRole('button', 'Close panel')).toBeVisible();
+  await screen.getByRole('button', 'Collapse panel').tap();
+  await expect(screen.getByRole('button', 'Close panel')).not.toBeVisible();
 });
 
 test('expand chats then collapse returns to baseline', async ({ screen }) => {

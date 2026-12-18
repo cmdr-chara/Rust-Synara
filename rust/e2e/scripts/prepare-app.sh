@@ -22,6 +22,8 @@ if [ ! -f "$BACKEND_BIN" ]; then
 fi
 
 mkdir -p "$APP/Contents/MacOS" "$RUNTIME/home"
+# These tests start in an existing workspace, past the two first-run dialogs.
+touch "$RUNTIME/home/onboarding-seen" "$RUNTIME/home/tour-seen"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

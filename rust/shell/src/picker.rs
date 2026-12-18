@@ -389,6 +389,11 @@ pub fn select_row(s: &mut ShellState, row: &PickerModelRow) {
     if !row.selectable {
         return;
     }
+    if s.hub_form.open {
+        s.hub_form.model = Some(row.clone());
+        close_picker(s);
+        return;
+    }
     crate::commit_model_selection_for_instance(
         s,
         &row.provider,
@@ -544,7 +549,7 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
             rune::icon(icon, 14.0).color(ic_color).into()
         } else {
             text(tab.provider.chars().next().unwrap_or('?').to_uppercase().to_string())
-                .font(type_::LABEL)
+                .font(type_::body())
                 .color(ic_color)
                 .into()
         };
@@ -584,7 +589,7 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
                     .shrink()
                     .child(
                         text(tab.name.clone())
-                            .font(type_::UI_SM)
+                            .font(type_::ui_sm())
                             .color(t.foreground)
                             .truncate(),
                     ),
@@ -713,7 +718,9 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
         let idx = row_index + 1;
         let slug = picker_row.slug.clone();
         let name = picker_row.display.clone();
-        let selected = if picker_row.preset_index.is_some() {
+        let selected = if let Some(model) = &s.hub_form.model {
+            model.instance_id == picker_row.instance_id && model.slug == picker_row.slug
+        } else if picker_row.preset_index.is_some() {
             s.model_slug == picker_row.slug
                 && current_provider.as_deref() == Some(picker_row.provider.as_str())
                 && (s.sticky_active_instance_id.is_empty()
@@ -776,7 +783,7 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
                 .shrink()
                 .child(
                     text(name.clone())
-                        .font(type_::BODY)
+                        .font(type_::body())
                         .color(if picker_row.selectable {
                             t.foreground
                         } else {
@@ -791,7 +798,7 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
                     .shrink()
                     .child(
                         text(picker_row.detail.clone())
-                            .font(type_::UI_XS)
+                            .font(type_::ui_xs())
                             .color(t.muted_foreground)
                             .truncate(),
                     ),
@@ -969,7 +976,7 @@ fn trait_row(
                     .min_w(0.0)
                     .child(
                         text(label.to_string())
-                            .font(type_::BODY)
+                            .font(type_::body())
                             .color(foreground)
                             .truncate(),
                     ),
@@ -980,7 +987,7 @@ fn trait_row(
                     .max_w(128.0)
                     .child(
                         text(value_label)
-                            .font(type_::BODY)
+                            .font(type_::body())
                             .color(t.muted_foreground)
                             .truncate(),
                     ),
@@ -1101,6 +1108,9 @@ fn trait_rows(s: &ShellState, t: &Synara) -> El {
 }
 
 fn has_trait_footer(s: &ShellState) -> bool {
+    if s.hub_form.open {
+        return false;
+    }
     !current_effort_levels(s).is_empty()
         || current_supports_thinking_control(s)
         || crate::model_options::current_context_window_selection(s)
@@ -1720,7 +1730,7 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
     if prompt_controlled {
         footer = footer.child(
             text("Remove Ultrathink from the prompt to change effort.")
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(t.muted_foreground)
                 .wrap(),
         );
@@ -1751,7 +1761,7 @@ pub fn picker_panel(s: &ShellState, t: &Synara, k: &Kit) -> El {
                         .color(t.muted_foreground.alpha(0.55)),
                 )
                 .child(
-                    text_input(&s.picker_search, type_::BODY)
+                    text_input(&s.picker_search, type_::body())
                         .key("picker-search-input")
                         .label("Search models")
                         .w_full()
@@ -2070,14 +2080,14 @@ pub fn trait_menu_overlay(s: &ShellState, t: &Synara, k: &Kit) -> El {
             .gap(1.0)
             .child(
                 text(label.clone())
-                    .font(type_::BODY)
+                    .font(type_::body())
                     .color(t.foreground)
                     .truncate(),
             );
         if has_description {
             content = content.child(
                 text(description)
-                    .font(type_::UI_SM)
+                    .font(type_::ui_sm())
                     .color(t.muted_foreground)
                     .wrap(),
             );

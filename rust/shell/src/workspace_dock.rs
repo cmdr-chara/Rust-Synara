@@ -1,7 +1,25 @@
 use crate::{El, Kit, ShellState, col, el, motion, row, state, text, type_};
 use crate::transcript_view::user_bubble_fill;
 
-pub(super) fn dock_panel(s: &ShellState, k: &Kit) -> El {
+pub(super) fn dock_width(s: &ShellState, body_width: f32) -> f32 {
+    if !matches!(s.surface.as_str(), "chat" | "synbot")
+        || (!s.dock_chooser_open && s.dock_panes.is_empty())
+    {
+        return 0.0;
+    }
+    let sidebar = if !s.sidebar_hidden { crate::SIDEBAR_WIDTH } else { 0.0 };
+    let available = (body_width - sidebar - crate::FRAME_INSET).max(0.0);
+    if s.dock_active == "device" {
+        (38.0_f32 * 16.0).min((available - 320.0).max(available * 0.5))
+    } else {
+        (available * 0.5).ceil()
+    }
+}
+
+pub(super) fn dock_panel(s: &ShellState, k: &Kit, dock_w: f32) -> El {
+    if s.dock_panes.is_empty() {
+        return dock_chooser(k, dock_w);
+    }
     // upstream right dock: a tab strip of open panes over the active pane body.
     let (dock_thread, dock_terminal) = s.dock_terminal_key();
     let dock_output = s.terminal_output_for(&dock_thread, &dock_terminal);
@@ -9,8 +27,8 @@ pub(super) fn dock_panel(s: &ShellState, k: &Kit) -> El {
     let mut tabs = row().key("dock-tabs")
         .w_full()
         .px(8.0)
-        .py(5.0)
-        .gap(2.0)
+        .h(crate::HEADER_HEIGHT)
+        .gap(4.0)
         .items_center()
         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base);
     for pane in &s.dock_panes {
@@ -37,7 +55,7 @@ pub(super) fn dock_panel(s: &ShellState, k: &Kit) -> El {
         let mut tab = motion::interactive_row(
             tab_row.child(
                 text(label.to_string())
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(if active { k.c.text_base } else { k.c.text_muted }),
             ),
             k.c.layer_02,
@@ -65,7 +83,7 @@ pub(super) fn dock_panel(s: &ShellState, k: &Kit) -> El {
             .px(6.0)
             .py(3.0)
             .radius(5.0)
-            .child(text("+".to_string()).font(type_::LABEL).color(k.c.text_muted))
+            .child(text("+".to_string()).font(type_::body()).color(k.c.text_muted))
             .on_press(|s: &mut ShellState| {
                 // cycle through panes not yet open, matching upstream add-panel order.
                 for cand in ["terminal", "browser", "mods", "explorer", "sidechat", "device"] {
@@ -99,8 +117,7 @@ pub(super) fn dock_panel(s: &ShellState, k: &Kit) -> El {
                 s.dock_active = s.dock_panes.last().cloned().unwrap_or_default();
             }),
     );
-    let dock_w = if s.dock_active == "device" { 614.0 } else { 440.0 };
-    let dock_bg = if s.ui_dark_theme() { crate::theme::c("#141515") } else { k.c.layer_01 };
+    let dock_bg = crate::theme::of(s.ui_dark_theme()).chrome;
     col().key("dock")
         .w(dock_w)
         .h_full()
@@ -108,6 +125,46 @@ pub(super) fn dock_panel(s: &ShellState, k: &Kit) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .child(tabs)
         .child(dock_pane_body(&s.dock_active, k, dock_terminal_running, dock_output, s, &dock_thread, &dock_terminal))
+        .into()
+}
+
+fn dock_chooser(k: &Kit, width: f32) -> El {
+    use crate::central_icons::*;
+    let mut choices = col().key("dock-choices")
+        .w((width - 32.0).clamp(1.0, 384.0))
+        .gap(6.0);
+    for (pane, icon) in [
+        ("terminal", &rune_theme_opencode::icons::TERMINAL),
+        ("browser", &CI_GLOBE),
+        ("explorer", &rune_theme_opencode::icons::FOLDER),
+        ("sidechat", &CI_CHAT_BUBBLES),
+        ("device", &CI_COMPUTER_USE),
+    ] {
+        let label = dock_pane_label(pane);
+        choices = choices.child(
+            row().key(format!("dock-open-{pane}"))
+                .role("button")
+                .label(format!("Open {label}"))
+                .w_full()
+                .h(40.0)
+                .items_center()
+                .px(16.0)
+                .gap(12.0)
+                .radius(14.0)
+                .fill(k.c.layer_01)
+                .hover_fill(k.c.layer_02)
+                .child(rune::icon(icon, 16.0).color(k.c.text_muted))
+                .child(text(label).font(type_::ui_lg_regular()).color(k.c.text_base))
+                .on_press(move |s: &mut ShellState| toggle_dock_pane(s, pane)),
+        );
+    }
+    col().key("dock")
+        .w(width)
+        .h_full()
+        .fill(k.c.bg_base)
+        .pl(1.0)
+        .center()
+        .child(choices)
         .into()
 }
 
@@ -152,6 +209,7 @@ fn open_latest_sidechat_for_thread(s: &mut ShellState) {
 }
 
 pub(super) fn toggle_dock_pane(s: &mut ShellState, pane: &str) {
+    s.dock_chooser_open = false;
     if let Some(at) = s.dock_panes.iter().position(|open| open == pane) {
         s.dock_panes.remove(at);
         if s.dock_active == pane {
@@ -223,7 +281,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
                 .radius(6.0)
                 .center()
                 .hover_fill(k.c.layer_02)
-                .child(text("‹".to_string()).font(type_::TITLE).color(k.c.text_muted))
+                .child(text("‹".to_string()).font(type_::title()).color(k.c.text_muted))
                 .on_press(|s: &mut ShellState| {
                     s.sidechat_thread_id.clear();
                     s.sidechat_messages.clear();
@@ -234,7 +292,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
         .child(
             el().key("sidechat-title-wrap").grow(1.0).min_w(0.0).child(
                 text(if let Some(active) = &active { active.title.clone() } else { "Side chats".to_string() })
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(k.c.text_base)
                     .truncate(),
             ),
@@ -248,7 +306,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
                 .radius(6.0)
                 .fill(k.c.layer_02)
                 .hover_fill(k.c.layer_03)
-                .child(text(new_label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text(new_label.to_string()).font(type_::body()).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
                     if !s.sidechat_creating {
                         crate::commands::send(crate::commands::ShellCommand::CreateSidechat);
@@ -265,10 +323,10 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
                     .center()
                     .gap(6.0)
                     .py(34.0)
-                    .child(text("No side chats yet").font(type_::TITLE).color(k.c.text_base))
+                    .child(text("No side chats yet").font(type_::title()).color(k.c.text_base))
                     .child(
                         text("Ask quick questions alongside this thread without losing its main conversation.")
-                            .font(type_::LABEL)
+                            .font(type_::body())
                             .color(k.c.text_muted)
                             .wrap()
                             .max_w(300.0),
@@ -282,7 +340,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
                             .radius(8.0)
                             .fill(k.c.layer_02)
                             .hover_fill(k.c.layer_03)
-                            .child(text("Start side chat".to_string()).font(type_::LABEL).color(k.c.text_base))
+                            .child(text("Start side chat".to_string()).font(type_::body()).color(k.c.text_base))
                             .on_press(|_s: &mut ShellState| {
                                 crate::commands::send(crate::commands::ShellCommand::CreateSidechat);
                             }),
@@ -308,10 +366,10 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
                                     .grow(1.0)
                                     .min_w(0.0)
                                     .gap(1.0)
-                                    .child(text(sc.title.clone()).font(type_::LABEL).color(k.c.text_base).truncate())
-                                    .child(text(if sc.preview.is_empty() { "No replies yet".to_string() } else { sc.preview.clone() }).font(type_::MONO_CAPTION).color(k.c.text_muted).truncate()),
+                                    .child(text(sc.title.clone()).font(type_::body()).color(k.c.text_base).truncate())
+                                    .child(text(if sc.preview.is_empty() { "No replies yet".to_string() } else { sc.preview.clone() }).font(type_::mono_caption()).color(k.c.text_muted).truncate()),
                             )
-                            .child(text(status.to_string()).font(type_::MONO_CAPTION).color(if sc.expired { k.c.text_faint } else { crate::theme::c("#0ea5e9") })),
+                            .child(text(status.to_string()).font(type_::mono_caption()).color(if sc.expired { k.c.text_faint } else { crate::theme::c("#0ea5e9") })),
                         k.c.layer_02,
                     )
                     .on_press(move |s: &mut ShellState| {
@@ -338,12 +396,12 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
     let mut messages = col().key("sidechat-messages").w_full().px(10.0).py(10.0).gap(14.0);
     if s.sidechat_loading && s.sidechat_messages.is_empty() {
         messages = messages.child(
-            text("Loading side chat…".to_string()).font(type_::LABEL).color(k.c.text_muted),
+            text("Loading side chat…".to_string()).font(type_::body()).color(k.c.text_muted),
         );
     } else if s.sidechat_messages.is_empty() {
         messages = messages.child(
             text("Ask a quick question about this thread.")
-                .font(type_::LABEL)
+                .font(type_::body())
                 .color(k.c.text_muted)
                 .wrap(),
         );
@@ -362,7 +420,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
                             .radius(if m.body.contains('\n') || m.body.chars().count() > 48 { 16.0 } else { 20.0 })
                             .px(12.0)
                             .py(8.0)
-                            .child(text(m.body.clone()).font(type_::LABEL).color(k.c.text_base).wrap().max_w(310.0)),
+                            .child(text(m.body.clone()).font(type_::body()).color(k.c.text_base).wrap().max_w(310.0)),
                     ),
             );
         } else {
@@ -377,7 +435,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
     if active.as_ref().is_some_and(|a| a.running) {
         messages = messages.child(
             crate::motion::thinking_shimmer(
-                text("Thinking").font(type_::LABEL).color(k.c.text_muted),
+                text("Thinking").font(type_::body()).color(k.c.text_muted),
             ),
         );
     }
@@ -392,7 +450,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
             .child(
                 text("This side chat expired after a period of inactivity.")
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(k.c.text_muted)
                     .wrap(),
             )
@@ -405,7 +463,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
                     .radius(7.0)
                     .fill(k.c.layer_02)
                     .hover_fill(k.c.layer_03)
-                    .child(text("Start a new side chat".to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .child(text("Start a new side chat".to_string()).font(type_::body()).color(k.c.text_base))
                     .on_press(|_s: &mut ShellState| {
                         crate::commands::send(crate::commands::ShellCommand::CreateSidechat);
                     }),
@@ -421,7 +479,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
             .child(
                 rune::auto_grow(
-                    rune::text_input(&s.sidechat_input, type_::BODY)
+                    rune::text_input(&s.sidechat_input, type_::body())
                         .key("sidechat-input")
                         .label("Side chat composer")
                         .w_full()
@@ -489,12 +547,12 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellStat
                     .max_w(300.0)
                     .child(
                         text("Synara Design is part of Synara Alto (Pro)")
-                            .font(type_::TITLE)
+                            .font(type_::title())
                             .color(k.c.text_base),
                     )
                     .child(
                         text("Upgrade to create design pages and visual documents in your workspace.")
-                            .font(type_::LABEL)
+                            .font(type_::body())
                             .color(k.c.text_muted),
                     )
                     .child(el().key("dock-canvas-gap").h(6.0))
@@ -508,7 +566,7 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellStat
                             .fill(crate::theme::c("#f5f5f5"))
                             .child(
                                 text("Upgrade to Alto (Pro)".to_string())
-                                    .font(type_::LABEL)
+                                    .font(type_::body())
                                     .color(crate::theme::c("#0e0e0e")),
                             )
                             .on_press(|s: &mut ShellState| {
@@ -613,7 +671,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                 .py(3.0)
                 .radius(6.0)
                 .hover_fill(k.c.layer_02)
-                .child(text("←").font(type_::LABEL).color(if can_back { k.c.text_base } else { k.c.text_faint }))
+                .child(text("←").font(type_::body()).color(if can_back { k.c.text_base } else { k.c.text_faint }))
                 .on_press(|s: &mut ShellState| {
                     if s.browser_history_idx > 0 {
                         s.browser_history_idx -= 1;
@@ -634,7 +692,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                 .py(3.0)
                 .radius(6.0)
                 .hover_fill(k.c.layer_02)
-                .child(text("→").font(type_::LABEL).color(if can_fwd { k.c.text_base } else { k.c.text_faint }))
+                .child(text("→").font(type_::body()).color(if can_fwd { k.c.text_base } else { k.c.text_faint }))
                 .on_press(|s: &mut ShellState| {
                     if s.browser_history_idx + 1 < s.browser_history.len() {
                         s.browser_history_idx += 1;
@@ -655,7 +713,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                 .py(3.0)
                 .radius(6.0)
                 .hover_fill(k.c.layer_02)
-                .child(text("↻").font(type_::LABEL).color(k.c.text_muted))
+                .child(text("↻").font(type_::body()).color(k.c.text_muted))
                 .on_press(move |s: &mut ShellState| {
                     if !cur_url.is_empty() {
                         s.browser_status = "Loading…".into();
@@ -673,7 +731,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                 .border(1.0, k.c.border_base)
                 .items_center()
                 .child(
-                    rune::text_input(&s.browser_url_input, type_::MONO_CAPTION)
+                    rune::text_input(&s.browser_url_input, type_::mono_caption())
                         .key("dock-browser-url-input")
                         .grow(1.0)
                         .placeholder("http://localhost:3000", k.c.text_faint)
@@ -702,7 +760,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                 .py(3.0)
                 .radius(6.0)
                 .fill(k.c.layer_02)
-                .child(text("↗").font(type_::LABEL).color(k.c.text_base))
+                .child(text("↗").font(type_::body()).color(k.c.text_base))
                 .on_press(move |_s: &mut ShellState| {
                     if !cur_url_open.is_empty() {
                         crate::commands::send(crate::commands::ShellCommand::BrowserOpenNative(cur_url_open.clone()));
@@ -728,7 +786,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                 .border(1.0, crate::theme::c("#0169cc").alpha(0.55))
                 .child(
                     text(active_engine_label)
-                        .font(type_::MONO_CAPTION)
+                        .font(type_::mono_caption())
                         .color(k.c.text_base),
                 ),
         )
@@ -745,7 +803,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                 )
                 .child(
                     text(if cdp_ok { "Obscura headless ready" } else { "WKWebView fallback" })
-                        .font(type_::MONO_CAPTION)
+                        .font(type_::mono_caption())
                         .color(k.c.text_faint),
                 ),
         );
@@ -764,7 +822,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                     .fill(k.c.layer_01)
                     .border(1.0, k.c.border_base)
                     .hover_fill(k.c.layer_02)
-                    .child(text(preset.trim_start_matches("http://")).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .child(text(preset.trim_start_matches("http://")).font(type_::mono_caption()).color(k.c.text_muted))
                     .on_press(move |s: &mut ShellState| {
                         s.browser_current_url = u.clone();
                         s.browser_url_input = rune::TextEdit::new(u.clone());
@@ -786,8 +844,8 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
             .center()
             .gap(8.0)
             .px(18.0)
-            .child(text("Preview local dev servers or URLs").font(type_::LABEL).color(k.c.text_base))
-            .child(text(engine_hint).font(type_::MONO_CAPTION).color(k.c.text_muted).wrap())
+            .child(text("Preview local dev servers or URLs").font(type_::body()).color(k.c.text_base))
+            .child(text(engine_hint).font(type_::mono_caption()).color(k.c.text_muted).wrap())
             .child(presets)
             .into()
     } else {
@@ -852,7 +910,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                     } else {
                         s.browser_preview_text.clone()
                     })
-                    .font(type_::MONO_CAPTION)
+                    .font(type_::mono_caption())
                     .color(k.c.text_muted)
                     .wrap(),
                 )
@@ -875,7 +933,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                             .color(k.c.text_base),
                     )
                     .child(el().key("dock-br-sp").grow(1.0))
-                    .child(text(s.browser_status.clone()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                    .child(text(s.browser_status.clone()).font(type_::mono_caption()).color(k.c.text_faint)),
             )
             .child(viewport)
             .into()
@@ -929,7 +987,7 @@ fn explorer_rows(dir: &std::path::Path, depth: usize, expanded: &[String], k: &K
             )
             .child(
                 el().key(format!("fxl-{path_key}")).shrink().child(
-                    text(name.clone()).font(type_::MONO_CAPTION).color(k.c.text_base).truncate(),
+                    text(name.clone()).font(type_::mono_caption()).color(k.c.text_base).truncate(),
                 ),
             );
         if is_dir {
@@ -1001,7 +1059,7 @@ fn dock_explorer_file(s: &ShellState, k: &Kit) -> El {
         .fill(if save_enabled { k.c.text_base } else { k.c.layer_02 })
         .child(
             text(if s.explorer_file_saving { "Saving…" } else { "Save" }.to_string())
-                .font(type_::LABEL)
+                .font(type_::body())
                 .color(if save_enabled { k.c.bg_base } else { k.c.text_faint }),
         );
     if save_enabled {
@@ -1025,7 +1083,7 @@ fn dock_explorer_file(s: &ShellState, k: &Kit) -> El {
                 .radius(6.0)
                 .center()
                 .hover_fill(k.c.layer_02)
-                .child(text("‹".to_string()).font(type_::TITLE).color(k.c.text_muted))
+                .child(text("‹".to_string()).font(type_::title()).color(k.c.text_muted))
                 .on_press(|s: &mut ShellState| {
                     s.explorer_file_path.clear();
                     s.explorer_file_root.clear();
@@ -1038,7 +1096,7 @@ fn dock_explorer_file(s: &ShellState, k: &Kit) -> El {
         )
         .child(
             el().key("explorer-file-title-wrap").grow(1.0).min_w(0.0).child(
-                text(name).font(type_::LABEL).color(k.c.text_base).truncate(),
+                text(name).font(type_::body()).color(k.c.text_base).truncate(),
             ),
         )
         .child(save);
@@ -1047,10 +1105,10 @@ fn dock_explorer_file(s: &ShellState, k: &Kit) -> El {
         col().key("explorer-file-loading")
             .grow(1.0)
             .center()
-            .child(text("Loading file…".to_string()).font(type_::LABEL).color(k.c.text_muted))
+            .child(text("Loading file…".to_string()).font(type_::body()).color(k.c.text_muted))
             .into()
     } else {
-        let input = rune::text_input(&s.explorer_file_input, type_::MONO_CAPTION)
+        let input = rune::text_input(&s.explorer_file_input, type_::mono_caption())
             .key("explorer-file-input")
             .label("File editor")
             .w_full()
@@ -1069,7 +1127,7 @@ fn dock_explorer_file(s: &ShellState, k: &Kit) -> El {
                     .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
                     .child(
                         text("Large file truncated; saving is disabled.".to_string())
-                            .font(type_::MONO_CAPTION)
+                            .font(type_::mono_caption())
                             .color(k.c.text_muted),
                     )
                     .into()
@@ -1147,7 +1205,7 @@ fn dock_device(s: &ShellState, k: &Kit) -> El {
                     row().key("dock-device-select")
                         .gap(5.0)
                         .items_center()
-                        .child(text("Choose a simulator").font(type_::LABEL).color(k.c.text_muted))
+                        .child(text("Choose a simulator").font(type_::body()).color(k.c.text_muted))
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0).color(k.c.text_muted)),
                 )
                 .child(el().key("dock-device-spacer").grow(1.0))
@@ -1186,8 +1244,8 @@ fn dock_device(s: &ShellState, k: &Kit) -> El {
                                     col().key("dock-device-empty-copy")
                                         .items_center()
                                         .gap(2.0)
-                                        .child(text("Choose a simulator to").font(type_::MONO_CAPTION).color(muted))
-                                        .child(text("start streaming it here.").font(type_::MONO_CAPTION).color(muted)),
+                                        .child(text("Choose a simulator to").font(type_::mono_caption()).color(muted))
+                                        .child(text("start streaming it here.").font(type_::mono_caption()).color(muted)),
                                 ),
                         )
                         .child(
@@ -1221,8 +1279,8 @@ fn dock_empty(kind: &str, title: &str, body: &str, k: &Kit) -> El {
             col().key(format!("dock-empty-{kind}-inner"))
                 .items_center()
                 .gap(5.0)
-                .child(text(title.to_string()).font(type_::TITLE).color(k.c.text_muted))
-                .child(text(body.to_string()).font(type_::LABEL).color(k.c.text_faint)),
+                .child(text(title.to_string()).font(type_::title()).color(k.c.text_muted))
+                .child(text(body.to_string()).font(type_::body()).color(k.c.text_faint)),
         )
         .into()
 }

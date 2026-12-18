@@ -182,7 +182,7 @@ fn local_server_first_url(server: &state::LocalServerRow) -> Option<String> {
     })
 }
 
-fn local_server_address_label(server: &state::LocalServerRow) -> String {
+pub(super) fn local_server_address_label(server: &state::LocalServerRow) -> String {
     let mut ports = server.ports.clone();
     if ports.is_empty() {
         if let Some(port) = server
@@ -466,13 +466,13 @@ pub(super) fn project_run_dialog_overlay(s: &ShellState, k: &Kit) -> El {
             )
             .child(
                 text("Start dev".to_string())
-                    .font(type_::TITLE)
+                    .font(type_::title())
                     .color(k.c.text_base),
             ),
     )
     .child(
         text(project_name)
-            .font(type_::LABEL)
+            .font(type_::body())
             .color(k.c.text_muted),
     )
     .child(
@@ -481,7 +481,7 @@ pub(super) fn project_run_dialog_overlay(s: &ShellState, k: &Kit) -> El {
             .gap(4.0)
             .child(
                 text("Command".to_string())
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(k.c.text_muted),
             )
             .child(
@@ -508,7 +508,7 @@ pub(super) fn project_run_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         card = card.child(
             el().key("project-run-dialog-error").child(
                 text("Enter a command to run.".to_string())
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(destructive)
                     .wrap(),
             ),
@@ -531,7 +531,7 @@ pub(super) fn project_run_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                 )
                 .child(
                     text("Run".to_string())
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(crate::theme::c("#ffffff")),
                 ),
         );
@@ -554,7 +554,7 @@ pub(super) fn project_run_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                     .border(1.0, k.c.border_base)
                     .child(
                         text("Cancel".to_string())
-                            .font(type_::LABEL)
+                            .font(type_::body())
                             .color(k.c.text_base),
                     )
                     .on_press(close_project_run_dialog),
@@ -608,7 +608,7 @@ pub(super) fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .child(rune::icon(icon, 12.0).color(k.c.text_muted))
             .child(
                 text(label.to_string())
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(k.c.text_base),
             )
     }
@@ -626,7 +626,7 @@ pub(super) fn project_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0).color(k.c.text_muted))
             .child(
                 text(label.to_string())
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(k.c.text_base),
             )
             .child(el().key(format!("project-menu-{key}-spacer")).grow(1.0));
@@ -913,6 +913,10 @@ fn open_space_creator_for_project(s: &mut ShellState, project_id: &str) {
 }
 
 pub(super) fn close_space_creator(s: &mut ShellState) {
+    if s.hub_form.saving {
+        return;
+    }
+    s.hub_form = Default::default();
     s.space_creator_project = None;
     s.space_creator_input = TextEdit::default();
     s.space_creator_error.clear();
@@ -935,6 +939,9 @@ fn space_creator_name_error(s: &ShellState, name: &str) -> Option<&'static str> 
 }
 
 fn submit_space_creator(s: &mut ShellState) {
+    if s.hub_form.open {
+        return crate::hubs::submit(s);
+    }
     let Some(project_id) = s.space_creator_project.clone() else {
         return;
     };
@@ -966,7 +973,13 @@ fn submit_space_creator(s: &mut ShellState) {
 }
 
 pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
-    if s.space_creator_project.is_none() {
+    let hub = s.hub_form.open;
+    let (title, description, create) = if hub {
+        ("New hub", "Create a hub for coordinated work across repositories.", "Create hub")
+    } else {
+        ("New space", "Group projects into a focused work context. Projects you add while a space is open land in it.", "Create space")
+    };
+    if !hub && s.space_creator_project.is_none() {
         return el().key("space-creator-none").w(0.0).h(0.0).into();
     }
     let destructive = if s.ui_dark_theme() {
@@ -976,6 +989,7 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
     };
     let mut card = motion::dialog_pop_motion(
         col().key("space-creator-card")
+            .modal(true, close_space_creator)
             .w(400.0)
             .radius(12.0)
             .fill(k.c.layer_01)
@@ -984,10 +998,10 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
             .py(16.0)
             .gap(12.0),
     )
-    .child(text("New space".to_string()).font(type_::TITLE).color(k.c.text_base))
+    .child(text(title).font(type_::title()).color(k.c.text_base))
     .child(
-        text("Group projects into a focused work context. Projects you add while a space is open land in it.".to_string())
-            .font(type_::LABEL)
+        text(description).w(366.0)
+            .font(type_::body())
             .color(k.c.text_muted)
             .wrap(),
     )
@@ -995,7 +1009,7 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
         col().key("space-creator-name-field")
             .w_full()
             .gap(4.0)
-            .child(text("Name".to_string()).font(type_::LABEL).color(k.c.text_muted))
+            .child(text("Name".to_string()).font(type_::body()).color(k.c.text_muted))
             .child(
                 row().key("space-creator-input-row")
                     .w_full()
@@ -1004,23 +1018,28 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
                     .radius(7.0)
                     .border(1.0, k.c.border_base)
                     .child(
-                        rune::text_input(&s.space_creator_input, rune::TextStyle::new(13.0, 400.0))
+                        rune::text_input(&s.space_creator_input, type_::body())
                             .key("space-creator-input")
                             .grow(1.0)
                             .color(k.c.text_base)
                             .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
-                            .placeholder("Work", k.c.text_muted)
+                            .label(if hub { "Hub name" } else { "Space name" })
+                            .disabled(s.hub_form.saving || s.hub_form.attempt.is_some())
+                            .placeholder(if hub { "Hub name" } else { "Work" }, k.c.text_muted)
                             .autofocus()
                             .on_edit(|s: &mut ShellState| &mut s.space_creator_input)
                             .on_submit(|s: &mut ShellState, _tx| submit_space_creator(s)),
                     ),
             ),
     );
+    if hub {
+        card = card.child(crate::hubs::fields(s, k));
+    }
     if !s.space_creator_error.is_empty() {
         card = card.child(
             el().key("space-creator-error").child(
-                text(s.space_creator_error.clone())
-                    .font(type_::LABEL)
+                text(s.space_creator_error.clone()).w(366.0)
+                    .font(type_::body())
                     .color(destructive)
                     .wrap(),
             ),
@@ -1039,20 +1058,21 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
                     .py(6.0)
                     .radius(7.0)
                     .border(1.0, k.c.border_base)
-                    .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .child(text("Cancel".to_string()).font(type_::body()).color(k.c.text_base))
                     .on_press(close_space_creator),
             )
             .child(
                 el().key("space-creator-create")
                     .role("button")
-                    .label("Create space")
+                    .label(create)
+                    .disabled(s.hub_form.saving)
                     .px(12.0)
                     .py(6.0)
                     .radius(7.0)
                     .fill(k.c.text_accent)
                     .child(
-                        text("Create space".to_string())
-                            .font(type_::LABEL)
+                        text(create)
+                            .font(type_::body())
                             .color(crate::theme::c("#ffffff")),
                     )
                     .on_press(|s: &mut ShellState| submit_space_creator(s)),
@@ -1097,7 +1117,7 @@ pub(super) fn archive_project_confirm_overlay(s: &ShellState, k: &Kit, win_w: f3
         )
         .child(
             text(description)
-                .font(type_::LABEL)
+                .font(type_::body())
                 .color(k.c.text_muted)
                 .wrap(),
         )
@@ -1116,7 +1136,7 @@ pub(super) fn archive_project_confirm_overlay(s: &ShellState, k: &Kit, win_w: f3
                         .radius(7.0)
                         .child(
                             text("Cancel".to_string())
-                                .font(type_::LABEL)
+                                .font(type_::body())
                                 .color(k.c.text_base),
                         )
                         .on_press(|s: &mut ShellState| cancel_project_bulk_archive(s)),
@@ -1131,7 +1151,7 @@ pub(super) fn archive_project_confirm_overlay(s: &ShellState, k: &Kit, win_w: f3
                         .fill(k.c.text_accent)
                         .child(
                             text("Confirm".to_string())
-                                .font(type_::LABEL)
+                                .font(type_::body())
                                 .color(crate::theme::c("#ffffff")),
                         )
                         .on_press(|s: &mut ShellState| {

@@ -97,15 +97,15 @@ fn anchor_rect(step: usize) -> Rect {
     let rail_y = |i: f32| 44.0 + 10.0 + i * 42.0;
     match step {
         // newThread: the sidebar row under the 44px header
-        0 => Rect { left: 58.0, top: 88.0, width: 240.0, height: 28.0 },
+        0 => Rect { left: 58.0, top: 91.0, width: 244.0, height: 28.0 },
         // activity: rail button 0 (chat/home)
         1 => Rect { left: 7.5, top: rail_y(0.0), width: 36.0, height: 36.0 },
-        // tasks: rail button 4
+        // Tasks and Code review are in More by default.
         2 => Rect { left: 7.5, top: rail_y(4.0), width: 36.0, height: 36.0 },
         // inbox: rail button 1
         3 => Rect { left: 7.5, top: rail_y(1.0), width: 36.0, height: 36.0 },
-        // pullRequests: rail button 5 (code review)
-        _ => Rect { left: 7.5, top: rail_y(5.0), width: 36.0, height: 36.0 },
+        // More
+        _ => Rect { left: 7.5, top: rail_y(4.0), width: 36.0, height: 36.0 },
     }
 }
 
@@ -179,7 +179,7 @@ fn scene_row(key: &str, lead: El, label: &str, trailing: Option<El>, tinted: Opt
         .child(lead)
         .child(
             el().key(format!("{key}-label")).grow(1.0).child(
-                text(label.to_string()).font(type_::UI_TIMESTAMP).color(k.c.text_base),
+                text(label.to_string()).font(type_::ui_timestamp()).color(k.c.text_base),
             ),
         );
     if let Some(fill) = tinted {
@@ -373,7 +373,7 @@ fn review_preview(k: &Kit, dark: bool) -> El {
                 .py(2.0)
                 .radius(4.0)
                 .fill(success.alpha(0.1))
-                .child(text("+ Add the empty state").font(type_::UI_TIMESTAMP.mono()).color(success)),
+                .child(text("+ Add the empty state").font(type_::ui_timestamp().mono()).color(success)),
         )
         .child(
             row().key("tour-rev-del")
@@ -381,7 +381,7 @@ fn review_preview(k: &Kit, dark: bool) -> El {
                 .py(2.0)
                 .radius(4.0)
                 .fill(destructive.alpha(0.1))
-                .child(text("− Remove the placeholder").font(type_::UI_TIMESTAMP.mono()).color(destructive)),
+                .child(text("− Remove the placeholder").font(type_::ui_timestamp().mono()).color(destructive)),
         )
         .child(
             row().key("tour-rev-agent")
@@ -391,7 +391,7 @@ fn review_preview(k: &Kit, dark: bool) -> El {
                 .child(rune::icon(crate::provider_icons::PI_CLAUDE, 12.0).color(k.c.text_muted))
                 .child(
                     el().key("tour-rev-agent-label").grow(1.0).child(
-                        text("Ask an agent to review").font(type_::UI_TIMESTAMP).color(k.c.text_muted),
+                        text("Ask an agent to review").font(type_::ui_timestamp()).color(k.c.text_muted),
                     ),
                 )
                 .child(rune::icon(&crate::central_icons::CI_CHECK_CIRCLE, 12.0).color(success)),
@@ -561,7 +561,7 @@ pub fn tour_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
                 .items_center()
                 .radius(10.0)
                 .fill(k.c.layer_02)
-                .child(text("Back").font(type_::LABEL_MEDIUM).color(k.c.text_base))
+                .child(text("Back").font(type_::label_medium()).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
                     s.tour_step -= 1;
                 }),
@@ -578,7 +578,7 @@ pub fn tour_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
             .fill(next_bg)
             .child(
                 text(if last { "Done" } else { "Next" })
-                    .font(type_::LABEL_MEDIUM)
+                    .font(type_::label_medium())
                     .color(next_fg),
             )
             .on_press(move |s: &mut ShellState| {
@@ -637,7 +637,7 @@ pub fn tour_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
                     text(desc)
                         .w(card_w - 40.0)
                         .wrap()
-                        .font(type_::BODY)
+                        .font(type_::body())
                         .color(k.c.text_muted),
                 ),
         )

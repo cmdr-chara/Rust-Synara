@@ -103,7 +103,7 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
             .child(
                 el().key(format!("tt-{}", t.id)).min_w(0.0).shrink().child(
                     text(t.title.clone())
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(k.c.text_base)
                         .truncate(),
                 ),
@@ -122,7 +122,7 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
             })
             .child(if t.pinned && !_project.is_empty() {
                 text(format!(" {}", _project))
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(k.c.text_faint)
                     .into()
             } else {
@@ -193,7 +193,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
             .items_center()
             .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 11.0).color(k.c.text_muted))
             .child(
-                text("Void".to_string()).font(type_::LABEL).color(k.c.text_base),
+                text("Void".to_string()).font(type_::body()).color(k.c.text_base),
             ),
     );
     for p in &s.projects {
@@ -209,12 +209,12 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
                 .items_center()
                 .child(
                     el().key(format!("space-proj-ind-{}", p.id)).w(12.0).child(
-                        text("›".to_string()).font(type_::LABEL).color(k.c.text_faint),
+                        text("›".to_string()).font(type_::body()).color(k.c.text_faint),
                     ),
                 )
                 .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 11.0).color(k.c.text_faint))
                 .child(
-                    text(pname).font(type_::LABEL).color(k.c.text_muted),
+                    text(pname).font(type_::body()).color(k.c.text_muted),
                 ),
         );
         // drill-in: threads straight under the project row
@@ -237,7 +237,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
     let mut panel = col().key("sidebar")
         .w_full()
         .h_full();
-    let sidebar_bg = crate::theme::c(if s.ui_dark_theme() { "#151515" } else { "#ffffff" });
+    let sidebar_bg = crate::theme::of(s.ui_dark_theme()).sidebar;
     if !translucent_sidebar_on(s) {
         panel = panel.fill(sidebar_bg);
     }
@@ -256,9 +256,9 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
         )
         .into();
     if translucent_sidebar_on(s) {
-        wrap_vibrant_sidebar("sidebar-vibrant", 240.0, s.ui_dark_theme(), [0.0; 4], panel)
+        wrap_vibrant_sidebar("sidebar-vibrant", crate::SIDEBAR_WIDTH, s.ui_dark_theme(), [0.0; 4], panel)
     } else {
-        el().key("sidebar-wrap").w(240.0).h_full().child(panel)
+        el().key("sidebar-wrap").w(crate::SIDEBAR_WIDTH).h_full().child(panel)
     }
 }
 
@@ -269,7 +269,14 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
     if s.sidebar_mode == "spaces" {
         return spaces_sidebar(s, k);
     }
-    let mut list = col().key("sidebar-list").gap(1.0).px(8.0).py(4.0);
+    let mut list = col().key("sidebar-list")
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec::default())
+        .gap(2.0)
+        .px(6.0)
+        .pt(16.0)
+        .pb(4.0);
     // upstream: "Projects" caption row with sort+add icons, then project rows or
     // the centered muted empty line; then the collapsible "Chats ›" section with
     // a flat thread list.
@@ -299,12 +306,12 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
         row().key("projects-header")
             .w_full()
             .px(8.0)
-            .py(5.0)
+            .h(28.0 * density_scale)
             .gap(4.0)
             .items_center()
             .child(
                 text("Projects")
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(k.c.text_muted),
             )
             .child(el().key("proj-h-spacer").grow(1.0))
@@ -366,11 +373,12 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
         list = list.child(
             row().key("projects-empty")
                 .w_full()
-                .py(10.0)
+                .mt(2.0)
+                .pt(16.0)
                 .justify_center()
                 .child(
                     text("No projects yet")
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(k.c.text_muted),
                 ),
         );
@@ -415,7 +423,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                             )
                             .child(
                                 text(p.name.clone())
-                                    .font(type_::LABEL)
+                                    .font(type_::body())
                                     .color(k.c.text_base),
                             )
                             .on_press(move |s: &mut ShellState| {
@@ -436,7 +444,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                             .hover_fill(k.c.layer_01)
                             .child(
                                 text(if is_pinned_rail { "★" } else { "☆" })
-                                    .font(type_::MONO_CAPTION)
+                                    .font(type_::mono_caption())
                                     .color(if is_pinned_rail { crate::theme::c("#0169cc") } else { k.c.text_faint }),
                             )
                             .on_press(move |s: &mut ShellState| {
@@ -476,7 +484,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                             .hover_fill(k.c.layer_01)
                             .child(
                                 text(">_")
-                                    .font(type_::MONO_CAPTION)
+                                    .font(type_::mono_caption())
                                     .color(k.c.text_faint),
                             )
                             .on_press(move |s: &mut ShellState| {
@@ -555,7 +563,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .py(5.0)
                 .child(
                     text("Pinned")
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(k.c.text_muted),
                 ),
         );
@@ -578,15 +586,16 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
     list = list.child(
         row().key("chats-header")
             .role("button")
-            .label("Chats")
+            .label(if chats_open { "Collapse chats" } else { "Expand chats" })
             .w_full()
             .px(8.0)
-            .py(5.0)
+            .mt(8.0)
+            .h(28.0 * density_scale)
             .gap(4.0)
             .items_center()
             .child(
                 text("Chats")
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(k.c.text_muted),
             )
             .child(
@@ -612,10 +621,11 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                 row().key("chats-empty")
                     .w_full()
                     .px(8.0)
-                    .py(4.0)
+                    .py(8.0)
+                    .justify_center()
                     .child(
                         text("No chats yet")
-                            .font(type_::LABEL)
+                            .font(type_::body())
                             .color(k.c.text_faint),
                     ),
             );
@@ -636,36 +646,36 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
         }));
         }
     }
-    let sidebar_border = crate::theme::c(if s.ui_dark_theme() { "#2a2a2a" } else { "#e0e0e0" });
-    let sidebar_icon_muted = crate::theme::c(if s.ui_dark_theme() { "#6f6f6f" } else { "#71717a" });
-    let sidebar_bg = crate::theme::c(if s.ui_dark_theme() { "#151515" } else { "#ffffff" });
+    let theme = crate::theme::of(s.ui_dark_theme());
+    let sidebar_icon_muted = theme.faint;
     let mut panel = col().key("sidebar")
-        .w(256.0)
+        .w(crate::SIDEBAR_WIDTH)
         .h_full()
-        .corners([10.0, 0.0, 0.0, 0.0])
-        .border(1.0, sidebar_border);
+        .corners([13.0, 0.0, 0.0, 13.0])
+        .border_sides([1.0, 1.0, 0.0, 1.0], k.c.border_base);
     if !translucent_sidebar_on(s) {
-        panel = panel.fill(sidebar_bg);
+        panel = panel.fill(theme.sidebar);
     }
     let panel_el = panel
         .child(
             row().key("sidebar-header")
-                .px(16.0)
-                .pt(14.0)
+                .pl(6.0)
+                .pr(10.0)
+                .pt(6.0)
                 .pb(8.0)
-                .gap(5.0)
+                .gap(6.0)
                 .items_center()
                 .child(
                     row().key("sh-surface-btn")
                         .role("button")
                         .label("Switch sidebar surface")
-                        .gap(5.0)
-                        .px(4.0)
-                        .py(2.0)
-                        .radius(6.0)
+                        .gap(6.0)
+                        .px(10.0)
+                        .h(32.0)
+                        .radius(10.0)
                         .items_center()
                         .hover_fill(k.c.layer_01)
-                        .child(text("Synara").font(display_font(17.0).lh(22.0)).color(if s.ui_dark_theme() { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
+                        .child(text("Synara").font(display_font(17.0).lh(25.5)).color(k.c.text_base))
                         .child(
                             rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0)
                                 .color(sidebar_icon_muted),
@@ -679,48 +689,46 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                     el().key("sh-search-btn")
                         .role("button")
                         .label("Search threads")
-                        .size(22.0, 22.0)
+                        .size(24.0, 24.0)
                         .center()
                         .radius(6.0)
                         .hover_fill(k.c.layer_01)
                         .child(
-                            rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 14.0)
+                            rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 15.0)
                                 .color(if s.sidebar_palette_open { k.c.text_base } else { sidebar_icon_muted }),
                         )
                         .on_press(|s: &mut ShellState| {
                             open_sidebar_palette(s);
                         }),
                 )
-                .child(el().key("sh-gap").w(8.0))
                 .child(
                     el().key("sh-inbox-btn")
                         .role("button")
-                        .label("Inbox")
-                        .size(22.0, 22.0)
+                        .label("Open inbox from sidebar")
+                        .size(24.0, 24.0)
                         .center()
                         .radius(6.0)
                         .child(
                             rune::icon(&crate::central_icons::CI_NOTES, 15.0)
                                 .color(sidebar_icon_muted),
                         )
-                        .on_press(|s: &mut ShellState| {
-                            s.surface = "inbox".into();
-                            crate::commands::send(crate::commands::ShellCommand::FetchRecap);
-                        }),
+                        .on_press(|s: &mut ShellState| open_rail_item(s, "inbox")),
                 ),
         )
         .child(
             row().key("new-thread-row")
-                .mx(8.0)
+                .role("button")
+                .label("New thread")
+                .mx(6.0)
                 .h(28.0)
                 .px(8.0)
                 .gap(8.0)
                 .radius(8.0)
                 .items_center()
                 .child(
-                    rune::icon(&crate::central_icons::CI_COMPOSE_PENCIL, 15.0).color(if s.ui_dark_theme() { crate::theme::c("#fcfcfc") } else { k.c.text_base }),
+                    rune::icon(&crate::central_icons::CI_COMPOSE_PENCIL, 15.0).color(k.c.text_base),
                 )
-                .child(text("New thread").font(rune::TextStyle::new(13.5, 400.0).lh(19.0)).color(if s.ui_dark_theme() { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
+                .child(text("New thread").font(type_::body()).color(k.c.text_base))
                 .on_press(|_s: &mut ShellState| {
                     crate::commands::send(crate::commands::ShellCommand::NewThread);
                 }),
@@ -741,7 +749,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                         .color(sidebar_icon_muted),
                 )
                 .child(
-                    rune::text_input(&s.sidebar_search_input, type_::LABEL)
+                    rune::text_input(&s.sidebar_search_input, type_::body())
                         .key("sidebar-search-input")
                         .grow(1.0)
                         .placeholder("Filter threads…", k.c.text_faint)
@@ -753,7 +761,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                         .role("button")
                         .label("Clear search")
                         .px(4.0)
-                        .child(text("\u{00d7}").font(type_::LABEL).color(k.c.text_muted))
+                        .child(text("\u{00d7}").font(type_::body()).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.sidebar_search_input = rune::TextEdit::default();
                         })
@@ -766,49 +774,101 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
         })
         .child(list);
     if translucent_sidebar_on(s) {
-        wrap_vibrant_sidebar("sidebar-vibrant", 256.0, s.ui_dark_theme(), [0.0; 4], panel_el)
+        wrap_vibrant_sidebar("sidebar-vibrant", crate::SIDEBAR_WIDTH, s.ui_dark_theme(), [0.0; 4], panel_el)
     } else {
         panel_el
     }
 }
 
+// Hidden destinations remain available under More and join the rail while active.
+const RAIL_ITEMS: &[(&str, &str, &rune::Icon, bool)] = &[
+    ("chat", "Home", &rail_icons::RAIL_HOME, true),
+    ("inbox", "Inbox", &rail_icons::RAIL_INBOX, true),
+    ("design", "Synara Design", &rail_icons::RAIL_CANVAS, true),
+    ("spaces", "Spaces", &rail_icons::RAIL_SPACES, false),
+    ("tasks", "Tasks", &rail_icons::RAIL_TASKS, false),
+    ("codereview", "Code review", &rail_icons::RAIL_CODEREVIEW, false),
+    ("automations", "Automations", &rail_icons::RAIL_AUTOMATIONS, false),
+    ("hubs", "Hubs", &rail_icons::RAIL_HUBS, false),
+    ("synbot", "Mates", &rail_icons::RAIL_MATES, true),
+    ("more", "More", &rail_icons::RAIL_MORE, true),
+];
+
+pub(super) fn open_rail_item(s: &mut ShellState, surface: &str) {
+    use crate::commands::{send, ShellCommand};
+    s.env_panel_open = false;
+    s.account_popover_open = false;
+    s.help_menu_open = false;
+    s.more_menu_open = surface == "more" && !s.more_menu_open;
+    if surface != "more" {
+        s.compact_rail_open = false;
+    }
+    match surface {
+        "more" => return,
+        "spaces" => {
+            s.sidebar_mode = if s.sidebar_mode == "spaces" { "home".into() } else { "spaces".into() };
+            s.sidebar_hidden = false;
+            s.surface = "chat".into();
+            return;
+        }
+        "tasks" => {
+            s.kanban_project_id = None;
+            send(ShellCommand::FetchTodos);
+        }
+        "inbox" => {
+            send(ShellCommand::FetchRecap);
+            send(ShellCommand::FetchTodos);
+            send(ShellCommand::FetchCodeReview);
+            send(ShellCommand::FetchAutomations);
+        }
+        "synbot" => {
+            send(ShellCommand::FetchRecap);
+            if !crate::mates_intro_seen() && !s.account_state.is_empty() && s.account_state != "signed-out" {
+                s.mates_intro_open = true;
+            }
+        }
+        "automations" => send(ShellCommand::FetchAutomations),
+        "codereview" => send(ShellCommand::FetchCodeReview),
+        _ => {}
+    }
+    s.sidebar_mode = "home".into();
+    s.surface = surface.into();
+}
+
 pub(super) fn rail(s: &ShellState, k: &Kit) -> El {
-    // upstream far-left narrow icon rail (aligned below 36px top chrome bar, seamless #1d1d1d frame)
-    let chrome_bg = crate::theme::c(if s.ui_dark_theme() { "#1d1d1d" } else { "#f7f7f7" });
+    let theme = crate::theme::of(s.ui_dark_theme());
     let pill_bg = crate::theme::c(if s.ui_dark_theme() { "#232323" } else { "#f0f0f0" });
     let mut strip = col().key("rail")
-        .w(51.0)
+        .w(crate::RAIL_WIDTH)
         .h_full()
         .pt(10.0)
         .pb(10.0)
         .gap(6.0)
         .items_center();
     if !translucent_sidebar_on(s) {
-        strip = strip.fill(chrome_bg);
+        strip = strip.fill(theme.chrome);
     }
-    // upstream rail: home, mates, inbox, design, spaces, tasks, code review, automations, hubs, more;
-    // bottom cluster: help, account.
-    let top: [&'static rune::Icon; 10] = [
-        &rail_icons::RAIL_HOME,
-        &rail_icons::RAIL_MATES,
-        &rail_icons::RAIL_INBOX,
-        &rail_icons::RAIL_CANVAS,
-        &rail_icons::RAIL_SPACES,
-        &rail_icons::RAIL_TASKS,
-        &rail_icons::RAIL_CODEREVIEW,
-        &rail_icons::RAIL_AUTOMATIONS,
-        &rail_icons::RAIL_HUBS,
-        &rail_icons::RAIL_MORE,
-    ];
-    let surfaces = ["chat", "synbot", "inbox", "design", "spaces", "tasks", "codereview", "automations", "hubs", "more"];
-    let any_auto_running = s.automations.iter().any(|a| a.status == "running");
-    for (i, ic) in top.iter().enumerate() {
-        let surface = surfaces.get(i).unwrap_or(&"chat").to_string();
-        let active = s.surface == surface;
-        strip = strip.child(
-            el().key(format!("rail-{i}"))
+    let active_surface = if s.surface == "chat" && s.sidebar_mode == "spaces" {
+        "spaces"
+    } else {
+        &s.surface
+    };
+    let mut shortcuts = col().key("rail-shortcuts")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .scroll(rune::ScrollSpec::default());
+    for &(surface, label, icon, visible) in RAIL_ITEMS {
+        let active = active_surface == surface || (surface == "more" && s.more_menu_open);
+        if !visible && !active {
+            continue;
+        }
+        shortcuts = shortcuts.child(
+            el().key(format!("rail-{surface}"))
                 .role("button")
-                .label(if surface == "synbot" { "Mates".to_string() } else { surface.clone() })
+                .label(label)
                 .size(36.0, 36.0)
                 .center()
                 .radius(10.0)
@@ -817,8 +877,8 @@ pub(super) fn rail(s: &ShellState, k: &Kit) -> El {
                 .hover_motion(motion::hover_in(), motion::hover_out())
                 .press_scale(0.95)
                 .press_motion(motion::press_in(), motion::press_out())
-                .child(rune::icon(*ic, 20.0).color(if active { k.c.text_base } else { k.c.text_muted }))
-                .child(if surface == "automations" && any_auto_running {
+                .child(rune::icon(icon, 20.0).color(if active { k.c.text_base } else { theme.faint }))
+                .child(if surface == "automations" && s.automations.iter().any(|a| a.status == "running") {
                     // upstream: coral activity dot only when an automation is actively running
                     el().key("rail-auto-dot")
                         .pin(None, Some(5.0), Some(5.0), None)
@@ -830,43 +890,7 @@ pub(super) fn rail(s: &ShellState, k: &Kit) -> El {
                 } else {
                     el().key("rail-no-dot").w(0.0).h(0.0).into()
                 })
-                .on_press(move |s: &mut ShellState| {
-                    if surface == "spaces" {
-                        // upstream: spaces is a sidebar lens, not a surface — the
-                        // chat surface stays while the sidebar groups by space.
-                        s.sidebar_mode = if s.sidebar_mode == "spaces" { "home".into() } else { "spaces".into() };
-                        s.surface = "chat".into();
-                    } else if surface == "more" {
-                        // upstream: the rail "…" opens a popover menu (studio entry,
-                        // space/project pin toggles, customize) — not a surface.
-                        s.more_menu_open = !s.more_menu_open;
-                    } else {
-                        s.sidebar_mode = "home".into();
-                        s.surface = surface.clone();
-                        if surface == "tasks" {
-                            s.kanban_project_id = None;
-                        }
-                        if surface == "inbox" || surface == "synbot" {
-                            crate::commands::send(crate::commands::ShellCommand::FetchRecap);
-                        }
-                        if surface == "synbot" && !crate::mates_intro_seen() && !s.account_state.is_empty() && s.account_state != "signed-out" {
-                            s.mates_intro_open = true;
-                        }
-                        if surface == "tasks" || surface == "inbox" {
-                            crate::commands::send(crate::commands::ShellCommand::FetchTodos);
-                        }
-                        if surface == "automations" {
-                            crate::commands::send(crate::commands::ShellCommand::FetchAutomations);
-                        }
-                        if surface == "codereview" || surface == "inbox" {
-                            crate::commands::send(crate::commands::ShellCommand::FetchCodeReview);
-                        }
-                        if surface == "inbox" {
-                            crate::commands::send(crate::commands::ShellCommand::FetchAutomations);
-                        }
-                        s.more_menu_open = false;
-                    }
-                }),
+                .on_press(move |s: &mut ShellState| open_rail_item(s, surface)),
         );
     }
     // upstream: items pinned in the "…" menu join the rail (spaces lens or project entries).
@@ -874,7 +898,7 @@ pub(super) fn rail(s: &ShellState, k: &Kit) -> El {
         if let Some(pid) = pin.strip_prefix("project:") {
             let pname = s.projects.iter().find(|p| p.id == pid).map(|p| p.name.clone()).unwrap_or_else(|| pid.to_string());
             let initial = pname.chars().next().unwrap_or('?').to_uppercase().to_string();
-            strip = strip.child(
+            shortcuts = shortcuts.child(
                 el().key(format!("rail-pin-{pid}"))
                     .role("button")
                     .label(pname.clone())
@@ -887,7 +911,7 @@ pub(super) fn rail(s: &ShellState, k: &Kit) -> El {
                             .center()
                             .radius(5.0)
                             .fill(k.c.layer_02)
-                            .child(text(initial).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                            .child(text(initial).font(type_::mono_caption()).color(k.c.text_muted)),
                     )
                     .on_press(move |s: &mut ShellState| {
                         s.surface = "chat".into();
@@ -899,32 +923,83 @@ pub(super) fn rail(s: &ShellState, k: &Kit) -> El {
             // spaces pin keeps the lens entry visible even if the fixed order changes; no-op here.
         }
     }
-    strip = strip.child(el().key("rail-spacer").grow(1.0));
-    let bottom: [&'static rune::Icon; 2] = [
-        &rune_theme_opencode::icons::HELP,
-        &crate::central_icons::CI_USER,
-    ];
-    for (i, ic) in bottom.iter().enumerate() {
+    strip = strip.child(shortcuts);
+    for (id, label, icon) in [
+        ("report", "Report a bug", &crate::central_icons::CI_BUG),
+        ("help", "Help", &crate::central_icons::CI_QUESTION),
+        ("account", "Account", &crate::central_icons::CI_USER),
+    ] {
         strip = strip.child(
-            el().key(format!("rail-bottom-{i}"))
+            el().key(format!("rail-{id}"))
                 .role("button")
+                .label(label)
                 .size(36.0, 36.0)
                 .center()
-                .radius(8.0)
+                .radius(10.0)
+                .hover_fill(pill_bg)
                 .on_press(move |s: &mut ShellState| {
-                    if i == 1 {
-                        s.account_popover_open = !s.account_popover_open;
-                        s.more_menu_open = false;
+                    s.more_menu_open = false;
+                    s.account_popover_open = id == "account" && !s.account_popover_open;
+                    s.help_menu_open = id == "help" && !s.help_menu_open;
+                    if id == "report" {
+                        crate::feedback::open_feedback_dialog(s);
+                        s.feedback_category = Some("bug".into());
                     }
                 })
-                .child(rune::icon(*ic, 15.0).color(k.c.text_faint)),
+                .child(rune::icon(icon, 20.0).color(theme.faint)),
         );
     }
     if translucent_sidebar_on(s) {
-        wrap_vibrant_sidebar("rail-vibrant", 50.0, s.ui_dark_theme(), [0.0; 4], strip)
+        wrap_vibrant_sidebar("rail-vibrant", crate::RAIL_WIDTH, s.ui_dark_theme(), [0.0; 4], strip)
     } else {
         strip
     }
+}
+
+pub(super) fn help_menu(k: &Kit) -> El {
+    let mut panel = col().key("help-menu")
+        .modal(true, |s: &mut ShellState| s.help_menu_open = false)
+        .w(256.0)
+        .px(4.0)
+        .py(4.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base);
+    for (section, label) in [
+        ("releases", "View release history"),
+        ("layout", "Customize sidebar"),
+        ("shortcuts", "Keyboard shortcuts"),
+        ("feedback", "Send feedback"),
+        ("docs", "Docs"),
+    ] {
+        panel = panel.child(
+            row().key(format!("help-{section}"))
+                .role("button")
+                .label(label)
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .hover_fill(k.c.layer_02)
+                .child(text(label).font(type_::body()).color(k.c.text_base))
+                .on_press(move |s: &mut ShellState| {
+                    s.help_menu_open = false;
+                    match section {
+                        "releases" => crate::commands::send(crate::commands::ShellCommand::OpenExternalUrl(
+                            "https://github.com/Emanuele-web04/synara/releases".into(),
+                        )),
+                        "feedback" => crate::feedback::open_feedback_dialog(s),
+                        "docs" => crate::commands::send(crate::commands::ShellCommand::OpenExternalUrl(
+                            "https://trysynara.com/docs".into(),
+                        )),
+                        _ => {
+                            open_settings_surface(s);
+                            s.settings_section = section.into();
+                        }
+                    }
+                }),
+        );
+    }
+    rune_kit::popover::anchored(k, panel, "rail-help", rune_kit::Placement::RightStart, 4.0)
 }
 
 pub(super) fn account_popover(s: &ShellState, k: &Kit) -> El {
@@ -939,12 +1014,12 @@ pub(super) fn account_popover(s: &ShellState, k: &Kit) -> El {
             .border(1.0, k.c.border_base)
             .child(
                 col().key("account-popover-head").px(14.0).pt(14.0).pb(10.0).gap(4.0)
-                    .child(text("You're in local mode".to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .child(text("You're in local mode".to_string()).font(type_::body()).color(k.c.text_base))
                     .child(
                         text("Sign in to sync your profile and workspace across devices.".to_string())
                             .w(250.0)
                             .wrap()
-                            .font(type_::MONO_CAPTION)
+                            .font(type_::mono_caption())
                             .color(k.c.text_muted),
                     )
                     .child(
@@ -952,7 +1027,7 @@ pub(super) fn account_popover(s: &ShellState, k: &Kit) -> El {
                             .fill(k.c.text_base)
                             .press_scale(0.98)
                             .press_motion(motion::press_in(), motion::press_out())
-                            .child(text("Sign in".to_string()).font(type_::LABEL).color(k.c.bg_base))
+                            .child(text("Sign in".to_string()).font(type_::body()).color(k.c.bg_base))
                             .on_press(|s: &mut ShellState| {
                                 s.account_popover_open = false;
                                 crate::commands::send(crate::commands::ShellCommand::SignInSso("google".to_string()));
@@ -967,7 +1042,7 @@ pub(super) fn account_popover(s: &ShellState, k: &Kit) -> El {
                         .label(if offer_alto { "Upgrade to Alto" } else { "Usage" })
                         .w_full().px(14.0).py(9.0).gap(8.0).items_center()
                         .child(rune::icon(if offer_alto { &crate::central_icons::CI_ARROW_UP_CIRCLE } else { &crate::central_icons::CI_GAUGE }, 13.0).color(k.c.text_muted))
-                        .child(text(if offer_alto { "Upgrade to Alto" } else { "Usage" }.to_string()).font(type_::LABEL).color(k.c.text_base)),
+                        .child(text(if offer_alto { "Upgrade to Alto" } else { "Usage" }.to_string()).font(type_::body()).color(k.c.text_base)),
                     k.c.layer_02,
                 )
                 .on_press(|s: &mut ShellState| {
@@ -984,15 +1059,15 @@ pub(super) fn account_popover(s: &ShellState, k: &Kit) -> El {
                 motion::interactive_row(
                     row().key("account-settings-row").role("button").label("Settings").w_full().px(14.0).py(9.0).gap(8.0).items_center()
                         .child(rune::icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 13.0).color(k.c.text_muted))
-                        .child(text("Settings".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text("Settings".to_string()).font(type_::body()).color(k.c.text_base))
                         .child(el().key("account-settings-spacer").grow(1.0))
-                        .child(text(platform_shortcut_label("\u{2318},", "Ctrl+,").to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                        .child(text(platform_shortcut_label("\u{2318},", "Ctrl+,").to_string()).font(type_::mono_caption()).color(k.c.text_faint)),
                     k.c.layer_02,
                 )
                 .on_press(|s: &mut ShellState| open_settings_surface(s)),
             ),
     );
-    rune_kit::popover::anchored(k, panel, "rail-bottom-1", rune_kit::Placement::TopStart, 6.0)
+    rune_kit::popover::anchored(k, panel, "rail-account", rune_kit::Placement::TopStart, 6.0)
 }
 
 pub(super) fn translucent_sidebar_on(s: &ShellState) -> bool {
@@ -1008,9 +1083,11 @@ pub(super) fn translucent_sidebar_on(s: &ShellState) -> bool {
 /// `.fill(...)`, so the tint must sit on a child overlay).
 pub(super) fn wrap_vibrant_sidebar(key: &str, w: f32, dark: bool, corners: [f32; 4], inner: El) -> El {
     let tint = if dark {
-        crate::theme::c("#0a0b0b").alpha(0.86)
+        crate::theme::c("#171716").alpha(0.92)
     } else {
-        crate::theme::c("#ffffff").alpha(0.92)
+        let theme = crate::theme::light();
+        let base = if w == crate::SIDEBAR_WIDTH { theme.sidebar } else { theme.chrome };
+        base.alpha(0.92)
     };
     el().key(key.to_string())
         .w(w)
@@ -1051,7 +1128,7 @@ pub(super) fn sidebar_surface_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     .child(text(desc.to_string()).font(rune::TextStyle::new(11.5, 400.0)).color(k.c.text_muted)),
             )
             .child(if active {
-                text("\u{2713}".to_string()).font(type_::LABEL).color(k.c.text_base)
+                text("\u{2713}".to_string()).font(type_::body()).color(k.c.text_base)
             } else {
                 el().key(format!("{key}-chk-empty")).w(10.0)
             })
@@ -1108,6 +1185,7 @@ pub(super) fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
     }
     let mut panel = motion::popover_motion(
         col().key("more-menu")
+            .modal(true, |s: &mut ShellState| s.more_menu_open = false)
             .w(256.0)
             .py(6.0)
             .gap(2.0)
@@ -1124,7 +1202,7 @@ pub(super) fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .py(5.0)
                 .radius(6.0)
                 .hover_fill(k.c.layer_02)
-                .child(text("Plugins & Skills".to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text("Plugins & Skills".to_string()).font(type_::body()).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
                     s.more_menu_open = false;
                     s.sidebar_mode = "home".into();
@@ -1133,30 +1211,30 @@ pub(super) fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     crate::commands::send(crate::commands::ShellCommand::FetchPluginLibrary);
                 }),
         )
-        .child(
-            row().key("more-hubs")
+        .children(RAIL_ITEMS.iter().filter(|item| !item.3).map(|&(surface, label, icon, _)| {
+            row().key(format!("more-{surface}"))
                 .role("button")
+                .label(label)
                 .w_full()
                 .px(10.0)
                 .py(5.0)
+                .gap(8.0)
+                .items_center()
                 .radius(6.0)
                 .hover_fill(k.c.layer_02)
-                .child(text("Hubs".to_string()).font(type_::LABEL).color(k.c.text_base))
-                .on_press(|s: &mut ShellState| {
-                    s.more_menu_open = false;
-                    s.sidebar_mode = "home".into();
-                    s.surface = "hubs".into();
-                }),
-        )
+                .child(rune::icon(icon, 14.0).color(k.c.text_muted))
+                .child(text(label).font(type_::body()).color(k.c.text_base))
+                .on_press(move |s: &mut ShellState| open_rail_item(s, surface))
+        }).collect::<Vec<El>>())
         .child(el().key("more-sep-1").h(1.0).w_full().fill(k.c.border_base))
         .child(
             el().key("more-spaces-label").px(10.0).py(3.0).child(
-                text("Spaces in the rail").font(type_::MONO_CAPTION).color(k.c.text_faint),
+                text("Spaces in the rail").font(type_::mono_caption()).color(k.c.text_faint),
             ),
         )
         .children(if s.spaces.is_empty() {
             vec![el().key("more-no-spaces").px(10.0).py(3.0).child(
-                text("No spaces yet").font(type_::LABEL).color(k.c.text_faint),
+                text("No spaces yet").font(type_::body()).color(k.c.text_faint),
             ).into()]
         } else {
             s.spaces.iter().map(|(sid, sname)| {
@@ -1167,7 +1245,7 @@ pub(super) fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     .px(10.0)
                     .py(5.0)
                     .radius(6.0)
-                    .child(text(sname.clone()).font(type_::LABEL).color(k.c.text_base))
+                    .child(text(sname.clone()).font(type_::body()).color(k.c.text_base))
                     .on_press(move |s: &mut ShellState| {
                         if let Some(pos) = s.rail_pins.iter().position(|x| *x == key) {
                             s.rail_pins.remove(pos);
@@ -1181,13 +1259,13 @@ pub(super) fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
         .child(el().key("more-sep-2").h(1.0).w_full().fill(k.c.border_base))
         .child(
             el().key("more-projects-label").px(10.0).py(3.0).child(
-                text("Projects in the rail").font(type_::MONO_CAPTION).color(k.c.text_faint),
+                text("Projects in the rail").font(type_::mono_caption()).color(k.c.text_faint),
             ),
         );
     if s.projects.is_empty() {
         panel = panel.child(
             el().key("more-no-projects").px(10.0).py(3.0).child(
-                text("No projects yet").font(type_::LABEL).color(k.c.text_faint),
+                text("No projects yet").font(type_::body()).color(k.c.text_faint),
             ),
         );
     }
@@ -1202,7 +1280,7 @@ pub(super) fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .py(5.0)
                 .radius(6.0)
                 .items_center()
-                .child(text(label).font(type_::LABEL).color(k.c.text_base))
+                .child(text(label).font(type_::body()).color(k.c.text_base))
                 .on_press(move |s: &mut ShellState| {
                     if let Some(pos) = s.rail_pins.iter().position(|x| *x == key) {
                         s.rail_pins.remove(pos);
@@ -1221,15 +1299,17 @@ pub(super) fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .px(10.0)
                 .py(5.0)
                 .radius(6.0)
-                .child(text("Customize…".to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text("Customize…".to_string()).font(type_::body()).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
                     s.more_menu_open = false;
+                    open_settings_surface(s);
+                    s.settings_section = "layout".into();
                 }),
         );
     rune_kit::popover::anchored(
         k,
         panel,
-        "rail-8",
+        "rail-more",
         rune_kit::Placement::RightStart,
         4.0,
     )
@@ -1267,11 +1347,11 @@ pub(super) fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .gap(8.0)
                 .items_center()
                 .child(rune::icon(icon, 13.0).color(k.c.text_muted))
-                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base)),
+                .child(text(label.to_string()).font(type_::body()).color(k.c.text_base)),
             k.c.layer_02,
         )
             .child(el().key(format!("extras-spacer-{key}")).grow(1.0))
-            .child(text(trailing.to_string()).font(type_::LABEL).color(k.c.text_muted))
+            .child(text(trailing.to_string()).font(type_::body()).color(k.c.text_muted))
     }
     if s.extras_view == "windows" {
         panel = panel.child(
@@ -1296,7 +1376,7 @@ pub(super) fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 text("Click the window you want to capture; it is attached to the composer.".to_string())
                     .w(200.0)
                     .wrap()
-                    .font(type_::MONO_CAPTION)
+                    .font(type_::mono_caption())
                     .color(k.c.text_faint),
             ),
         );
@@ -1319,12 +1399,12 @@ pub(super) fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .gap(8.0)
             .items_center()
             .child(rune::icon(icon, 13.0).color(k.c.text_muted))
-            .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+            .child(text(label.to_string()).font(type_::body()).color(k.c.text_base))
             .child(el().key(format!("extras-hint-sp-{key}")).grow(1.0))
-            .child(text(hint.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
+            .child(text(hint.to_string()).font(type_::mono_caption()).color(k.c.text_faint))
     }
     panel = panel.child(
-        text("Add".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
+        text("Add".to_string()).font(type_::mono_caption()).color(k.c.text_faint),
     );
     panel = panel.child(
         menu_hint_row("paste-img", &rune_theme_opencode::icons::FILE_DOCUMENT, "Paste image", platform_shortcut_label("⌘V", "Ctrl+V"), k)
@@ -1408,7 +1488,7 @@ pub(super) fn rename_overlay(s: &ShellState, k: &Kit) -> El {
             .gap(12.0),
     )
         .child(
-            text("Rename thread".to_string()).font(type_::TITLE).color(k.c.text_base),
+            text("Rename thread".to_string()).font(type_::title()).color(k.c.text_base),
         )
         .child(
             row().key("rename-input-row")
@@ -1454,7 +1534,7 @@ pub(super) fn rename_overlay(s: &ShellState, k: &Kit) -> El {
                         .py(6.0)
                         .radius(7.0)
                         .border(1.0, k.c.border_base)
-                        .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text("Cancel".to_string()).font(type_::body()).color(k.c.text_base))
                         .on_press(|s: &mut ShellState| {
                             s.rename_thread = None;
                         }),
@@ -1467,7 +1547,7 @@ pub(super) fn rename_overlay(s: &ShellState, k: &Kit) -> El {
                         .py(6.0)
                         .radius(7.0)
                         .fill(k.c.text_accent)
-                        .child(text("Save".to_string()).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+                        .child(text("Save".to_string()).font(type_::body()).color(crate::theme::c("#ffffff")))
                         .on_press(move |s: &mut ShellState| {
                             let title = s.rename_input.text.clone();
                             if !title.trim().is_empty() {
@@ -1523,7 +1603,7 @@ pub(super) fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .radius(6.0)
             .items_center()
             .child(rune::icon(icon, 12.0).color(if destructive { crate::theme::c("#e5484d") } else { k.c.text_muted }))
-            .child(text(label.to_string()).font(type_::LABEL).color(if destructive { crate::theme::c("#e5484d") } else { k.c.text_base }))
+            .child(text(label.to_string()).font(type_::body()).color(if destructive { crate::theme::c("#e5484d") } else { k.c.text_base }))
     }
     fn tmenu_sep(key: &str, k: &Kit) -> El {
         el().key(format!("tm-sep-{key}")).h(1.0).w_full().my(3.0).fill(k.c.border_base).into()

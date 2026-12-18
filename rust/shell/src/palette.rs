@@ -927,7 +927,7 @@ pub(super) fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
                     .pb(4.0)
                     .child(
                         text(palette_row.group.to_string())
-                            .font(type_::UI_XS)
+                            .font(type_::ui_xs())
                             .color(k.c.text_muted),
                     ),
             );
@@ -949,7 +949,7 @@ pub(super) fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
                 .into()
         } else {
             text(meta)
-                .font(type_::UI_XS)
+                .font(type_::ui_xs())
                 .color(k.c.text_faint)
                 .truncate()
                 .into()
@@ -969,7 +969,7 @@ pub(super) fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
                             .shrink()
                             .child(
                                 text(title.clone())
-                                    .font(type_::LABEL)
+                                    .font(type_::body())
                                     .color(text_color)
                                     .truncate(),
                             ),
@@ -979,7 +979,7 @@ pub(super) fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
             )
             .child(if let Some(snippet) = snippet {
                 text(snippet)
-                    .font(type_::UI_XS)
+                    .font(type_::ui_xs())
                     .color(k.c.text_faint)
                     .truncate()
                     .into()
@@ -1026,7 +1026,7 @@ pub(super) fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
                 .py(10.0)
                 .child(
                     text("No results")
-                        .font(type_::LABEL)
+                        .font(type_::body())
                         .color(k.c.text_muted),
                 ),
         );
@@ -1062,7 +1062,7 @@ pub(super) fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
             .fill(k.c.layer_02)
             .child(
                 text(format!("{label}  {shortcut}"))
-                    .font(type_::UI_XS)
+                    .font(type_::ui_xs())
                     .color(k.c.text_base),
             )
             .on_press(|s: &mut ShellState| submit_sidebar_palette_browse_project(s))

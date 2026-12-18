@@ -563,7 +563,7 @@ pub(super) fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
             .opacity(if disabled { 0.35 } else { 1.0 })
             .fill(if active { k.c.text_base } else { Color::TRANSPARENT })
             .child(rune::icon(plugin_library_provider_icon(provider), 14.0).color(ink))
-            .child(text(label).font(type_::LABEL_MEDIUM).color(ink));
+            .child(text(label).font(type_::label_medium()).color(ink));
         if active {
             pill = pill.shadow(1.0, 2.0, Color::BLACK.alpha(0.05));
         }
@@ -634,7 +634,7 @@ pub(super) fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
         s.skills_search_input.focused
     };
     let search_input = if s.plugins_tab == "plugins" {
-        rune::text_input(&s.plugins_search_input, type_::LABEL)
+        rune::text_input(&s.plugins_search_input, type_::body())
             .key("plugins-search-input")
             .label("Search plugins")
             .placeholder("Search plugins", k.c.text_faint)
@@ -643,7 +643,7 @@ pub(super) fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
             .disabled(!any_enabled_provider)
             .on_edit(|s: &mut ShellState| &mut s.plugins_search_input)
     } else {
-        rune::text_input(&s.skills_search_input, type_::LABEL)
+        rune::text_input(&s.skills_search_input, type_::body())
             .key("skills-search-input")
             .label("Search skills")
             .placeholder("Search skills", k.c.text_faint)

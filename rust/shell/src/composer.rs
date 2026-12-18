@@ -423,7 +423,7 @@ pub(crate) fn composer_home_leading_intrinsic_width(s: &ShellState) -> f32 {
     let label_width = rune::text::measure(
         composer_runtime_mode_label(s),
         &[],
-        type_::LABEL,
+        type_::body(),
         None,
     )
     .0;
@@ -437,7 +437,7 @@ fn measure_text_width(text: &str, style: rune::TextStyle) -> f32 {
 /// Unclipped width of the runtime/access control in the started-thread status row.
 pub(crate) fn composer_status_runtime_intrinsic_width(s: &ShellState) -> f32 {
     // px-6 both sides + 12px shield + two 4px gaps + 10px chevron.
-    42.0 + measure_text_width(composer_runtime_mode_label(s), type_::LABEL)
+    42.0 + measure_text_width(composer_runtime_mode_label(s), type_::body())
 }
 
 /// Unclipped width of the model chip at the current footer tier. Rune has no
@@ -495,21 +495,21 @@ pub(crate) fn composer_model_chip_intrinsic_width(s: &ShellState) -> f32 {
         }
         if footer_plan.show_account_name {
             if let Some(account_name) = summary.account_name.as_deref() {
-                parts.push(measure_text_width(account_name, type_::UI_SM).min(96.0));
+                parts.push(measure_text_width(account_name, type_::ui_sm()).min(96.0));
             }
         }
     } else {
         parts.push(14.0);
     }
-    parts.push(measure_text_width(model_label, type_::UI_SM));
+    parts.push(measure_text_width(model_label, type_::ui_sm()));
     if shows_ultrafast_badge || shows_fast_badge {
         parts.push(14.0);
     }
     if let Some(status_label) = status_label {
-        parts.push(measure_text_width(status_label, type_::UI_SM));
+        parts.push(measure_text_width(status_label, type_::ui_sm()));
     }
     if let Some(context_label) = context_window_label {
-        parts.push(measure_text_width(context_label, type_::UI_SM));
+        parts.push(measure_text_width(context_label, type_::ui_sm()));
     }
     let content_width = parts.iter().sum::<f32>()
         + 6.0 * parts.len().saturating_sub(1) as f32;
@@ -970,7 +970,7 @@ fn note_composer_footer_model_label_width(s: &mut ShellState, rect: [f32; 4]) {
     let full_width = rune::text::measure(
         &composer_model_label_text(s),
         &[],
-        type_::UI_SM,
+        type_::ui_sm(),
         None,
     )
     .0;
@@ -2053,8 +2053,8 @@ fn mentions_popover(s: &ShellState, t: &Synara) -> El {
             } else {
                 Color::TRANSPARENT
             })
-            .child(text("@").font(type_::MONO_CAPTION).color(t.accent_orange))
-            .child(text(label).font(type_::LABEL).color(t.foreground));
+            .child(text("@").font(type_::mono_caption()).color(t.accent_orange))
+            .child(text(label).font(type_::body()).color(t.foreground));
         list = list.child(
             crate::motion::interactive_row(row_el, t.chip_fill).on_press(
                 move |s: &mut ShellState| {
@@ -2224,7 +2224,7 @@ pub fn effort_ladder_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> E
                 } else {
                     el().key(check_key).size(12.0, 12.0)
                 })
-                .child(text(ladder_row.label).font(type_::UI_SM).color(foreground)),
+                .child(text(ladder_row.label).font(type_::ui_sm()).color(foreground)),
         );
     }
     rune_kit::popover::anchored(
@@ -2271,7 +2271,7 @@ pub fn model_chip_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit)
                 .items_center()
                 .child(
                     text("Change model".to_string())
-                        .font(type_::UI_SM)
+                        .font(type_::ui_sm())
                         .color(t.foreground),
                 )
                 .child(
@@ -2317,7 +2317,7 @@ pub fn fast_badge_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit)
         .py(4.0)
         .child(
             text(notice.detail)
-                .font(type_::UI_SM)
+                .font(type_::ui_sm())
                 .color(t.foreground)
                 .w(304.0)
                 .wrap(),
@@ -2426,7 +2426,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
                     .max_w(96.0)
                     .child(
                         text(account_name.clone())
-                            .font(type_::UI_SM)
+                            .font(type_::ui_sm())
                             .color(t.muted_foreground)
                             .truncate(),
                     ),
@@ -2443,7 +2443,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
             tx.live_only();
         });
     let model_label_text = text(model_label)
-        .font(type_::UI_SM)
+        .font(type_::ui_sm())
         .color(t.foreground)
         .truncate();
     label_content = label_content.child(
@@ -2498,7 +2498,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
             el().key("model-chip-status")
                 .child(
                     text(status_label)
-                        .font(type_::UI_SM)
+                        .font(type_::ui_sm())
                         .color(t.muted_foreground),
                 ),
         );
@@ -2508,7 +2508,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
             el().key("model-chip-context")
                 .child(
                     text(context_label)
-                        .font(type_::UI_SM)
+                        .font(type_::ui_sm())
                         .color(t.muted_foreground),
                 ),
         );
@@ -2531,7 +2531,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
                     .center()
                     .child(
                         text("Select effort".to_string())
-                            .font(type_::UI_SM)
+                            .font(type_::ui_sm())
                             .color(t.muted_foreground)
                             .truncate(),
                     ),
@@ -2882,10 +2882,10 @@ fn cache_token_row(key: &str, label: &str, value: Option<f64>, width: f32, t: &S
         .w(width)
         .justify_between()
         .gap(16.0)
-        .child(text(label.to_string()).font(type_::BODY).color(t.muted_foreground))
+        .child(text(label.to_string()).font(type_::body()).color(t.muted_foreground))
         .child(
             text(crate::context_window::format_cache_tokens(value))
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(t.muted_foreground),
         )
 }
@@ -2955,7 +2955,7 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
         .gap(6.0)
         .child(
             text("Context window")
-                .font(rune::TextStyle::new(12.0, 500.0).lh(18.0))
+                .font(type_::mono_caption())
                 .color(t.muted_foreground),
         );
     if status.pending_selected_label.is_some() {
@@ -2964,19 +2964,19 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
                 "Current session: {}",
                 status.active_label.as_deref().unwrap_or("Unknown"),
             ))
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(t.muted_foreground),
         );
     }
     lines = lines.child(
         text(usage_line)
-            .font(rune::TextStyle::new(13.0, 500.0).lh(19.5))
+            .font(type_::label_medium())
             .color(t.foreground),
     );
     if usage.max_tokens.is_some() && !usage.has_reliable_token_ratio() {
         lines = lines.child(
             text(format!("Active context limit {max_label} tokens"))
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(t.muted_foreground),
         );
     }
@@ -2990,7 +2990,7 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
             };
             lines = lines.child(
                 text(format!("Auto-compact target: {target}"))
-                    .font(type_::BODY)
+                    .font(type_::body())
                     .color(t.muted_foreground),
             );
         }
@@ -2998,7 +2998,7 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
     if let Some(pending_label) = status.pending_selected_label.as_ref() {
         lines = lines.child(
             text(format!("Next turn: {pending_label}"))
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(t.muted_foreground),
         );
     }
@@ -3016,14 +3016,14 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
                 "{label}: {} tokens",
                 crate::context_window::format_tokens(Some(total_processed_tokens)),
             ))
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(t.muted_foreground),
         );
     }
     if usage.compacts_automatically {
         lines = lines.child(
             text("Automatically compacts its context when needed.")
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(t.muted_foreground),
         );
     }
@@ -3031,7 +3031,7 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
         lines = lines.child(
             el().key("context-meter-session-cost").child(
                 text(cost_label.clone())
-                    .font(type_::BODY)
+                    .font(type_::body())
                     .color(t.muted_foreground),
             ),
         );
@@ -3053,7 +3053,7 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
         );
         lines = lines.child(
             text(format!("Claude prompt cache: {}", cache_state_label(assessment.state)))
-                .font(rune::TextStyle::new(13.0, 500.0).lh(19.5))
+                .font(type_::label_medium())
                 .color(t.foreground),
         );
         if let Some(cache) = cache {
@@ -3066,13 +3066,13 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
                         "Observed lifetime: {partial}{}",
                         crate::context_window::format_cache_duration(ttl_seconds as u64),
                     ))
-                        .font(type_::BODY)
+                        .font(type_::body())
                         .color(t.muted_foreground),
                 );
             } else {
                 lines = lines.child(
                     text("Cache lifetime is unavailable.")
-                        .font(type_::BODY)
+                        .font(type_::body())
                         .color(t.muted_foreground),
                 );
             }
@@ -3082,7 +3082,7 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
                         "Last response: {} ago",
                         crate::context_window::format_cache_duration(idle_seconds),
                     ))
-                        .font(type_::BODY)
+                        .font(type_::body())
                         .color(t.muted_foreground),
                 );
             }
@@ -3093,7 +3093,7 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
                             "The next request may reprocess about {} tokens.",
                             crate::context_window::format_tokens(Some(context_tokens)),
                         ))
-                            .font(type_::BODY)
+                            .font(type_::body())
                             .color(t.muted_foreground)
                             .w(content_width)
                             .wrap(),
@@ -3127,13 +3127,13 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
         } else {
             lines = lines.child(
                 text("Cache lifetime is unavailable.")
-                    .font(type_::BODY)
+                    .font(type_::body())
                     .color(t.muted_foreground),
             );
         }
         lines = lines.child(
             text("Cache state is estimated. It does not measure your plan's remaining usage.")
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(t.muted_foreground)
                 .w(content_width)
                 .wrap(),
@@ -3176,7 +3176,7 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
                                     .border(1.0, t.input_border)
                                     .child(
                                         text(label)
-                                            .font(type_::UI_SM)
+                                            .font(type_::ui_sm())
                                             .color(t.foreground),
                                     ),
                                 t.button_secondary_hover,
@@ -3199,7 +3199,7 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
                             text(action.disabled_reason.unwrap_or(
                                 "Compaction processes this conversation and consumes usage. Later turns use its summary.",
                             ))
-                                .font(type_::BODY)
+                                .font(type_::body())
                                 .color(t.muted_foreground)
                                 .w(compact_width)
                                 .wrap(),
@@ -3254,7 +3254,7 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
     } else {
         t.muted_foreground
     };
-    let field = text_input(&s.prompt, type_::BODY)
+    let field = text_input(&s.prompt, type_::body())
         .key("prompt")
         .label("Message composer")
         .w_full()
@@ -3293,7 +3293,7 @@ fn started_runtime_mode_chip(s: &ShellState, t: &Synara) -> El {
             .gap(4.0)
             .items_center()
             .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.accent_orange))
-            .child(text(composer_runtime_mode_label(s).to_string()).font(type_::LABEL).color(t.accent_orange))
+            .child(text(composer_runtime_mode_label(s).to_string()).font(type_::body()).color(t.accent_orange))
             .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.accent_orange)),
         t.chip_fill,
     )
@@ -3366,10 +3366,10 @@ fn composer_attachments_row(s: &ShellState, t: &Synara, horizontal_padding: f32)
                         .border(1.0, t.border)
                         .fill(t.chip_fill)
                         .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.muted_foreground))
-                        .child(text(name.clone()).font(type_::LABEL).color(t.foreground))
+                        .child(text(name.clone()).font(type_::body()).color(t.foreground))
                         .child(
                             text("\u{00d7}".to_string())
-                                .font(type_::LABEL)
+                                .font(type_::body())
                                 .color(t.muted_foreground),
                         ),
                     t.button_secondary_hover,
@@ -3482,7 +3482,7 @@ fn home_plus_button(t: &Synara, dark: bool) -> El {
 
 fn home_runtime_mode_chip(s: &ShellState, t: &Synara, icon_only: bool) -> El {
     let runtime_color = if s.ui_dark_theme() {
-        crate::theme::c("#e07b42")
+        crate::theme::c("#fe8549")
     } else {
         t.accent_orange
     };
@@ -3499,7 +3499,7 @@ fn home_runtime_mode_chip(s: &ShellState, t: &Synara, icon_only: bool) -> El {
         chip = chip
             .child(
                 text(composer_runtime_mode_label(s).to_string())
-                .font(type_::LABEL)
+                .font(type_::ui_sm())
                 .color(runtime_color),
             )
             .child(
@@ -3522,16 +3522,16 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // accessibility label, never visible text.
     let density_scale = crate::type_scale::ui_density_scale(s.appearance_density);
     let editor = row().key("composer-editor")
-        .px(14.0 * density_scale)
+        .px(13.0 * density_scale)
         .pt(12.0 * density_scale)
         .pb(6.0 * density_scale)
-        .min_h(74.0 * density_scale)
+        .min_h(60.25 * density_scale)
         .items_start()
         .child(input_editor(s, t, "Do anything in Synara", 2, 8));
 
     let footer_plan = composer_footer_controls_plan(s);
     let relocate_leading = footer_plan.relocate_leading_controls;
-    let footer_padding = 12.0 * density_scale;
+    let footer_padding = 7.0 * density_scale;
     let mut leading = row().key("composer-footer-leading")
         .min_w(0.0)
         .grow(1.0)
@@ -3555,7 +3555,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         .min_w(0.0)
         .px(footer_padding)
         .pt(4.0 * density_scale)
-        .pb(10.0 * density_scale)
+        .pb(7.0 * density_scale)
         .gap(6.0)
         .items_center()
         .child(leading)
@@ -3591,11 +3591,13 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // (h-7 px-2.5 rounded-full hover:bg-button-secondary-hover, primary foreground text).
     let proj_chip = row().key("composer-projchip")
         .w_full()
-        .h(38.0)
+        .h(39.0)
         .px(10.0)
         .gap(4.0)
         .items_center()
-        .child(
+        .child(if pname.is_empty() {
+            el().key("projchip-host-none").w(0.0)
+        } else {
             row().key("projchip-host")
                 .h(CAPSULE_H)
                 .px(10.0)
@@ -3603,9 +3605,9 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .gap(5.0)
                 .items_center()
                 .hover_fill(t.button_secondary_hover)
-                .child(text("This computer").font(type_::LABEL).color(t.foreground))
-                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(t.muted_foreground)),
-        )
+                .child(text("This computer").font(type_::ui_sm()).color(t.foreground))
+                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(t.muted_foreground))
+        })
         .child(
             row().key("projchip-proj")
                 .h(CAPSULE_H)
@@ -3617,10 +3619,14 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 13.0).color(t.muted_foreground))
                 .child(
                     text(if pname.is_empty() { "Work in a project".to_string() } else { pname.clone() })
-                        .font(type_::LABEL)
-                        .color(if pname.is_empty() { t.muted_foreground } else { t.foreground }),
+                        .font(type_::ui_sm())
+                        .color(t.foreground),
                 )
-                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(t.muted_foreground)),
+                .child(if pname.is_empty() {
+                    el().key("projchip-no-chevron").w(0.0)
+                } else {
+                    rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(t.muted_foreground)
+                }),
         )
         .child(if pname.is_empty() {
             el().key("projchip-branch-none").w(0.0).into()
@@ -3632,7 +3638,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .gap(5.0)
                 .items_center()
                 .hover_fill(t.button_secondary_hover)
-                .child(text("Rune").font(type_::MONO_CAPTION).color(t.foreground))
+                .child(text("Rune").font(type_::mono_caption()).color(t.foreground))
                 .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(t.muted_foreground))
                 .into()
         })
@@ -3650,7 +3656,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .items_center()
                 .hover_fill(t.button_secondary_hover)
                 .child(rune::icon(&crate::central_icons::CI_CLOCK, 12.0).color(t.muted_foreground))
-                .child(text(mode_label.to_string()).font(type_::LABEL).color(t.foreground))
+                .child(text(mode_label.to_string()).font(type_::ui_sm()).color(t.foreground))
                 .on_press(|s: &mut ShellState| {
                     s.composer_thread_mode = match s.composer_thread_mode.as_str() {
                         "worktree" => "local".into(),
@@ -3661,7 +3667,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .into()
         });
     let outer_fill = if s.ui_dark_theme() {
-        crate::theme::c("#151515")
+        t.card
     } else {
         t.composer_outer_fill(false)
     };
@@ -3688,8 +3694,6 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     } else {
         el().key("composer-relocated-leading-none").w(0.0).h(0.0).into()
     };
-    // Electron two-layer concentric home composer: outer #151515 shell (radius 20)
-    // holding the project header + inner elevated #171717 editor card (radius 15, inset 5px).
     col().key("composer-column")
         .w_full()
         .child(mentions_popover(s, t))
@@ -3741,7 +3745,8 @@ pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
     row().key("composer-wrap")
         .w_full()
         .px(20.0 * crate::type_scale::ui_density_scale(s.appearance_density))
-        .py(12.0)
+        .pt(0.0)
+        .pb(16.0)
         .center()
         .child(stack)
 }
@@ -3781,19 +3786,19 @@ fn slash_menu_row(
             .fill(active_bg)
             .items_center()
             .child(rune::icon(ic, 12.0).color(t.muted_foreground))
-            .child(text(name).font(type_::LABEL).color(t.foreground))
+            .child(text(name).font(type_::body()).color(t.foreground))
             .child(
                 el().key(format!("slash-cmd-{index}-desc"))
                     .grow(1.0)
                     .min_w(0.0)
                     .child(
                         text(desc)
-                            .font(type_::MONO_CAPTION)
+                            .font(type_::mono_caption())
                             .color(t.muted_foreground)
                             .truncate(),
                     ),
             )
-            .child(text(trailing).font(type_::MONO_CAPTION).color(t.muted_foreground)),
+            .child(text(trailing).font(type_::mono_caption()).color(t.muted_foreground)),
         t.chip_fill,
     )
     .on_press(move |s: &mut ShellState| {
@@ -3845,7 +3850,7 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                 .px(8.0)
                 .pt(3.0)
                 .pb(5.0)
-                .child(text("Built-in").font(type_::MONO_CAPTION).color(t.muted_foreground)),
+                .child(text("Built-in").font(type_::mono_caption()).color(t.muted_foreground)),
         );
         for item in &sections.built_in {
             panel = panel.child(slash_menu_row(
@@ -3874,7 +3879,7 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
             el().key("slash-provider-hdr")
                 .px(8.0)
                 .py(3.0)
-                .child(text("Provider").font(type_::MONO_CAPTION).color(t.muted_foreground.alpha(0.55))),
+                .child(text("Provider").font(type_::mono_caption()).color(t.muted_foreground.alpha(0.55))),
         );
         for item in &sections.provider {
             panel = panel.child(slash_menu_row(
@@ -3903,7 +3908,7 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
             el().key("slash-skills-hdr")
                 .px(8.0)
                 .py(3.0)
-                .child(text("Skills").font(type_::MONO_CAPTION).color(t.muted_foreground.alpha(0.55))),
+                .child(text("Skills").font(type_::mono_caption()).color(t.muted_foreground.alpha(0.55))),
         );
         for item in &sections.skills {
             panel = panel.child(slash_menu_row(

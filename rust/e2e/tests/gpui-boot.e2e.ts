@@ -1,6 +1,6 @@
 import { test } from '@e2e-dev/desktop';
 import { expect } from 'e2e';
-import { killOrphanBackends, waitRail } from './helpers';
+import { killOrphanBackends, openFromMore, waitRail } from './helpers';
 
 test.beforeEach(async ({ app }) => {
   killOrphanBackends();
@@ -13,27 +13,32 @@ test.afterEach(async () => {
 
 test('rail exposes the main navigation', async ({ screen }) => {
   await waitRail(screen);
-  for (const surface of ['Home', 'Inbox', 'Projects', 'Mind', 'Tasks', 'Code review', 'Automations', 'Studio']) {
+  for (const surface of ['Home', 'Inbox', 'Synara Design', 'Mates', 'More']) {
     await expect(screen.getByRole('button', surface), surface).toBeVisible();
   }
 });
 
 test('home shows panels and composer', async ({ screen }) => {
   await waitRail(screen);
-  await expect(screen.getByRole('button', 'Git actions')).toBeVisible();
-  await expect(screen.getByRole('button', 'Environment panel')).toBeVisible();
-  await expect(screen.getByRole('button', 'Changes panel')).toBeVisible();
-  await expect(screen.getByRole('textbox').first()).toBeVisible();
+  await expect(screen.getByRole('button', 'New thread in this workspace')).toBeVisible();
+  await expect(screen.getByRole('button', 'Toggle environment panel')).toBeVisible();
+  await expect(screen.getByRole('button', 'Toggle right sidebar')).toBeVisible();
+  await expect(screen.getByRole('textbox', 'Message composer')).toBeVisible();
 });
 
 test('every rail surface can be opened in sequence', async ({ screen }) => {
   await waitRail(screen);
-  for (const surface of ['Inbox', 'Projects', 'Mind', 'Tasks', 'Code review', 'Automations', 'Studio', 'Home']) {
+  for (const surface of ['Inbox', 'Synara Design', 'Mates', 'Home']) {
     await screen.getByRole('button', surface).tap();
-    await new Promise(r => setTimeout(r, 600));
-    await expect(screen.getByRole('button', surface), `${surface} still in rail after open`).toBeVisible();
+    await expect(screen.getByRole('button', surface)).toBeVisible();
   }
-  await expect(screen.getByRole('button', 'Toggle sidebar')).toBeVisible();
+  for (const surface of ['Spaces', 'Tasks', 'Code review', 'Automations', 'Hubs']) {
+    await openFromMore(screen, surface);
+    await expect(screen.getByRole('button', 'Customize…')).not.toBeVisible();
+    await expect(screen.getByRole('button', surface)).toBeVisible();
+  }
+  await screen.getByRole('button', 'Home').tap();
+  await expect(screen.getByRole('textbox', 'Message composer')).toBeVisible();
 });
 
 test('expand chats reveals the chat list toggle state', async ({ screen }) => {

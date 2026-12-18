@@ -19,7 +19,8 @@ fn review_row_glyph(r: &crate::state::ReviewRow) -> (&'static rune::Icon, rune::
     (&crate::central_icons::CI_BRANCH_SIMPLE, color)
 }
 
-pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
+pub(super) fn codereview_surface(s: &ShellState, k: &Kit, width: f32) -> El {
+    let list_width = (width * 0.32).clamp(256.0, 460.0);
     // upstream code review: left sub-sidebar (search, all/prs/issues tabs, list)
     // + main pane asking to select a PR or issue.
     row().key("codereview")
@@ -28,10 +29,10 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
         .fill(k.c.bg_base)
         .child(
             col().key("cr-sidebar")
-                .w(304.0)
+                .w(list_width)
                 .h_full()
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-                .px(14.0)
+                .px(24.0)
                 .pt(18.0)
                 .pb(10.0)
                 .gap(10.0)
@@ -40,7 +41,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         .items_center()
                         .child(
                             el().key("cr-title").grow(1.0).child(
-                                text("Code review").font(display_font(17.0)).color(k.c.text_base),
+                                text("Code review").font(display_font(17.0).lh(25.5)).color(k.c.text_base),
                             ),
                         )
                         .child(
@@ -88,8 +89,9 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 10.0).color(k.c.text_muted))
                         .child(
                             el().key("cr-search-input-wrap").grow(1.0).child(
-                                rune::text_input(&s.cr_search_input, type_::LABEL)
+                                rune::text_input(&s.cr_search_input, type_::ui_sm())
                                     .key("cr-search-input")
+                                    .label("Search or paste a PR link")
                                     .grow(1.0)
                                     .placeholder("Search or paste a PR link", k.c.text_faint)
                                     .on_edit(|s: &mut ShellState| &mut s.cr_search_input)
@@ -105,7 +107,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                             let pr_count = s.review_items.iter().filter(|r| r.kind == "pullRequest").count();
                             let issue_count = s.review_items.iter().filter(|r| r.kind == "issue").count();
                             let all_count = s.review_items.len();
-                            let mut tabs_row = row().key("cr-kind-tabs-inner").items_center().gap(10.0);
+                            let mut tabs_row = row().key("cr-kind-tabs-inner").items_center().gap(2.0);
                             for (tab, label, count) in [("all", "All", all_count), ("pullRequest", "PRs", pr_count), ("issue", "Issues", issue_count)] {
                                 let active = s.review_kind_tab == tab;
                                 let tname = tab.to_string();
@@ -113,12 +115,12 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                     el().key(format!("cr-kind-{tab}"))
                                         .role("button")
                                         .label(format!("{label}, {count}"))
-                                        .px(7.0)
+                                        .px(5.0)
                                         .py(2.0)
                                         .radius(6.0)
                                         .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
                                         .on_press(move |s: &mut ShellState| { s.review_kind_tab = tname.clone(); })
-                                        .child(text(format!("{label}  {count}")).font(type_::LABEL).color(if active { k.c.text_base } else { k.c.text_muted })),
+                                        .child(text(format!("{label} {count}")).font(type_::ui_sm()).color(if active { k.c.text_base } else { k.c.text_muted })),
                                 );
                             }
                             tabs_row
@@ -146,7 +148,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                 .py(2.0)
                                 .radius(10.0)
                                 .fill(k.c.layer_02)
-                                .child(text(label).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_base))
+                                .child(text(label).font(type_::ui_xs()).color(k.c.text_base))
                                 .child(
                                     el().key("cr-chip-state-x")
                                         .role("button")
@@ -155,7 +157,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .center()
                                         .radius(7.0)
                                         .on_press(|s: &mut ShellState| { s.cr_filter_state = "open".into(); })
-                                        .child(text("×").font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted)),
+                                        .child(text("×").font(type_::ui_xs()).color(k.c.text_muted)),
                                 ),
                         )
                         .child(
@@ -165,7 +167,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                 .px(6.0)
                                 .py(2.0)
                                 .on_press(|s: &mut ShellState| { s.cr_filter_state = "open".into(); })
-                                .child(text("Clear").font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted)),
+                                .child(text("Clear").font(type_::ui_xs()).color(k.c.text_muted)),
                         )
                         .into()
                 })
@@ -173,20 +175,20 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                     col().key("cr-empty")
                         .w_full()
                         .grow(1.0)
-                        .pt(76.0)
+                        .pt(40.0)
                         .items_center()
                         .gap(6.0)
                         .child(
                             text("No projects yet")
-                                .font(rune::TextStyle::new(14.0, 600.0).lh(21.0))
+                                .font(rune::TextStyle::new(20.0, 500.0).lh(28.0))
                                 .color(k.c.text_base),
                         )
                         .child(
                             text("Code review lists pull requests and issues from the GitHub repositories of your projects.")
-                                .w(222.0)
+                                .w(198.0)
                                 .wrap()
                                 .align(rune::Align::Center)
-                                .font(rune::TextStyle::new(13.0, 400.0).lh(17.9))
+                                .font(type_::body())
                                 .color(k.c.text_muted),
                         )
                         .into()
@@ -222,7 +224,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                     if !pinned_rows.is_empty() {
                         list = list.child(
                             el().key("cr-sec-pinned").px(8.0).pt(2.0).pb(2.0).child(
-                                text("Pinned").font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted),
+                                text("Pinned").font(type_::ui_sm()).color(k.c.text_muted),
                             ),
                         );
                     }
@@ -236,7 +238,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                             after_pins = true;
                             list = list.child(
                                 el().key("cr-sec-all").px(8.0).pt(6.0).pb(2.0).child(
-                                    text("All").font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted),
+                                    text("All").font(type_::ui_sm()).color(k.c.text_muted),
                                 ),
                             );
                         }
@@ -272,7 +274,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                     col().key(format!("cr-copy-{}", r.number))
                                         .grow(1.0)
                                         .gap(3.0)
-                                        .child(text(truncate_chars(&r.title, 90)).font(rune::TextStyle::new(13.0, 500.0)).color(k.c.text_base).w_full().wrap())
+                                        .child(text(truncate_chars(&r.title, 90)).font(type_::label_medium()).color(k.c.text_base).w_full().wrap())
                                         .child(
                                             row().key(format!("cr-meta-{}", r.number))
                                                 .gap(6.0)
@@ -286,11 +288,11 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                                         .center()
                                                         .child(text(initials).font(rune::TextStyle::new(8.0, 600.0)).color(k.c.text_muted))
                                                 })
-                                                .child(text(r.author.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted))
-                                                .child(text("·").font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_faint))
-                                                .child(text(crate::commands::relative_time_pub(if s.review_sort == "updated" { &r.updated_iso } else { &r.created_iso })).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted))
+                                                .child(text(r.author.clone()).font(type_::ui_xs()).color(k.c.text_muted))
+                                                .child(text("·").font(type_::ui_xs()).color(k.c.text_faint))
+                                                .child(text(crate::commands::relative_time_pub(if s.review_sort == "updated" { &r.updated_iso } else { &r.created_iso })).font(type_::ui_xs()).color(k.c.text_muted))
                                                 .child(el().key(format!("cr-meta-flex-{}", r.number)).grow(1.0))
-                                                .child(text(format!("#{}", r.number)).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_faint)),
+                                                .child(text(format!("#{}", r.number)).font(type_::ui_xs()).color(k.c.text_faint)),
                                         ),
                                 )
                                 .child({
@@ -320,7 +322,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                 .py(5.0)
                                 .radius(6.0)
                                 .on_press(|s: &mut ShellState| { s.review_rows_shown += 10; })
-                                .child(text("Show more").font(type_::LABEL).color(k.c.text_muted)),
+                                .child(text("Show more").font(type_::body()).color(k.c.text_muted)),
                         );
                     } else if s.review_rows_shown > 10 {
                         list = list.child(
@@ -331,7 +333,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                 .py(5.0)
                                 .radius(6.0)
                                 .on_press(|s: &mut ShellState| { s.review_rows_shown = 10; })
-                                .child(text("Show less").font(type_::LABEL).color(k.c.text_muted)),
+                                .child(text("Show less").font(type_::body()).color(k.c.text_muted)),
                         );
                     }
                     list.into()
@@ -371,13 +373,13 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                             "merged" => crate::theme::c("#6366f1").alpha(0.12),
                                             _ => crate::theme::c("#808080").alpha(0.12),
                                         })
-                                        .child(text(s.review_detail_state.clone()).font(rune::TextStyle::new(13.0, 500.0)).color(match s.review_detail_state.as_str() {
+                                        .child(text(s.review_detail_state.clone()).font(type_::label_medium()).color(match s.review_detail_state.as_str() {
                                             "open" => crate::theme::c("#22c55e"),
                                             "merged" => crate::theme::c("#6366f1"),
                                             _ => k.c.text_muted,
                                         }))
                                 )
-                                .child(text(truncate_chars(&s.review_detail_repo_line, 60)).font(type_::LABEL).color(k.c.text_muted))
+                                .child(text(truncate_chars(&s.review_detail_repo_line, 60)).font(type_::body()).color(k.c.text_muted))
                                 .child(el().key("cr-detail-row1-spacer").grow(1.0))
                                 .child(if s.review_detail_state == "open" || s.review_detail_state == "closed" {
                                     let sel2 = s.review_selected.clone().unwrap_or_default();
@@ -398,7 +400,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                                 }
                                             }
                                         })
-                                        .child(text(label).font(rune::TextStyle::new(12.0, 500.0)).color(k.c.text_base))
+                                        .child(text(label).font(type_::mono_caption()).color(k.c.text_base))
                                         .into()
                                 } else {
                                     el().key("cr-close-none").h(0.0).into()
@@ -429,7 +431,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .on_press(|s: &mut ShellState| {
                                             s.cr_detail_menu_open = !s.cr_detail_menu_open;
                                         })
-                                        .child(text("⋯".to_string()).font(type_::LABEL).color(k.c.text_muted))
+                                        .child(text("⋯".to_string()).font(type_::body()).color(k.c.text_muted))
                                 })
                                 .child(el().key("cr-detail-row1-gap").w(6.0))
                                 .child(if s.review_detail_state == "open" && !s.review_detail_is_draft {
@@ -449,7 +451,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                                 }
                                             }
                                         })
-                                        .child(text("Merge").font(rune::TextStyle::new(12.0, 500.0)).color(if s.ui_dark_theme() { crate::theme::c("#1a1a1a") } else { crate::theme::c("#f0f0f0") }))
+                                        .child(text("Merge").font(type_::mono_caption()).color(if s.ui_dark_theme() { crate::theme::c("#1a1a1a") } else { crate::theme::c("#f0f0f0") }))
                                         .into()
                                 } else {
                                     el().key("cr-merge-none").h(0.0).into()
@@ -466,14 +468,14 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .on_press(|s: &mut ShellState| {
                                             s.cr_merge_menu_open = !s.cr_merge_menu_open;
                                         })
-                                        .child(text("⌄".to_string()).font(rune::TextStyle::new(12.0, 500.0)).color(if s.ui_dark_theme() { crate::theme::c("#1a1a1a") } else { crate::theme::c("#f0f0f0") }))
+                                        .child(text("⌄".to_string()).font(type_::mono_caption()).color(if s.ui_dark_theme() { crate::theme::c("#1a1a1a") } else { crate::theme::c("#f0f0f0") }))
                                         .into()
                                 } else {
                                     el().key("cr-merge-chevron-none").h(0.0).into()
                                 })
                         )
                         .child(text(s.review_detail_title.clone()).font(rune::TextStyle::new(22.0, 600.0)).color(k.c.text_base).w(520.0).wrap())
-                        .child(text(truncate_chars(&format!("{} · {} · {}", s.review_detail_author, s.review_detail_created, s.review_detail_branches), 110)).font(type_::LABEL).color(k.c.text_muted).w(520.0).wrap())
+                        .child(text(truncate_chars(&format!("{} · {} · {}", s.review_detail_author, s.review_detail_created, s.review_detail_branches), 110)).font(type_::body()).color(k.c.text_muted).w(520.0).wrap())
                         .child(if s.review_labels.is_empty() {
                             el().key("cr-labels-empty").h(0.0).into()
                         } else {
@@ -487,7 +489,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .py(2.0)
                                         .radius(4.0)
                                         .border(1.0, k.c.layer_02)
-                                        .child(text(label.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted)),
+                                        .child(text(label.clone()).font(type_::ui_xs()).color(k.c.text_muted)),
                                 );
                             }
                             lr.into()
@@ -526,7 +528,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                                 }
                                             }
                                         })
-                                        .child(text(label.to_string()).font(type_::LABEL).color(if active { k.c.text_base } else { k.c.text_muted })),
+                                        .child(text(label.to_string()).font(type_::body()).color(if active { k.c.text_base } else { k.c.text_muted })),
                                 );
                             }
                             tr
@@ -547,10 +549,10 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                     .gap(6.0)
                                     .pb(8.0)
                                     .child(text("Comments").font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
-                                    .child(text(format!("{}", s.review_comments.len())).font(type_::LABEL).color(k.c.text_muted)),
+                                    .child(text(format!("{}", s.review_comments.len())).font(type_::body()).color(k.c.text_muted)),
                             );
                             if s.review_comments.is_empty() {
-                                cs = cs.child(text("No comments").font(type_::LABEL).color(k.c.text_muted).pb(8.0));
+                                cs = cs.child(text("No comments").font(type_::body()).color(k.c.text_muted).pb(8.0));
                             }
                             for (ci, cm) in s.review_comments.iter().enumerate() {
                                 cs = cs.child(
@@ -562,8 +564,8 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                             row().key(format!("cr-comment-{ci}-meta"))
                                                 .items_center()
                                                 .gap(6.0)
-                                                .child(text(cm.author.clone()).font(rune::TextStyle::new(13.0, 500.0)).color(k.c.text_base))
-                                                .child(text(cm.reltime.clone()).font(type_::LABEL).color(k.c.text_muted)),
+                                                .child(text(cm.author.clone()).font(type_::label_medium()).color(k.c.text_base))
+                                                .child(text(cm.reltime.clone()).font(type_::body()).color(k.c.text_muted)),
                                         )
                                         .child(rune_kit::Markdown::new(cm.body.clone()).build(k)),
                                 );
@@ -582,7 +584,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                             .radius(8.0)
                                             .border(1.0, k.c.border_base)
                                             .child(
-                                                rune::text_input(&s.review_comment_input, type_::LABEL)
+                                                rune::text_input(&s.review_comment_input, type_::body())
                                                     .key("cr-comment-input")
                                                     .grow(1.0)
                                                     .placeholder("Add a comment", k.c.text_muted)
@@ -626,7 +628,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                                     }
                                                 }
                                             })
-                                            .child(text("Comment").font(rune::TextStyle::new(12.0, 500.0)).color(k.c.text_base)),
+                                            .child(text("Comment").font(type_::mono_caption()).color(k.c.text_base)),
                                     ),
                             );
                             cs
@@ -636,14 +638,14 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                             // upstream PullRequestCodeTab: banner when truncated, meta line, split diff
                             let mut dv = col().key("cr-diff").w_full().gap(4.0).pt(8.0);
                             if s.review_diff_state == "loading" || s.review_diff_state == "idle" {
-                                dv = dv.child(text("Loading pull request diff…").font(type_::LABEL).color(k.c.text_muted));
+                                dv = dv.child(text("Loading pull request diff…").font(type_::body()).color(k.c.text_muted));
                             } else if s.review_diff_state == "unavailable" {
-                                dv = dv.child(text("The pull request diff is unavailable.").font(type_::LABEL).color(k.c.text_muted));
+                                dv = dv.child(text("The pull request diff is unavailable.").font(type_::body()).color(k.c.text_muted));
                             } else if s.review_diff.trim().is_empty() {
-                                dv = dv.child(text("This pull request has no file changes.").font(type_::LABEL).color(k.c.text_muted));
+                                dv = dv.child(text("This pull request has no file changes.").font(type_::body()).color(k.c.text_muted));
                             } else {
                                 if s.review_diff_truncated {
-                                    dv = dv.child(text("Diff exceeded 8 MiB and was truncated.").font(type_::LABEL).color(crate::theme::c("#eab308")));
+                                    dv = dv.child(text("Diff exceeded 8 MiB and was truncated.").font(type_::body()).color(crate::theme::c("#eab308")));
                                 }
                                 for (li, line) in s.review_diff.lines().take(4000).enumerate() {
                                     let (color, bold) = if line.starts_with("diff --git") {
@@ -684,8 +686,8 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .items_center()
                                         .gap(8.0)
                                         .child(el().key(format!("cr-tl-{ei}-dot")).w(7.0).h(7.0).radius(4.0).fill(k.c.layer_02).border(1.0, k.c.border_base))
-                                        .child(text(title.clone()).font(type_::LABEL).color(k.c.text_base))
-                                        .child(text(rel.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_faint)),
+                                        .child(text(title.clone()).font(type_::body()).color(k.c.text_base))
+                                        .child(text(rel.clone()).font(type_::ui_xs()).color(k.c.text_faint)),
                                 );
                             }
                             tl.into()
@@ -726,28 +728,28 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                     .items_center()
                                     .gap(6.0)
                                     .child(el().key("cr-aside-merge-dot").w(7.0).h(7.0).radius(4.0).fill(merge_color))
-                                    .child(text(merge_line).font(type_::LABEL).color(k.c.text_base).w(170.0).wrap()),
+                                    .child(text(merge_line).font(type_::body()).color(k.c.text_base).w(170.0).wrap()),
                             );
                             asi = asi.child(sec);
                             let mut sec = col().key("cr-aside-comments").gap(4.0);
                             sec = sec.child(text("Comments").font(rune::TextStyle::new(11.0, 500.0)).color(k.c.text_faint));
                             let n = s.review_comments.len();
-                            sec = sec.child(text(if n == 0 { "No comments".to_string() } else if n == 1 { "1 comment".to_string() } else { format!("{n} comments") }).font(type_::LABEL).color(k.c.text_base));
+                            sec = sec.child(text(if n == 0 { "No comments".to_string() } else if n == 1 { "1 comment".to_string() } else { format!("{n} comments") }).font(type_::body()).color(k.c.text_base));
                             asi = asi.child(sec);
                             let mut sec = col().key("cr-aside-reviews").gap(4.0);
                             sec = sec.child(text("Reviews").font(rune::TextStyle::new(11.0, 500.0)).color(k.c.text_faint));
                             if s.review_detail_reviewers.is_empty() {
-                                sec = sec.child(text("No reviews").font(type_::LABEL).color(k.c.text_base));
+                                sec = sec.child(text("No reviews").font(type_::body()).color(k.c.text_base));
                             } else {
                                 for rv in s.review_detail_reviewers.iter() {
-                                    sec = sec.child(text(rv.clone()).font(type_::LABEL).color(k.c.text_base));
+                                    sec = sec.child(text(rv.clone()).font(type_::body()).color(k.c.text_base));
                                 }
                             }
                             asi = asi.child(sec);
                             let mut sec = col().key("cr-aside-checks").gap(4.0);
                             sec = sec.child(text("Checks").font(rune::TextStyle::new(11.0, 500.0)).color(k.c.text_faint));
                             if s.review_checks.is_empty() {
-                                sec = sec.child(text("No checks").font(type_::LABEL).color(k.c.text_base));
+                                sec = sec.child(text("No checks").font(type_::body()).color(k.c.text_base));
                             }
                             let total_checks = s.review_checks.len();
                             let mut shown = 0usize;
@@ -767,7 +769,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .gap(6.0)
                                         .py(1.0)
                                         .child(el().key(format!("cr-aside-check-{ci3}-dot")).w(6.0).h(6.0).radius(3.0).fill(dot))
-                                        .child(text(truncate_chars(cname, 26)).font(type_::LABEL).color(k.c.text_base)),
+                                        .child(text(truncate_chars(cname, 26)).font(type_::body()).color(k.c.text_base)),
                                 );
                             }
                             if total_checks > 6 {
@@ -778,7 +780,7 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .label(more_label.clone())
                                         .py(2.0)
                                         .on_press(|s: &mut ShellState| { s.review_checks_expanded = !s.review_checks_expanded; })
-                                        .child(text(more_label).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted)),
+                                        .child(text(more_label).font(type_::ui_xs()).color(k.c.text_muted)),
                                 );
                             }
                             asi = asi.child(sec);
@@ -788,14 +790,16 @@ pub(super) fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         .into()
                 } else {
                     col().key("cr-main-inner")
+                        .pt(12.0)
                         .items_center()
                         .gap(6.0)
-                        .child(rune::icon(&rail_icons::RAIL_CODEREVIEW, 20.0).color(k.c.text_faint))
-                        .child(text("Select a pull request or issue").font(rune::TextStyle::new(13.5, 600.0)).color(k.c.text_base))
+                        .child(rune::icon(&rail_icons::RAIL_CODEREVIEW, 24.0).color(k.c.text_faint))
+                        .child(el().key("cr-prompt-gap").h(8.0))
+                        .child(text("Select a pull request or issue").font(type_::ui_lg_regular()).color(k.c.text_base))
                         .child(
                             text("Choose one from the sidebar to review it")
-                                .font(type_::LABEL)
-                                .color(k.c.text_faint),
+                                .font(type_::ui_sm())
+                                .color(k.c.text_muted),
                         )
                         .into()
                 }),
@@ -826,7 +830,7 @@ pub(super) fn cr_merge_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .px(10.0)
                 .py(5.0)
                 .radius(6.0)
-                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text(label.to_string()).font(type_::ui_sm()).color(k.c.text_base))
                 .on_press(move |s: &mut ShellState| {
                     s.cr_merge_menu_open = false;
                     let parts: Vec<&str> = sel.splitn(3, ':').collect();
@@ -872,7 +876,7 @@ pub(super) fn cr_detail_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .px(10.0)
             .py(5.0)
             .radius(6.0)
-            .child(text("Copy link").font(type_::LABEL).color(k.c.text_base))
+            .child(text("Copy link").font(type_::ui_sm()).color(k.c.text_base))
             .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
                 s.cr_detail_menu_open = false;
                 tx.copy(url_copy.clone());
@@ -887,7 +891,7 @@ pub(super) fn cr_detail_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .px(10.0)
             .py(5.0)
             .radius(6.0)
-            .child(text("Open on GitHub").font(type_::LABEL).color(k.c.text_base))
+            .child(text("Open on GitHub").font(type_::ui_sm()).color(k.c.text_base))
             .on_press(move |s: &mut ShellState| {
                 s.cr_detail_menu_open = false;
                 let _ = std::process::Command::new("open").arg(url_open.clone()).spawn();
@@ -904,7 +908,7 @@ pub(super) fn cr_detail_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .px(10.0)
                 .py(5.0)
                 .radius(6.0)
-                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text(label.to_string()).font(type_::ui_sm()).color(k.c.text_base))
                 .on_press(move |s: &mut ShellState| {
                     s.cr_detail_menu_open = false;
                     let parts: Vec<&str> = sel.splitn(3, ':').collect();
@@ -940,7 +944,7 @@ pub(super) fn cr_more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .px(10.0)
                 .py(5.0)
                 .radius(6.0)
-                .child(text("Refresh").font(type_::LABEL).color(k.c.text_base))
+                .child(text("Refresh").font(type_::ui_sm()).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
                     s.cr_more_menu_open = false;
                     crate::commands::send(crate::commands::ShellCommand::FetchCodeReview);
@@ -955,7 +959,7 @@ pub(super) fn cr_more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .px(10.0)
                 .py(5.0)
                 .radius(6.0)
-                .child(text("Clear filters").font(type_::LABEL).color(k.c.text_base))
+                .child(text("Clear filters").font(type_::ui_sm()).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
                     s.cr_filter_state = "open".into();
                     s.cr_more_menu_open = false;
@@ -987,7 +991,7 @@ pub(super) fn cr_filter_menu_overlay(s: &ShellState, k: &Kit) -> El {
         .border(1.0, k.c.border_base)
         .child(
             el().key("cr-filter-label").px(10.0).py(3.0).child(
-                text("Status").font(type_::MONO_CAPTION).color(k.c.text_faint),
+                text("Status").font(type_::mono_caption()).color(k.c.text_faint),
             ),
         );
     for (value, label) in [("open", "Open"), ("closed", "Closed"), ("merged", "Merged")] {
@@ -1004,12 +1008,12 @@ pub(super) fn cr_filter_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .items_center()
                 .child(el().key(format!("cr-filter-spacer-{value}")).w(14.0).child(
                     if active {
-                        text("✓").font(type_::LABEL).color(k.c.text_base)
+                        text("✓").font(type_::ui_sm()).color(k.c.text_base)
                     } else {
-                        text("").font(type_::LABEL).color(k.c.text_base)
+                        text("").font(type_::ui_sm()).color(k.c.text_base)
                     },
                 ))
-                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text(label.to_string()).font(type_::ui_sm()).color(k.c.text_base))
                 .on_press(move |s: &mut ShellState| {
                     s.cr_filter_state = v.clone();
                     s.cr_filter_menu_open = false;
@@ -1027,7 +1031,7 @@ pub(super) fn cr_filter_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     .px(10.0)
                     .py(5.0)
                     .radius(6.0)
-                    .child(text("Clear filters").font(type_::LABEL).color(k.c.text_base))
+                    .child(text("Clear filters").font(type_::ui_sm()).color(k.c.text_base))
                     .on_press(|s: &mut ShellState| {
                         s.cr_filter_state = "open".into();
                         s.cr_filter_menu_open = false;
@@ -1059,7 +1063,7 @@ pub(super) fn cr_sort_menu_overlay(s: &ShellState, k: &Kit) -> El {
         .border(1.0, k.c.border_base)
         .child(
             el().key("cr-sort-label").px(10.0).py(3.0).child(
-                text("Sort by").font(type_::MONO_CAPTION).color(k.c.text_faint),
+                text("Sort by").font(type_::mono_caption()).color(k.c.text_faint),
             ),
         );
     for (value, label) in [("newest", "Newest"), ("updated", "Recently updated")] {
@@ -1076,12 +1080,12 @@ pub(super) fn cr_sort_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .items_center()
                 .child(el().key(format!("cr-sort-spacer-{value}")).w(14.0).child(
                     if active {
-                        text("✓").font(type_::LABEL).color(k.c.text_base)
+                        text("✓").font(type_::ui_sm()).color(k.c.text_base)
                     } else {
-                        text("").font(type_::LABEL).color(k.c.text_base)
+                        text("").font(type_::ui_sm()).color(k.c.text_base)
                     },
                 ))
-                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text(label.to_string()).font(type_::ui_sm()).color(k.c.text_base))
                 .on_press(move |s: &mut ShellState| {
                     s.review_sort = v.clone();
                     s.cr_sort_menu_open = false;

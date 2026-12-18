@@ -6428,8 +6428,8 @@ fn configure_with_principal_and_effects(
         let message_id = welcome_message_id(thread_id);
         let has_message: i64 = conn
             .query_row(
-                "SELECT COUNT(1) FROM projection_messages WHERE message_id = ?1",
-                [message_id.as_str()],
+                "SELECT COUNT(1) FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+                [thread_id.as_str(), message_id.as_str()],
                 |r| r.get(0),
             )
             .map_err(|error| {
@@ -14948,9 +14948,9 @@ mod configure_tests {
                     turn_id TEXT PRIMARY KEY, thread_id TEXT, state TEXT, started_at TEXT,
                     completed_at TEXT, requested_at TEXT
                 );
-                CREATE TABLE projection_messages (
-                    message_id TEXT PRIMARY KEY, role TEXT, text TEXT, created_at TEXT,
-                    updated_at TEXT
+                CREATE TABLE projection_thread_messages (
+                    thread_id TEXT NOT NULL, message_id TEXT NOT NULL, role TEXT, text TEXT,
+                    created_at TEXT, updated_at TEXT, PRIMARY KEY (thread_id, message_id)
                 );
                 CREATE TABLE automation_definitions (
                     automation_id TEXT PRIMARY KEY, project_id TEXT, source_thread_id TEXT,
@@ -15672,9 +15672,9 @@ mod configure_tests {
         fixture
             .conn
             .execute(
-                "INSERT INTO projection_messages (message_id, role, text, created_at, updated_at) \
-                 VALUES (?1, 'assistant', 'existing', '2026-01-01', '2026-01-01')",
-                [welcome_message_id(&thread_id)],
+                "INSERT INTO projection_thread_messages (thread_id, message_id, role, text, created_at, updated_at) \
+                 VALUES (?1, ?2, 'assistant', 'existing', '2026-01-01', '2026-01-01')",
+                [&thread_id, &welcome_message_id(&thread_id)],
             )
             .unwrap();
         fixture.clear_commands();

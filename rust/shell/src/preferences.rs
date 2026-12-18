@@ -91,8 +91,38 @@ pub(super) fn set_backdrop_intensity(s: &mut ShellState, value: f64, persist: bo
     }
 }
 
+#[derive(Default)]
+pub(super) struct ThemeFonts {
+    pub ui: TextEdit,
+    pub code: TextEdit,
+}
+
+// System mode follows the OS while the app is running. Reapply the families
+// only when the effective theme changes or a font preference was edited.
+pub(super) fn sync_theme_fonts(s: &mut ShellState, tx: &mut rune::Tx) {
+    let slot = usize::from(s.ui_dark_theme());
+    if s.applied_font_slot == Some(slot) {
+        return;
+    }
+    let fonts = &s.theme_fonts[slot];
+    let ui = fonts.ui.text.trim();
+    let code = fonts.code.text.trim();
+    let system_ui = s.settings_toggles.get("system-ui-font") == Some(&true);
+    tx.set_font_families(
+        if system_ui || ui.is_empty() { ".AppleSystemUIFont" } else { ui },
+        if code.is_empty() { "ui-monospace" } else { code },
+    );
+    s.applied_font_slot = Some(slot);
+}
+
 pub(super) fn save_appearance_settings(s: &ShellState) {
     let mut object = read_settings_file_object();
+    for (variant, fonts) in ["light", "dark"].into_iter().zip(&s.theme_fonts) {
+        object.insert(format!("{variant}ThemeFonts"), serde_json::json!({
+            "ui": fonts.ui.text.trim(), "code": fonts.code.text.trim(),
+        }));
+    }
+    object.insert("chatFontSizePx".into(), serde_json::json!(s.chat_font_size_px));
     object.insert(
         "uiDensity".to_string(),
         serde_json::json!(["compact", "comfortable", "spacious"][s.appearance_density.min(2)]),
@@ -137,6 +167,19 @@ fn apply_settings_object(s: &mut ShellState, object: &serde_json::Map<String, se
         read_appearance_settings(object);
     s.settings_toggles = default_layout_toggles();
     merge_settings_toggles_from_object(&mut s.settings_toggles, object);
+    for (variant, fonts) in ["light", "dark"].into_iter().zip(&mut s.theme_fonts) {
+        let stored = object.get(&format!("{variant}ThemeFonts"));
+        let field = |key: &str| {
+            TextEdit::new(stored.and_then(|v| v.get(key)).and_then(|v| v.as_str()).unwrap_or_default())
+        };
+        fonts.ui = field("ui");
+        fonts.code = field("code");
+    }
+    s.applied_font_slot = None;
+    s.chat_font_size_px = object.get("chatFontSizePx")
+        .and_then(serde_json::Value::as_f64)
+        .map(|size| crate::type_scale::normalize_size(size.round() as i32))
+        .unwrap_or(crate::type_scale::DEFAULT_SIZE);
     s.appearance_density = density;
     s.appearance_chat_width = chat_width;
     s.appearance_bg_style = backdrop;
@@ -225,6 +268,12 @@ pub(super) fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static st
     }
     if s.appearance_bg_intensity != 100 {
         labels.push("Backdrop intensity");
+    }
+    if s.theme_fonts.iter().any(|fonts| !fonts.ui.text.is_empty() || !fonts.code.text.is_empty()) {
+        labels.push("Theme fonts");
+    }
+    if s.chat_font_size_px != crate::type_scale::DEFAULT_SIZE {
+        labels.push("Base font size");
     }
     if s.appearance_density != 1 {
         labels.push("UI density");
@@ -333,6 +382,9 @@ pub(super) fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static st
 pub(super) fn apply_default_settings_state(s: &mut ShellState) {
     s.theme_mode = "system".to_string();
     s.dark_theme = crate::system_dark_mode();
+    s.chat_font_size_px = crate::type_scale::DEFAULT_SIZE;
+    s.theme_fonts = Default::default();
+    s.applied_font_slot = None;
     s.appearance_density = 1;
     s.appearance_chat_width = 0;
     s.appearance_bg_style = 0;
@@ -350,10 +402,21 @@ pub(super) fn apply_default_settings_state(s: &mut ShellState) {
     s.settings_restore_focus_pending = false;
 }
 
-pub(super) fn restore_default_settings(s: &mut ShellState) {
+pub(super) fn font_smoothing(s: &ShellState) -> rune::FontSmoothing {
+    // WebKit's "antialiased" uses grayscale glyphs without CoreText outline dilation.
+    if cfg!(target_os = "macos") && s.settings_toggles.get("font-smoothing") == Some(&true) {
+        rune::FontSmoothing::Off
+    } else {
+        rune::FontSmoothing::default()
+    }
+}
+
+pub(super) fn restore_default_settings(s: &mut ShellState, tx: &mut rune::Tx) {
     let had_disabled_providers = !s.disabled_providers.is_empty();
     let rollback_disabled_providers = s.disabled_providers.clone();
     apply_default_settings_state(s);
+    tx.set_font_smoothing(font_smoothing(s));
+    tx.set_color_scheme(rune::ColorScheme::System);
     save_theme_mode("system");
     save_appearance_settings(s);
     save_settings_toggles(&s.settings_toggles);
@@ -435,7 +498,7 @@ pub(super) fn default_layout_toggles() -> std::collections::HashMap<String, bool
         ("wt-delete-on-archive", false),
         ("wt-shared-checkout", false),
         ("trail-sound", false),
-        ("system-ui-font", false),
+        ("system-ui-font", true),
         ("font-smoothing", cfg!(target_os = "macos")),
     ] {
         m.insert(k.to_string(), v);

@@ -87,8 +87,8 @@ fn emit_tool_phase_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, ba
                 rune::icon(&rune_theme_opencode::icons::TERMINAL, 14.0).color(k.c.text_muted),
             ),
         )
-        .child(text(summary.clone()).font(type_::LABEL).color(k.c.text_muted))
-        .child(text(chev.to_string()).font(type_::LABEL).color(k.c.text_faint));
+        .child(text(summary.clone()).font(type_::body()).color(k.c.text_muted))
+        .child(text(chev.to_string()).font(type_::body()).color(k.c.text_faint));
     list = list.child(
         el().key(gkey.clone())
             .role("button")
@@ -147,13 +147,13 @@ fn emit_tool_phase_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, ba
             )
             .child(
                 text(path)
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(k.c.text_base)
                     .truncate(),
             );
         if let (Some(a), Some(d)) = (adds, dels) {
-            fr = fr.child(text(format!("+{a}")).font(type_::LABEL).color(crate::theme::c("#00a240")))
-                   .child(text(format!("\u{2212}{d}")).font(type_::LABEL).color(crate::theme::c("#e5534b")));
+            fr = fr.child(text(format!("+{a}")).font(type_::body()).color(crate::theme::c("#00a240")))
+                   .child(text(format!("\u{2212}{d}")).font(type_::body()).color(crate::theme::c("#e5534b")));
         }
         list = list.child(fr);
     }
@@ -182,7 +182,7 @@ fn emit_tool_phase_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, ba
                         .py(2.0)
                         .items_center()
                         .gap(6.0)
-                        .child(text(flabel).font(type_::LABEL).color(k.c.text_faint)),
+                        .child(text(flabel).font(type_::body()).color(k.c.text_faint)),
                 ),
         );
     }
@@ -229,7 +229,7 @@ fn compaction_row(tl: &crate::state::ToolRow, k: &Kit, i: usize) -> El {
         )
         .child(
             text(tl.label.clone())
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(k.c.text_muted)
                 .truncate(),
         )
@@ -302,7 +302,7 @@ fn tool_row_density(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::st
         )
         .child(
             text(label)
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(if failed {
                     crate::theme::c("#e5534b")
                 } else if working {
@@ -315,7 +315,7 @@ fn tool_row_density(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::st
     if working {
         r = r.child(
             text("\u{2026}".to_string())
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(k.c.text_muted),
         );
     }
@@ -324,7 +324,7 @@ fn tool_row_density(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::st
         let open = s.expanded_tool.as_deref() == Some(tl.tool_call_id.as_str());
         r = r.child(
             text(if open { "⌄" } else { "›" }.to_string())
-                .font(type_::LABEL)
+                .font(type_::body())
                 .color(k.c.text_faint),
         );
     }
@@ -360,7 +360,7 @@ fn tool_row_density(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::st
                         .items_center()
                         .child(
                             text("bash".to_string())
-                                .font(type_::LABEL)
+                                .font(type_::body())
                                 .color(k.c.text_faint),
                         )
                         .child(el().w_full())
@@ -387,13 +387,13 @@ fn tool_row_density(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::st
                         .child(
                             row().key(format!("toolout-{i}-cmd"))
                                 .gap(6.0)
-                                .child(text("$".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
-                                .child(text(cmd_line).font(type_::MONO_CAPTION).color(k.c.text_base).wrap()),
+                                .child(text("$".to_string()).font(type_::mono_caption()).color(k.c.text_faint))
+                                .child(text(cmd_line).font(type_::mono_caption()).color(k.c.text_base).wrap()),
                         )
                         .child({
                             let (clean, spans) = ansi_rich(&out, k.c.text_muted);
                             rune::rich(clean, spans)
-                                .font(type_::MONO_CAPTION)
+                                .font(type_::mono_caption())
                                 .color(k.c.text_muted)
                                 .w(560.0)
                                 .wrap()
@@ -535,7 +535,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                         .hover_fill(k.c.layer_02)
                         .child(
                             text(format!("Load earlier messages ({start_idx} hidden)"))
-                                .font(type_::MONO_CAPTION)
+                                .font(type_::mono_caption())
                                 .color(k.c.text_muted),
                         )
                         .on_press(|s: &mut crate::state::ShellState| {
@@ -604,7 +604,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                     // upstream trigger measures 28.5px tall, text-ui 13px muted 49%
                     .h(28.5)
                     .items_center()
-                    .child(text(label_text).font(type_::LABEL).color(k.c.text_muted));
+                    .child(text(label_text).font(type_::body()).color(k.c.text_muted));
                 // the whole work block — trigger plus rows — is one tight container
                 // child; upstream packs these rows without the transcript's 28px gap.
                 let mut blk = col().key(format!("{tkey}-block")).w_full();
@@ -630,7 +630,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
             if let Some(mut blk) = work_block.take() {
                 if is_intermediate && !m.body.trim().is_empty() {
                     // intermediate narration: italic muted, inside the block
-                    let mut ifont = type_::BODY;
+                    let mut ifont = type_::body();
                     ifont.italic = true;
                     blk = blk.child(
                         el().key(format!("msg-{i}-inter"))
@@ -669,7 +669,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 // upstream UserMessageCollapsibleText: collapsed clamp at 12 lines
                 // with a Show more/less toggle under the text.
                 let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
-                let t = text(m.body.clone()).font(type_::BODY).color(k.c.text_base).wrap();
+                let t = text(m.body.clone()).font(type_::body()).color(k.c.text_base).wrap();
                 let t = if !expanded { t.max_lines(12) } else { t };
                 t.max_w(420.0).min_w(0.0)
             })
@@ -691,7 +691,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                         })
                         .child(
                             text(if expanded { "Show less".to_string() } else { "Show more".to_string() })
-                                .font(type_::LABEL)
+                                .font(type_::body())
                                 .color(k.c.text_faint),
                         )
                         .into()
@@ -716,7 +716,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .gap(8.0)
                 .pt(2.0)
                 .items_center()
-                .child(text(utime).font(type_::LABEL).color(k.c.text_faint))
+                .child(text(utime).font(type_::body()).color(k.c.text_faint))
                 .child(
                     el().key(format!("ucopy-{i}"))
                         .role("button")
@@ -819,7 +819,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                         ),
                 )
                 .child(
-                    text(time_label).font(type_::LABEL).color(k.c.text_faint),
+                    text(time_label).font(type_::body()).color(k.c.text_faint),
                 );
             let is_intermediate = m.role == "assistant" && s.messages[i + 1..]
                 .iter()
@@ -851,7 +851,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .child(
                     motion::thinking_shimmer(
                         text("Thinking")
-                            .font(type_::SECTION)
+                            .font(type_::section())
                             .color(k.c.text_muted),
                     ),
                 ),
@@ -860,7 +860,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
     if s.messages.is_empty() && s.selected_thread.is_some() {
         list = list.child(
             text("")
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(k.c.text_faint),
         );
     }

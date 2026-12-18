@@ -26,7 +26,6 @@ const FADE_FROM: f64 = 0.0;
 const FADE: f64 = 0.12;
 const THIN_FROM: f64 = 0.7;
 const THIN_TO: f64 = 0.7;
-const BLUR: f64 = 0.3;
 const SHARPEN: f64 = 1.6;
 const SHARPEN_FROM: f64 = 0.24;
 const SHARPEN_TO: f64 = 0.36;
@@ -96,28 +95,15 @@ fn quiet_factor(x: f64, y: f64, zones: &[QuietZone]) -> f64 {
     QUIET_FLOOR + (1.0 - QUIET_FLOOR) * factor
 }
 
-/// Pre-decoded 8-bit luminance plane of the embedded temple JPEG (0..=255).
-/// By linearity of bilinear interpolation and Gaussian convolution, computing
-/// Rec.709 luminance once on the source image is algebraically identical to
-/// blurring RGB and projecting to luminance afterward, while cutting memory
-/// by 4x vs f32 (360 KB instead of 1.44 MB) and avoiding repeated JPEG decodes.
-fn scene_luminance() -> &'static (usize, usize, Vec<u8>) {
-    static CACHE: OnceLock<(usize, usize, Vec<u8>)> = OnceLock::new();
+/// Keep RGB until after resampling. Canvas rounds each channel to an 8-bit
+/// sample before computing luminance, which affects the dither threshold.
+fn scene_rgb() -> &'static image::RgbImage {
+    static CACHE: OnceLock<image::RgbImage> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let scene_bytes = include_bytes!("../assets/empty-chat-scene.jpg");
-        let scene_img = image::load_from_memory_with_format(scene_bytes, image::ImageFormat::Jpeg)
+        let bytes = include_bytes!("../assets/empty-chat-scene.jpg");
+        image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
             .expect("scene jpeg")
-            .to_rgb8();
-        let (sw, sh) = (scene_img.width() as usize, scene_img.height() as usize);
-        let spx = scene_img.as_raw();
-        let mut lum = Vec::with_capacity(sw * sh);
-        for rgb in spx.chunks_exact(3) {
-            let l = (0.2126 * rgb[0] as f32 + 0.7152 * rgb[1] as f32 + 0.0722 * rgb[2] as f32)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            lum.push(l);
-        }
-        (sw, sh, lum)
+            .to_rgb8()
     })
 }
 
@@ -200,35 +186,18 @@ pub(crate) fn blur_luma(data: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f32
     out
 }
 
-/// Precomputed 4x4 antialiased circle coverage for a dot of radius `dot_r` device px
-/// centered in a 4x4 cell.
+// CSS radial-gradient is evaluated at pixel centers. The 0.4 CSS px fade
+// scales with the device ratio, just like the 2 CSS px cell.
 fn dot_coverage_lut(dot_r: f64, scale: usize) -> Vec<f32> {
-    // upstream paints dots as a vector radial-gradient mask — the browser rasterizes
-    // true area coverage. reproduce with 8x8 supersampling per output pixel (the hard
-    // edge is dotR with a 0.4px antialias ring, nearly binary).
-    let mut lut = vec![0f32; scale * scale];
     let half = scale as f64 / 2.0;
-    const SUB: usize = 8;
-    let r_hard = dot_r;
-    let r_soft = dot_r + 0.4;
-    for oy in 0..scale {
-        for ox in 0..scale {
-            let mut acc = 0f64;
-            for sy in 0..SUB {
-                for sx in 0..SUB {
-                    let px = ox as f64 + (sx as f64 + 0.5) / SUB as f64 - half;
-                    let py = oy as f64 + (sy as f64 + 0.5) / SUB as f64 - half;
-                    let dist = (px * px + py * py).sqrt();
-                    acc += if dist <= r_hard {
-                        1.0
-                    } else if dist >= r_soft {
-                        0.0
-                    } else {
-                        (r_soft - dist) / 0.4
-                    };
-                }
-            }
-            lut[oy * scale + ox] = (acc / (SUB * SUB) as f64) as f32;
+    let fade = 0.4 * half;
+    let mut lut = Vec::with_capacity(scale * scale);
+    for y in 0..scale {
+        for x in 0..scale {
+            let dx = x as f64 + 0.5 - half;
+            let dy = y as f64 + 0.5 - half;
+            let coverage = (dot_r + fade - dx.hypot(dy)) / fade;
+            lut.push(coverage.clamp(0.0, 1.0) as f32);
         }
     }
     lut
@@ -261,13 +230,13 @@ pub fn build_hero_scene_themed(
     dark: bool,
     px_per_cell: usize,
 ) -> HeroScene {
-    let (low, high, max_cov, thin_from, thin_to, blur_sigma, sharpen_amt, thin_right_amt, invert, dot_r) =
+    let (low, high, max_cov, thin_from, thin_to, sharpen_amt, thin_right_amt, invert, dot_r) =
         if dark {
             // upstream SCENE_LEVELS.dark
-            (0.14, 0.90, 0.85, 1.0, 1.0, 0.6, 0.0, 0.0, false, 1.6)
+            (0.14, 0.90, 0.85, 1.0, 1.0, 0.0, 0.0, false, 1.6)
         } else {
             // upstream SCENE_LEVELS.light
-            (LOW, HIGH, MAX, THIN_FROM, THIN_TO, BLUR, SHARPEN, THIN_RIGHT, true, 2.0)
+            (LOW, HIGH, MAX, THIN_FROM, THIN_TO, SHARPEN, THIN_RIGHT, true, 2.0)
         };
     if !pane_w.is_finite() || !pane_h.is_finite() || pane_w <= 0.0 || pane_h <= 0.0 {
         return HeroScene {
@@ -288,7 +257,9 @@ pub fn build_hero_scene_themed(
     let width = cols as f64 * CELL_PX;
     let height = rows as f64 * CELL_PX;
 
-    let &(sw, sh, ref slum) = scene_luminance();
+    let scene = scene_rgb();
+    let (sw, sh) = (scene.width() as usize, scene.height() as usize);
+    let rgb = scene.as_raw();
 
     // cover placement (logical px, then scaled to cells)
     let scene_w = width.max(SCENE_MIN_WIDTH_PX).max(height / SCENE_ASPECT);
@@ -337,13 +308,18 @@ pub fn build_hero_scene_themed(
                 continue;
             }
             let wx0 = 1.0 - tx;
-            let top_v = slum[r0 + c0] as f32 * wx0 + slum[r0 + c1] as f32 * tx;
-            let bot_v = slum[r1 + c0] as f32 * wx0 + slum[r1 + c1] as f32 * tx;
-            out_row[c] = (top_v * wy0 + bot_v * ty) * INV255;
+            let channel = |offset: usize| {
+                let sample = |i: usize| rgb[3 * i + offset] as f32;
+                let top = sample(r0 + c0) * wx0 + sample(r0 + c1) * tx;
+                let bottom = sample(r1 + c0) * wx0 + sample(r1 + c1) * tx;
+                (top * wy0 + bottom * ty).floor()
+            };
+            out_row[c] = (0.2126 * channel(0) + 0.7152 * channel(1) + 0.0722 * channel(2)) * INV255;
         }
     }
 
-    let blurred = blur_luma(&luma, cols, rows, blur_sigma);
+    // Chrome's software canvas yields identical samples for blur(0),
+    // blur(0.3px) and blur(0.6px). Only the wide unsharp mask is blurred.
     let wide = if sharpen_amt > 0.0 {
         blur_luma(&luma, cols, rows, SHARPEN_RADIUS_CELLS)
     } else {
@@ -396,7 +372,7 @@ pub fn build_hero_scene_themed(
         let bayer_row = (row & 7) << 3;
         for col in 0..cols {
             let index = row_off + col;
-            let lum_b = blurred[index] as f64;
+            let lum_b = luma[index] as f64;
             let luminance = if sharpen > 0.0 {
                 lum_b + sharpen * (lum_b - wide[index] as f64)
             } else {
@@ -557,60 +533,14 @@ pub fn build_hero_scene_themed(
         }
     } else {
         // paper wash: vertical gradient accent 3% -> 9% at 55% of height, fused with dot stamping
-        fn srgb_to_linear(c: f64) -> f64 {
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        fn linear_to_srgb(c: f64) -> f64 {
-            if c <= 0.0031308 {
-                12.92 * c
-            } else {
-                1.055 * c.powf(1.0 / 2.4) - 0.055
-            }
-        }
-        let ar = srgb_to_linear(accent.0 as f64 / 255.0);
-        let ag = srgb_to_linear(accent.1 as f64 / 255.0);
-        let ab = srgb_to_linear(accent.2 as f64 / 255.0);
-        let l = (0.4122214708 * ar + 0.5363325363 * ag + 0.0514459929 * ab).cbrt();
-        let m = (0.2119034982 * ar + 0.6806995451 * ag + 0.1073969566 * ab).cbrt();
-        let s_ = (0.0883024619 * ar + 0.2817188376 * ag + 0.6299787005 * ab).cbrt();
-        let lab_l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s_;
-        let lab_a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s_;
-        let lab_b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s_;
-        let wash_rgb = |pct: f64| -> [u8; 4] {
-            let mix = pct / 100.0;
-            let ll = lab_l * mix;
-            let aa = lab_a * mix;
-            let bb = lab_b * mix;
-            let l_ = ll + 0.3963377774 * aa + 0.2158037573 * bb;
-            let m_ = ll - 0.1055613458 * aa - 0.0638541729 * bb;
-            let s2 = ll - 0.0894841775 * aa - 1.2914855480 * bb;
-            let (l_, m_, s2) = (l_ * l_ * l_, m_ * m_ * m_, s2 * s2 * s2);
-            let rr = 4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s2;
-            let gg = -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s2;
-            let bb2 = -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s2;
-            let comp = |clin: f64| -> u8 {
-                let cs = linear_to_srgb(clin.clamp(0.0, 1.0)) * 255.0;
-                (cs * mix + 255.0 * (1.0 - mix)).round().clamp(0.0, 255.0) as u8
-            };
-            [comp(rr), comp(gg), comp(bb2), 255]
-        };
-        let mut row_bg: Vec<[u8; 4]> = Vec::with_capacity(out_h);
-        let mut prev_frac = -1.0f64;
-        let mut prev_px = [255u8; 4];
-        for py in 0..out_h {
-            let frac = (py as f64 / out_h as f64 / 0.55).min(1.0);
-            if frac != prev_frac {
-                let pct = (LIGHT_PAPER_PERCENT / 3.0)
-                    + (LIGHT_PAPER_PERCENT - LIGHT_PAPER_PERCENT / 3.0) * frac;
-                prev_px = wash_rgb(pct);
-                prev_frac = frac;
-            }
-            row_bg.push(prev_px);
-        }
+        // color-mix with transparent preserves the accent's chroma and
+        // changes its alpha. Composite that wash once onto the white paper.
+        let row_bg: Vec<[u8; 4]> = (0..out_h).map(|py| {
+            let fraction = ((py as f64 + 0.5) / out_h as f64 / 0.55).min(1.0);
+            let alpha = LIGHT_PAPER_PERCENT / 300.0 * (1.0 + 2.0 * fraction);
+            let blend = |c: u8| (255.0 - (255 - c) as f64 * alpha).round() as u8;
+            [blend(accent.0), blend(accent.1), blend(accent.2), 255]
+        }).collect();
         let row_stride = out_w * 4;
         let dot_row_bytes = scale * 4;
         let n_threads = std::thread::available_parallelism()
@@ -961,15 +891,17 @@ mod tests {
         let scene2 = build_hero_scene(pane_w, pane_h, (0xc7, 0x46, 0x14), &zones);
         let dt_warm = t_warm.elapsed();
         let sum: u64 = scene.rgba.iter().map(|&b| b as u64).sum();
+        // Calibrated against the channel-rounded Canvas sampling and 2px
+        // light dots. Keep the original 0.05% tolerance across JPEG decoders.
+        const EXPECTED_SUM: u64 = 2_432_023_524;
         eprintln!(
-            "OPTIMIZED hero_scene: {}x{} cold={:?}, warm={:?}, byte_sum={} (baseline=2409227982)",
+            "OPTIMIZED hero_scene: {}x{} cold={:?}, warm={:?}, byte_sum={} (baseline={EXPECTED_SUM})",
             scene.width, scene.height, dt_cold, dt_warm, sum
         );
         assert_eq!(scene.width, 1780);
         assert_eq!(scene.height, 1512);
         assert_eq!(scene.rgba, scene2.rgba);
-        // visual equivalence: byte_sum within 0.05% of original RGB-blurred baseline
-        let diff_pct = ((sum as i64 - 2409227982i64).abs() as f64) / 2409227982.0 * 100.0;
+        let diff_pct = sum.abs_diff(EXPECTED_SUM) as f64 / EXPECTED_SUM as f64 * 100.0;
         assert!(diff_pct < 0.05, "byte_sum drifted by {diff_pct:.4}%");
     }
 

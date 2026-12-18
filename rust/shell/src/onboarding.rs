@@ -308,7 +308,7 @@ pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, _env_
                 .child(el().key("ob-header-spacer").grow(1.0))
                 .child(
                     text(format!("{number} / {total}"))
-                        .font(type_::UI_SM.features("'tnum' 1"))
+                        .font(type_::ui_sm().features("'tnum' 1"))
                         .color(k.c.text_muted),
                 )
                 .child(el().key("ob-header-gap").w(16.0))
@@ -318,7 +318,7 @@ pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, _env_
                         .label("Skip intro")
                         .child(
                             text("Skip intro")
-                                .font(type_::BODY)
+                                .font(type_::body())
                                 .color(k.c.text_base),
                         )
                         .on_press(|s: &mut ShellState| finish(s)),
@@ -545,13 +545,13 @@ fn capsule_button(key: &str, label_text: &str, primary: bool, enter_hint: bool, 
     }
     btn = btn.child(
         text(label_text.to_string())
-            .font(type_::BODY)
+            .font(type_::body())
             .color(fg),
     );
     if enter_hint {
         btn = btn.child(
             text("↵")
-                .font(type_::UI_SM)
+                .font(type_::ui_sm())
                 .color(fg.alpha(0.5)),
         );
     }
@@ -572,7 +572,7 @@ fn actions_row(s: &ShellState, k: &Kit, step: &str) -> El {
                 .px(16.0)
                 .items_center()
                 .radius(9999.0)
-                .child(text("Back").font(type_::BODY).color(k.c.text_base))
+                .child(text("Back").font(type_::body()).color(k.c.text_base))
                 .into()
         } else {
             back
@@ -639,7 +639,7 @@ fn actions_row(s: &ShellState, k: &Kit, step: &str) -> El {
                 .px(16.0)
                 .items_center()
                 .radius(9999.0)
-                .child(text("Back").font(type_::BODY).color(k.c.text_base))
+                .child(text("Back").font(type_::body()).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| go_back(s)),
         );
     }
@@ -654,7 +654,7 @@ fn actions_row(s: &ShellState, k: &Kit, step: &str) -> El {
                 .fill(live_color().alpha(0.08))
                 .border(1.0, live_color().alpha(0.3))
                 .child(el().key("ob-pair-chip-dot").size(6.0, 6.0).radius(9999.0).fill(live_color()).into())
-                .child(text("Waiting for iPhone").font(type_::UI_SM).color(live_color())),
+                .child(text("Waiting for iPhone").font(type_::ui_sm()).color(live_color())),
         );
     }
     if pair_joined {
@@ -668,7 +668,7 @@ fn actions_row(s: &ShellState, k: &Kit, step: &str) -> El {
                 .fill(theme::c("#16a34a").alpha(0.08))
                 .border(1.0, theme::c("#16a34a").alpha(0.3))
                 .child(el().key("ob-pair-jdot").size(6.0, 6.0).radius(9999.0).fill(theme::c("#16a34a")).into())
-                .child(text(format!("{} connected", s.pair_joined_names)).font(type_::UI_SM).color(theme::c("#16a34a"))),
+                .child(text(format!("{} connected", s.pair_joined_names)).font(type_::ui_sm()).color(theme::c("#16a34a"))),
         );
     }
     r.into()
@@ -1010,11 +1010,11 @@ fn agents_stage(s: &ShellState, k: &Kit) -> El {
             .items_center()
             .justify_between()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-            .child(text(summary).font(type_::BODY).color(k.c.text_muted))
+            .child(text(summary).font(type_::body()).color(k.c.text_muted))
             .child(
                 row().key("ob-redetect").gap(6.0).items_center()
                     .child(rune::icon(&ICON_REFRESH, 12.0).color(k.c.text_muted))
-                    .child(text("Re-detect").font(type_::BODY).color(k.c.text_muted)),
+                    .child(text("Re-detect").font(type_::body()).color(k.c.text_muted)),
             ),
     );
 
@@ -1088,13 +1088,13 @@ fn agents_stage(s: &ShellState, k: &Kit) -> El {
                 .child(
                     row().key(format!("ob-cell-status-{kind}")).gap(6.0).items_center()
                         .child(el().key(format!("ob-cell-dot-{kind}")).size(6.0, 6.0).radius(9999.0).fill(dot).into())
-                        .child(text(state_label).font(type_::UI_SM).color(k.c.text_muted)),
+                        .child(text(state_label).font(type_::ui_sm()).color(k.c.text_muted)),
                 );
             if !installed {
                 bottom = bottom.child(
                     row().key(format!("ob-cell-setup-{kind}")).gap(2.0).items_center()
-                        .child(text("Set up").font(type_::UI_SM).color(theme::c("#317CFF")))
-                        .child(text("›").font(type_::UI_SM).color(theme::c("#317CFF"))),
+                        .child(text("Set up").font(type_::ui_sm()).color(theme::c("#317CFF")))
+                        .child(text("›").font(type_::ui_sm()).color(theme::c("#317CFF"))),
                 );
             }
             grid_row = grid_row.child(
@@ -1183,7 +1183,7 @@ fn tasks_stage(k: &Kit) -> El {
                         .radius(6.0)
                         .fill(k.c.text_base.alpha(0.05))
                         .center()
-                        .child(text("localhost:3000/login").font(type_::UI_XS.mono()).color(k.c.text_muted)),
+                        .child(text("localhost:3000/login").font(type_::ui_xs().mono()).color(k.c.text_muted)),
                 ),
         )
         .child(
@@ -1211,8 +1211,8 @@ fn tasks_stage(k: &Kit) -> El {
             .center()
             .child(
                 row().key("ob-browser-pillrow").gap(5.0).items_center()
-                    .child(text("✓").font(type_::UI_XS).color(theme::c("#ffffff")))
-                    .child(text("Login works").font(type_::UI_XS).color(theme::c("#ffffff"))),
+                    .child(text("✓").font(type_::ui_xs()).color(theme::c("#ffffff")))
+                    .child(text("Login works").font(type_::ui_xs()).color(theme::c("#ffffff"))),
             ),
     );
 
@@ -1227,7 +1227,7 @@ fn tasks_stage(k: &Kit) -> El {
     rows = rows.child(
         row().key("ob-tasks-head").w_full().px(4.0).pb(8.0).gap(12.0).items_center()
             .child(dots("ob-tasks-dots"))
-            .child(text("synara-web · 4 running").font(type_::UI_SM).color(k.c.text_muted)),
+            .child(text("synara-web · 4 running").font(type_::ui_sm()).color(k.c.text_muted)),
     );
     for (i, (title, agent, branch, status)) in tasks.iter().enumerate() {
         let (mark, status_color) = match *status {
@@ -1254,10 +1254,10 @@ fn tasks_stage(k: &Kit) -> El {
                 .items_center()
                 .radius(8.0)
                 .fill(if i == 0 { k.c.text_base.alpha(0.05) } else { Color::TRANSPARENT })
-                .child(text(mark).font(type_::BODY).color(mark_color))
+                .child(text(mark).font(type_::body()).color(mark_color))
                 .child(
                     col().key(format!("ob-task-text-{i}")).grow(1.0).gap(2.0)
-                        .child(text(title.to_string()).font(type_::BODY).color(k.c.text_base))
+                        .child(text(title.to_string()).font(type_::body()).color(k.c.text_base))
                         .child(
                             row().key(format!("ob-task-sub-{i}")).gap(4.0).items_center()
                                 .child({
@@ -1265,10 +1265,10 @@ fn tasks_stage(k: &Kit) -> El {
                                     let ic = crate::provider_icons::named(kind).unwrap_or(crate::provider_icons::PI_CODEX);
                                     rune::icon(ic, 10.0).color(k.c.text_muted).into()
                                 })
-                                .child(text(format!("{agent} · {branch}")).font(type_::UI_XS.mono()).color(k.c.text_muted)),
+                                .child(text(format!("{agent} · {branch}")).font(type_::ui_xs().mono()).color(k.c.text_muted)),
                         ),
                 )
-                .child(text(status_label).font(type_::UI_XS.mono()).color(status_color)),
+                .child(text(status_label).font(type_::ui_xs().mono()).color(status_color)),
         );
     }
     let list_card = card("ob-tasks-list", rows.into());
@@ -1296,7 +1296,7 @@ fn tasks_stage(k: &Kit) -> El {
                 .px(16.0)
                 .py(2.0)
                 .fill(bg)
-                .child(text(format!("{prefix}{line}")).font(type_::UI_XS.mono()).color(fg)),
+                .child(text(format!("{prefix}{line}")).font(type_::ui_xs().mono()).color(fg)),
         );
     }
     let diff_inner = col().key("ob-diff-inner")
@@ -1307,12 +1307,12 @@ fn tasks_stage(k: &Kit) -> El {
                 .py(12.0)
                 .items_center()
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-                .child(text("src/auth/callback.ts").font(type_::UI_SM.mono()).color(k.c.text_base))
+                .child(text("src/auth/callback.ts").font(type_::ui_sm().mono()).color(k.c.text_base))
                 .child(el().key("ob-diff-sp").grow(1.0))
                 .child(
                     row().key("ob-diff-counts").gap(4.0)
-                        .child(text("+18").font(type_::UI_XS.mono()).color(success))
-                        .child(text("−7").font(type_::UI_XS.mono()).color(destructive)),
+                        .child(text("+18").font(type_::ui_xs().mono()).color(success))
+                        .child(text("−7").font(type_::ui_xs().mono()).color(destructive)),
                 ),
         )
         .child(diff_body)
@@ -1323,7 +1323,7 @@ fn tasks_stage(k: &Kit) -> El {
                 .py(10.0)
                 .items_center()
                 .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
-                .child(text("24 tests passed").font(type_::UI_SM).color(k.c.text_muted))
+                .child(text("24 tests passed").font(type_::ui_sm()).color(k.c.text_muted))
                 .child(el().key("ob-diff-foot-sp").grow(1.0))
                 .child(
                     el().key("ob-diff-openpr")
@@ -1332,7 +1332,7 @@ fn tasks_stage(k: &Kit) -> El {
                         .center()
                         .radius(8.0)
                         .fill(k.c.text_base)
-                        .child(text("Open PR").font(type_::UI_SM).color(k.c.bg_base)),
+                        .child(text("Open PR").font(type_::ui_sm()).color(k.c.bg_base)),
                 ),
         );
     let diff_card = card("ob-diff", diff_inner.into());
@@ -1365,11 +1365,11 @@ fn pocket_stage(k: &Kit) -> El {
                         .child(el().key("ob-pocket-d2").size(10.0, 10.0).radius(9999.0).fill(theme::c("#febc2e")).into())
                         .child(el().key("ob-pocket-d3").size(10.0, 10.0).radius(9999.0).fill(theme::c("#28c840")).into()),
                 )
-                .child(text("Seed staging data").font(type_::BODY).color(k.c.text_base))
+                .child(text("Seed staging data").font(type_::body()).color(k.c.text_base))
                 .child(
                     row().key("ob-pocket-prov").gap(4.0).items_center()
                         .child(rune::icon(crate::provider_icons::PI_OPENCODE, 12.0).color(k.c.text_muted))
-                        .child(text("OpenCode").font(type_::UI_XS.mono()).color(k.c.text_muted)),
+                        .child(text("OpenCode").font(type_::ui_xs().mono()).color(k.c.text_muted)),
                 ),
         )
         .child(
@@ -1379,7 +1379,7 @@ fn pocket_stage(k: &Kit) -> El {
                 .gap(12.0)
                 .child(
                     text("Schema is ready. I need to run the migration against staging before seeding.")
-                        .font(type_::BODY)
+                        .font(type_::body())
                         .color(k.c.text_base)
                         .wrap(),
                 )
@@ -1392,17 +1392,17 @@ fn pocket_stage(k: &Kit) -> El {
                         .px(14.0)
                         .py(14.0)
                         .gap(10.0)
-                        .child(text("Approval needed").font(type_::LABEL_MEDIUM).color(warning))
-                        .child(text("$ bun run db:migrate --env staging").font(type_::UI_SM.mono()).color(k.c.text_base))
+                        .child(text("Approval needed").font(type_::label_medium()).color(warning))
+                        .child(text("$ bun run db:migrate --env staging").font(type_::ui_sm().mono()).color(k.c.text_base))
                         .child(
                             row().key("ob-pocket-actions").gap(8.0)
                                 .child(
                                     el().key("ob-pocket-approve").h(28.0).px(12.0).center().radius(8.0).fill(k.c.text_base)
-                                        .child(text("Approve").font(type_::UI_SM).color(k.c.bg_base)),
+                                        .child(text("Approve").font(type_::ui_sm()).color(k.c.bg_base)),
                                 )
                                 .child(
                                     el().key("ob-pocket-deny").h(28.0).px(12.0).center().radius(8.0).border(1.0, k.c.border_base)
-                                        .child(text("Deny").font(type_::UI_SM).color(k.c.text_base)),
+                                        .child(text("Deny").font(type_::ui_sm()).color(k.c.text_base)),
                                 ),
                         ),
                 ),
@@ -1453,7 +1453,7 @@ fn pocket_stage(k: &Kit) -> El {
             .fill(k.c.bg_base)
             .border(1.0, live_color().alpha(0.4))
             .center()
-            .child(text("remote").font(type_::UI_XS.mono()).color(live_color())),
+            .child(text("remote").font(type_::ui_xs().mono()).color(live_color())),
             560),
     );
 
@@ -1569,10 +1569,10 @@ fn import_stage(s: &ShellState, k: &Kit) -> El {
                             .gap(8.0)
                             .items_center()
                             .child(crate::provider_icons::named(provider).map(|ic| rune::icon(ic, 14.0).color(k.c.text_muted)).unwrap_or_else(|| el().key("x").into()))
-                            .child(text(label.clone()).font(type_::UI_SM).color(k.c.text_muted).truncate()),
+                            .child(text(label.clone()).font(type_::ui_sm()).color(k.c.text_muted).truncate()),
                     )
-                    .child(text(conv).font(type_::LABEL_MEDIUM).color(k.c.text_base))
-                    .child(text(home.clone()).font(type_::UI_SM).color(k.c.text_muted).truncate()),
+                    .child(text(conv).font(type_::label_medium()).color(k.c.text_base))
+                    .child(text(home.clone()).font(type_::ui_sm()).color(k.c.text_muted).truncate()),
             );
         }
         wrap = wrap.child(tiles);
@@ -1606,12 +1606,12 @@ fn import_stage(s: &ShellState, k: &Kit) -> El {
                             .child(rune::icon(&ICON_CHECK, 10.0).color(k.c.bg_base)),
                     )
                     .child(el().key(format!("ob-import-pt-{i}")).w(176.0).child(
-                        text(title.clone()).font(type_::LABEL_MEDIUM).color(k.c.text_base).truncate(),
+                        text(title.clone()).font(type_::label_medium()).color(k.c.text_base).truncate(),
                     ))
                     .child(el().key(format!("ob-import-pr-{i}")).grow(1.0).min_w(0.0).child(
-                        text(root.clone()).font(type_::UI_SM).color(k.c.text_muted).truncate(),
+                        text(root.clone()).font(type_::ui_sm()).color(k.c.text_muted).truncate(),
                     ))
-                    .child(text(format!("{count}")).font(type_::UI_SM).color(k.c.text_muted)),
+                    .child(text(format!("{count}")).font(type_::ui_sm()).color(k.c.text_muted)),
             );
         }
         // preview note: "N more active in the last 30 days · M older, not selected"
@@ -1626,7 +1626,7 @@ fn import_stage(s: &ShellState, k: &Kit) -> El {
         if !parts.is_empty() {
             card = card.child(
                 el().key("ob-import-note").pl(40.0).pr(12.0).pt(4.0).pb(8.0).child(
-                    text(parts.join(" · ")).font(type_::UI_SM).color(k.c.text_muted),
+                    text(parts.join(" · ")).font(type_::ui_sm()).color(k.c.text_muted),
                 ),
             );
         }
@@ -1638,14 +1638,14 @@ fn import_stage(s: &ShellState, k: &Kit) -> El {
             } else {
                 format!("No project was active in the last 30 days. Choose which of the {} older ones to bring in.", s.import_projects.len())
             })
-                .font(type_::BODY)
+                .font(type_::body())
                 .color(k.c.text_muted),
         );
     }
 
     wrap = wrap.child(
         text("You can also do this later: open the command palette and choose Import projects.")
-            .font(type_::UI_SM)
+            .font(type_::ui_sm())
             .color(k.c.text_muted),
     );
     wrap.into()
@@ -1660,7 +1660,7 @@ fn account_stage(s: &ShellState, k: &Kit) -> El {
                 .fill(theme::c("#16a34a").alpha(0.08))
                 .border(1.0, theme::c("#16a34a").alpha(0.3))
                 .child(el().key("ob-acc-dot").size(6.0, 6.0).radius(9999.0).fill(theme::c("#16a34a")).into())
-                .child(text("Signed in").font(type_::BODY).color(theme::c("#16a34a"))),
+                .child(text("Signed in").font(type_::body()).color(theme::c("#16a34a"))),
         );
         return c.into();
     }
@@ -1672,7 +1672,7 @@ fn account_stage(s: &ShellState, k: &Kit) -> El {
                 .fill(live_color().alpha(0.08))
                 .border(1.0, live_color().alpha(0.3))
                 .child(el().key("ob-acc-wait-dot").size(6.0, 6.0).radius(9999.0).fill(live_color()).into())
-                .child(text("Waiting for the browser…").font(type_::BODY).color(live_color())),
+                .child(text("Waiting for the browser…").font(type_::body()).color(live_color())),
         );
         return c.into();
     }
@@ -1689,7 +1689,7 @@ fn account_stage(s: &ShellState, k: &Kit) -> El {
                 .radius(9999.0)
                 .fill(if id == "google" { k.c.text_base } else { k.c.layer_02 })
                 .border(1.0, k.c.border_base)
-                .child(text(label).font(type_::LABEL_MEDIUM).color(if id == "google" { k.c.bg_base } else { k.c.text_base }))
+                .child(text(label).font(type_::label_medium()).color(if id == "google" { k.c.bg_base } else { k.c.text_base }))
                 .on_press(move |_s: &mut ShellState| {
                     crate::commands::send(crate::commands::ShellCommand::SignInSso(pid.clone()));
                 }),
@@ -1701,7 +1701,7 @@ fn account_stage(s: &ShellState, k: &Kit) -> El {
             text(s.sso_error.clone())
                 .wrap()
                 .w(360.0)
-                .font(type_::UI_SM)
+                .font(type_::ui_sm())
                 .color(theme::c("#dc2626")),
         );
     }
@@ -1709,7 +1709,7 @@ fn account_stage(s: &ShellState, k: &Kit) -> El {
         text("Links this Mac to your iPhone — your agents, repositories and commands stay local.")
             .wrap()
             .w(380.0)
-            .font(type_::UI_SM)
+            .font(type_::ui_sm())
             .color(k.c.text_muted),
     );
     c.into()
@@ -1812,15 +1812,15 @@ fn pair_stage(s: &ShellState, k: &Kit) -> El {
             .gap(8.0)
             .items_center()
             .child(text("✓").font(rune::TextStyle::new(28.0, 500.0)).color(theme::c("#16a34a")))
-            .child(text(format!("{} connected", s.pair_joined_names)).font(type_::BODY).color(k.c.text_base))
-            .child(text("It can now control this Mac.").font(type_::UI_SM).color(k.c.text_muted))
+            .child(text(format!("{} connected", s.pair_joined_names)).font(type_::body()).color(k.c.text_base))
+            .child(text("It can now control this Mac.").font(type_::ui_sm()).color(k.c.text_muted))
             .into(),
         "error" => col().key("ob-pair-err")
             .w_full()
             .py(24.0)
             .gap(10.0)
             .items_center()
-            .child(text(if s.pair_error.is_empty() { "Could not create a pairing code.".to_string() } else { s.pair_error.clone() }).font(type_::BODY).color(theme::c("#dc2626")))
+            .child(text(if s.pair_error.is_empty() { "Could not create a pairing code.".to_string() } else { s.pair_error.clone() }).font(type_::body()).color(theme::c("#dc2626")))
             .child(
                 el().key("ob-pair-retry")
                     .role("button")
@@ -1830,7 +1830,7 @@ fn pair_stage(s: &ShellState, k: &Kit) -> El {
                     .center()
                     .radius(9999.0)
                     .border(1.0, k.c.border_base)
-                    .child(text("Try again").font(type_::UI_SM).color(k.c.text_base))
+                    .child(text("Try again").font(type_::ui_sm()).color(k.c.text_base))
                     .on_press(|_s: &mut ShellState| crate::commands::send(crate::commands::ShellCommand::PairNewCode)),
             )
             .into(),
@@ -1855,7 +1855,7 @@ fn pair_stage(s: &ShellState, k: &Kit) -> El {
                     .gap(8.0)
                     .items_center()
                     .justify_center()
-                    .child(text("Creating a code…").font(type_::BODY).color(k.c.text_muted))
+                    .child(text("Creating a code…").font(type_::body()).color(k.c.text_muted))
                     .into();
             }
             let logo_side = 172.0 * 0.16;
@@ -1901,16 +1901,16 @@ fn pair_stage(s: &ShellState, k: &Kit) -> El {
                 .gap(12.0)
                 .child(
                     text(format!("{:02}", i + 1))
-                        .font(type_::UI_SM.mono())
+                        .font(type_::ui_sm().mono())
                         .color(k.c.text_muted),
                 )
-                .child(text(step_text.to_string()).font(type_::BODY).color(k.c.text_base).wrap()),
+                .child(text(step_text.to_string()).font(type_::body()).color(k.c.text_base).wrap()),
         );
     }
     if s.pair_status == "ready" && !s.pair_code.is_empty() {
         ol = ol.child(
             text(format!("Can't scan? Tap Pair with Code and enter {}", s.pair_code))
-                .font(type_::UI_SM)
+                .font(type_::ui_sm())
                 .color(k.c.text_muted)
                 .wrap()
                 .pt(8.0),
@@ -1937,7 +1937,7 @@ fn pair_stage(s: &ShellState, k: &Kit) -> El {
                         .child(el().key("ob-pair-d2").size(10.0, 10.0).radius(9999.0).fill(k.c.text_base.alpha(0.15)).into())
                         .child(el().key("ob-pair-d3").size(10.0, 10.0).radius(9999.0).fill(k.c.text_base.alpha(0.15)).into()),
                 )
-                .child(text("Settings › Connections › Connect a device").font(type_::UI_SM).color(k.c.text_muted)),
+                .child(text("Settings › Connections › Connect a device").font(type_::ui_sm()).color(k.c.text_muted)),
         )
         .child(
             if s.pair_status == "joined" {
@@ -1952,7 +1952,7 @@ fn pair_stage(s: &ShellState, k: &Kit) -> El {
                             .font(rune::TextStyle::new(14.0, 400.0).lh(21.0))
                             .color(k.c.text_base),
                     )
-                    .child(text("It can now control this Mac.").font(type_::BODY).color(k.c.text_muted))
+                    .child(text("It can now control this Mac.").font(type_::body()).color(k.c.text_muted))
                     .into()
             } else {
                 row().key("ob-pair-body")
@@ -1977,7 +1977,7 @@ fn pair_stage(s: &ShellState, k: &Kit) -> El {
                 .pr(12.0)
                 .items_center()
                 .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
-                .child(text(expires_label).font(type_::UI_SM.mono()).color(k.c.text_muted))
+                .child(text(expires_label).font(type_::ui_sm().mono()).color(k.c.text_muted))
                 .child(el().key("ob-pair-foot-sp").grow(1.0))
                 .child(
                     el().key("ob-pair-refresh")
@@ -2147,9 +2147,9 @@ fn receipt_card(s: &ShellState, k: &Kit) -> El {
                 .child(
                     rune::icon(if done { &ICON_CHECK } else { &ICON_MINUS }, 14.0).color(icon_color),
                 )
-                .child(text(label.clone()).font(type_::BODY).color(k.c.text_base))
+                .child(text(label.clone()).font(type_::body()).color(k.c.text_base))
                 .child(el().key(format!("ob-receipt-sp-{label}")).grow(1.0))
-                .child(text(value).font(type_::UI_SM).color(k.c.text_muted)),
+                .child(text(value).font(type_::ui_sm()).color(k.c.text_muted)),
         );
     }
     list.into()

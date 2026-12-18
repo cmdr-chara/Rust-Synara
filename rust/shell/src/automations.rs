@@ -34,15 +34,15 @@ pub(super) fn list_section_surface(
             // upstream: plain muted glyph, no circle (automations empty state)
             el().key(format!("{key}-icon-plain"))
                 .center()
-                .child(rune::icon(ic, 24.0).color(k.c.text_muted))
+                .child(rune::icon(ic, 32.0).color(k.c.text_muted))
                 .into()
         } else {
             el().key(format!("{key}-icon-none")).h(0.0).into()
         })
         .child(el().key(format!("{key}-icon-gap")).h(2.0))
-        .child(text(main_title.to_string()).font(rune::TextStyle::new(14.0, 600.0)).color(k.c.text_base))
+        .child(text(main_title.to_string()).font(type_::ui_lg_semibold()).color(k.c.text_base))
         .child(
-            text(main_body.to_string()).font(type_::LABEL).color(k.c.text_muted).w(310.0).wrap().align(rune::Align::Center),
+            text(main_body.to_string()).font(type_::body()).color(k.c.text_muted).w(320.0).wrap().align(rune::Align::Center),
         );
     if let Some(btn) = main_button {
         let mut button = el().key(format!("{key}-main-btn"))
@@ -54,7 +54,7 @@ pub(super) fn list_section_surface(
             .fill(crate::theme::c(dark_btn))
             .child(
                 text(btn.to_string())
-                    .font(type_::LABEL)
+                    .font(type_::body())
                     .color(crate::theme::c(light_btn_text)),
             );
         if let Some(action) = new_action {
@@ -72,29 +72,31 @@ pub(super) fn list_section_surface(
             el().key(format!("{key}-sidebar-none")).w(0.0).into()
         } else {
             col().key(format!("{key}-sidebar"))
-                .w(240.0)
+                .w(crate::SIDEBAR_WIDTH)
                 .h_full()
-                .fill(if dark { crate::theme::c("#151515") } else { crate::theme::c("#f7f7f7") })
+                .fill(crate::theme::of(dark).sidebar)
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-                .px(14.0)
-                .py(14.0)
-                .gap(10.0)
+                .px(16.0)
+                .pt(6.0)
+                .gap(8.0)
                 .child(
                     row().key(format!("{key}-header"))
                         .w_full()
+                        .h(32.0)
                         .items_center()
                         .child(
-                            text(title.to_string()).font(rune::TextStyle::new(14.0, 600.0)).color(k.c.text_base),
+                            text(title.to_string()).font(crate::display_font(17.0).lh(25.5)).color(k.c.text_base),
                         ),
                 )
                 .child({
                     let mut new_row = row().key(format!("{key}-new"))
                         .role("button")
                         .label(new_label)
+                        .h(28.0)
                         .gap(8.0)
                         .items_center()
-                        .child(rune::icon(&rune_theme_opencode::icons::PLUS, 12.0).color(k.c.text_muted))
-                        .child(text(new_label.to_string()).font(type_::LABEL).color(k.c.text_muted));
+                        .child(rune::icon(&rune_theme_opencode::icons::PLUS, 12.0).color(k.c.text_base))
+                        .child(text(new_label.to_string()).font(type_::body()).color(k.c.text_base));
                     if let Some(action) = new_action {
                         new_row = new_row.on_press(action);
                     }
@@ -106,10 +108,10 @@ pub(super) fn list_section_surface(
                 } else {
                     col().key(format!("{key}-empty-wrap"))
                         .w_full()
-                        .pt(18.0)
+                        .pt(6.0)
                         .items_center()
                         .child(
-                            text(empty_sidebar.to_string()).font(type_::LABEL).color(k.c.text_faint),
+                            text(empty_sidebar.to_string()).font(type_::body()).color(k.c.text_muted),
                         )
                         .into()
                 })
@@ -119,7 +121,7 @@ pub(super) fn list_section_surface(
                         .px(2.0)
                         .pt(8.0)
                         .child(
-                            text(sec.to_string()).font(type_::LABEL).color(k.c.text_muted),
+                            text(sec.to_string()).font(type_::body()).color(k.c.text_muted),
                         )
                         .into()
                 })).into()
@@ -196,8 +198,8 @@ fn automation_row_ui(a: &crate::state::AutomationRow, active: bool, k: &Kit) -> 
             col().key(format!("automation-copy-{}", a.id))
                 .grow(1.0)
                 .gap(2.0)
-                .child(text(truncate_chars(&a.name, 30)).font(rune::TextStyle::new(13.0, 400.0)).color(title_color))
-                .child(text(truncate_chars(&a.detail, 34)).font(rune::TextStyle::new(12.0, 400.0)).color(detail_color)),
+                .child(text(truncate_chars(&a.name, 30)).font(type_::body()).color(title_color))
+                .child(text(truncate_chars(&a.detail, 34)).font(type_::ui_sm()).color(detail_color)),
         )
         .child(if a.unread {
             el().key(format!("automation-unread-{}", a.id))
@@ -225,7 +227,7 @@ fn automation_detail_row(key: &str, label: &str, value: El, k: &Kit) -> El {
         .px(6.0)
         .py(6.0)
         .items_center()
-        .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_muted))
+        .child(text(label.to_string()).font(type_::body()).color(k.c.text_muted))
         .child(el().key(format!("automation-detail-row-spacer-{key}")).grow(1.0))
         .child(value)
         .into()
@@ -235,7 +237,7 @@ fn automation_detail_text(key: &str, label: &str, value: String, muted: bool, k:
     automation_detail_row(
         key,
         label,
-        text(value).font(type_::LABEL).color(if muted { k.c.text_muted } else { k.c.text_base }),
+        text(value).font(type_::body()).color(if muted { k.c.text_muted } else { k.c.text_base }),
         k,
     )
 }
@@ -249,7 +251,7 @@ fn automation_detail_group(key: &str, title: &str, rows: Vec<El>, k: &Kit) -> El
                 .w_full()
                 .px(6.0)
                 .pb(4.0)
-                .child(text(title.to_string()).font(type_::LABEL).color(k.c.text_faint)),
+                .child(text(title.to_string()).font(type_::body()).color(k.c.text_faint)),
         )
         .children(rows)
         .into()
@@ -262,7 +264,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
         .items_center()
         .gap(6.0)
         .child(el().key("automation-status-value-dot").size(7.0, 7.0).radius(4.0).fill(status_dot))
-        .child(text(status_label.to_string()).font(type_::LABEL).color(k.c.text_base))
+        .child(text(status_label.to_string()).font(type_::body()).color(k.c.text_base))
         .into();
     let project_name = s.projects.iter()
         .find(|p| p.id == a.project_id)
@@ -305,7 +307,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
         .py(8.0)
         .radius(6.0)
         .fill(k.c.layer_02)
-        .child(text(memory_text).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted).w(280.0).wrap())
+        .child(text(memory_text).font(type_::ui_sm()).color(k.c.text_muted).w(280.0).wrap())
         .into();
     let status_label = |st: &str| match st {
         "succeeded" => "Completed",
@@ -325,7 +327,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                 .w_full()
                 .px(6.0)
                 .py(4.0)
-                .child(text("No runs yet.".to_string()).font(type_::LABEL).color(k.c.text_muted))
+                .child(text("No runs yet.".to_string()).font(type_::body()).color(k.c.text_muted))
                 .into(),
         );
     } else {
@@ -356,7 +358,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                 })
                 .child(
                     el().key(format!("automation-run-label-{}", r.id)).grow(1.0).child(
-                        text(format!("{} · {}", status_label(&r.status), summary)).font(type_::LABEL).color(k.c.text_base),
+                        text(format!("{} · {}", status_label(&r.status), summary)).font(type_::body()).color(k.c.text_base),
                     ),
                 );
             if live {
@@ -385,7 +387,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                         .h(20.0)
                         .center()
                         .radius(4.0)
-                        .child(text(toggle_label).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted))
+                        .child(text(toggle_label).font(type_::ui_xs()).color(k.c.text_muted))
                         .on_press(move |s: &mut ShellState| {
                             let _ = s;
                             crate::commands::send(crate::commands::ShellCommand::MarkAutomationRunRead(toggle_rid.clone(), target_unread));
@@ -434,9 +436,9 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                         .items_center()
                         .gap(6.0)
                         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
-                        .child(text("Automations".to_string()).font(rune::TextStyle::new(13.0, 400.0)).color(k.c.text_muted))
+                        .child(text("Automations".to_string()).font(type_::body()).color(k.c.text_muted))
                         .child(rune::icon(&crate::central_icons::CI_CHEVRON_RIGHT_SMALL, 14.0).color(k.c.text_muted))
-                        .child(text(a.name.clone()).font(rune::TextStyle::new(13.0, 500.0)).color(k.c.text_base)),
+                        .child(text(a.name.clone()).font(type_::label_medium()).color(k.c.text_base)),
                 )
                 .child(
                     col().key("automation-detail-main")
@@ -480,7 +482,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                                             }
                                         })
                                 )
-                                .child(text("Run on this computer. Keep Synara running on that computer.".to_string()).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted))
+                                .child(text("Run on this computer. Keep Synara running on that computer.".to_string()).font(type_::ui_sm()).color(k.c.text_muted))
                                 .child(el().key("automation-save-status-space").h(16.0)),
                         ),
                 ),
@@ -533,7 +535,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                                 .radius(7.0)
                                 .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
                                 .child(rune::icon(&crate::central_icons::CI_PLAY, 13.0).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })))
-                                .child(text("Run now".to_string()).font(type_::LABEL).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })))
+                                .child(text("Run now".to_string()).font(type_::body()).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })))
                                 .on_press(move |s: &mut ShellState| {
                                     let _ = s;
                                     crate::commands::send(crate::commands::ShellCommand::RunAutomationNow(run_automation_id.clone()));
@@ -569,7 +571,7 @@ fn automation_section(label: &str, rows: Vec<El>, k: &Kit) -> El {
                 .w_full()
                 .h(28.0)
                 .px(8.0)
-                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                .child(text(label.to_string()).font(type_::body()).color(k.c.text_muted)),
         )
         .children(rows)
         .into()
@@ -588,7 +590,7 @@ pub(super) fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
             "Pick an automation in the panel to see its runs, or schedule a new one.",
             Some("New automation"),
             Some(open_automation_dialog),
-            true,
+            !s.sidebar_hidden,
             dark,
             k,
         );
@@ -613,10 +615,10 @@ pub(super) fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
             .gap(6.0)
             .child(rune::icon(&rune_kit::glyphs::CLOCK, 30.0).color(k.c.text_muted))
             .child(el().key("automations-icon-gap").h(4.0))
-            .child(text("Automations".to_string()).font(type_::TITLE).color(k.c.text_base))
+            .child(text("Automations".to_string()).font(type_::title()).color(k.c.text_base))
             .child(
                 text("Pick an automation in the panel to see its runs, or schedule a new one.".to_string())
-                    .font(rune::TextStyle::new(13.0, 400.0).lh(18.0))
+                    .font(type_::body())
                     .color(k.c.text_muted)
                     .w(320.0)
                     .wrap()
@@ -631,7 +633,9 @@ pub(super) fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
         .fill(k.c.bg_base)
         .child(
             col().key("automations-sidebar")
-                .w(240.0)
+                .w(if s.sidebar_hidden { 0.0 } else { crate::SIDEBAR_WIDTH })
+                .clip_rounded(0.0)
+                .fill(crate::theme::of(dark).sidebar)
                 .h_full()
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
                 .px(10.0)
@@ -657,7 +661,7 @@ pub(super) fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
                         .gap(6.0)
                         .items_center()
                         .child(rune::icon(&rune_theme_opencode::icons::PLUS, 11.0).color(k.c.text_base))
-                        .child(text("New automation".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text("New automation".to_string()).font(type_::body()).color(k.c.text_base))
                         .on_press(|s: &mut ShellState| {
                             s.automation_dialog_open = true;
                         }),
@@ -727,7 +731,7 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .py(5.0)
                         .radius(7.0)
                         .border(1.0, k.c.border_base)
-                        .child(text("Use template".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text("Use template".to_string()).font(type_::body()).color(k.c.text_base))
                         .on_press(|s: &mut ShellState| {
                             s.automation_template_menu_open = !s.automation_template_menu_open;
                         }),
@@ -755,7 +759,7 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .w_full()
                         .h(240.0)
                         .child(
-                            rune::text_input(&s.automation_prompt_input, type_::LABEL)
+                            rune::text_input(&s.automation_prompt_input, type_::body())
                                 .key("automation-prompt-input")
                                 .w(728.0)
                                 .color(k.c.text_base)
@@ -771,9 +775,9 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                 .px(20.0)
                 .pb(8.0)
                 .gap(4.0)
-                .child(text("Cron expression".to_string()).font(type_::LABEL).color(k.c.text_muted))
+                .child(text("Cron expression".to_string()).font(type_::body()).color(k.c.text_muted))
                 .child(
-                    rune::text_input(&s.automation_cron_input, type_::LABEL)
+                    rune::text_input(&s.automation_cron_input, type_::body())
                         .key("automation-cron-input")
                         .w(300.0)
                         .color(k.c.text_base)
@@ -788,9 +792,9 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                 .px(20.0)
                 .pb(8.0)
                 .gap(4.0)
-                .child(text("Run at".to_string()).font(type_::LABEL).color(k.c.text_muted))
+                .child(text("Run at".to_string()).font(type_::body()).color(k.c.text_muted))
                 .child(
-                    rune::text_input(&s.automation_once_input, type_::LABEL)
+                    rune::text_input(&s.automation_once_input, type_::body())
                         .key("automation-once-input")
                         .w(300.0)
                         .color(k.c.text_base)
@@ -811,10 +815,10 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                 .child(
                     row().key("automation-dialog-runon-row")
                         .gap(6.0)
-                        .child(text("Run on".to_string()).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted))
-                        .child(text("This computer".to_string()).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_base)),
+                        .child(text("Run on".to_string()).font(type_::ui_sm()).color(k.c.text_muted))
+                        .child(text("This computer".to_string()).font(type_::ui_sm()).color(k.c.text_base)),
                 )
-                .child(text("This computer must stay awake with Synara running. Other computers can be closed.".to_string()).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted)),
+                .child(text("This computer must stay awake with Synara running. Other computers can be closed.".to_string()).font(type_::ui_sm()).color(k.c.text_muted)),
         )
         .child(
             row().key("automation-dialog-footer")
@@ -831,7 +835,7 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .label("Worktree mode")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
                         .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_WORKTREE, 12.0).color(k.c.text_muted))
-                        .child(text(s.automation_worktree_mode.clone()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text(s.automation_worktree_mode.clone()).font(type_::body()).color(k.c.text_base))
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.automation_worktree_menu_open = !s.automation_worktree_menu_open;
@@ -848,7 +852,7 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .label("Project")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
                         .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0).color(k.c.text_muted))
-                        .child(text(project_name).font(type_::LABEL).color(k.c.text_base))
+                        .child(text(project_name).font(type_::body()).color(k.c.text_base))
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.automation_project_menu_open = !s.automation_project_menu_open;
@@ -876,7 +880,7 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .label("Schedule")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
                         .child(rune::icon(&crate::central_icons::CI_CLOCK, 12.0).color(k.c.text_muted))
-                        .child(text(kind_label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text(kind_label.to_string()).font(type_::body()).color(k.c.text_base))
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.automation_schedule_menu_open = !s.automation_schedule_menu_open;
@@ -894,7 +898,7 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .role("button")
                         .label("Day of week")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(text(day_label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text(day_label.to_string()).font(type_::body()).color(k.c.text_base))
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.automation_day_menu_open = !s.automation_day_menu_open;
@@ -923,7 +927,7 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .role("button")
                         .label("Interval")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(text(interval_label).font(type_::LABEL).color(k.c.text_base))
+                        .child(text(interval_label).font(type_::body()).color(k.c.text_base))
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.automation_interval_menu_open = !s.automation_interval_menu_open;
@@ -947,7 +951,7 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .label("Model")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
                         .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 12.0).color(k.c.text_muted))
-                        .child(text(model_label).font(type_::LABEL).color(k.c.text_base))
+                        .child(text(model_label).font(type_::body()).color(k.c.text_base))
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.automation_model_menu_open = !s.automation_model_menu_open;
@@ -1003,7 +1007,7 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .px(12.0)
                         .py(5.0)
                         .radius(7.0)
-                        .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text("Cancel".to_string()).font(type_::body()).color(k.c.text_base))
                         .on_press(|s: &mut ShellState| {
                             s.automation_dialog_open = false;
                         }),
@@ -1016,7 +1020,7 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .py(5.0)
                         .radius(7.0)
                         .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
-                        .child(text("Create".to_string()).font(type_::LABEL).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })))
+                        .child(text("Create".to_string()).font(type_::body()).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })))
                         .on_press(|s: &mut ShellState| {
                             let name = s.automation_name_input.text.clone();
                             let prompt = s.automation_prompt_input.text.clone();
@@ -1073,11 +1077,11 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                     .items_center()
                     .child(
                         el().key(format!("automation-schedule-label-{value}")).grow(1.0).child(
-                            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                            text(label.to_string()).font(type_::body()).color(k.c.text_base),
                         ),
                     )
                     .child(if selected {
-                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
                     } else {
                         el().key(format!("automation-schedule-no-{value}")).w(8.0).into()
                     })
@@ -1115,11 +1119,11 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                     .items_center()
                     .child(
                         el().key(format!("automation-worktree-label-{value}")).grow(1.0).child(
-                            text(value.to_string()).font(type_::LABEL).color(k.c.text_base),
+                            text(value.to_string()).font(type_::body()).color(k.c.text_base),
                         ),
                     )
                     .child(if selected {
-                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
                     } else {
                         el().key(format!("automation-worktree-no-{value}")).w(8.0).into()
                     })
@@ -1157,11 +1161,11 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                     .items_center()
                     .child(
                         el().key(format!("automation-project-label-{}", proj.id)).grow(1.0).child(
-                            text(pname).font(type_::LABEL).color(k.c.text_base),
+                            text(pname).font(type_::body()).color(k.c.text_base),
                         ),
                     )
                     .child(if selected {
-                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
                     } else {
                         el().key(format!("automation-project-no-{}", proj.id)).w(8.0).into()
                     })
@@ -1197,11 +1201,11 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                     .items_center()
                     .child(
                         el().key(format!("automation-mode-label-{value}")).grow(1.0).child(
-                            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                            text(label.to_string()).font(type_::body()).color(k.c.text_base),
                         ),
                     )
                     .child(if selected {
-                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
                     } else {
                         el().key(format!("automation-mode-no-{value}")).w(8.0).into()
                     })
@@ -1215,7 +1219,7 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
             .child(el().key("automation-mode-menu-sep").w_full().h(1.0).my(3.0).fill(k.c.border_base))
             .child(
                 text("Max iterations".to_string())
-                    .font(type_::MONO_CAPTION)
+                    .font(type_::mono_caption())
                     .color(k.c.text_faint)
                     .px(10.0)
                     .py(3.0),
@@ -1234,11 +1238,11 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                     .items_center()
                     .child(
                         el().key(format!("automation-iterations-label-{key}")).grow(1.0).child(
-                            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                            text(label.to_string()).font(type_::body()).color(k.c.text_base),
                         ),
                     )
                     .child(if selected {
-                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
                     } else {
                         el().key(format!("automation-iterations-no-{key}")).w(8.0).into()
                     })
@@ -1274,11 +1278,11 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                     .items_center()
                     .child(
                         el().key(format!("automation-runtime-label-{value}")).grow(1.0).child(
-                            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                            text(label.to_string()).font(type_::body()).color(k.c.text_base),
                         ),
                     )
                     .child(if selected {
-                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
                     } else {
                         el().key(format!("automation-runtime-no-{value}")).w(8.0).into()
                     })
@@ -1315,11 +1319,11 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                     .items_center()
                     .child(
                         el().key(format!("automation-day-label-{i}")).grow(1.0).child(
-                            text(day.to_string()).font(type_::LABEL).color(k.c.text_base),
+                            text(day.to_string()).font(type_::body()).color(k.c.text_base),
                         ),
                     )
                     .child(if selected {
-                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
                     } else {
                         el().key(format!("automation-day-no-{i}")).w(8.0).into()
                     })
@@ -1362,11 +1366,11 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                     .items_center()
                     .child(
                         el().key(format!("automation-interval-label-{seconds}")).grow(1.0).child(
-                            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                            text(label.to_string()).font(type_::body()).color(k.c.text_base),
                         ),
                     )
                     .child(if selected {
-                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
                     } else {
                         el().key(format!("automation-interval-no-{seconds}")).w(8.0).into()
                     })
@@ -1410,7 +1414,7 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                     .w_full()
                     .px(10.0)
                     .py(5.0)
-                    .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .child(text(label.to_string()).font(type_::body()).color(k.c.text_base))
                     .on_press(move |s: &mut ShellState| {
                         s.automation_name_input = rune::TextEdit::new(&name_owned);
                         s.automation_prompt_input = rune::TextEdit::new(&prompt);
@@ -1451,11 +1455,11 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                     .items_center()
                     .child(
                         el().key(format!("automation-model-label-{}", m.slug.replace('/', "-"))).grow(1.0).child(
-                            text(label.clone()).font(type_::LABEL).color(k.c.text_base),
+                            text(label.clone()).font(type_::body()).color(k.c.text_base),
                         ),
                     )
                     .child(if selected {
-                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
                     } else {
                         el().key(format!("automation-model-no-{}", m.slug.replace('/', "-"))).w(8.0).into()
                     })
@@ -1492,11 +1496,11 @@ pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                     .items_center()
                     .child(
                         el().key(format!("automation-iterations-label-{key}")).grow(1.0).child(
-                            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                            text(label.to_string()).font(type_::body()).color(k.c.text_base),
                         ),
                     )
                     .child(if selected {
-                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
                     } else {
                         el().key(format!("automation-iterations-no-{key}")).w(8.0).into()
                     })
@@ -1546,7 +1550,7 @@ pub(super) fn automation_delete_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .px(12.0)
                         .py(5.0)
                         .radius(7.0)
-                        .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text("Cancel".to_string()).font(type_::body()).color(k.c.text_base))
                         .on_press(|s: &mut ShellState| {
                             s.automation_delete_confirm = None;
                         }),
@@ -1559,7 +1563,7 @@ pub(super) fn automation_delete_overlay(s: &ShellState, k: &Kit, win_w: f32, win
                         .py(5.0)
                         .radius(7.0)
                         .fill(crate::theme::c("#e5484d"))
-                        .child(text("Delete".to_string()).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+                        .child(text("Delete".to_string()).font(type_::body()).color(crate::theme::c("#ffffff")))
                         .on_press(move |s: &mut ShellState| {
                             s.automation_delete_confirm = None;
                             crate::commands::send(crate::commands::ShellCommand::DeleteAutomation(delete_id.clone()));

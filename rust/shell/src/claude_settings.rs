@@ -120,7 +120,7 @@ fn claude_provider_toggle_setting_row(
                         .grow(1.0)
                         .child(
                             text(label.to_string())
-                                .font(type_::LABEL)
+                                .font(type_::body())
                                 .color(k.c.text_base),
                         ),
                 )
@@ -138,7 +138,7 @@ fn claude_provider_toggle_setting_row(
             text(description.to_string())
                 .w(480.0)
                 .wrap()
-                .font(type_::MONO_CAPTION)
+                .font(type_::mono_caption())
                 .color(k.c.text_muted),
         )
         .into()
@@ -180,7 +180,7 @@ fn claude_text_setting_row(
     k: &Kit,
 ) -> El {
     let input_state = claude_text_input(s, setting);
-    let input = rune::text_input(input_state, type_::UI_SM)
+    let input = rune::text_input(input_state, type_::ui_sm())
         .key(format!("{key_prefix}-input"))
         .single_line()
         .label(label.to_string())
@@ -199,7 +199,7 @@ fn claude_text_setting_row(
         .child(
             text(label.to_string())
                 .key(format!("{key_prefix}-label"))
-                .font(type_::LABEL)
+                .font(type_::body())
                 .color(k.c.text_base),
         )
         .child(
@@ -219,7 +219,7 @@ fn claude_text_setting_row(
             text(description.to_string())
                 .w(480.0)
                 .wrap()
-                .font(type_::MONO_CAPTION)
+                .font(type_::mono_caption())
                 .color(k.c.text_muted),
         )
         .into()

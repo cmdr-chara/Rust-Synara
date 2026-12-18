@@ -260,8 +260,8 @@ pub(super) fn feedback_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
                     row().key(format!("feedback-category-{value}-inner"))
                         .gap(5.0)
                         .items_center()
-                        .child(text(if selected { "−" } else { "+" }).font(type_::LABEL).color(pill_text_color))
-                        .child(text(label).font(type_::LABEL).color(pill_text_color)),
+                        .child(text(if selected { "−" } else { "+" }).font(type_::body()).color(pill_text_color))
+                        .child(text(label).font(type_::body()).color(pill_text_color)),
                 )
                 .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
                     if s.feedback_sending {
@@ -282,7 +282,7 @@ pub(super) fn feedback_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
         );
     }
 
-    let details_input = rune::text_input(&s.feedback_input, type_::LABEL)
+    let details_input = rune::text_input(&s.feedback_input, type_::body())
         .key("feedback-details-input")
         .w_full()
         .h(s.feedback_details_height)
@@ -328,10 +328,10 @@ pub(super) fn feedback_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
                 rune::icon(&crate::central_icons::CI_LOADING_CIRCLE, 12.0)
                     .color(crate::theme::c("#ffffff")),
             ))
-            .child(text(submit_label).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+            .child(text(submit_label).font(type_::body()).color(crate::theme::c("#ffffff")))
             .into()
     } else {
-        text(submit_label).font(type_::LABEL).color(crate::theme::c("#ffffff")).into()
+        text(submit_label).font(type_::body()).color(crate::theme::c("#ffffff")).into()
     };
     let card = motion::dialog_pop_motion(
         col().key("feedback-card")
@@ -392,7 +392,7 @@ pub(super) fn feedback_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
         )
         .child(
             text("Diagnostics include app version, OS, provider/model, modes, and session state — never prompts, messages, paths, or logs.".to_string())
-                .font(type_::LABEL)
+                .font(type_::body())
                 .color(k.c.text_muted)
                 .wrap()
                 .w_full(),

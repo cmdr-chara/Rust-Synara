@@ -33,7 +33,7 @@ pub(super) fn terminal_close_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h:
             .gap(10.0),
     )
         .child(text(format!("Close terminal \"{terminal_title}\"?")).font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
-        .child(text(body.to_string()).font(type_::LABEL).color(k.c.text_muted))
+        .child(text(body.to_string()).font(type_::body()).color(k.c.text_muted))
         .child(
             row().key("terminal-close-actions")
                 .w_full()
@@ -47,7 +47,7 @@ pub(super) fn terminal_close_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h:
                         .px(12.0)
                         .py(5.0)
                         .radius(7.0)
-                        .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text("Cancel".to_string()).font(type_::body()).color(k.c.text_base))
                         .on_press(|s: &mut ShellState| {
                             s.terminal_close_confirm = None;
                         }),
@@ -60,7 +60,7 @@ pub(super) fn terminal_close_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h:
                         .py(5.0)
                         .radius(7.0)
                         .fill(crate::theme::c("#e5484d"))
-                        .child(text("Close".to_string()).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+                        .child(text("Close".to_string()).font(type_::body()).color(crate::theme::c("#ffffff")))
                         .on_press(move |s: &mut ShellState| {
                             s.terminal_close_confirm = None;
                             crate::commands::send(crate::commands::ShellCommand::TerminalCloseTarget(
@@ -475,7 +475,7 @@ fn terminal_search_overlay(
     let next_key = storage_key.to_string();
     let close_key = storage_key.to_string();
     let close_focus_key = terminal_input_key.to_string();
-    let input = rune::text_input(&search.input, type_::LABEL)
+    let input = rune::text_input(&search.input, type_::body())
         .key(search_input_key.clone())
         .single_line()
         .w(112.0)
@@ -524,7 +524,7 @@ fn terminal_search_overlay(
     {
         bar = bar.child(
             text("No results".to_string())
-                .font(type_::UI_XS)
+                .font(type_::ui_xs())
                 .color(k.c.text_muted)
                 .px(4.0),
         );
@@ -1232,7 +1232,7 @@ pub(super) fn workspace_surface_tabs(s: &ShellState, k: &Kit) -> El {
                 .radius(6.0)
                 .fill(chat_fill)
                 .child(
-                    text("Chat".to_string()).font(type_::MONO_CAPTION).color(chat_color),
+                    text("Chat".to_string()).font(type_::mono_caption()).color(chat_color),
                 )
                 .on_press(move |s: &mut ShellState| {
                     set_terminal_workspace_tab(s, "chat");
@@ -1248,7 +1248,7 @@ pub(super) fn workspace_surface_tabs(s: &ShellState, k: &Kit) -> El {
                 .radius(6.0)
                 .fill(terminal_fill)
                 .child(
-                    text("Terminal".to_string()).font(type_::MONO_CAPTION).color(terminal_color),
+                    text("Terminal".to_string()).font(type_::mono_caption()).color(terminal_color),
                 )
                 .on_press(move |s: &mut ShellState| {
                     set_terminal_workspace_tab(s, "terminal");
@@ -1327,7 +1327,7 @@ pub(super) fn terminal_workspace_overlay(s: &ShellState, k: &Kit) -> El {
                     .role("button")
                     .label(label.clone())
                     .child(
-                        text(label).font(type_::MONO_CAPTION).color(text_color),
+                        text(label).font(type_::mono_caption()).color(text_color),
                     )
                     .on_press(move |_s: &mut ShellState| {
                         crate::commands::send(crate::commands::ShellCommand::WorkspaceSelectTerminal(
@@ -1344,7 +1344,7 @@ pub(super) fn terminal_workspace_overlay(s: &ShellState, k: &Kit) -> El {
                     .center()
                     .radius(5.0)
                     .child(
-                        text("\u{00d7}".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted),
+                        text("\u{00d7}".to_string()).font(type_::mono_caption()).color(k.c.text_muted),
                     )
                     .on_press(move |s: &mut ShellState| {
                         request_close_terminal_tab(s, close_thread.clone(), close_id.clone());
@@ -1361,7 +1361,7 @@ pub(super) fn terminal_workspace_overlay(s: &ShellState, k: &Kit) -> El {
             .center()
             .radius(6.0)
             .child(
-                text("+".to_string()).font(type_::LABEL).color(k.c.text_muted),
+                text("+".to_string()).font(type_::body()).color(k.c.text_muted),
             )
             .on_press(move |_s: &mut ShellState| {
                 crate::commands::send(crate::commands::ShellCommand::WorkspaceNewTerminal);
