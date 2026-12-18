@@ -3,7 +3,7 @@
 //! against the shared client published by the bridge.
 
 use crate::state::ShellState;
-use crate::ws_client::Client;
+use crate::ws_client::{Client, RpcFailure};
 use rune::AppHandle;
 use serde_json::{Map, Value, json};
 use std::sync::mpsc::{Sender, channel};
@@ -38,6 +38,7 @@ pub enum ShellCommand {
     TerminalResize(String, u16, u16, u64),
     TerminalAckOutput(String, String, u64),
     UpdateProvider(String),
+    UpdateGeneral(Value),
     SetProviderEnabled(String, bool),
     SetClaudeConfirmColdCacheResume(bool),
     SetClaudeEnableArtifacts(bool),
@@ -120,8 +121,17 @@ pub enum ShellCommand {
     OpenKeybindingsFile(String),
     SubmitFeedback(Value),
 
-    CanvasList,
-    CanvasGet(String),
+    CanvasList(crate::canvas_library::Section),
+    CanvasOpen(String),
+    CanvasRefresh(String),
+    CanvasCreate {
+        resource: crate::canvas_library::Resource,
+        title: String,
+        folder: Option<String>,
+    },
+    CanvasFill { work: String, frame: String, color: String },
+    CanvasAddPage(Value),
+    CanvasPutFrame(Value),
     CanvasSaveLayout(serde_json::Value),
     CanvasExportPng {
         page: crate::design_canvas::CanvasPage,
@@ -726,21 +736,6 @@ fn next_run_label(next_run_at: Option<&str>) -> Option<String> {
     Some(if days == 1 { "in 1 day".into() } else { format!("in {days} days") })
 }
 
-fn run_timestamp_label(raw: Option<&str>) -> String {
-    let Some(raw) = raw else { return "—".into() };
-    let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) else { return raw.to_string() };
-    let local = dt.with_timezone(&chrono::Local);
-    let now = chrono::Local::now();
-    let time = local.format("%H:%M").to_string();
-    let day_delta = (local.date_naive() - now.date_naive()).num_days();
-    match day_delta {
-        0 => format!("Today at {time}"),
-        1 => format!("Tomorrow at {time}"),
-        -1 => format!("Yesterday at {time}"),
-        _ => local.format("%-d %b %Y, %H:%M").to_string(),
-    }
-}
-
 fn parse_automations(v: serde_json::Value) -> Vec<crate::state::AutomationRow> {
     let defs = v.get("definitions").and_then(|d| d.as_array()).cloned().unwrap_or_default();
     let runs = v.get("runs").and_then(|d| d.as_array()).cloned().unwrap_or_default();
@@ -803,9 +798,8 @@ fn parse_automations(v: serde_json::Value) -> Vec<crate::state::AutomationRow> {
             .or_else(|| latest.and_then(|r| r.get("error")).and_then(|x| x.as_str()))
             .unwrap_or("")
             .to_string();
-        let last_run_display = latest
-            .map(|r| run_timestamp_label(r.get("finishedAt").and_then(|x| x.as_str()).or_else(|| r.get("startedAt").and_then(|x| x.as_str()))))
-            .unwrap_or_else(|| "—".into());
+        let last_run_at = latest.and_then(|r| r["finishedAt"].as_str().or_else(|| r["startedAt"].as_str()))
+            .map(str::to_string);
         let automation_id_owned = id.clone();
         Some(crate::state::AutomationRow {
             id,
@@ -815,8 +809,7 @@ fn parse_automations(v: serde_json::Value) -> Vec<crate::state::AutomationRow> {
             prompt: d.get("prompt").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             cadence,
             next_run_at: d.get("nextRunAt").and_then(|x| x.as_str()).map(str::to_string),
-            next_run_display: run_timestamp_label(d.get("nextRunAt").and_then(|x| x.as_str())),
-            last_run_display,
+            last_run_at,
             run_summary,
             memory,
             project_id: d.get("projectId").and_then(|x| x.as_str()).unwrap_or("").to_string(),
@@ -839,7 +832,7 @@ fn parse_automations(v: serde_json::Value) -> Vec<crate::state::AutomationRow> {
                             id: r.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                             status: st,
                             summary,
-                            time_display: run_timestamp_label(r.get("finishedAt").and_then(|x| x.as_str()).or_else(|| r.get("createdAt").and_then(|x| x.as_str()))),
+                            run_at: r["finishedAt"].as_str().or_else(|| r["createdAt"].as_str()).map(str::to_string),
                             unread: res.get("unread").and_then(|x| x.as_bool()).unwrap_or(false),
                             thread_id: r.get("threadId").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                         }
@@ -1554,6 +1547,9 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 continue;
             }
             let Some(client) = shared_client() else {
+                if matches!(cmd, ShellCommand::CanvasCreate { .. }) {
+                    canvas_error(&handle, "canvas.create", "Server disconnected.".into());
+                }
                 continue;
             };
             match cmd {
@@ -1563,10 +1559,11 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::EditKeybindings(edits) => edit_keybindings(&client, &handle, edits),
                 ShellCommand::NewThread => {
                     handle.update(|s, _tx| {
+                        s.reset_draft_workspace();
                         s.selected_thread = None;
                         s.messages.clear();
                         s.composer_resume_target_available = false;
-            s.transcript_visible_limit = 80;
+                        s.transcript_visible_limit = 80;
                     });
                 }
                 ShellCommand::NewTerminalThread(project_id) => {
@@ -1804,9 +1801,29 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::OpenPathInEditor(target) => open_path_in_editor(&client, &handle, target),
                 ShellCommand::OpenKeybindingsFile(target) => open_keybindings_file(&client, &handle, target),
                 ShellCommand::SubmitFeedback(submission) => submit_feedback(&handle, submission),
-                ShellCommand::CanvasList => canvas_list(&client, &handle),
-                ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
-                ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
+                ShellCommand::CanvasList(section) => canvas_list(&client, &handle, section),
+                ShellCommand::CanvasOpen(id) => canvas_get(&client, &handle, id, true, None),
+                ShellCommand::CanvasRefresh(id) => canvas_get(&client, &handle, id, false, None),
+                ShellCommand::CanvasCreate { resource, title, folder } => {
+                    let mut payload = json!({"title": title, "folderId": folder});
+                    let method = match resource {
+                        crate::canvas_library::Resource::Canvas => "canvas.create",
+                        crate::canvas_library::Resource::Folder => {
+                            payload["id"] = json!(uuid());
+                            "canvas.createFolder"
+                        }
+                    };
+                    canvas_write(&client, &handle, method, payload);
+                }
+                ShellCommand::CanvasFill { work, frame, color } => {
+                    canvas_write(&client, &handle, "canvas.editLayers", json!({
+                        "workId": work, "frameId": frame, "mutationId": uuid(),
+                        "operations": [{"type": "set_frame_styles", "styles": {"background": color}}],
+                    }));
+                }
+                ShellCommand::CanvasAddPage(payload) => canvas_write(&client, &handle, "canvas.changePages", payload),
+                ShellCommand::CanvasPutFrame(payload) => canvas_write(&client, &handle, "canvas.putFrame", payload),
+                ShellCommand::CanvasSaveLayout(payload) => canvas_write(&client, &handle, "canvas.layout", payload),
                 ShellCommand::CanvasExportPng { page, dark } => canvas_export_png(&handle, page, dark),
                 ShellCommand::PasteClipboardImage => {
                     if let Some(name) = crate::composer::paste_clipboard_image() {
@@ -1981,6 +1998,12 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::ArchiveAutomationRun(run_id) => archive_automation_run(&client, &handle, &run_id),
                 ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),
                 ShellCommand::ToggleTodo(id, done) => toggle_todo(&client, &handle, &id, done),
+                ShellCommand::UpdateGeneral(patch) => {
+                    // Settings and keep-awake streams publish the authoritative state.
+                    if let Err(error) = client.call_result("server.updateSettings", patch) {
+                        handle.update(move |s, _| push_error_toast(s, "Settings update failed", &error));
+                    }
+                }
                 ShellCommand::SetProviderEnabled(provider, enabled) => {
                     let mut providers_patch = Map::new();
                     providers_patch.insert(provider.clone(), json!({"enabled": enabled}));
@@ -4396,6 +4419,7 @@ fn delete_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Stri
             refresh_shell_snapshot(client, handle);
             handle.update(move |s, _tx| {
                 if s.selected_thread.as_deref() == Some(tid.as_str()) {
+                    s.reset_draft_workspace();
                     s.selected_thread = None;
                     s.messages.clear();
                     s.composer_resume_target_available = false;
@@ -5365,11 +5389,28 @@ fn dump_detail_once(detail: &Value) {
     }
 }
 
+fn prepare_draft_worktree(client: &Client, root: &str) -> Result<Value, String> {
+    // The relay sends the checkout in the completed event, before an empty Exit.
+    let mut checkout = None;
+    client.call_result_with_chunks(
+        "git.createDetachedWorktree",
+        json!({"cwd": root, "ref": "HEAD"}),
+        |event| {
+            if event["kind"] == "completed" {
+                checkout = event.pointer("/result/worktree").cloned();
+            }
+        },
+    ).map_err(RpcFailure::message)?;
+    checkout.filter(|w| w["path"].as_str().is_some_and(|p| !p.is_empty()))
+        .ok_or_else(|| "Git did not return a worktree path.".to_string())
+}
+
 fn dispatch_thread_create(
     client: &Arc<Client>,
     handle: &AppHandle<ShellState>,
     project_id: &str,
     title: &str,
+    worktree_root: Option<&str>,
 ) -> Result<String, String> {
     let tid = uuid();
     let mut create = json!({
@@ -5387,17 +5428,36 @@ fn dispatch_thread_create(
         create[key] = Value::Null;
     }
     create["modelSelection"] = model_selection(handle);
-    match client.call_result("orchestration.dispatchCommand", create) {
-        Ok(Some(_)) => Ok(tid),
-        other => {
-            let err = match other {
-                Ok(None) => "empty reply".to_string(),
-                Err(e) => e,
-                _ => unreachable!(),
-            };
-            Err(format!("thread create failed: {err}"))
+    if let Some(root) = worktree_root {
+        let checkout = prepare_draft_worktree(client, root)?;
+        create["envMode"] = json!("worktree");
+        create["worktreePath"] = checkout["path"].clone();
+        create["associatedWorktreePath"] = checkout["path"].clone();
+        create["associatedWorktreeRef"] = checkout["ref"].clone();
+    }
+    let path = create["worktreePath"].clone();
+    let failure = match client.call_result_with_chunks("orchestration.dispatchCommand", create, |_| {}) {
+        Ok(Some(_)) => return Ok(tid),
+        Ok(None) => RpcFailure::Unconfirmed("empty reply".into()),
+        Err(error) => error,
+    };
+    let rejected = matches!(failure, RpcFailure::Rejected(_));
+    let err = failure.message();
+    if let Some(root) = worktree_root {
+        // A timeout can race the commit. A missing snapshot alone never proves rejection.
+        match client.call_result("orchestration.getThreadDetailSnapshot", json!({"threadId": tid})) {
+            Ok(Some(detail)) if detail["thread"]["worktreePath"] == path => return Ok(tid),
+            Ok(Some(Value::Null)) if rejected => {
+                if let Err(cleanup) = client.call_result("git.removeWorktree", json!({
+                    "cwd": root, "path": path, "force": false,
+                })) {
+                    return Err(format!("Thread creation failed: {err}. Worktree {path}: {cleanup}"));
+                }
+            }
+            _ => return Err(format!("Thread creation unconfirmed: {err}. Kept worktree {path}.")),
         }
     }
+    Err(format!("thread create failed: {err}"))
 }
 
 fn open_created_thread(handle: &AppHandle<ShellState>, tid: &str) {
@@ -5411,14 +5471,16 @@ fn open_created_thread(handle: &AppHandle<ShellState>, tid: &str) {
     crate::commands::send(ShellCommand::OpenThread(tid.to_string()));
 }
 
-/// Upstream behavior: sending with no open thread auto-creates a thread in the
-/// first project, selects it, then starts the turn.
 fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &str) -> Result<String, String> {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
-        let _ = tx.send(s.projects.first().map(|p| p.id.clone()));
+        let target = s.draft_project().map(|p| {
+            let worktree = s.draft_mode() == "worktree" && p.kind == "project";
+            (p.id.clone(), worktree.then(|| p.root.clone()))
+        });
+        let _ = tx.send(target);
     });
-    let Some(pid) = rx.recv().ok().flatten() else {
+    let Some((pid, root)) = rx.recv().ok().flatten() else {
         return Err("Add a project before sending.".to_string());
     };
     let title: String = if text.trim().is_empty() {
@@ -5426,13 +5488,13 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
     } else {
         text.chars().take(40).collect()
     };
-    let tid = dispatch_thread_create(client, handle, &pid, &title)?;
+    let tid = dispatch_thread_create(client, handle, &pid, &title, root.as_deref())?;
     open_created_thread(handle, &tid);
     Ok(tid)
 }
 
 fn create_terminal_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str) {
-    match dispatch_thread_create(client, handle, project_id, "New terminal") {
+    match dispatch_thread_create(client, handle, project_id, "New terminal", None) {
         Ok(tid) => {
             let state_thread = tid.clone();
             handle.update(move |s, _tx| {
@@ -6165,6 +6227,9 @@ fn fetch_billing_status(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             handle.update(move |s, _tx| {
                 s.billing_status = "loaded".into();
                 s.billing_available = available;
+                if access == "granted" && s.billing_access != "granted" && !s.canvas.unlocked_local {
+                    send(ShellCommand::CanvasList(s.canvas_library.section));
+                }
                 s.billing_access = access;
                 s.billing_can_checkout = can_checkout;
                 s.billing_can_manage = can_manage;
@@ -6449,60 +6514,107 @@ fn billing_redirect(client: &Arc<Client>, handle: &AppHandle<ShellState>, tag: &
     }
 }
 
-fn canvas_list(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
-    match client.call_result("canvas.list", json!({})) {
+fn canvas_error(handle: &AppHandle<ShellState>, method: &str, error: String) {
+    let creation = matches!(method, "canvas.create" | "canvas.createFolder");
+    handle.update(move |s, _| {
+        if creation {
+            s.canvas_library.creating = false;
+            s.space_creator_error = error;
+            return;
+        }
+        if error.contains("PRO_REQUIRED") && s.canvas.active_work_id == "work-local" {
+            s.canvas_library.visible = false;
+            s.canvas.status_msg = "Preview".into();
+        } else {
+            s.canvas.status_msg = "Sync failed".into();
+            push_error_toast(s, "Canvas sync failed", &error);
+        }
+    });
+}
+
+fn canvas_list(client: &Client, handle: &AppHandle<ShellState>, section: crate::canvas_library::Section) {
+    let archived = section == crate::canvas_library::Section::Archive;
+    match client.call_result("canvas.list", json!({"includeArchived": archived, "includePreviews": true})) {
         Ok(Some(v)) => {
-            let works = crate::design_canvas::parse_canvas_list(&v);
-            let first_id = works.first().map(|w| w.id.clone());
-            handle.update(move |s, _tx| {
-                s.canvas.pro_locked = false;
-                if !works.is_empty() {
-                    s.canvas.works = works;
+            handle.update(move |s, _| {
+                if s.canvas_library.section == section {
+                    s.canvas_library.load(&v);
+                    if s.canvas.active_work_id == "work-local" {
+                        s.canvas_library.visible = true;
+                    }
                 }
             });
-            if let Some(wid) = first_id {
-                canvas_get(client, handle, wid);
+        }
+        Err(error) => canvas_error(handle, "canvas.list", error),
+        Ok(None) => canvas_error(handle, "canvas.list", "Missing canvas library.".into()),
+    }
+}
+
+fn canvas_get(client: &Client, handle: &AppHandle<ShellState>, id: String, open: bool, frame: Option<String>) {
+    match client.call_result("canvas.get", json!({ "id": id })) {
+        Ok(Some(v)) => handle.update(move |s, _| {
+            if !open && (s.canvas_library.visible || s.canvas.active_work_id != id) {
+                return;
             }
-        }
-        Err(err) if err.contains("PRO_REQUIRED") => {
-            handle.update(|s, _tx| {
-                s.canvas.pro_locked = true;
-            });
-        }
-        _ => {}
-    }
-}
-
-fn canvas_get(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: String) {
-    if let Ok(Some(v)) = client.call_result("canvas.get", json!({ "id": id })) {
-        if let Some((title, pages)) = crate::design_canvas::parse_canvas_work(&v) {
-            handle.update(move |s, _tx| {
-                s.canvas.active_work_id = id;
-                s.canvas.active_work_title = title;
-                if !pages.is_empty() {
-                    s.canvas.pages = pages;
-                    s.canvas.active_page_idx = 0;
-                    s.canvas.selected_frame_id =
-                        s.canvas.pages[0].frames.first().map(|f| f.id.clone());
-                }
-            });
-        }
-    }
-}
-
-fn canvas_save_layout(client: &Arc<Client>, handle: &AppHandle<ShellState>, payload: serde_json::Value) {
-    match client.call_result("canvas.layout", payload) {
-        Ok(_) => {
-            handle.update(|s, _tx| {
+            if !s.canvas.load_document(&v) {
+                push_error_toast(s, "Canvas sync failed", "Invalid document.");
+                return;
+            }
+            if open {
+                s.canvas_library.visible = false;
+                s.canvas.status_msg.clear();
+            }
+            if let Some(frame) = frame.filter(|id| {
+                s.canvas.active_page().is_some_and(|page| page.frames.iter().any(|f| &f.id == id))
+            }) {
+                s.canvas.selected_frame_id = Some(frame);
+                s.canvas.selected_layer_id = None;
                 s.canvas.status_msg = "Saved".into();
-            });
+            }
+        }),
+        Err(error) => canvas_error(handle, "canvas.get", error),
+        Ok(None) => canvas_error(handle, "canvas.get", "Missing canvas document.".into()),
+    }
+}
+
+fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, method: &'static str, payload: Value) {
+    let work_id = payload["workId"].as_str().unwrap_or_default().to_owned();
+    match client.call_result(method, payload) {
+        Ok(Some(_)) if method == "canvas.editLayers" => canvas_get(client, handle, work_id, false, None),
+        Ok(Some(v)) if method == "canvas.putFrame" => {
+            let frame = v.pointer("/frame/id").and_then(Value::as_str).map(str::to_owned);
+            canvas_get(client, handle, work_id, false, frame);
         }
-        Err(err) if err.contains("PRO_REQUIRED") => {
-            handle.update(|s, _tx| {
-                s.canvas.pro_locked = true;
-            });
-        }
-        _ => {}
+        Ok(Some(v)) => handle.update(move |s, _| {
+            if method == "canvas.createFolder" {
+                s.canvas_library.creating = false;
+                crate::close_space_creator(s);
+                send(ShellCommand::CanvasList(s.canvas_library.section));
+                return;
+            }
+            if method == "canvas.create" {
+                s.canvas_library.creating = false;
+            } else if s.canvas.active_work_id != work_id {
+                return;
+            }
+            if !s.canvas.load_document(&v) {
+                push_error_toast(s, "Canvas sync failed", "Invalid document.");
+                return;
+            }
+            if method == "canvas.create" {
+                crate::close_space_creator(s);
+                s.canvas_library.visible = false;
+                s.canvas_library.search = Default::default();
+            }
+            if method == "canvas.changePages" {
+                s.canvas.active_page_idx = s.canvas.pages.len() - 1;
+                s.canvas.selected_frame_id = None;
+                s.canvas.selected_layer_id = None;
+            }
+            s.canvas.status_msg = "Saved".into();
+        }),
+        Err(error) => canvas_error(handle, method, error),
+        Ok(None) => canvas_error(handle, method, "Missing save confirmation.".into()),
     }
 }
 

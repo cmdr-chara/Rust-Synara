@@ -47,10 +47,11 @@ test('inbox surface renders sign in when logged out', async ({ screen }) => {
   await expect(screen.getByRole('button', 'Sign in')).toBeVisible({ timeout: 10000 });
 });
 
-test('design opens the native canvas', async ({ screen }) => {
+test('design without the development flag opens a local preview', async ({ screen }) => {
   await waitRail(screen);
   await screen.getByRole('button', 'Synara Design').tap();
   await screen.getByRole('button', 'Open local canvas').tap();
+  await expect(screen.getByText('Preview')).toBeVisible();
   await expect(screen.getByRole('button', 'New frame')).toBeVisible();
 });
 

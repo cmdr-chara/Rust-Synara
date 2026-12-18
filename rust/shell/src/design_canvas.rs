@@ -98,13 +98,15 @@ pub struct CanvasWorkSummary {
     pub title: String,
     pub page_count: usize,
     pub frame_count: usize,
+    pub folder_id: Option<String>,
+    pub updated_at: String,
+    pub preview: Option<DesignFrame>,
 }
 
 #[derive(Clone, Debug)]
 pub struct CanvasEditorState {
     pub unlocked_local: bool,
-    pub pro_locked: bool,
-    pub works: Vec<CanvasWorkSummary>,
+    pub read_only: bool,
     pub active_work_id: String,
     pub active_work_title: String,
     pub pages: Vec<CanvasPage>,
@@ -115,6 +117,7 @@ pub struct CanvasEditorState {
     pub tool: String,     // "select" | "frame" | "rect" | "text" | "comment"
     pub status_msg: String,
     pub next_id: u64,
+    viewport_due: Option<f64>,
     pub drag_pan_origin: Option<(f64, f64)>,
     pub drag_frame_origin: Option<(String, f64, f64)>,
 }
@@ -251,13 +254,7 @@ impl CanvasEditorState {
 
         Self {
             unlocked_local: false,
-            pro_locked: false,
-            works: vec![CanvasWorkSummary {
-                id: "work-local".into(),
-                title: "Synara Design Workspace".into(),
-                page_count: 1,
-                frame_count: 2,
-            }],
+            read_only: false,
             active_work_id: "work-local".into(),
             active_work_title: "Synara Design Workspace".into(),
             pages: vec![page1],
@@ -268,6 +265,7 @@ impl CanvasEditorState {
             tool: "select".into(),
             status_msg: String::new(),
             next_id: 10,
+            viewport_due: None,
             drag_pan_origin: None,
             drag_frame_origin: None,
         }
@@ -281,11 +279,61 @@ impl CanvasEditorState {
         self.pages.get_mut(self.active_page_idx)
     }
 
+    pub fn load_document(&mut self, work: &Value) -> bool {
+        let Some(id) = work.pointer("/work/id").and_then(Value::as_str) else { return false };
+        let Some((title, mut pages)) = parse_canvas_work(work) else { return false };
+        if pages.is_empty() {
+            return false;
+        }
+        let same_work = self.active_work_id == id;
+        let current = self.active_page().filter(|_| same_work);
+        let page_idx = current.and_then(|p| pages.iter().position(|page| page.id == p.id));
+        self.read_only = work["work"]["readOnly"].as_bool().unwrap_or(false);
+        if page_idx.is_none() || self.read_only {
+            self.viewport_due = None;
+            self.drag_frame_origin = None;
+            self.drag_pan_origin = None;
+        } else if self.viewport_due.is_some() || self.drag_pan_origin.is_some() {
+            // A live edit arriving during a gesture must not reset the local camera.
+            if let (Some(idx), Some(current)) = (page_idx, self.active_page()) {
+                pages[idx].viewport = current.viewport.clone();
+            }
+        }
+        self.active_page_idx = page_idx.unwrap_or(0);
+        let page = &pages[self.active_page_idx];
+        let selection_exists = page_idx.is_some() && page.frames.iter()
+            .any(|f| Some(&f.id) == self.selected_frame_id.as_ref());
+        if !selection_exists {
+            self.selected_frame_id = page.frames.first().map(|f| f.id.clone());
+            self.selected_layer_id = None;
+        }
+        self.active_work_id = id.to_owned();
+        self.active_work_title = title;
+        self.pages = pages;
+        true
+    }
+
     pub fn add_frame(&mut self) {
+        if self.read_only {
+            return;
+        }
         self.next_id += 1;
         let id = format!("frame-{}", self.next_id);
         let n = self.active_page().map(|p| p.frames.len()).unwrap_or(0);
         let x = (n as f64) * 320.0;
+        if self.active_work_id != "work-local" {
+            if let Some(page) = self.active_page() {
+                let payload = serde_json::json!({
+                    "workId": self.active_work_id, "pageId": page.id,
+                    "title": format!("Frame {}", n + 1),
+                    "html": format!("<div style='color:#fcfcfc;font-size:16px;font-weight:600'>Frame {}</div>", n + 1),
+                    "style": "background:#171717; border-radius:12px; padding:20px; gap:8px;",
+                    "x": x, "y": 40, "width": 300, "height": 200,
+                });
+                crate::commands::send(crate::commands::ShellCommand::CanvasPutFrame(payload));
+            }
+            return;
+        }
         let title_id = format!("l-{}-t", self.next_id);
         let text_id = format!("l-{}-txt", self.next_id);
         let frame = DesignFrame {
@@ -323,8 +371,20 @@ impl CanvasEditorState {
     }
 
     pub fn add_page(&mut self) {
+        if self.read_only {
+            return;
+        }
+        self.flush_viewport();
         self.next_id += 1;
         let idx = self.pages.len();
+        if self.active_work_id != "work-local" {
+            let payload = serde_json::json!({
+                "workId": self.active_work_id,
+                "operations": [{"type": "add", "title": format!("Page {}", idx + 1)}],
+            });
+            crate::commands::send(crate::commands::ShellCommand::CanvasAddPage(payload));
+            return;
+        }
         self.pages.push(CanvasPage {
             id: format!("page-{}", self.next_id),
             title: format!("Page {}", idx + 1),
@@ -394,7 +454,7 @@ pub fn parse_canvas_list(v: &Value) -> Vec<CanvasWorkSummary> {
         .get("works")
         .and_then(Value::as_array)
         .or_else(|| v.as_array())
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     arr.iter()
         .filter_map(|w| {
@@ -402,7 +462,11 @@ pub fn parse_canvas_list(v: &Value) -> Vec<CanvasWorkSummary> {
             let title = w.get("title").and_then(Value::as_str).unwrap_or("Untitled").to_string();
             let page_count = w.get("pageCount").and_then(Value::as_u64).unwrap_or(1) as usize;
             let frame_count = w.get("frameCount").and_then(Value::as_u64).unwrap_or(0) as usize;
-            Some(CanvasWorkSummary { id, title, page_count, frame_count })
+            let folder_id = w["folderId"].as_str().map(str::to_owned);
+            let updated_at = w["updatedAt"].as_str().unwrap_or_default().to_owned();
+            let preview = w.get("preview").filter(|v| v.is_object())
+                .map(|v| parse_frame(v, format!("preview-{id}")));
+            Some(CanvasWorkSummary { id, title, page_count, frame_count, folder_id, updated_at, preview })
         })
         .collect()
 }
@@ -433,17 +497,7 @@ pub fn parse_canvas_work(v: &Value) -> Option<(String, Vec<CanvasPage>)> {
                 arr.iter()
                     .filter_map(|f| {
                         let id = f.get("id")?.as_str()?.to_string();
-                        let title = f.get("title").and_then(Value::as_str).unwrap_or("Frame").to_string();
-                        let x = f.get("x").and_then(Value::as_f64).unwrap_or(0.0);
-                        let y = f.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-                        let width = f.get("width").and_then(Value::as_f64).unwrap_or(320.0);
-                        let height = f.get("height").and_then(Value::as_f64).unwrap_or(200.0);
-                        let revision = f.get("revision").and_then(Value::as_i64).unwrap_or(1);
-                        let style = f.get("style").and_then(Value::as_str).unwrap_or("").to_string();
-                        let hidden = f.get("hidden").and_then(Value::as_bool).unwrap_or(false);
-                        let locked = f.get("locked").and_then(Value::as_bool).unwrap_or(false);
-                        let layers = parse_layer_tree(f.get("layers"));
-                        Some(DesignFrame { id, title, x, y, width, height, revision, style, layers, hidden, locked })
+                        Some(parse_frame(f, id))
                     })
                     .collect::<Vec<_>>()
             })
@@ -451,6 +505,20 @@ pub fn parse_canvas_work(v: &Value) -> Option<(String, Vec<CanvasPage>)> {
         pages.push(CanvasPage { id: pid, title: ptitle, viewport, frames, comments: Vec::new() });
     }
     Some((title, pages))
+}
+
+fn parse_frame(f: &Value, id: String) -> DesignFrame {
+    let title = f.get("title").and_then(Value::as_str).unwrap_or("Frame").to_string();
+    let x = f.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+    let y = f.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+    let width = f.get("width").and_then(Value::as_f64).unwrap_or(320.0);
+    let height = f.get("height").and_then(Value::as_f64).unwrap_or(200.0);
+    let revision = f.get("revision").and_then(Value::as_i64).unwrap_or(1);
+    let style = f.get("style").and_then(Value::as_str).unwrap_or("").to_string();
+    let hidden = f.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+    let locked = f.get("locked").and_then(Value::as_bool).unwrap_or(false);
+    let layers = parse_layer_tree(f.get("layers"));
+    DesignFrame { id, title, x, y, width, height, revision, style, layers, hidden, locked }
 }
 
 fn parse_layer_tree(v: Option<&Value>) -> DesignLayerTree {
@@ -619,39 +687,83 @@ fn render_layer_node(
     }
 }
 
-pub fn build_layout_payload(work_id: &str, page: &CanvasPage) -> Value {
-    let frames: Vec<Value> = page
-        .frames
-        .iter()
-        .map(|f| {
-            serde_json::json!({
-                "id": f.id,
-                "x": f.x.round(),
-                "y": f.y.round(),
-                "width": f.width.round(),
-                "height": f.height.round(),
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "id": work_id,
-        "pageId": page.id,
-        "viewport": {
-            "x": page.viewport.x,
-            "y": page.viewport.y,
-            "zoom": page.viewport.zoom,
-        },
-        "frames": frames,
-    })
+pub fn frame_content(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, k: &Kit) -> El {
+    let fst = parse_inline_style(&f.style);
+    let mut frame_box = col().key(format!("dc-frame-box-{}", f.id))
+        .w(sw)
+        .h(sh)
+        .fill(fst.bg.unwrap_or(k.c.layer_01))
+        .px(fst.px.unwrap_or(16.0) * zoom_f)
+        .py(fst.py.unwrap_or(16.0) * zoom_f)
+        .gap(fst.gap.unwrap_or(8.0) * zoom_f)
+        .clip_rounded(fst.radius.unwrap_or(10.0) * zoom_f);
+
+    for rid in &f.layers.roots {
+        if let Some(child_el) = render_layer_node(&f.layers, rid, zoom_f, k.c.text_base, 13.0, 400.0, 0) {
+            frame_box = frame_box.child(child_el);
+        }
+    }
+
+    frame_box.into()
 }
 
-pub fn persist_layout(cs: &CanvasEditorState) {
-    if cs.active_work_id.is_empty() || cs.active_work_id == "work-local" {
-        return;
+impl CanvasEditorState {
+    fn can_persist(&self) -> bool {
+        !self.read_only && !self.active_work_id.is_empty() && self.active_work_id != "work-local"
     }
-    if let Some(page) = cs.active_page() {
-        let payload = build_layout_payload(&cs.active_work_id, page);
-        crate::commands::send(crate::commands::ShellCommand::CanvasSaveLayout(payload));
+
+    // The RPC accepts at most 48 patches. Only send the edited frame, so a
+    // resize also leaves other frames and the camera of a live editor alone.
+    pub fn frame_patch(&self, id: &str) -> Option<Value> {
+        let page = self.active_page()?;
+        let frame = page.frames.iter().find(|f| f.id == id)?;
+        Some(serde_json::json!({
+            "workId": self.active_work_id,
+            "pageId": page.id,
+            "frames": [{
+                "id": id, "x": frame.x, "y": frame.y, "hidden": frame.hidden,
+                "width": frame.width.round() as i64,
+                "height": frame.height.round() as i64,
+            }],
+        }))
+    }
+
+    fn persist_frame(&self, id: &str) {
+        if self.can_persist() {
+            if let Some(payload) = self.frame_patch(id) {
+                crate::commands::send(crate::commands::ShellCommand::CanvasSaveLayout(payload));
+            }
+        }
+    }
+
+    fn persist_viewport(&mut self) {
+        self.viewport_due = None;
+        if !self.can_persist() {
+            return;
+        }
+        if let Some(page) = self.active_page() {
+            let vp = &page.viewport;
+            let payload = serde_json::json!({
+                "workId": self.active_work_id, "pageId": page.id,
+                "viewport": {"x": vp.x, "y": vp.y, "zoom": vp.zoom},
+            });
+            crate::commands::send(crate::commands::ShellCommand::CanvasSaveLayout(payload));
+        }
+    }
+
+    fn flush_viewport(&mut self) {
+        if self.viewport_due.is_some() {
+            self.persist_viewport();
+        }
+    }
+
+    pub fn poll_viewport(&mut self, clock: f64, tx: &mut rune::Tx) {
+        let Some(due) = self.viewport_due else { return };
+        if clock >= due {
+            self.persist_viewport();
+        } else {
+            tx.wake_after(std::time::Duration::from_secs_f64(due - clock));
+        }
     }
 }
 
@@ -666,6 +778,7 @@ pub fn apply_frame_drag(
         rune::Phase::Down => {
             cs.selected_frame_id = Some(frame_id.to_string());
             cs.selected_layer_id = None;
+            if cs.read_only { return; }
             if let Some(pg) = cs.active_page() {
                 if let Some(f) = pg.frames.iter().find(|x| x.id == frame_id && !x.locked) {
                     cs.drag_frame_origin = Some((frame_id.to_string(), f.x, f.y));
@@ -688,8 +801,8 @@ pub fn apply_frame_drag(
             }
         }
         rune::Phase::Up => {
-            if cs.drag_frame_origin.take().is_some() {
-                persist_layout(cs);
+            if let Some((id, _, _)) = cs.drag_frame_origin.take() {
+                cs.persist_frame(&id);
             }
         }
     }
@@ -718,7 +831,7 @@ pub fn apply_stage_pan(
         }
         rune::Phase::Up => {
             if cs.drag_pan_origin.take().is_some() {
-                persist_layout(cs);
+                cs.persist_viewport();
             }
         }
     }
@@ -855,11 +968,25 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
         .items_center()
         .fill(surface_bg)
         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
-        .child(text(cs.active_work_title.clone()).font(rune::TextStyle::new(13.0, 600.0)).color(k.c.text_base))
+        .children((cs.active_work_id != "work-local").then(|| {
+            el().key("dc-back")
+                .role("button")
+                .label("Back to library")
+                .px(8.0)
+                .py(4.0)
+                .radius(6.0)
+                .hover_fill(k.c.layer_02)
+                .child(text("Library").font(type_::body()).color(k.c.text_base))
+                .on_press(|s: &mut ShellState| {
+                    s.canvas.flush_viewport();
+                    s.canvas_library.show(s.canvas_library.section);
+                })
+        }))
+        .child(text(cs.active_work_title.clone()).font(type_::label_medium()).color(k.c.text_base).truncate())
         .child(text("/").font(type_::body()).color(k.c.text_faint))
         .child(text(page.title.clone()).font(type_::body()).color(k.c.text_muted))
         .child(
-            if cs.status_msg.is_empty() {
+            if cs.status_msg.is_empty() && !cs.read_only {
                 el().key("dc-tb-status-empty")
             } else {
                 el().key("dc-tb-status")
@@ -867,13 +994,14 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                     .py(2.0)
                     .radius(6.0)
                     .fill(k.c.layer_01)
-                    .child(text(cs.status_msg.clone()).font(type_::mono_caption()).color(k.c.text_muted))
+                    .child(text(if cs.read_only { "Read only".into() } else { cs.status_msg.clone() }).font(type_::mono_caption()).color(k.c.text_muted))
             },
         )
         .child(el().key("dc-tb-sp1").grow(1.0))
         .child(
             el().key("dc-add-frame")
                 .role("button")
+                .disabled(cs.read_only)
                 .label("New frame")
                 .px(10.0)
                 .py(4.0)
@@ -883,7 +1011,6 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                 .child(text("+ Frame").font(type_::body()).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
                     s.canvas.add_frame();
-                    persist_layout(&s.canvas);
                 }),
         )
         .child(
@@ -929,6 +1056,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                             if let Some(p) = s.canvas.active_page_mut() {
                                 p.viewport = zoom_design_canvas(&p.viewport, 320.0, 240.0, p.viewport.zoom * 0.85);
                             }
+                            s.canvas.persist_viewport();
                         }),
                 )
                 .child(text(format!("{zoom_pct}%")).font(type_::mono_caption()).color(k.c.text_muted))
@@ -945,6 +1073,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                             if let Some(p) = s.canvas.active_page_mut() {
                                 p.viewport = zoom_design_canvas(&p.viewport, 320.0, 240.0, p.viewport.zoom * 1.15);
                             }
+                            s.canvas.persist_viewport();
                         }),
                 )
                 .child(
@@ -960,6 +1089,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                             if let Some(p) = s.canvas.active_page_mut() {
                                 p.viewport = fit_design_canvas(&p.frames, 640.0, 560.0, 48.0);
                             }
+                            s.canvas.persist_viewport();
                         }),
                 ),
         );
@@ -1000,13 +1130,17 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                         .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
                         .child(text(pg.title.clone()).font(type_::body()).color(if active { k.c.text_base } else { k.c.text_muted }))
                         .on_press(move |s: &mut ShellState| {
+                            s.canvas.flush_viewport();
                             s.canvas.active_page_idx = idx;
+                            s.canvas.selected_frame_id = s.canvas.pages[idx].frames.first().map(|f| f.id.clone());
+                            s.canvas.selected_layer_id = None;
                         }),
                 );
             }
             left_body = left_body.child(
                 el().key("dc-add-page")
                     .role("button")
+                    .disabled(cs.read_only)
                     .label("New page")
                     .px(8.0)
                     .py(6.0)
@@ -1090,6 +1224,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                         .child(
                             el().key(format!("dc-lyr-eye-{}", f.id))
                                 .role("button")
+                                .disabled(cs.read_only)
                                 .label("Toggle visibility")
                                 .px(4.0)
                                 .child(text(if f.hidden { "off" } else { "on" }).font(type_::mono_caption()).color(k.c.text_faint))
@@ -1099,6 +1234,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                                             fr.hidden = !fr.hidden;
                                         }
                                     }
+                                    s.canvas.persist_frame(&fid_vis);
                                 }),
                         )
                         .on_press(move |s: &mut ShellState| {
@@ -1150,8 +1286,13 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
         .on_drag(|s: &mut ShellState, drag: &mut rune::Drag, _tx: &mut rune::Tx| {
             apply_stage_pan(&mut s.canvas, drag.phase, drag.dx, drag.dy);
         })
-        .on_wheel(|s: &mut ShellState, ev: rune::WheelEvent, _tx: &mut rune::Tx| {
-            apply_stage_wheel(&mut s.canvas, ev.dx, ev.dy, ev.x, ev.y, ev.mods.ctrl || ev.mods.cmd)
+        .on_wheel(|s: &mut ShellState, ev: rune::WheelEvent, tx: &mut rune::Tx| {
+            let moved = apply_stage_wheel(&mut s.canvas, ev.dx, ev.dy, ev.x, ev.y, ev.mods.ctrl || ev.mods.cmd);
+            if moved && s.canvas.can_persist() {
+                s.canvas.viewport_due = Some(tx.clock() + 0.2);
+                tx.wake_after(std::time::Duration::from_millis(200));
+            }
+            moved
         });
 
     for f in &page.frames {
@@ -1163,24 +1304,10 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
         let sw = (f.width * vp.zoom).max(24.0) as f32;
         let sh = (f.height * vp.zoom).max(24.0) as f32;
         let selected = cs.selected_frame_id.as_deref() == Some(f.id.as_str());
-        let fst = parse_inline_style(&f.style);
         let fid_sel = f.id.clone();
 
-        let mut frame_box = col().key(format!("dc-frame-box-{}", f.id))
-            .w(sw)
-            .h(sh)
-            .fill(fst.bg.unwrap_or(k.c.layer_01))
-            .radius(fst.radius.unwrap_or(10.0) * zoom_f)
-            .px(fst.px.unwrap_or(16.0) * zoom_f)
-            .py(fst.py.unwrap_or(16.0) * zoom_f)
-            .gap(fst.gap.unwrap_or(8.0) * zoom_f)
+        let frame_box = frame_content(f, sw, sh, zoom_f, k)
             .border(if selected { 1.5 } else { 1.0 }, if selected { accent } else { k.c.border_base });
-
-        for rid in &f.layers.roots {
-            if let Some(child_el) = render_layer_node(&f.layers, rid, zoom_f, k.c.text_base, 13.0, 400.0, 0) {
-                frame_box = frame_box.child(child_el);
-            }
-        }
 
         let fid_drag = f.id.clone();
         let frame_wrap = col().key(format!("dc-frame-{}", f.id))
@@ -1225,6 +1352,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
         toolbar = toolbar.child(
             el().key(format!("dc-tool-{tool_id}"))
                 .role("button")
+                .disabled(cs.read_only && tool_id != "select")
                 .label(label)
                 .px(10.0)
                 .py(5.0)
@@ -1290,6 +1418,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                     .child(
                         el().key("dc-insp-w-plus")
                             .role("button")
+                            .disabled(cs.read_only)
                             .label("Widen frame")
                             .px(8.0)
                             .py(4.0)
@@ -1302,12 +1431,13 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                                         f.width = (f.width + 40.0).min(4096.0);
                                     }
                                 }
-                                persist_layout(&s.canvas);
+                                s.canvas.persist_frame(&fid_w);
                             }),
                     )
                     .child(
                         el().key("dc-insp-h-plus")
                             .role("button")
+                            .disabled(cs.read_only)
                             .label("Grow height")
                             .px(8.0)
                             .py(4.0)
@@ -1320,7 +1450,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                                         f.height = (f.height + 40.0).min(16384.0);
                                     }
                                 }
-                                persist_layout(&s.canvas);
+                                s.canvas.persist_frame(&fid_h);
                             }),
                     ),
             )
@@ -1336,13 +1466,20 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                             swatches = swatches.child(
                                 el().key(format!("dc-sw-{hex}"))
                                     .role("button")
+                                    .disabled(cs.read_only)
                                     .label(format!("Fill {hex}"))
                                     .size(22.0, 22.0)
                                     .radius(6.0)
                                     .fill(crate::theme::c(hex))
                                     .border(1.0, k.c.border_base)
                                     .on_press(move |s: &mut ShellState| {
-                                        if let Some(pg) = s.canvas.active_page_mut() {
+                                        if s.canvas.active_work_id != "work-local" {
+                                            crate::commands::send(crate::commands::ShellCommand::CanvasFill {
+                                                work: s.canvas.active_work_id.clone(),
+                                                frame: fid_c.clone(),
+                                                color: h.clone(),
+                                            });
+                                        } else if let Some(pg) = s.canvas.active_page_mut() {
                                             if let Some(f) = pg.frames.iter_mut().find(|x| x.id == fid_c) {
                                                 f.style = format!("background:{h}; border-radius:14px; padding:24px; gap:10px;");
                                             }
@@ -1356,6 +1493,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
             .child(
                 el().key("dc-insp-delete")
                     .role("button")
+                    .disabled(cs.read_only)
                     .label("Delete frame")
                     .px(10.0)
                     .py(5.0)
@@ -1364,11 +1502,21 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                     .border(1.0, k.c.border_base)
                     .child(text("Delete frame").font(type_::mono_caption()).color(accent))
                     .on_press(move |s: &mut ShellState| {
+                        if s.canvas.active_work_id != "work-local" {
+                            if let Some(page) = s.canvas.active_page() {
+                                let payload = serde_json::json!({
+                                    "workId": s.canvas.active_work_id, "pageId": page.id,
+                                    "frames": [{"id": fid_del, "remove": true}],
+                                });
+                                crate::commands::send(crate::commands::ShellCommand::CanvasSaveLayout(payload));
+                            }
+                            return;
+                        }
                         if let Some(pg) = s.canvas.active_page_mut() {
                             pg.frames.retain(|x| x.id != fid_del);
                         }
                         s.canvas.selected_frame_id = None;
-                        persist_layout(&s.canvas);
+                        s.canvas.selected_layer_id = None;
                     }),
             );
     } else {

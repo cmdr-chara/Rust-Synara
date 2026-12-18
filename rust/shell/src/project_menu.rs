@@ -913,9 +913,10 @@ fn open_space_creator_for_project(s: &mut ShellState, project_id: &str) {
 }
 
 pub(super) fn close_space_creator(s: &mut ShellState) {
-    if s.hub_form.saving {
+    if s.hub_form.saving || s.canvas_library.creating {
         return;
     }
+    s.canvas_library.naming = None;
     s.hub_form = Default::default();
     s.space_creator_project = None;
     s.space_creator_input = TextEdit::default();
@@ -939,6 +940,9 @@ fn space_creator_name_error(s: &ShellState, name: &str) -> Option<&'static str> 
 }
 
 fn submit_space_creator(s: &mut ShellState) {
+    if s.canvas_library.naming.is_some() {
+        return crate::canvas_library::submit(s);
+    }
     if s.hub_form.open {
         return crate::hubs::submit(s);
     }
@@ -974,12 +978,16 @@ fn submit_space_creator(s: &mut ShellState) {
 
 pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
     let hub = s.hub_form.open;
-    let (title, description, create) = if hub {
+    let canvas = s.canvas_library.naming.is_some();
+    let busy = s.hub_form.saving || s.canvas_library.creating;
+    let (title, description, create) = if let Some(resource) = s.canvas_library.naming {
+        (resource.title(), "", "Save")
+    } else if hub {
         ("New hub", "Create a hub for coordinated work across repositories.", "Create hub")
     } else {
         ("New space", "Group projects into a focused work context. Projects you add while a space is open land in it.", "Create space")
     };
-    if !hub && s.space_creator_project.is_none() {
+    if !hub && !canvas && s.space_creator_project.is_none() {
         return el().key("space-creator-none").w(0.0).h(0.0).into();
     }
     let destructive = if s.ui_dark_theme() {
@@ -999,12 +1007,12 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
             .gap(12.0),
     )
     .child(text(title).font(type_::title()).color(k.c.text_base))
-    .child(
+    .children((!description.is_empty()).then(|| {
         text(description).w(366.0)
             .font(type_::body())
             .color(k.c.text_muted)
-            .wrap(),
-    )
+            .wrap()
+    }))
     .child(
         col().key("space-creator-name-field")
             .w_full()
@@ -1023,9 +1031,9 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
                             .grow(1.0)
                             .color(k.c.text_base)
                             .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
-                            .label(if hub { "Hub name" } else { "Space name" })
-                            .disabled(s.hub_form.saving || s.hub_form.attempt.is_some())
-                            .placeholder(if hub { "Hub name" } else { "Work" }, k.c.text_muted)
+                            .label(if canvas { "Name" } else if hub { "Hub name" } else { "Space name" })
+                            .disabled(busy || s.hub_form.attempt.is_some())
+                            .placeholder(if canvas { "Name" } else if hub { "Hub name" } else { "Work" }, k.c.text_muted)
                             .autofocus()
                             .on_edit(|s: &mut ShellState| &mut s.space_creator_input)
                             .on_submit(|s: &mut ShellState, _tx| submit_space_creator(s)),
@@ -1065,7 +1073,7 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
                 el().key("space-creator-create")
                     .role("button")
                     .label(create)
-                    .disabled(s.hub_form.saving)
+                    .disabled(busy || (canvas && s.space_creator_input.text.trim().is_empty()))
                     .px(12.0)
                     .py(6.0)
                     .radius(7.0)

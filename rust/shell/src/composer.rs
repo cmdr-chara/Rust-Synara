@@ -3580,13 +3580,8 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // card — folder icon plus "Work in a project" or the picked project and path.
     // upstream: the composer chip targets the active workspace project —
     // pseudo-projects (kind chat/group) never qualify.
-    let proj0 = s.projects.iter().find(|p| p.kind == "project").map(|p| (p.name.clone(), p.root.clone()));
-    let (pname, _proot) = proj0.clone().unwrap_or_default();
-    let mode_label = match s.composer_thread_mode.as_str() {
-        "local" => "Local",
-        "temporary" => "Temporary",
-        _ => "Worktree",
-    };
+    let pname = s.draft_project().filter(|p| p.kind == "project").map(|p| p.name.clone()).unwrap_or_default();
+    let mode_label = if s.draft_mode() == "worktree" { "Worktree" } else { "Local" };
     // Electron COMPOSER_TOOLBAR_CHIP_TRIGGER_CLASS_NAME: borderless capsule triggers
     // (h-7 px-2.5 rounded-full hover:bg-button-secondary-hover, primary foreground text).
     let proj_chip = row().key("composer-projchip")
@@ -3638,7 +3633,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .gap(5.0)
                 .items_center()
                 .hover_fill(t.button_secondary_hover)
-                .child(text("Rune").font(type_::mono_caption()).color(t.foreground))
+                .child(text("HEAD").font(type_::mono_caption()).color(t.foreground))
                 .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(t.muted_foreground))
                 .into()
         })
@@ -3658,11 +3653,11 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .child(rune::icon(&crate::central_icons::CI_CLOCK, 12.0).color(t.muted_foreground))
                 .child(text(mode_label.to_string()).font(type_::ui_sm()).color(t.foreground))
                 .on_press(|s: &mut ShellState| {
-                    s.composer_thread_mode = match s.composer_thread_mode.as_str() {
-                        "worktree" => "local".into(),
-                        "local" => "temporary".into(),
-                        _ => "worktree".into(),
-                    };
+                    s.composer_thread_mode = Some(if s.draft_mode() == "worktree" {
+                        "local"
+                    } else {
+                        "worktree"
+                    });
                 })
                 .into()
         });

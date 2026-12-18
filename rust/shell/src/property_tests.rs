@@ -1000,6 +1000,27 @@ fn surface_menu_sidebar_search_and_alto_paywall_render_and_filter() {
 }
 
 #[test]
+fn archived_canvas_stops_edits_and_large_pages_only_patch_the_changed_frame() {
+    use crate::design_canvas::{CanvasEditorState, apply_frame_drag};
+    let frames: Vec<_> = (0..50).map(|i| serde_json::json!({"id": format!("f{i}")})).collect();
+    let mut document = serde_json::json!({
+        "work": {"id": "large", "pages": [{"id": "p1", "frames": frames}]}
+    });
+    let mut editor = CanvasEditorState::default();
+    assert!(editor.load_document(&document));
+    let patch = editor.frame_patch("f49").unwrap();
+    assert_eq!(patch["frames"].as_array().unwrap().len(), 1);
+    assert_eq!(patch["frames"][0]["id"], "f49");
+    apply_frame_drag(&mut editor, "f49", rune::Phase::Down, 0.0, 0.0);
+    document["work"]["readOnly"] = serde_json::json!(true);
+    assert!(editor.load_document(&document));
+    assert!(editor.read_only);
+    assert!(editor.drag_frame_origin.is_none());
+    apply_frame_drag(&mut editor, "f49", rune::Phase::Move, 100.0, 100.0);
+    assert_eq!(editor.frame_patch("f49").unwrap(), patch);
+}
+
+#[test]
 fn design_canvas_camera_parser_and_headless_editor_render() {
     use crate::design_canvas::{
         DesignViewport, fit_design_canvas, parse_canvas_list, parse_canvas_work, zoom_design_canvas,
@@ -1018,10 +1039,15 @@ fn design_canvas_camera_parser_and_headless_editor_render() {
 
     // Parser round-trip against upstream canvas.list / canvas.get shapes.
     let works = parse_canvas_list(&serde_json::json!({
-        "works": [{ "id": "w1", "title": "Landing", "pageCount": 2, "frameCount": 3 }]
+        "works": [{
+            "id": "w1", "title": "Landing", "pageCount": 2, "frameCount": 3,
+            "folderId": "folder", "preview": {"width": 340, "height": 240}
+        }]
     }));
     assert_eq!(works.len(), 1);
     assert_eq!(works[0].title, "Landing");
+    assert_eq!(works[0].folder_id.as_deref(), Some("folder"));
+    assert_eq!(works[0].preview.as_ref().unwrap().width, 340.0);
     let (title, pages) = parse_canvas_work(&serde_json::json!({
         "work": {
             "title": "Landing",
@@ -1086,9 +1112,14 @@ fn design_canvas_camera_parser_and_headless_editor_render() {
     assert!(crate::design_canvas::apply_stage_wheel(&mut cs, 0.0, -50.0, 200.0, 150.0, true));
     assert!(cs.pages[0].viewport.zoom > before_z);
 
-    let payload = crate::design_canvas::build_layout_payload("work-123", &cs.pages[0]);
-    assert_eq!(payload["id"], "work-123");
-    assert_eq!(payload["frames"].as_array().unwrap().len(), 2);
+    cs.active_work_id = "work-123".into();
+    let payload = cs.frame_patch("frame-hero").unwrap();
+    assert!(payload.get("viewport").is_none());
+    assert_eq!(payload["frames"][0]["id"], "frame-hero");
+    assert_eq!(payload["workId"], "work-123");
+    assert!(payload["frames"][0]["width"].is_i64());
+    assert!(payload["frames"][0]["height"].is_i64());
+    assert_eq!(payload["frames"].as_array().unwrap().len(), 1);
 
     // Native 2x PNG export writes valid PNG bytes.
     let out_png = std::env::temp_dir().join("synara-design-export-test.png");

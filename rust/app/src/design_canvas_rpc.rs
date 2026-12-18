@@ -396,6 +396,34 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
     }
 }
 
+// A library query can include every local document. Bound the extra response
+// size independently of the work storage limit and omit oversized previews.
+fn library_preview(work: &design_canvas::DesignWork, remaining: &mut usize) -> Option<Value> {
+    if *remaining == 0 {
+        return None;
+    }
+    let mut visible = work.pages.iter().flat_map(|page| &page.frames)
+        .filter(|frame| !frame.hidden.unwrap_or(false));
+    let frame = visible.clone()
+        .find(|frame| Some(&frame.id) == work.cover_frame_id.as_ref())
+        .or_else(|| visible.next())?;
+    if frame.layers.nodes.len() > 256 {
+        return None;
+    }
+    let preview = json!({
+        "width": frame.width,
+        "height": frame.height,
+        "layers": frame.layers,
+        "style": frame.style.as_deref().unwrap_or_default(),
+    });
+    let size = serde_json::to_vec(&preview).ok()?.len();
+    if size > (*remaining).min(32 * 1024) {
+        return None;
+    }
+    *remaining -= size;
+    Some(preview)
+}
+
 fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
     match tag {
         "canvas.create" => {
@@ -427,13 +455,19 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .get("includeArchived")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let mut preview_budget = if payload["includePreviews"] == true { 1024 * 1024 } else { 0 };
             let mut summaries: Vec<Value> = Vec::new();
             for work in &works {
                 if design_canvas::is_archived(&work.id)? != include_archived {
                     continue;
                 }
                 if project_filter.is_none_or(|p| work.project_id.as_deref() == Some(p)) {
-                    summaries.push(work_summary(work));
+                    let mut summary = work_summary(work);
+                    summary["folderId"] = json!(work.folder_id);
+                    if let Some(preview) = library_preview(work, &mut preview_budget) {
+                        summary["preview"] = preview;
+                    }
+                    summaries.push(summary);
                 }
             }
             let mut folders: Vec<crate::design_canvas::DesignFolder> = Vec::new();
@@ -2159,6 +2193,13 @@ mod tests {
             )
             .unwrap();
             assert_eq!(edited["revision"], json!(2));
+            let list = handle("canvas.list", &json!({"includePreviews": true})).unwrap();
+            let preview = &list["works"][0]["preview"];
+            assert_eq!(preview["width"], 375);
+            assert!(preview["style"].as_str().unwrap().contains("#fff"));
+            assert!(!preview["layers"]["nodes"].as_array().unwrap().is_empty());
+            let compact = handle("canvas.list", &json!({})).unwrap();
+            assert!(compact["works"][0].get("preview").is_none());
         });
     }
 
@@ -3178,6 +3219,8 @@ mod tests {
             .unwrap();
             let work_id = created["work"]["id"].as_str().unwrap().to_string();
             assert_eq!(created["work"]["folderId"], json!("inner"));
+            let listing = handle("canvas.list", &json!({})).unwrap();
+            assert_eq!(listing["works"][0]["folderId"], "inner");
             let page_id = created["work"]["pages"][0]["id"]
                 .as_str()
                 .unwrap()

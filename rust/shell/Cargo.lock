@@ -4756,6 +4756,7 @@ dependencies = [
  "image",
  "keybindingrules-rs",
  "libc",
+ "objc2-foundation 0.3.2",
  "qrcode",
  "regex",
  "rune",

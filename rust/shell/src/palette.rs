@@ -1,6 +1,3 @@
-use crate::accounts::{
-    apply_default_or_available_model_selection, apply_sticky_model_selection,
-};
 use crate::feedback::open_feedback_dialog;
 use crate::{
     Color, El, Kit, ShellState, col, el, motion, open_new_chat_landing, provider_glyph, row,
@@ -711,14 +708,8 @@ fn activate_sidebar_palette_target_inner(
             if let Some(thread_id) = thread_id {
                 crate::commands::send(crate::commands::ShellCommand::OpenThread(thread_id));
             } else {
-                s.surface = "chat".into();
-                s.selected_thread = None;
-                s.messages.clear();
-                s.composer_resume_target_available = false;
-                s.transcript_visible_limit = 80;
-                if !apply_sticky_model_selection(s) {
-                    apply_default_or_available_model_selection(s);
-                }
+                open_new_chat_landing(s);
+                s.draft_project_id = Some(project_id);
             }
         }
         SidebarPaletteTarget::Settings(entry) => {

@@ -17,6 +17,20 @@ use std::thread;
 use std::time::Duration;
 use tungstenite::{connect, Message, WebSocket};
 
+/// Only an explicit rejection means the server has finished handling a failed write.
+pub enum RpcFailure {
+    Rejected(String),
+    Unconfirmed(String),
+}
+
+impl RpcFailure {
+    pub fn message(self) -> String {
+        match self {
+            Self::Rejected(message) | Self::Unconfirmed(message) => message,
+        }
+    }
+}
+
 pub struct Client {
     writer: Arc<Mutex<WebSocket<TcpStream>>>,
     pending: Arc<Mutex<HashMap<String, Sender<Value>>>>,
@@ -347,14 +361,30 @@ impl Client {
 
     /// One request -> one Success value, preserving the server's failure text.
     pub fn call_result(&self, tag: &str, payload: Value) -> Result<Option<Value>, String> {
+        self.call_result_with_chunks(tag, payload, |_| {}).map_err(RpcFailure::message)
+    }
+
+    pub fn call_result_with_chunks(
+        &self,
+        tag: &str,
+        payload: Value,
+        mut on_chunk: impl FnMut(&Value),
+    ) -> Result<Option<Value>, RpcFailure> {
         let Some((id, rx)) = self.request(tag, payload) else {
-            return Err("Could not send the request.".to_string());
+            return Err(RpcFailure::Unconfirmed("Could not send the request.".into()));
         };
         let mut out = None;
         let mut failure = None;
         for _ in 0..600 {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(msg) => {
+                    if msg["_tag"] == "Chunk" {
+                        if let Some(values) = msg["values"].as_array() {
+                            for value in values {
+                                on_chunk(value);
+                            }
+                        }
+                    }
                     if msg.get("_tag").and_then(Value::as_str) != Some("Exit") {
                         continue;
                     }
@@ -362,8 +392,7 @@ impl Client {
                     if exit.get("_tag").and_then(Value::as_str) == Some("Success") {
                         out = Some(exit.get("value").cloned().unwrap_or(Value::Null));
                     } else {
-                        eprintln!("ws_client: {tag} failed: {msg}");
-                        failure = Some(
+                        failure = Some(RpcFailure::Rejected(
                             exit.get("message")
                                 .and_then(Value::as_str)
                                 .or_else(|| exit.get("error").and_then(Value::as_str))
@@ -371,13 +400,13 @@ impl Client {
                                 .or_else(|| exit.pointer("/cause/0/error/message").and_then(Value::as_str))
                                 .map(str::to_string)
                                 .unwrap_or_else(|| format!("{tag} failed.")),
-                        );
+                        ));
                     }
                     break;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => {
-                    failure = Some("Connection closed before the server answered.".to_string());
+                    failure = Some(RpcFailure::Unconfirmed("Connection closed before the server answered.".into()));
                     break;
                 }
             }
@@ -388,7 +417,7 @@ impl Client {
         } else if out.is_some() {
             Ok(out)
         } else {
-            Err(format!("{tag} timed out."))
+            Err(RpcFailure::Unconfirmed(format!("{tag} timed out.")))
         }
     }
 

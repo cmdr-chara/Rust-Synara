@@ -290,8 +290,8 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
     };
     let status_rows = vec![
         automation_detail_row("status", "Status", status_value, k),
-        automation_detail_text("next-run", "Next run", if a.enabled { a.next_run_display.clone() } else { "—".into() }, true, k),
-        automation_detail_text("last-ran", "Last ran", a.last_run_display.clone(), true, k),
+        automation_detail_text("next-run", "Next run", if a.enabled { s.general.run_timestamp(a.next_run_at.as_deref()) } else { "—".into() }, true, k),
+        automation_detail_text("last-ran", "Last ran", s.general.run_timestamp(a.last_run_at.as_deref()), true, k),
     ];
     let detail_rows = vec![
         automation_detail_text("runs-in", "Runs in", worktree.to_string(), false, k),
@@ -332,7 +332,8 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
         );
     } else {
         for r in &a.runs {
-            let mut summary = if r.summary.is_empty() { r.time_display.clone() } else { format!("{} · {}", r.summary, r.time_display) };
+            let time = s.general.run_timestamp(r.run_at.as_deref());
+            let mut summary = if r.summary.is_empty() { time } else { format!("{} · {time}", r.summary) };
             // rune text does not ellipsize; the right panel fits roughly 30 chars at
             // label size once the status prefix and action button are accounted for.
             if summary.chars().count() > 20 {

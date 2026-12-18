@@ -117,6 +117,7 @@ pub struct ShellState {
     pub claude_binary_path_was_focused: bool,
     pub claude_home_path_was_focused: bool,
     pub canvas: crate::design_canvas::CanvasEditorState,
+    pub canvas_library: crate::canvas_library::Library,
     pub browser_url_input: rune::TextEdit,
     pub browser_current_url: String,
     pub browser_history: Vec<String>,
@@ -130,7 +131,9 @@ pub struct ShellState {
     pub window_viewport_size: [f32; 2],
     pub collapsed_projects: Vec<String>,
     pub projects_sort_alpha: bool,
-    pub composer_thread_mode: String,
+    pub general: crate::general::General,
+    pub composer_thread_mode: Option<&'static str>,
+    pub draft_project_id: Option<String>,
     pub plugins_tab: String,
     pub plugins_provider_filter: String,
     pub plugin_provider_hover: String,
@@ -869,7 +872,7 @@ pub struct AutomationRunRow {
     pub id: String,
     pub status: String,
     pub summary: String,
-    pub time_display: String,
+    pub run_at: Option<String>,
     pub unread: bool,
     pub thread_id: String,
 }
@@ -883,8 +886,7 @@ pub struct AutomationRow {
     pub prompt: String,
     pub cadence: String,
     pub next_run_at: Option<String>,
-    pub next_run_display: String,
-    pub last_run_display: String,
+    pub last_run_at: Option<String>,
     pub run_summary: String,
     pub memory: String,
     pub project_id: String,
@@ -1034,6 +1036,7 @@ impl Default for ShellState {
             claude_binary_path_was_focused: false,
             claude_home_path_was_focused: false,
             canvas: crate::design_canvas::CanvasEditorState::starter_workspace(),
+            canvas_library: Default::default(),
             browser_url_input: rune::TextEdit::new(""),
             browser_current_url: String::new(),
             browser_history: Vec::new(),
@@ -1047,7 +1050,9 @@ impl Default for ShellState {
             window_viewport_size: [0.0, 0.0],
             collapsed_projects: Vec::new(),
             projects_sort_alpha: false,
-            composer_thread_mode: "worktree".into(),
+            general: Default::default(),
+            composer_thread_mode: None,
+            draft_project_id: None,
             plugins_tab: "plugins".into(),
             plugins_provider_filter: "codex".into(),
             plugin_provider_hover: String::new(),
@@ -1832,6 +1837,23 @@ pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
 }
 
 impl ShellState {
+    pub fn draft_project(&self) -> Option<&ProjectRow> {
+        match &self.draft_project_id {
+            Some(id) => self.projects.iter().find(|p| &p.id == id),
+            None => self.projects.iter().find(|p| p.kind == "project")
+                .or_else(|| self.projects.first()),
+        }
+    }
+
+    pub fn draft_mode(&self) -> &'static str {
+        self.composer_thread_mode.unwrap_or(self.general.default_mode)
+    }
+
+    pub fn reset_draft_workspace(&mut self) {
+        self.draft_project_id = None;
+        self.composer_thread_mode = None;
+    }
+
     pub fn terminal_storage_key(thread_id: &str, terminal_id: &str) -> String {
         format!("{thread_id}:{terminal_id}")
     }

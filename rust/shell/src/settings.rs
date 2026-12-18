@@ -1,3 +1,4 @@
+use crate::general::{self, Menu};
 use crate::accounts::{
     DEFAULT_NEW_CHAT_PROVIDER, new_chat_account_label, new_chat_account_options,
     provider_display_name, provider_enabled, reset_default_new_chat_account,
@@ -160,6 +161,9 @@ pub(super) fn settings_search_entry_target(entry: &SettingsSearchEntry) -> Strin
 }
 
 pub(super) fn settings_search_entry_is_visible(s: &ShellState, entry: &SettingsSearchEntry) -> bool {
+    if entry.title == "Keep computer awake" && !s.general.power_available {
+        return false;
+    }
     // Provider-scoped optional rows disappear with the provider upstream, so
     // search must not deep-link to a row that is not rendered.
     !(entry.section == "usage"
@@ -1127,6 +1131,9 @@ fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
 fn set_card(key: &str, k: &Kit, density_scale: f32, children: Vec<El>) -> El {
     // Electron SETTINGS_CARD_CLASS_NAME + SETTINGS_STACKED_ROWS_DIVIDER_CLASS_NAME:
     // rounded-xl (12px), 1px border, soft fill, and 1px hairline dividers between rows.
+    // General uses 20px minimum title rows. Account for Rune's half-pixel
+    // inset on each edge of a stacked row, including the shared separator.
+    let row_padding = 10.0 * density_scale + if key.starts_with("sb-gen-") { 0.5 } else { 0.0 };
     let mut c = col().key(key.to_string())
         .w_full()
         .mb(20.0)
@@ -1146,7 +1153,7 @@ fn set_card(key: &str, k: &Kit, density_scale: f32, children: Vec<El>) -> El {
             el().key(format!("{key}-row-{idx}"))
                 .w_full()
                 .px(13.0)
-                .py(10.0 * density_scale)
+                .py(row_padding)
                 .child(ch),
         );
     }
@@ -1545,26 +1552,10 @@ fn default_new_chat_account_row(s: &ShellState, k: &Kit) -> El {
     let selected = selected_new_chat_account(s);
     let dirty = s.default_provider != DEFAULT_NEW_CHAT_PROVIDER
         || !s.default_provider_instance_id.is_empty();
-    let mut title = row().key("default-account-title-row")
-        .gap(4.0)
-        .items_center()
-        .child(text(label.to_string()).font(type_::label_medium()).color(k.c.text_base));
-    if dirty {
-        title = title.child(
-            el().key("default-account-reset")
-                .role("button")
-                .label("Reset agent and account to default")
-                .size(20.0, 20.0)
-                .radius(6.0)
-                .center()
-                .hover_fill(k.c.layer_02)
-                .child(rune::icon(&rune_theme_opencode::icons::RESET, 10.0).color(k.c.text_muted))
-                .on_press(|s: &mut ShellState| {
-                    reset_default_new_chat_account(s);
-                    s.default_account_menu_open = false;
-                }),
-        );
-    }
+    let title = setting_title(label, dirty.then_some(|s| {
+        reset_default_new_chat_account(s);
+        s.default_account_menu_open = false;
+    }), k);
 
     let value_label = selected
         .as_ref()
@@ -1635,8 +1626,71 @@ fn default_new_chat_account_row(s: &ShellState, k: &Kit) -> El {
 }
 
 fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
+    select_row(label, caption, control, None, k)
+}
+
+fn general_select(menu: Menu, caption: &str, s: &ShellState, k: &Kit) -> El {
+    let (value, label) = menu.current(s);
+    select_row(menu.title(), caption, label, Some((menu, value != menu.choices()[0].0)), k)
+}
+
+fn setting_title(label: &str, reset: Option<fn(&mut ShellState)>, k: &Kit) -> El {
+    let mut title = row().key(format!("setting-title-{label}"))
+        .min_h(20.0)
+        .gap(4.0)
+        .items_center()
+        .child(text(label.to_string()).font(type_::label_medium()).color(k.c.text_base));
+    if let Some(reset) = reset {
+        title = title.child(
+            el().key(format!("setting-reset-{label}"))
+                .role("button")
+                .label(format!("Reset {label} to default"))
+                .focusable(true)
+                .press_on_return()
+                .size(20.0, 20.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(k.c.layer_02)
+                .child(rune::icon(&rune_theme_opencode::icons::RESET, 10.0).color(k.c.text_muted))
+                .on_press(reset),
+        );
+    }
+    title
+}
+
+fn select_row(label: &str, caption: &str, control: &str, menu: Option<(Menu, bool)>, k: &Kit) -> El {
     // Electron SettingsRow + SettingsSelectControl / Button outline:
     // h-8 px-3 rounded-lg border-border bg-background.
+    let mut trigger = row().key(format!("src-{label}-c"))
+        .w(if label == "Time format" { 160.0 } else { 176.0 })
+        .h(32.0)
+        .px(12.0)
+        .radius(8.0)
+        .items_center()
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .hover_fill(k.c.layer_02)
+        .child(text(control.to_string()).font(type_::body()).color(k.c.text_base).truncate())
+        .child(el().key(format!("src-{label}-spacer")).grow(1.0))
+        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(k.c.text_muted));
+    let mut reset: Option<fn(&mut ShellState)> = None;
+    if let Some((menu, dirty)) = menu {
+        trigger = trigger.role("button")
+            .label(match menu {
+                Menu::Threads => "Default thread mode",
+                Menu::Time => "Timestamp format",
+            })
+            .focusable(true)
+            .press_on_return()
+            .tab_always(true)
+            .on_press(move |s: &mut ShellState| s.general.menu = Some(menu));
+        if dirty {
+            reset = Some(match menu {
+                Menu::Threads => |s| Menu::Threads.select(s, "local"),
+                Menu::Time => |s| Menu::Time.select(s, "locale"),
+            });
+        }
+    }
     row().key(setting_row_anchor_id(label))
         .w_full()
         .gap(10.0)
@@ -1646,23 +1700,11 @@ fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(label.to_string()).font(type_::label_medium()).color(k.c.text_base))
+                .pb(if matches!(menu, Some((Menu::Time, _))) { 1.0 } else { 0.0 })
+                .child(setting_title(label, reset, k))
                 .child(text(caption.to_string()).w_full().wrap().font(type_::body()).color(k.c.text_muted)),
         )
-        .child(
-            row().key(format!("src-{label}-c"))
-                .w(if label == "Time format" { 160.0 } else { 176.0 })
-                .h(32.0)
-                .px(12.0)
-                .radius(8.0)
-                .items_center()
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_base)
-                .hover_fill(k.c.layer_02)
-                .child(text(control.to_string()).font(type_::body()).color(k.c.text_base).truncate())
-                .child(el().key(format!("src-{label}-spacer")).grow(1.0))
-                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(k.c.text_muted)),
-        )
+        .child(trigger)
         .into()
 }
 
@@ -1676,7 +1718,7 @@ fn set_row_action(label: &str, caption: &str, control: &str, k: &Kit, action: fn
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(label.to_string()).font(type_::label_medium()).color(k.c.text_base))
+                .child(setting_title(label, None, k))
                 .child(text(caption.to_string()).w_full().wrap().font(type_::body()).color(k.c.text_muted)),
         )
         .child(
@@ -1714,8 +1756,7 @@ fn set_row_segmented_with_status(
     let mut seg = row().key(format!("srs-{label}-c")).gap(4.0).items_center();
     for (i, opt) in options.iter().enumerate() {
         let on = i == active;
-        seg = seg.child(
-            el().key(format!("srs-{label}-{opt}"))
+        let button = el().key(format!("srs-{label}-{opt}"))
                 .h(28.0)
                 .px(10.0)
                 .radius(8.0)
@@ -1726,15 +1767,29 @@ fn set_row_segmented_with_status(
                     text(opt.to_string())
                         .font(type_::body())
                         .color(if on { k.c.text_base } else { k.c.text_muted }),
-                ),
-        );
+                );
+        let button = if status.is_some() {
+            button.role("button")
+                .label(format!("{label}: {opt}"))
+                .focusable(true)
+                .press_on_return()
+                .tab_always(true)
+                .on_press(move |_: &mut ShellState| general::set_power(i))
+        } else {
+            button
+        };
+        seg = seg.child(button);
     }
+    let reset: Option<fn(&mut ShellState)> = if status.is_some() && active != 2 {
+        Some(|_| general::set_power(2))
+    } else {
+        None
+    };
     let mut left = col().key(format!("srs-{label}-l"))
-        .pt(if status.is_some() { 1.0 } else { 0.0 })
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(text(label.to_string()).font(type_::label_medium()).color(k.c.text_base))
+        .child(setting_title(label, reset, k))
         .child(text(caption.to_string()).w_full().wrap().font(type_::body()).color(k.c.text_muted));
     if let Some(st) = status {
         left = left.child(
@@ -2655,20 +2710,29 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
         }
         "general" => col().key("sb-general")
             .gap(4.0)
-            .child(set_subhead("New chats", k))
+            .child(set_subhead("New chats", k).mb(2.5))
             .child(set_card("sb-gen-newchats", k, density_scale, vec![
                 default_new_chat_account_row(s, k),
-                set_row_control("New threads", "Pick the default workspace mode for newly created draft threads.", "Local", k),
+                general_select(Menu::Threads, "Pick the default workspace mode for newly created draft threads.", s, k),
             ]))
-            .child(set_subhead("Power", k))
-            .child(set_card("sb-gen-power", k, density_scale, vec![
-                set_row_segmented_with_status("Keep computer awake", "Uses macOS caffeinate. On: Keep this computer awake at all times. Agent: Keep this computer awake while an agent is working. Off: Let the system sleep normally.", Some("Off · Idle"), &["On", "Agent", "Off"], 2, k),
-            ]))
-            .child(set_subhead("Time", k))
+            .children(s.general.power_available.then(|| [
+                set_subhead("Power", k).mb(2.0),
+                set_card("sb-gen-power", k, density_scale, vec![
+                    set_row_segmented_with_status(
+                        "Keep computer awake",
+                        "Uses macOS caffeinate. On: Keep this computer awake at all times. Agent: Keep this computer awake while an agent is working. Off: Let the system sleep normally.",
+                        Some(&s.general.power_status),
+                        &general::POWER.map(|(_, label)| label),
+                        s.general.power_index,
+                        k,
+                    ),
+                ]),
+            ]).into_iter().flatten())
+            .child(set_subhead("Time", k).mb(2.0))
             .child(set_card("sb-gen-time", k, density_scale, vec![
-                set_row_control("Time format", "System default follows your browser or OS clock preference.", "System default", k),
+                general_select(Menu::Time, "System default follows your browser or OS clock preference.", s, k),
             ]))
-            .child(set_subhead("Getting started", k))
+            .child(set_subhead("Getting started", k).mb(2.0))
             .child(set_card("sb-gen-start", k, density_scale, vec![
                 set_row_action("Welcome tour", "Replay the first-run setup: agents, account, iPhone pairing, and first project.", "Open welcome tour", k, |s| { s.onboarding_step = 0; }),
                 set_row_action("App tour", "See where Activity, Tasks, Inbox, and Code review live.", "Replay tour", k, |s| { s.surface = "chat".into(); s.tour_step = 0; }),
@@ -3757,6 +3821,42 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
         ]))
         .child(set_card("sb-alto-action", k, density_scale, vec![cta_row]))
         .into()
+}
+
+pub(super) fn general_menu_overlay(menu: Menu, k: &Kit) -> El {
+    let mut panel = motion::popover_motion(
+        col().key("general-menu")
+            .w(if matches!(menu, Menu::Time) { 160.0 } else { 176.0 })
+            .px(4.0)
+            .py(4.0)
+            .gap(1.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base),
+    );
+    for &(value, label) in menu.choices() {
+        panel = panel.child(
+            row().key(format!("general-option-{value}"))
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .press_on_return()
+                .tab_always(true)
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(6.0)
+                .hover_fill(k.c.layer_02)
+                .child(text(label).font(type_::body()).color(k.c.text_base))
+                .on_press(move |s: &mut ShellState| menu.select(s, value)),
+        );
+    }
+    let anchor = format!("src-{}-c", menu.title());
+    let popover = rune_kit::popover::anchored(k, panel, &anchor, rune_kit::Placement::BottomEnd, 4.0);
+    el().key("general-menu-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .on_press(|s: &mut ShellState| s.general.menu = None)
+        .child(popover)
 }
 
 pub(super) fn default_account_menu_overlay(s: &ShellState, k: &Kit) -> El {

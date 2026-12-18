@@ -65,3 +65,34 @@ test('expand chats then collapse returns to baseline', async ({ screen }) => {
   await screen.getByRole('button', 'Collapse chats').tap();
   await expect(screen.getByRole('button', 'Expand chats')).toBeVisible({ timeout: 5000 });
 });
+
+test('general settings update the draft mode, clock and live power status', async ({ screen }) => {
+  await waitRail(screen);
+  const button = (name: string) => screen.getByRole('button', name);
+  await button('Help').tap();
+  await button('Keyboard shortcuts').tap();
+  await button('General').tap();
+
+  await button('Default thread mode').tap();
+  await button('New worktree').tap();
+  await expect(button('Reset New threads to default')).toBeVisible();
+  await button('Reset New threads to default').tap();
+  await expect(button('Reset New threads to default')).not.toBeVisible();
+
+  await button('Timestamp format').tap();
+  await button('12-hour').tap();
+  await expect(screen.getByText('12-hour')).toBeVisible();
+  await button('Timestamp format').tap();
+  await button('24-hour').tap();
+  await expect(screen.getByText('24-hour')).toBeVisible();
+  await expect(button('Reset Time format to default')).toBeVisible();
+  await button('Reset Time format to default').tap();
+  await expect(screen.getByText('System default')).toBeVisible();
+
+  await button('Keep computer awake: Agent').tap();
+  await expect(screen.getByText('Agent · Idle')).toBeVisible();
+  await button('Keep computer awake: On').tap();
+  await expect(screen.getByText('On · Active')).toBeVisible();
+  await button('Reset Keep computer awake to default').tap();
+  await expect(screen.getByText('Off · Idle')).toBeVisible();
+});

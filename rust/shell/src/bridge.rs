@@ -72,6 +72,7 @@ pub(crate) fn apply_server_provider_settings(
     settings: &serde_json::Value,
     handle: &AppHandle<ShellState>,
 ) -> bool {
+    let default_mode = if settings["defaultThreadEnvMode"] == "worktree" { "worktree" } else { "local" };
     let disabled = disabled_providers_from_settings(settings);
     let account_options = crate::derive_provider_account_options(settings, &disabled);
     let custom_models = custom_models_by_provider(settings);
@@ -110,6 +111,7 @@ pub(crate) fn apply_server_provider_settings(
     let changed = crate::load_disabled_providers() != disabled;
     crate::save_disabled_providers(&disabled);
     handle.update(move |s, _tx| {
+        s.general.default_mode = default_mode;
         s.disabled_providers = disabled;
         s.provider_account_options = account_options;
         s.custom_models_by_provider = custom_models;
@@ -1555,6 +1557,19 @@ pub fn start(handle: AppHandle<ShellState>) {
                 });
             }
             {
+                let stream_client = client.clone();
+                let stream_handle = handle.clone();
+                std::thread::spawn(move || {
+                    stream_client.call_stream("server.subscribeKeepAwake", json!({}), move |values| {
+                        for value in values {
+                            if let Some(state) = value.get("keepAwake").cloned() {
+                                stream_handle.update(move |s, _| s.general.apply_power(&state));
+                            }
+                        }
+                    });
+                });
+            }
+            {
                 // server.subscribeSettings mirrors upstream server-owned provider
                 // enablement into the shell without waiting for a restart.
                 let stream_client = client.clone();
@@ -1928,18 +1943,23 @@ pub fn start(handle: AppHandle<ShellState>) {
                 let canvas_handle = handle.clone();
                 std::thread::spawn(move || {
                     canvas_streamer.call_stream("canvas.subscribe", json!({}), move |values| {
-                        if values.is_empty() {
-                            return;
-                        }
-                        canvas_handle.update(|s, _tx| {
-                            if !s.canvas.active_work_id.is_empty()
+                        canvas_handle.update(move |s, _tx| {
+                            if s.canvas_library.visible {
+                                crate::commands::send(crate::commands::ShellCommand::CanvasList(s.canvas_library.section));
+                            } else if !s.canvas.active_work_id.is_empty()
                                 && s.canvas.active_work_id != "work-local"
                             {
-                                crate::commands::send(crate::commands::ShellCommand::CanvasGet(
+                                // Library changes can affect read-only status via an ancestor folder.
+                                if values.iter().all(|event| event["scope"] == "work"
+                                    && event["workId"] != s.canvas.active_work_id)
+                                {
+                                    return;
+                                }
+                                crate::commands::send(crate::commands::ShellCommand::CanvasRefresh(
                                     s.canvas.active_work_id.clone(),
                                 ));
-                            } else {
-                                crate::commands::send(crate::commands::ShellCommand::CanvasList);
+                            } else if s.billing_access == "granted" {
+                                crate::commands::send(crate::commands::ShellCommand::CanvasList(s.canvas_library.section));
                             }
                         });
                     });

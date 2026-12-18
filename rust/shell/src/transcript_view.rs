@@ -702,15 +702,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
             // upstream user footer: right-aligned row under the bubble —
             // timestamp then Copy / Edit / Revert, hover-revealed upstream (always
             // visible here: rune rows cannot yet track group hover).
-            let uhhmm = m.created_at.get(11..16).unwrap_or("");
-            let uh: u32 = uhhmm.get(..2).and_then(|x| x.parse().ok()).unwrap_or(0);
-            let umm = uhhmm.get(3..5).unwrap_or("00");
-            let utime = if uhhmm.is_empty() {
-                String::new()
-            } else {
-                let (h12, ampm) = if uh == 0 { (12, "AM") } else if uh < 12 { (uh, "AM") } else if uh == 12 { (12, "PM") } else { (uh - 12, "PM") };
-                format!("{h12}:{umm} {ampm}")
-            };
+            let utime = s.general.message_time(&m.created_at);
             let ucopy = m.body.clone();
             let ufooter = row().key(format!("msg-{i}-ufooter"))
                 .gap(8.0)
@@ -766,17 +758,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                     .child(ufoot),
             );
         } else {
-            let time_label = {
-                let hhmm = m.created_at.get(11..16).unwrap_or("");
-                let h: u32 = hhmm.get(..2).and_then(|x| x.parse().ok()).unwrap_or(0);
-                let mm = hhmm.get(3..5).unwrap_or("00");
-                if hhmm.is_empty() {
-                    String::new()
-                } else {
-                    let (h12, ampm) = if h == 0 { (12, "AM") } else if h < 12 { (h, "AM") } else if h == 12 { (12, "PM") } else { (h - 12, "PM") };
-                    format!("{h12}:{mm} {ampm}")
-                }
-            };
+            let time_label = s.general.message_time(&m.created_at);
             let copy_body = m.body.clone();
             let actions = row().key(format!("msg-{i}-actions"))
                 .gap(10.0)

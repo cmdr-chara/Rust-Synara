@@ -122,6 +122,8 @@ pub(super) fn save_appearance_settings(s: &ShellState) {
             "ui": fonts.ui.text.trim(), "code": fonts.code.text.trim(),
         }));
     }
+    object.insert("canvasListView".into(), serde_json::json!(s.canvas_library.list_view));
+    object.insert("timestampFormat".into(), serde_json::json!(s.general.timestamp_format));
     object.insert("chatFontSizePx".into(), serde_json::json!(s.chat_font_size_px));
     object.insert(
         "uiDensity".to_string(),
@@ -176,6 +178,12 @@ fn apply_settings_object(s: &mut ShellState, object: &serde_json::Map<String, se
         fonts.code = field("code");
     }
     s.applied_font_slot = None;
+    s.canvas_library.list_view = object.get("canvasListView").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    s.general.timestamp_format = match object.get("timestampFormat").and_then(serde_json::Value::as_str) {
+        Some("12-hour") => "12-hour",
+        Some("24-hour") => "24-hour",
+        _ => "locale",
+    };
     s.chat_font_size_px = object.get("chatFontSizePx")
         .and_then(serde_json::Value::as_f64)
         .map(|size| crate::type_scale::normalize_size(size.round() as i32))
@@ -260,6 +268,15 @@ pub(super) fn shortcut_any_customized(s: &ShellState) -> bool {
 
 pub(super) fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static str> {
     let mut labels = Vec::new();
+    if s.general.default_mode != "local" {
+        labels.push("New threads");
+    }
+    if s.general.power_index != 2 {
+        labels.push("Keep computer awake");
+    }
+    if s.general.timestamp_format != "locale" {
+        labels.push("Time format");
+    }
     if s.theme_mode != "system" {
         labels.push("Theme");
     }
@@ -380,6 +397,8 @@ pub(super) fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static st
 }
 
 pub(super) fn apply_default_settings_state(s: &mut ShellState) {
+    s.general.timestamp_format = "locale";
+    s.general.menu = None;
     s.theme_mode = "system".to_string();
     s.dark_theme = crate::system_dark_mode();
     s.chat_font_size_px = crate::type_scale::DEFAULT_SIZE;
@@ -414,6 +433,7 @@ pub(super) fn font_smoothing(s: &ShellState) -> rune::FontSmoothing {
 pub(super) fn restore_default_settings(s: &mut ShellState, tx: &mut rune::Tx) {
     let had_disabled_providers = !s.disabled_providers.is_empty();
     let rollback_disabled_providers = s.disabled_providers.clone();
+    s.general.restore_server_defaults();
     apply_default_settings_state(s);
     tx.set_font_smoothing(font_smoothing(s));
     tx.set_color_scheme(rune::ColorScheme::System);

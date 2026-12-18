@@ -1,6 +1,3 @@
-use crate::accounts::{
-    apply_default_or_available_model_selection, apply_sticky_model_selection,
-};
 use crate::{
     Color, El, Kit, ShellState, TextEdit, col, display_font, el, motion,
     platform_shortcut_label, provider_glyph, rail_icons, row, space, state, text, type_,
@@ -390,7 +387,6 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
             let pid_cr = p.id.clone();
             let pid_term = p.id.clone();
             let pid_new = p.id.clone();
-            let pname_title = p.name.clone();
             let is_collapsed = s.collapsed_projects.contains(&p.id);
             let pin_key = format!("project:{}", p.id);
             let is_pinned_rail = s.rail_pins.contains(&pin_key);
@@ -507,14 +503,8 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                                     .color(k.c.text_faint),
                             )
                             .on_press(move |s: &mut ShellState| {
-                                let _ = (&pid_new, &pname_title);
-                                s.surface = "chat".into();
-                                s.selected_thread = None;
-                                s.messages.clear();
-                                s.composer_resume_target_available = false;
-                                if !apply_sticky_model_selection(s) {
-                                    apply_default_or_available_model_selection(s);
-                                }
+                                crate::open_new_chat_landing(s);
+                                s.draft_project_id = Some(pid_new.clone());
                             }),
                     ),
             );

@@ -331,7 +331,7 @@ pub(super) fn inbox_surface(s: &ShellState, k: &Kit, pane_width: f32) -> El {
                                         .items_center()
                                         .child(text("Your day so far".to_string()).font(type_::body()).color(k.c.text_muted))
                                         .child(el().key("inbox-day-sec-spacer").grow(1.0))
-                                        .child(text(format!("Updated {}", chrono::Local::now().format("%I:%M %p"))).font(type_::body()).color(k.c.text_faint)),
+                                        .child(text(format!("Updated {}", s.general.clock(chrono::Local::now().time()))).font(type_::body()).color(k.c.text_faint)),
                                 )
                                 .child(
                                     el().key("inbox-recap-text").child({

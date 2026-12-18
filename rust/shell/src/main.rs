@@ -12,6 +12,7 @@ mod inbox;
 mod hubs;
 mod palette;
 mod plugin_library;
+mod general;
 mod preferences;
 mod project_menu;
 mod provider_sign_in;
@@ -128,6 +129,7 @@ mod model_metadata;
 mod model_options;
 mod model_traits;
 mod design_canvas;
+mod canvas_library;
 mod motion;
 mod mods_ui;
 mod picker;
@@ -476,10 +478,10 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32, dock_width: f32, comp
         // upstream /canvas: the chrome row carries the palette glyph + bold title
         bar = bar.child(
             row().key("design-chrome-title")
-                .gap(7.0)
+                .gap(8.0)
                 .items_center()
-                .child(rune::icon(&crate::central_icons::CI_COLOR_PALETTE, 13.0).color(k.c.text_base))
-                .child(text("Synara Design".to_string()).font(type_::title()).color(k.c.text_base)),
+                .child(rune::icon(&crate::central_icons::CI_COLOR_PALETTE, 20.0).color(k.c.text_base))
+                .child(text("Synara Design".to_string()).font(type_::ui_lg()).color(k.c.text_base)),
         );
     }
     if mates_chat {
@@ -527,6 +529,7 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32, dock_width: f32, comp
                                 rune::icon(&rune_theme_opencode::icons::CLOSE, 9.0).color(k.c.text_muted),
                             )
                             .on_press(|s: &mut ShellState| {
+                                s.reset_draft_workspace();
                                 s.selected_thread = None;
                                 s.messages.clear();
                                 s.composer_resume_target_available = false;
@@ -618,7 +621,11 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32, dock_width: f32, comp
                 ),
         );
     }
-    if s.surface == "design" && s.billing_access != "granted" && !s.canvas.unlocked_local {
+    if s.surface == "design" && s.canvas_library.visible {
+        if s.canvas_library.section != canvas_library::Section::Archive {
+            bar = bar.child(canvas_library::new_button(canvas_library::Resource::Canvas, k));
+        }
+    } else if s.surface == "design" && s.billing_access != "granted" && !s.canvas.unlocked_local {
         bar = bar.child(
             el().key("design-open-local")
                 .role("button")
@@ -631,7 +638,7 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32, dock_width: f32, comp
                 .child(text("Open local canvas").font(type_::body()).color(k.c.text_muted))
                 .on_press(|s: &mut ShellState| {
                     s.canvas.unlocked_local = true;
-                    crate::commands::send(crate::commands::ShellCommand::CanvasList);
+                    crate::commands::send(crate::commands::ShellCommand::CanvasList(canvas_library::Section::Recent));
                 }),
         );
     }
@@ -1017,7 +1024,10 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
-fn design_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
+fn design_surface(s: &ShellState, dark: bool, k: &Kit, pane_width: f32) -> El {
+    if s.canvas_library.visible {
+        return canvas_library::surface(&s.canvas_library, k, pane_width);
+    }
     if s.billing_access == "granted" || s.canvas.unlocked_local {
         return crate::design_canvas::design_editor_surface(s, k);
     }
@@ -1732,6 +1742,9 @@ fn render_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.runtime_menu_open {
         overlays.push(runtime_menu_overlay(s, &k));
     }
+    if let Some(menu) = s.general.menu {
+        overlays.push(settings::general_menu_overlay(menu, &k));
+    }
     if s.default_account_menu_open {
         overlays.push(default_account_menu_overlay(s, &k));
     }
@@ -1805,7 +1818,7 @@ fn render_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.rename_thread.is_some() {
         overlays.push(rename_overlay(s, &k));
     }
-    if s.hub_form.open || s.space_creator_project.is_some() {
+    if s.canvas_library.naming.is_some() || s.hub_form.open || s.space_creator_project.is_some() {
         if s.hub_form.open && s.picker_open {
             overlays.push(
                 el().key("hub-model-picker")
@@ -1857,6 +1870,7 @@ fn effort_bars_ladder_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) ->
 
 fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     preferences::sync_theme_fonts(s, tx);
+    s.canvas.poll_viewport(clock, tx);
     let (activation_changed, activation_wake) = project_run_discovery_activation_step(s, clock);
     if let Some(wait) = activation_wake {
         tx.wake_after(wait);
@@ -2012,7 +2026,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, env_scale: f32, ca
             "automations" => automations_surface(s, s.ui_dark_theme(), &k),
             "hubs" => hubs::surface(s, &k),
             "plugins" => plugins_surface(s, &k, win_w),
-            "design" => design_surface(s, s.ui_dark_theme(), &k),
+            "design" => design_surface(s, s.ui_dark_theme(), &k, pane_width),
             "synbot" => synbot_surface(s, &k),
             "settings" => settings_surface(s, &k),
             other => placeholder_surface(other, &k),
@@ -2291,6 +2305,7 @@ fn cycle_model(s: &mut ShellState, direction: isize) -> bool {
 
 fn open_new_chat_landing(s: &mut ShellState) {
     s.surface = "chat".into();
+    s.reset_draft_workspace();
     s.selected_thread = None;
     s.messages.clear();
     s.composer_resume_target_available = false;
@@ -2485,6 +2500,7 @@ fn dispatch_keybinding_command(s: &mut ShellState, command: &str, tx: &mut rune:
                 return true;
             }
             if s.selected_thread.is_some() {
+                s.reset_draft_workspace();
                 s.selected_thread = None;
                 s.messages.clear();
                 s.composer_resume_target_available = false;
@@ -3172,6 +3188,7 @@ fn main() {
             if s.sidebar_palette_open { close_sidebar_palette(s); closed = true; }
             if s.sidebar_search_open { s.sidebar_search_open = false; closed = true; }
             if s.runtime_menu_open { s.runtime_menu_open = false; closed = true; }
+            if s.general.menu.take().is_some() { closed = true; }
             if s.default_account_menu_open { s.default_account_menu_open = false; closed = true; }
             if s.custom_model_provider_menu_open { s.custom_model_provider_menu_open = false; closed = true; }
             if s.extras_menu_open { s.extras_menu_open = false; closed = true; }
@@ -3181,7 +3198,7 @@ fn main() {
             if s.archive_project_confirm.is_some() { cancel_project_bulk_archive(s); closed = true; }
             if s.rename_thread.is_some() { s.rename_thread = None; closed = true; }
             if s.compact_rail_open { s.compact_rail_open = false; closed = true; }
-            if s.hub_form.open || s.space_creator_project.is_some() { close_space_creator(s); closed = true; }
+            if s.canvas_library.naming.is_some() || s.hub_form.open || s.space_creator_project.is_some() { close_space_creator(s); closed = true; }
             if s.project_run_dialog_project.is_some() { close_project_run_dialog(s); closed = true; }
             if s.automation_dialog_open { s.automation_dialog_open = false; closed = true; }
             if s.automation_delete_confirm.is_some() { s.automation_delete_confirm = None; closed = true; }
@@ -3236,6 +3253,7 @@ fn main() {
                 return true;
             }
             if s.selected_thread.is_some() {
+                s.reset_draft_workspace();
                 s.selected_thread = None;
                 s.messages.clear();
                 s.composer_resume_target_available = false;
