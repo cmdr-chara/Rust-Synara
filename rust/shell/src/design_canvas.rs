@@ -7,6 +7,10 @@
 //! - Multi-page works (`CanvasPage`, `CanvasWork`), pinned comments, and live inspector
 //! - Non-blocking WS-RPC sync (`canvas.list`, `canvas.get`, `canvas.create`, `canvas.layout`)
 
+mod drawing;
+pub mod chrome;
+mod icons;
+mod inspector;
 use crate::state::ShellState;
 use crate::type_scale::type_;
 use rune::{Color, El, col, el, row, text};
@@ -55,6 +59,7 @@ impl DesignLayer {
 pub struct DesignLayerTree {
     pub roots: Vec<String>,
     pub nodes: Vec<DesignLayer>,
+    names: std::collections::HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,8 +108,18 @@ pub struct CanvasWorkSummary {
     pub preview: Option<DesignFrame>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CanvasEditorState {
+    drawing: Option<drawing::Drawing>,
+    pub menu: Option<chrome::Menu>,
+    pub project_id: Option<String>,
+    pub chat_id: Option<String>,
+    pub chat_ids: Vec<String>,
+    pub prompt: rune::TextEdit,
+    pub attachments: Vec<String>,
+    pub sending: bool,
+    inspector: inspector::Editor,
+    stage_size: [f64; 2],
     pub unlocked_local: bool,
     pub read_only: bool,
     pub active_work_id: String,
@@ -113,8 +128,8 @@ pub struct CanvasEditorState {
     pub active_page_idx: usize,
     pub selected_frame_id: Option<String>,
     pub selected_layer_id: Option<String>,
-    pub left_tab: String, // "layers" | "pages" | "comments"
-    pub tool: String,     // "select" | "frame" | "rect" | "text" | "comment"
+    pub left_tab: String,
+    pub tool: String,
     pub status_msg: String,
     pub next_id: u64,
     viewport_due: Option<f64>,
@@ -133,6 +148,7 @@ impl CanvasEditorState {
     /// layers, zoom/pan, inspector edits, pages, and comments immediately.
     pub fn starter_workspace() -> Self {
         let hero_layers = DesignLayerTree {
+            names: Default::default(),
             roots: vec!["l-badge".into(), "l-title".into(), "l-sub".into(), "l-cta-row".into()],
             nodes: vec![
                 DesignLayer::Element {
@@ -183,6 +199,7 @@ impl CanvasEditorState {
         };
 
         let card_layers = DesignLayerTree {
+            names: Default::default(),
             roots: vec!["c-hdr".into(), "c-metric".into(), "c-bar".into()],
             nodes: vec![
                 DesignLayer::Element {
@@ -253,6 +270,16 @@ impl CanvasEditorState {
         };
 
         Self {
+            drawing: None,
+            menu: None,
+            project_id: None,
+            chat_id: None,
+            chat_ids: Vec::new(),
+            prompt: Default::default(),
+            attachments: Vec::new(),
+            sending: false,
+            inspector: Default::default(),
+            stage_size: [0.0; 2],
             unlocked_local: false,
             read_only: false,
             active_work_id: "work-local".into(),
@@ -286,14 +313,27 @@ impl CanvasEditorState {
             return false;
         }
         let same_work = self.active_work_id == id;
+        if !same_work {
+            self.left_tab = "chat".into();
+            self.menu = None;
+            self.chat_id = None;
+            self.prompt = Default::default();
+            self.attachments.clear();
+            self.sending = false;
+            self.stage_size = [0.0; 2];
+            self.inspector = Default::default();
+        }
+        self.project_id = work["work"]["projectId"].as_str().map(str::to_owned);
+        self.chat_ids = crate::commands::canvas_chat::linked_threads(&work["work"]);
         let current = self.active_page().filter(|_| same_work);
         let page_idx = current.and_then(|p| pages.iter().position(|page| page.id == p.id));
         self.read_only = work["work"]["readOnly"].as_bool().unwrap_or(false);
         if page_idx.is_none() || self.read_only {
+            self.set_tool("select");
             self.viewport_due = None;
             self.drag_frame_origin = None;
             self.drag_pan_origin = None;
-        } else if self.viewport_due.is_some() || self.drag_pan_origin.is_some() {
+        } else if self.viewport_due.is_some() || self.drag_pan_origin.is_some() || self.drawing.is_some() {
             // A live edit arriving during a gesture must not reset the local camera.
             if let (Some(idx), Some(current)) = (page_idx, self.active_page()) {
                 pages[idx].viewport = current.viewport.clone();
@@ -303,70 +343,72 @@ impl CanvasEditorState {
         let page = &pages[self.active_page_idx];
         let selection_exists = page_idx.is_some() && page.frames.iter()
             .any(|f| Some(&f.id) == self.selected_frame_id.as_ref());
-        if !selection_exists {
+        if !selection_exists && (page_idx.is_none() || self.selected_frame_id.is_some()) {
             self.selected_frame_id = page.frames.first().map(|f| f.id.clone());
             self.selected_layer_id = None;
+        }
+        if let Some(id) = &self.selected_layer_id {
+            if !page.frames.iter().any(|f| Some(&f.id) == self.selected_frame_id.as_ref()
+                && f.layers.nodes.iter().any(|node| node.id() == id)) {
+                self.selected_layer_id = None;
+            }
         }
         self.active_work_id = id.to_owned();
         self.active_work_title = title;
         self.pages = pages;
+        self.place_camera();
         true
     }
 
-    pub fn add_frame(&mut self) {
-        if self.read_only {
-            return;
+    pub fn handle_key(&mut self, ev: &rune::KeyEvent) -> bool {
+        if ev.mods.logo || ev.mods.ctrl || ev.mods.alt || self.read_only {
+            return false;
         }
-        self.next_id += 1;
-        let id = format!("frame-{}", self.next_id);
-        let n = self.active_page().map(|p| p.frames.len()).unwrap_or(0);
-        let x = (n as f64) * 320.0;
-        if self.active_work_id != "work-local" {
-            if let Some(page) = self.active_page() {
-                let payload = serde_json::json!({
-                    "workId": self.active_work_id, "pageId": page.id,
-                    "title": format!("Frame {}", n + 1),
-                    "html": format!("<div style='color:#fcfcfc;font-size:16px;font-weight:600'>Frame {}</div>", n + 1),
-                    "style": "background:#171717; border-radius:12px; padding:20px; gap:8px;",
-                    "x": x, "y": 40, "width": 300, "height": 200,
-                });
-                crate::commands::send(crate::commands::ShellCommand::CanvasPutFrame(payload));
-            }
-            return;
-        }
-        let title_id = format!("l-{}-t", self.next_id);
-        let text_id = format!("l-{}-txt", self.next_id);
-        let frame = DesignFrame {
-            id: id.clone(),
-            title: format!("Frame {}", n + 1),
-            x,
-            y: 40.0,
-            width: 300.0,
-            height: 200.0,
-            revision: 1,
-            style: "background:#171717; border-radius:12px; padding:20px; gap:8px;".into(),
-            layers: DesignLayerTree {
-                roots: vec![title_id.clone()],
-                nodes: vec![
-                    DesignLayer::Element {
-                        id: title_id,
-                        tag: "div".into(),
-                        style: "color:#fcfcfc; font-size:16px; font-weight:600;".into(),
-                        children: vec![text_id.clone()],
-                    },
-                    DesignLayer::Text {
-                        id: text_id,
-                        text: format!("Frame {}", n + 1),
-                    },
-                ],
+        let tool = match &ev.key {
+            rune::Key::Escape => "select",
+            rune::Key::Text(ch) => match ch.to_ascii_lowercase().as_str() {
+                "f" => "frame",
+                "r" => "rectangle",
+                "t" => "text",
+                "h" => "hand",
+                "v" => "select",
+                _ => return false,
             },
-            hidden: false,
-            locked: false,
+            _ => return false,
         };
-        if let Some(page) = self.active_page_mut() {
-            page.frames.push(frame);
+        self.set_tool(tool);
+        true
+    }
+
+    // Leave the empty-page placement local. A first saved frame replaces it
+    // with a fitted camera unless a user gesture already set a viewport.
+    fn place_camera(&mut self) {
+        let [w, h] = self.stage_size;
+        if w < 40.0 || h < 40.0 || self.active_work_id == "work-local" {
+            return;
         }
-        self.selected_frame_id = Some(id);
+        let Some(page) = self.active_page_mut() else { return };
+        let vp = &page.viewport;
+        if (vp.x, vp.y, vp.zoom) != (0.0, 0.0, 1.0) {
+            return;
+        }
+        let fitted = fit_frames(&page.frames, w, h, 80.0, 2.0);
+        if fitted == page.viewport {
+            return;
+        }
+        page.viewport = fitted;
+        if !page.frames.is_empty() {
+            self.persist_viewport();
+        }
+    }
+
+    pub fn select_page(&mut self, idx: usize) {
+        self.flush_viewport();
+        self.set_tool("select");
+        self.active_page_idx = idx;
+        self.inspector = Default::default();
+        self.place_camera();
+        self.selected_frame_id = self.pages[idx].frames.first().map(|f| f.id.clone());
         self.selected_layer_id = None;
     }
 
@@ -422,9 +464,13 @@ pub fn zoom_design_canvas(
 
 /// Fit all visible frames into the viewport (ported 1:1 from `lib/designCanvas.ts`).
 pub fn fit_design_canvas(frames: &[DesignFrame], view_w: f64, view_h: f64, pad: f64) -> DesignViewport {
+    fit_frames(frames, view_w, view_h, pad, 1.5)
+}
+
+fn fit_frames(frames: &[DesignFrame], view_w: f64, view_h: f64, pad: f64, max_zoom: f64) -> DesignViewport {
     let visible: Vec<&DesignFrame> = frames.iter().filter(|f| !f.hidden).collect();
     if visible.is_empty() || view_w <= 0.0 || view_h <= 0.0 {
-        return DesignViewport::default();
+        return DesignViewport {x:view_w / 2.0, y:view_h / 2.0, zoom:1.0};
     }
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -440,7 +486,7 @@ pub fn fit_design_canvas(frames: &[DesignFrame], view_w: f64, view_h: f64, pad: 
     let bh = (max_y - min_y).max(1.0);
     let avail_w = (view_w - pad * 2.0).max(32.0);
     let avail_h = (view_h - pad * 2.0).max(32.0);
-    let zoom = (avail_w / bw).min(avail_h / bh).clamp(DESIGN_CANVAS_MIN_ZOOM, 1.5);
+    let zoom = (avail_w / bw).min(avail_h / bh).clamp(DESIGN_CANVAS_MIN_ZOOM, max_zoom);
     DesignViewport {
         x: (view_w - bw * zoom) * 0.5 - min_x * zoom,
         y: (view_h - bh * zoom) * 0.5 - min_y * zoom,
@@ -480,14 +526,14 @@ pub fn parse_canvas_work(v: &Value) -> Option<(String, Vec<CanvasPage>)> {
     for p in pages_arr {
         let pid = p.get("id").and_then(Value::as_str).unwrap_or("page").to_string();
         let ptitle = p.get("title").and_then(Value::as_str).unwrap_or("Page").to_string();
-        let vp_v = p.get("viewport");
+        let vp_v = p.get("viewport").or_else(|| p.get("camera"));
         let viewport = DesignViewport {
-            x: vp_v.and_then(|x| x.get("x")).and_then(Value::as_f64).unwrap_or(64.0),
-            y: vp_v.and_then(|x| x.get("y")).and_then(Value::as_f64).unwrap_or(80.0),
+            x: vp_v.and_then(|x| x.get("x")).and_then(Value::as_f64).unwrap_or(0.0),
+            y: vp_v.and_then(|x| x.get("y")).and_then(Value::as_f64).unwrap_or(0.0),
             zoom: vp_v
                 .and_then(|x| x.get("zoom"))
                 .and_then(Value::as_f64)
-                .unwrap_or(0.5)
+                .unwrap_or(1.0)
                 .clamp(DESIGN_CANVAS_MIN_ZOOM, DESIGN_CANVAS_MAX_ZOOM),
         };
         let frames = p
@@ -523,6 +569,7 @@ fn parse_frame(f: &Value, id: String) -> DesignFrame {
 
 fn parse_layer_tree(v: Option<&Value>) -> DesignLayerTree {
     let Some(v) = v else { return DesignLayerTree::default() };
+    let mut names = std::collections::HashMap::new();
     let roots = v
         .get("roots")
         .and_then(Value::as_array)
@@ -541,6 +588,9 @@ fn parse_layer_tree(v: Option<&Value>) -> DesignLayerTree {
                             text: n.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
                         }),
                         "element" => {
+                            if let Some(name) = n["attributes"]["data-name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                names.insert(id.clone(), name.to_owned());
+                            }
                             let tag = n.get("tag").and_then(Value::as_str).unwrap_or("div").to_string();
                             let style = n
                                 .get("attributes")
@@ -561,12 +611,21 @@ fn parse_layer_tree(v: Option<&Value>) -> DesignLayerTree {
                 .collect()
         })
         .unwrap_or_default();
-    DesignLayerTree { roots, nodes }
+    DesignLayerTree { roots, nodes, names }
 }
 
 /// Lightweight inline CSS parser for frame & layer rendering.
 #[derive(Default)]
 struct InlineStyle {
+    border_width: Option<f32>,
+    border_color: Option<Color>,
+    shadow: Option<(f32, f32, Color)>,
+    opacity: Option<f32>,
+    absolute: bool,
+    left: Option<f32>,
+    top: Option<f32>,
+    width: Option<f32>,
+    height: Option<f32>,
     bg: Option<Color>,
     fg: Option<Color>,
     radius: Option<f32>,
@@ -579,7 +638,19 @@ struct InlineStyle {
 }
 
 fn parse_px(raw: &str) -> Option<f32> {
-    raw.trim().trim_end_matches("px").parse::<f32>().ok()
+    raw.trim().trim_end_matches("px").parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+impl InlineStyle {
+    fn effects(&self, mut element: El, zoom: f32) -> El {
+        if let Some(width) = self.border_width {
+            element = element.border(width.max(0.0) * zoom, self.border_color.unwrap_or(crate::theme::c("#000000")));
+        }
+        if let Some((y, blur, color)) = self.shadow {
+            element = element.shadow(y * zoom, blur.max(0.0) * zoom, color);
+        }
+        element
+    }
 }
 
 fn parse_inline_style(css: &str) -> InlineStyle {
@@ -589,6 +660,30 @@ fn parse_inline_style(css: &str) -> InlineStyle {
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim();
         match key.as_str() {
+            "border-width" => out.border_width = parse_px(val),
+            "border-color" if val.starts_with('#') => out.border_color = Some(crate::theme::c(val)),
+            "border" => {
+                let mut parts = val.split_whitespace();
+                out.border_width = parts.next().and_then(parse_px);
+                out.border_color = parts.find(|p| p.starts_with('#')).map(crate::theme::c);
+            }
+            "box-shadow" => {
+                let mut parts = val.split_whitespace();
+                let x = parts.next().and_then(parse_px);
+                let y = parts.next().and_then(parse_px);
+                let blur = parts.next().and_then(parse_px);
+                let color = parts.find(|p| p.starts_with('#'));
+                out.shadow = match (x, y, blur, color) {
+                    (Some(0.0), Some(y), Some(blur), Some(hex)) => Some((y, blur, crate::theme::c(hex))),
+                    _ => None,
+                };
+            }
+            "opacity" => out.opacity = parse_px(val).map(|v| v.clamp(0.0, 1.0)),
+            "position" => out.absolute = val == "absolute",
+            "left" => out.left = parse_px(val),
+            "top" => out.top = parse_px(val),
+            "width" => out.width = parse_px(val),
+            "height" => out.height = parse_px(val),
             "background" | "background-color" if val.starts_with('#') => {
                 out.bg = Some(crate::theme::c(val));
             }
@@ -662,6 +757,18 @@ fn render_layer_node(
             } else {
                 col().key(format!("dl-el-{id}"))
             };
+            if let Some(opacity) = st.opacity {
+                box_el = box_el.opacity(opacity);
+            }
+            if st.absolute {
+                box_el = box_el.pin(Some(st.left.unwrap_or(0.0) * zoom), Some(st.top.unwrap_or(0.0) * zoom), None, None);
+            }
+            if let Some(width) = st.width {
+                box_el = box_el.w(width.max(0.0) * zoom);
+            }
+            if let Some(height) = st.height {
+                box_el = box_el.h(height.max(0.0) * zoom);
+            }
             if let Some(bg) = st.bg {
                 box_el = box_el.fill(bg);
             }
@@ -682,29 +789,78 @@ fn render_layer_node(
                     box_el = box_el.child(ch);
                 }
             }
-            Some(box_el.into())
+            Some(st.effects(box_el.into(), zoom))
         }
     }
 }
 
 pub fn frame_content(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, k: &Kit) -> El {
+    render_frame(f, sw, sh, zoom_f, k.c.layer_01, k.c.text_base)
+}
+
+fn render_frame(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, background: Color, foreground: Color) -> El {
     let fst = parse_inline_style(&f.style);
-    let mut frame_box = col().key(format!("dc-frame-box-{}", f.id))
+    let radius = fst.radius.unwrap_or(0.0) * zoom_f;
+    let flow = if fst.row_dir { row() } else { col() };
+    let mut content = flow.key(format!("dc-frame-content-{}", f.id))
         .w(sw)
         .h(sh)
-        .fill(fst.bg.unwrap_or(k.c.layer_01))
-        .px(fst.px.unwrap_or(16.0) * zoom_f)
-        .py(fst.py.unwrap_or(16.0) * zoom_f)
-        .gap(fst.gap.unwrap_or(8.0) * zoom_f)
-        .clip_rounded(fst.radius.unwrap_or(10.0) * zoom_f);
+        .px(fst.px.unwrap_or(0.0) * zoom_f)
+        .py(fst.py.unwrap_or(0.0) * zoom_f)
+        .gap(fst.gap.unwrap_or(0.0) * zoom_f)
+        .clip_rounded(radius);
 
     for rid in &f.layers.roots {
-        if let Some(child_el) = render_layer_node(&f.layers, rid, zoom_f, k.c.text_base, 13.0, 400.0, 0) {
-            frame_box = frame_box.child(child_el);
+        if let Some(child_el) = render_layer_node(&f.layers, rid, zoom_f, foreground, 13.0, 400.0, 0) {
+            content = content.child(child_el);
         }
     }
 
-    frame_box.into()
+    // Clip the children at the frame edge while letting the shadow extend beyond it.
+    let frame_box = col().key(format!("dc-frame-box-{}", f.id))
+        .size(sw, sh)
+        .radius(radius)
+        .opacity(fst.opacity.unwrap_or(1.0))
+        .fill(fst.bg.unwrap_or(background))
+        .child(content);
+    fst.effects(frame_box.into(), zoom_f)
+}
+
+#[test]
+fn frame_effects_and_spacing_reach_the_rendered_pixels() {
+    let frame = parse_frame(&serde_json::json!({
+        "width": 100, "height": 100,
+        "style": "padding:10px;gap:12px;flex-direction:row;border-radius:8px;box-shadow:0px 4px 24px #00000040",
+        "layers": {
+            "roots": ["a", "b"],
+            "nodes": [
+                {"id":"a","type":"element","tag":"div","attributes":{"style":"width:20px;height:20px;background:#000000"}},
+                {"id":"b","type":"element","tag":"div","attributes":{"data-name":" Second ","style":"width:20px;height:20px;background:#000000"}}
+            ]
+        }
+    }), "shadow".into());
+    assert_eq!(frame.layer_name("a", "div"), "Frame");
+    assert_eq!(frame.layer_name("b", "div"), "Second");
+    let mut runtime = rune::Runtime::new(
+        frame,
+        |frame: &DesignFrame, _: &mut rune::Cx<_>| {
+            let white = crate::theme::c("#ffffff");
+            el().key("shadow-test").w_full().h_full().fill(white)
+                .child(render_frame(frame, 100.0, 100.0, 1.0, white, white)
+                    .pin(Some(32.0), Some(32.0), None, None))
+        },
+        (164.0, 164.0),
+        rune::Env::new(false, 1.0),
+    );
+    runtime.frame(0.0);
+    let pixels = runtime.capture_subtree_pixels("shadow-test").unwrap();
+    let (width, _) = pixels.size();
+    let rgba = pixels.rgba();
+    let red = |x: usize, y: usize| rgba[4 * (y * width as usize + x)];
+    assert!(red(82, 135) < red(82, 82), "no shadow below the frame");
+    // The frame starts at (32, 32). Along y=50, the two boxes span x=42..62 and 74..94.
+    let filled: Vec<_> = (32..132).filter(|&x| red(x, 50) < 128).collect();
+    assert_eq!(filled, (42..62).chain(74..94).collect::<Vec<_>>());
 }
 
 impl CanvasEditorState {
@@ -898,30 +1054,14 @@ pub fn export_page_png(
             let (pg, is_dark, ox, oy) = state;
             let bg = crate::theme::c(if *is_dark { "#0e0e0e" } else { "#ebebeb" });
             let fg = crate::theme::c(if *is_dark { "#f5f5f5" } else { "#111111" });
-            let border = crate::theme::c(if *is_dark { "#2a2a2a" } else { "#d4d4d4" });
             let layer = crate::theme::c(if *is_dark { "#161616" } else { "#ffffff" });
             let mut root = el().key("dc-export-root").w_full().h_full().fill(bg);
             for f in &pg.frames {
                 if f.hidden {
                     continue;
                 }
-                let fst = parse_inline_style(&f.style);
-                let mut fbox = col()
-                    .key(format!("dc-exp-{}", f.id))
-                    .w(f.width as f32)
-                    .h(f.height as f32)
-                    .fill(fst.bg.unwrap_or(layer))
-                    .radius(fst.radius.unwrap_or(10.0))
-                    .px(fst.px.unwrap_or(16.0))
-                    .py(fst.py.unwrap_or(16.0))
-                    .gap(fst.gap.unwrap_or(8.0))
-                    .border(1.0, border)
+                let fbox = render_frame(f, f.width as f32, f.height as f32, 1.0, layer, fg)
                     .pin(Some((f.x - ox) as f32), Some((f.y - oy) as f32), None, None);
-                for rid in &f.layers.roots {
-                    if let Some(ch) = render_layer_node(&f.layers, rid, 1.0, fg, 13.0, 400.0, 0) {
-                        fbox = fbox.child(ch);
-                    }
-                }
                 root = root.child(fbox);
             }
             root
@@ -947,7 +1087,7 @@ pub fn export_page_png(
 
 /// Full Paper-style Synara Design workspace (top bar + Layers/Pages/Comments left panel
 /// + infinite zoomable frame canvas + floating toolbar + right inspector).
-pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
+pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, scale: f32) -> El {
     let cs = &s.canvas;
     let Some(page) = cs.active_page() else {
         return col().key("design-editor-empty").grow(1.0).fill(k.c.bg_base).into();
@@ -955,11 +1095,14 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
     let vp = &page.viewport;
     let zoom_f = vp.zoom as f32;
     let zoom_pct = (vp.zoom * 100.0).round() as i32;
-    let accent = crate::theme::c(if s.ui_dark_theme() { "#f2612d" } else { "#c74614" });
-    let surface_bg = crate::theme::c(if s.ui_dark_theme() { "#151515" } else { "#f5f5f5" });
-    let canvas_bg = crate::theme::c(if s.ui_dark_theme() { "#0e0e0e" } else { "#ebebeb" });
+    let accent = crate::theme::c("#3478ff");
+    let surface_bg = if s.ui_dark_theme() { k.c.layer_01 } else { crate::theme::c("#ffffff") };
+    let canvas_bg = crate::theme::c(if s.ui_dark_theme() { "#1e1e1e" } else { "#f5f5f5" });
+    let preview = cs.active_work_id == "work-local";
+    let left_width = (width * 0.35).clamp(228.0, 358.0);
+    let right_width = (width * 0.25).clamp(208.0, 280.0);
 
-    // Top toolbar
+    // In-memory preview keeps the local actions in a separate bar.
     let topbar = row().key("dc-topbar")
         .w_full()
         .h(40.0)
@@ -968,20 +1111,6 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
         .items_center()
         .fill(surface_bg)
         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
-        .children((cs.active_work_id != "work-local").then(|| {
-            el().key("dc-back")
-                .role("button")
-                .label("Back to library")
-                .px(8.0)
-                .py(4.0)
-                .radius(6.0)
-                .hover_fill(k.c.layer_02)
-                .child(text("Library").font(type_::body()).color(k.c.text_base))
-                .on_press(|s: &mut ShellState| {
-                    s.canvas.flush_viewport();
-                    s.canvas_library.show(s.canvas_library.section);
-                })
-        }))
         .child(text(cs.active_work_title.clone()).font(type_::label_medium()).color(k.c.text_base).truncate())
         .child(text("/").font(type_::body()).color(k.c.text_faint))
         .child(text(page.title.clone()).font(type_::body()).color(k.c.text_muted))
@@ -1010,30 +1139,10 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                 .hover_fill(k.c.border_base)
                 .child(text("+ Frame").font(type_::body()).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
-                    s.canvas.add_frame();
+                    s.canvas.set_tool("frame");
                 }),
         )
-        .child(
-            el().key("dc-export-png")
-                .role("button")
-                .label("Export PNG")
-                .px(10.0)
-                .py(4.0)
-                .radius(7.0)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_base)
-                .hover_fill(k.c.layer_02)
-                .child(text("Export PNG").font(type_::body()).color(k.c.text_base))
-                .on_press(|s: &mut ShellState| {
-                    if let Some(pg) = s.canvas.active_page().cloned() {
-                        s.canvas.status_msg = "Exporting PNG…".into();
-                        crate::commands::send(crate::commands::ShellCommand::CanvasExportPng {
-                            page: pg,
-                            dark: s.ui_dark_theme(),
-                        });
-                    }
-                }),
-        )
+        .child(chrome::export_button(k))
         .child(
             row().key("dc-zoom-group")
                 .gap(2.0)
@@ -1096,18 +1205,23 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
 
     // Left panel: Layers / Pages / Comments
     let mut left_tabs = row().key("dc-left-tabs").w_full().px(8.0).py(6.0).gap(4.0);
-    for (tid, tlabel) in [("layers", "Layers"), ("pages", "Pages"), ("comments", "Comments")] {
+    let tabs = if preview {
+        [("layers", "Layers"), ("pages", "Pages"), ("comments", "Comments")]
+    } else {
+        [("chat", "Chat"), ("layers", "Layers"), ("comments", "Comments")]
+    };
+    for (tid, tlabel) in tabs {
         let active = cs.left_tab == tid;
         let tid_s = tid.to_string();
         left_tabs = left_tabs.child(
             el().key(format!("dc-ltab-{tid}"))
                 .role("button")
                 .label(tlabel)
-                .px(8.0)
-                .py(4.0)
+                .focusable(true).press_on_return()
+                .px(10.0).h(28.0).center()
                 .radius(6.0)
                 .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
-                .child(text(tlabel).font(type_::mono_caption()).color(if active { k.c.text_base } else { k.c.text_muted }))
+                .child(text(tlabel).font(type_::body()).color(if active { k.c.text_base } else { k.c.text_muted }))
                 .on_press(move |s: &mut ShellState| {
                     s.canvas.left_tab = tid_s.clone();
                 }),
@@ -1116,6 +1230,29 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
 
     let mut left_body = col().key("dc-left-body").grow(1.0).w_full().px(8.0).py(4.0).gap(3.0);
     match cs.left_tab.as_str() {
+        "chat" => {
+            let chat_active = cs.chat_id.is_some() && cs.chat_id == s.selected_thread;
+            let title = cs.chat_id.as_ref().and_then(|id| s.threads.iter().find(|t| t.id == *id))
+                .map(|t| t.title.as_str()).unwrap_or("New chat");
+            left_body = col().key("dc-chat").grow(1.0).min_h(0.0).w_full()
+                .child(row().key("dc-chat-header").h(34.0).w_full().px(12.0).gap(5.0).items_center()
+                    .border_sides([0.0,0.0,0.0,1.0],k.c.border_base)
+                    .child(chrome::chat_picker(cs, title, k))
+                    .child(el().key("dc-chat-spacer").grow(1.0))
+                    .child(el().key("dc-new-chat").role("button").label("New chat")
+                        .disabled(cs.sending || cs.read_only).focusable(true).press_on_return().size(24.0,24.0).center()
+                        .child(rune::icon(&crate::central_icons::CI_PLUS,16.0).color(k.c.text_muted))
+                        .on_press_tx(|s:&mut ShellState,tx| {
+                            s.canvas.chat_id = None;
+                            tx.focus("prompt",false);
+                        })));
+            if chat_active && !s.messages.is_empty() {
+                left_body = left_body.child(crate::transcript(s,k,win_h).h(0.0).grow(1.0).min_h(0.0))
+                    .child(crate::composer::composer_wrap(s,&crate::theme::of(s.ui_dark_theme())));
+            } else {
+                left_body = left_body.child(crate::hero(s,k,left_width,win_h-74.0,scale));
+            }
+        }
         "pages" => {
             for (idx, pg) in cs.pages.iter().enumerate() {
                 let active = idx == cs.active_page_idx;
@@ -1130,10 +1267,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                         .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
                         .child(text(pg.title.clone()).font(type_::body()).color(if active { k.c.text_base } else { k.c.text_muted }))
                         .on_press(move |s: &mut ShellState| {
-                            s.canvas.flush_viewport();
-                            s.canvas.active_page_idx = idx;
-                            s.canvas.selected_frame_id = s.canvas.pages[idx].frames.first().map(|f| f.id.clone());
-                            s.canvas.selected_layer_id = None;
+                            s.canvas.select_page(idx);
                         }),
                 );
             }
@@ -1244,20 +1378,21 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                 );
                 for root_id in &f.layers.roots {
                     if let Some(DesignLayer::Element { id, tag, .. }) = f.layers.nodes.iter().find(|n| n.id() == root_id) {
+                        let name = f.layer_name(id, tag);
                         let fid2 = f.id.clone();
                         let lid2 = id.clone();
                         let lsel = selected && cs.selected_layer_id.as_deref() == Some(id.as_str());
                         left_body = left_body.child(
                             row().key(format!("dc-lyr-n-{}-{}", f.id, id))
                                 .role("button")
-                                .label(format!("{tag} {id}"))
+                                .label(name.clone())
                                 .w_full()
                                 .pl(22.0)
                                 .pr(8.0)
                                 .py(4.0)
                                 .radius(5.0)
                                 .fill(if lsel { k.c.layer_02 } else { Color::TRANSPARENT })
-                                .child(text(format!("<{tag}>")).font(type_::mono_caption()).color(k.c.text_muted))
+                                .child(text(name).font(type_::body()).color(k.c.text_muted).truncate())
                                 .on_press(move |s: &mut ShellState| {
                                     s.canvas.selected_frame_id = Some(fid2.clone());
                                     s.canvas.selected_layer_id = Some(lid2.clone());
@@ -1270,23 +1405,30 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
     }
 
     let left_panel = col().key("dc-left-panel")
-        .w(216.0)
+        .w(left_width)
+        .clip_rounded(0.0)
         .h_full()
         .fill(surface_bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
         .child(left_tabs)
-        .child(el().key("dc-left-div").w_full().h(1.0).fill(k.c.border_base))
         .child(left_body);
 
     // Center infinite canvas stage (drag to pan, scroll/pinch to pan/zoom)
     let mut stage = el().key("dc-stage")
         .grow(1.0)
         .h_full()
+        .min_w(0.0)
+        .clip_rounded(0.0)
         .fill(canvas_bg)
+        .on_layout(|s: &mut ShellState, rect| {
+            s.canvas.stage_size = [rect[2] as f64, rect[3] as f64];
+            s.canvas.place_camera();
+        })
         .on_drag(|s: &mut ShellState, drag: &mut rune::Drag, _tx: &mut rune::Tx| {
-            apply_stage_pan(&mut s.canvas, drag.phase, drag.dx, drag.dy);
+            s.canvas.stage_drag(drag);
         })
         .on_wheel(|s: &mut ShellState, ev: rune::WheelEvent, tx: &mut rune::Tx| {
+            if s.canvas.drawing.is_some() { return true; }
             let moved = apply_stage_wheel(&mut s.canvas, ev.dx, ev.dy, ev.x, ev.y, ev.mods.ctrl || ev.mods.cmd);
             if moved && s.canvas.can_persist() {
                 s.canvas.viewport_due = Some(tx.clock() + 0.2);
@@ -1295,31 +1437,34 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
             moved
         });
 
+    if page.frames.is_empty() {
+        stage = stage.child(el().key("dc-stage-empty").pin(Some(0.0),Some(0.0),Some(0.0),Some(0.0))
+            .center()
+            .child(text("Press F to draw a frame, or ask the agent in the chat.")
+                .font(type_::body()).color(k.c.text_muted).wrap()));
+    }
     for f in &page.frames {
         if f.hidden {
             continue;
         }
         let sx = (vp.x + f.x * vp.zoom) as f32;
         let sy = (vp.y + f.y * vp.zoom) as f32;
-        let sw = (f.width * vp.zoom).max(24.0) as f32;
-        let sh = (f.height * vp.zoom).max(24.0) as f32;
-        let selected = cs.selected_frame_id.as_deref() == Some(f.id.as_str());
+        let sw = (f.width * vp.zoom).max(1.0) as f32;
+        let sh = (f.height * vp.zoom).max(1.0) as f32;
+        let selected = cs.selected_frame_id.as_deref() == Some(f.id.as_str()) && cs.selected_layer_id.is_none();
         let fid_sel = f.id.clone();
 
-        let frame_box = frame_content(f, sw, sh, zoom_f, k)
-            .border(if selected { 1.5 } else { 1.0 }, if selected { accent } else { k.c.border_base });
+        let frame_box = frame_content(f, sw, sh, zoom_f, k);
 
         let fid_drag = f.id.clone();
         let frame_wrap = col().key(format!("dc-frame-{}", f.id))
             .role("button")
             .label(f.title.clone())
-            .gap(4.0)
+            .size(sw, sh)
             .pin(Some(sx), Some(sy), None, None)
-            .child(
-                text(format!("{}  {}×{}", f.title, f.width as i32, f.height as i32))
-                    .font(type_::mono_caption())
-                    .color(if selected { accent } else { k.c.text_muted }),
-            )
+            .child(text(f.title.clone()).font(type_::ui_sm())
+                .color(if selected { accent } else { k.c.text_muted })
+                .pin(Some(0.0), Some(-21.0), None, None))
             .child(frame_box)
             .on_drag(move |s: &mut ShellState, drag: &mut rune::Drag, _tx: &mut rune::Tx| {
                 apply_frame_drag(&mut s.canvas, &fid_drag, drag.phase, drag.dx, drag.dy);
@@ -1330,44 +1475,22 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
             });
 
         stage = stage.child(frame_wrap);
+        if cs.selected_frame_id.as_deref() == Some(&f.id) {
+            stage = stage.children(inspector::selection(cs, f, [sx, sy, sw, sh], zoom_f, accent));
+        }
     }
 
-    // Floating bottom tool pill
-    let mut toolbar = row().key("dc-floating-toolbar")
-        .px(6.0)
-        .py(5.0)
-        .gap(4.0)
-        .radius(12.0)
-        .fill(surface_bg)
-        .border(1.0, k.c.border_base)
-        .items_center();
-    for (tool_id, label) in [
-        ("select", "Select"),
-        ("frame", "Frame"),
-        ("text", "Text"),
-        ("comment", "Comment"),
-    ] {
-        let active = cs.tool == tool_id;
-        let tid = tool_id.to_string();
-        toolbar = toolbar.child(
-            el().key(format!("dc-tool-{tool_id}"))
-                .role("button")
-                .disabled(cs.read_only && tool_id != "select")
-                .label(label)
-                .px(10.0)
-                .py(5.0)
-                .radius(8.0)
-                .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
-                .child(text(label).font(type_::mono_caption()).color(if active { k.c.text_base } else { k.c.text_muted }))
-                .on_press(move |s: &mut ShellState| {
-                    s.canvas.tool = tid.clone();
-                    if tid == "frame" {
-                        s.canvas.add_frame();
-                        s.canvas.tool = "select".into();
-                    }
-                }),
-        );
+    if matches!(cs.tool.as_str(), "frame" | "rectangle" | "text" | "hand") {
+        stage = stage.child(el().key("dc-draw-target")
+            .pin(Some(0.0),Some(0.0),Some(0.0),Some(0.0))
+            .cursor(if cs.tool == "hand" { rune::Cursor::Grab } else { rune::Cursor::Crosshair })
+            .on_drag(|s: &mut ShellState, drag, _| s.canvas.stage_drag(drag)));
     }
+    if let Some(drawing) = &cs.drawing {
+        stage = stage.child(drawing.preview(accent));
+    }
+
+    let toolbar = chrome::toolbar(cs, k);
     stage = stage.child(
         row().key("dc-toolbar-wrap")
             .w_full()
@@ -1383,113 +1506,27 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
         .and_then(|id| page.frames.iter().find(|f| f.id == id));
 
     let mut inspector = col().key("dc-inspector")
-        .w(224.0)
+        .scroll(rune::ScrollSpec::default())
+        .w(right_width)
+        .clip_rounded(0.0)
         .h_full()
         .px(12.0)
         .py(10.0)
         .gap(10.0)
         .fill(surface_bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
-        .child(text("Inspector").font(rune::TextStyle::new(12.5, 600.0)).color(k.c.text_base));
+        .child(text(if selected_frame.is_some() {"Layout"} else {"Page"})
+            .font(type_::body()).color(k.c.text_muted));
 
     if let Some(fr) = selected_frame {
-        let fid_w = fr.id.clone();
-        let fid_h = fr.id.clone();
+        inspector = inspector.child(inspector::fields(cs, fr, k));
+        if !preview {
+            inspector = inspector.child(chrome::export_button(k));
+        }
+    }
+    if let Some(fr) = selected_frame.filter(|_| cs.selected_layer_id.is_none()) {
         let fid_del = fr.id.clone();
         inspector = inspector
-            .child(
-                col().key("dc-insp-meta")
-                    .gap(4.0)
-                    .child(text(fr.title.clone()).font(type_::body()).color(k.c.text_base))
-                    .child(
-                        text(format!("X {} · Y {}", fr.x as i32, fr.y as i32))
-                            .font(type_::mono_caption())
-                            .color(k.c.text_muted),
-                    )
-                    .child(
-                        text(format!("W {} · H {}", fr.width as i32, fr.height as i32))
-                            .font(type_::mono_caption())
-                            .color(k.c.text_muted),
-                    ),
-            )
-            .child(
-                row().key("dc-insp-size-btns")
-                    .gap(6.0)
-                    .child(
-                        el().key("dc-insp-w-plus")
-                            .role("button")
-                            .disabled(cs.read_only)
-                            .label("Widen frame")
-                            .px(8.0)
-                            .py(4.0)
-                            .radius(6.0)
-                            .fill(k.c.layer_02)
-                            .child(text("W +40").font(type_::mono_caption()).color(k.c.text_base))
-                            .on_press(move |s: &mut ShellState| {
-                                if let Some(pg) = s.canvas.active_page_mut() {
-                                    if let Some(f) = pg.frames.iter_mut().find(|x| x.id == fid_w) {
-                                        f.width = (f.width + 40.0).min(4096.0);
-                                    }
-                                }
-                                s.canvas.persist_frame(&fid_w);
-                            }),
-                    )
-                    .child(
-                        el().key("dc-insp-h-plus")
-                            .role("button")
-                            .disabled(cs.read_only)
-                            .label("Grow height")
-                            .px(8.0)
-                            .py(4.0)
-                            .radius(6.0)
-                            .fill(k.c.layer_02)
-                            .child(text("H +40").font(type_::mono_caption()).color(k.c.text_base))
-                            .on_press(move |s: &mut ShellState| {
-                                if let Some(pg) = s.canvas.active_page_mut() {
-                                    if let Some(f) = pg.frames.iter_mut().find(|x| x.id == fid_h) {
-                                        f.height = (f.height + 40.0).min(16384.0);
-                                    }
-                                }
-                                s.canvas.persist_frame(&fid_h);
-                            }),
-                    ),
-            )
-            .child(
-                col().key("dc-insp-fills")
-                    .gap(5.0)
-                    .child(text("Surface fill").font(type_::mono_caption()).color(k.c.text_muted))
-                    .child({
-                        let mut swatches = row().key("dc-insp-swatches").gap(6.0);
-                        for hex in ["#161616", "#1e1b2e", "#14221d", "#261a14", "#f5f5f5"] {
-                            let fid_c = fr.id.clone();
-                            let h = hex.to_string();
-                            swatches = swatches.child(
-                                el().key(format!("dc-sw-{hex}"))
-                                    .role("button")
-                                    .disabled(cs.read_only)
-                                    .label(format!("Fill {hex}"))
-                                    .size(22.0, 22.0)
-                                    .radius(6.0)
-                                    .fill(crate::theme::c(hex))
-                                    .border(1.0, k.c.border_base)
-                                    .on_press(move |s: &mut ShellState| {
-                                        if s.canvas.active_work_id != "work-local" {
-                                            crate::commands::send(crate::commands::ShellCommand::CanvasFill {
-                                                work: s.canvas.active_work_id.clone(),
-                                                frame: fid_c.clone(),
-                                                color: h.clone(),
-                                            });
-                                        } else if let Some(pg) = s.canvas.active_page_mut() {
-                                            if let Some(f) = pg.frames.iter_mut().find(|x| x.id == fid_c) {
-                                                f.style = format!("background:{h}; border-radius:14px; padding:24px; gap:10px;");
-                                            }
-                                        }
-                                    }),
-                            );
-                        }
-                        swatches
-                    }),
-            )
             .child(
                 el().key("dc-insp-delete")
                     .role("button")
@@ -1500,7 +1537,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                     .radius(7.0)
                     .fill(k.c.layer_01)
                     .border(1.0, k.c.border_base)
-                    .child(text("Delete frame").font(type_::mono_caption()).color(accent))
+                    .child(text("Delete frame").font(type_::ui_sm()).color(accent))
                     .on_press(move |s: &mut ShellState| {
                         if s.canvas.active_work_id != "work-local" {
                             if let Some(page) = s.canvas.active_page() {
@@ -1519,11 +1556,15 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                         s.canvas.selected_layer_id = None;
                     }),
             );
-    } else {
+    } else if selected_frame.is_none() {
         inspector = inspector.child(
-            text("Select a frame on the canvas to inspect size, fill, and layers.")
-                .font(type_::mono_caption())
-                .color(k.c.text_faint),
+            row().key("dc-page-fill").w_full().h(24.0).radius(6.0).px(6.0).gap(7.0)
+                .fill(k.c.layer_02).items_center()
+                .child(el().key("dc-page-color").size(16.0,16.0).radius(4.0)
+                    .fill(canvas_bg).border(1.0,k.c.border_base))
+                .child(text(if s.ui_dark_theme() {"1E1E1E"} else {"F5F5F5"}).font(type_::body()).color(k.c.text_base))
+                .child(el().key("dc-fill-spacer").grow(1.0))
+                .child(text("100%").font(type_::body()).color(k.c.text_muted)),
         );
     }
 
@@ -1531,15 +1572,15 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
         .grow(1.0)
         .w_full()
         .h_full()
-        .child(topbar)
+        .children(preview.then_some(topbar))
         .child(
             row().key("dc-workspace")
                 .grow(1.0)
                 .w_full()
                 .min_h(0.0)
-                .child(left_panel)
+                .children((width >= 820.0).then_some(left_panel))
                 .child(stage)
-                .child(inspector),
+                .children((width >= 580.0).then_some(inspector)),
         )
         .into()
 }

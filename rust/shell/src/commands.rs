@@ -11,6 +11,8 @@ use std::time::Duration;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) mod canvas_chat;
+
 pub enum ShellCommand {
     OpenThread(String),
     CreateHub(crate::hubs::HubRequest),
@@ -123,15 +125,19 @@ pub enum ShellCommand {
 
     CanvasList(crate::canvas_library::Section),
     CanvasOpen(String),
+    CanvasOpenChat { work: String, thread: String },
+    CanvasPaste(String),
+    CanvasSend(canvas_chat::Request),
     CanvasRefresh(String),
     CanvasCreate {
         resource: crate::canvas_library::Resource,
         title: String,
         folder: Option<String>,
+        project: Option<String>,
     },
-    CanvasFill { work: String, frame: String, color: String },
     CanvasAddPage(Value),
     CanvasPutFrame(Value),
+    CanvasEditLayers(Value),
     CanvasSaveLayout(serde_json::Value),
     CanvasExportPng {
         page: crate::design_canvas::CanvasPage,
@@ -1547,13 +1553,15 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 continue;
             }
             let Some(client) = shared_client() else {
-                if matches!(cmd, ShellCommand::CanvasCreate { .. }) {
+                if let ShellCommand::CanvasSend(request) = cmd {
+                    request.failed(&handle, "Server disconnected.".into());
+                } else if matches!(cmd, ShellCommand::CanvasCreate { .. }) {
                     canvas_error(&handle, "canvas.create", "Server disconnected.".into());
                 }
                 continue;
             };
             match cmd {
-                ShellCommand::OpenThread(tid) => open_thread(&client, &handle, tid),
+                ShellCommand::OpenThread(tid) => open_thread(&client, &handle, tid, None),
                 ShellCommand::CreateHub(request) => create_hub(&client, &handle, request),
                 ShellCommand::RefreshKeybindings => refresh_keybindings(&client, &handle),
                 ShellCommand::EditKeybindings(edits) => edit_keybindings(&client, &handle, edits),
@@ -1802,12 +1810,34 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::OpenKeybindingsFile(target) => open_keybindings_file(&client, &handle, target),
                 ShellCommand::SubmitFeedback(submission) => submit_feedback(&handle, submission),
                 ShellCommand::CanvasList(section) => canvas_list(&client, &handle, section),
+                ShellCommand::CanvasPaste(work) => {
+                    let image = crate::composer::paste_clipboard_image();
+                    handle.update(move |s, _| {
+                        if s.canvas.active_work_id != work || s.canvas.read_only || s.canvas.sending {
+                            return;
+                        }
+                        if let Some(name) = image {
+                            if !s.canvas.attachments.contains(&name) {
+                                s.canvas.attachments.push(name);
+                            }
+                        } else {
+                            push_error_toast(s, "Paste image", "Copy an image to the clipboard first.");
+                        }
+                    });
+                }
+                ShellCommand::CanvasSend(request) => request.run(&client, &handle),
                 ShellCommand::CanvasOpen(id) => canvas_get(&client, &handle, id, true, None),
+                ShellCommand::CanvasOpenChat { work, thread } => {
+                    open_thread(&client, &handle, thread, Some(work));
+                }
                 ShellCommand::CanvasRefresh(id) => canvas_get(&client, &handle, id, false, None),
-                ShellCommand::CanvasCreate { resource, title, folder } => {
+                ShellCommand::CanvasCreate { resource, title, folder, project } => {
                     let mut payload = json!({"title": title, "folderId": folder});
                     let method = match resource {
-                        crate::canvas_library::Resource::Canvas => "canvas.create",
+                        crate::canvas_library::Resource::Canvas => {
+                            payload["projectId"] = json!(project);
+                            "canvas.create"
+                        }
                         crate::canvas_library::Resource::Folder => {
                             payload["id"] = json!(uuid());
                             "canvas.createFolder"
@@ -1815,14 +1845,9 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     };
                     canvas_write(&client, &handle, method, payload);
                 }
-                ShellCommand::CanvasFill { work, frame, color } => {
-                    canvas_write(&client, &handle, "canvas.editLayers", json!({
-                        "workId": work, "frameId": frame, "mutationId": uuid(),
-                        "operations": [{"type": "set_frame_styles", "styles": {"background": color}}],
-                    }));
-                }
                 ShellCommand::CanvasAddPage(payload) => canvas_write(&client, &handle, "canvas.changePages", payload),
                 ShellCommand::CanvasPutFrame(payload) => canvas_write(&client, &handle, "canvas.putFrame", payload),
+                ShellCommand::CanvasEditLayers(payload) => canvas_write(&client, &handle, "canvas.editLayers", payload),
                 ShellCommand::CanvasSaveLayout(payload) => canvas_write(&client, &handle, "canvas.layout", payload),
                 ShellCommand::CanvasExportPng { page, dark } => canvas_export_png(&handle, page, dark),
                 ShellCommand::PasteClipboardImage => {
@@ -2219,10 +2244,18 @@ fn queue_workspace_terminal_open_if_needed(handle: &AppHandle<ShellState>, tid: 
     }
 }
 
-fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
+fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String, canvas: Option<String>) {
     handle.update({
         let tid = tid.clone();
         move |s, _tx| {
+            if let Some(work_id) = canvas {
+                if s.canvas.active_work_id != work_id || !crate::design_canvas::chrome::active(s) {
+                    return;
+                }
+                s.canvas.chat_id = Some(tid.clone());
+            } else {
+                s.surface = "chat".into();
+            }
             s.selected_thread = Some(tid.clone());
             if let Some(thread) = s.threads.iter().find(|thread| thread.id == tid) {
                 let model = thread
@@ -2243,8 +2276,6 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
             s.composer_resume_target_available = false;
             s.transcript_visible_limit = 80;
             s.status = "loading thread…".into();
-            // upstream navigates to the thread route regardless of origin surface
-            s.surface = "chat".into();
             // upstream reveals the active thread in the sidebar list
             s.sidebar_chats_open = true;
             {
@@ -4893,6 +4924,30 @@ fn upload_pasted_images(thread_id: &str, names: &[String]) -> Result<Vec<Value>,
     Ok(uploaded)
 }
 
+fn turn_command(
+    handle: &AppHandle<ShellState>,
+    tid: &str,
+    text: &str,
+    uploaded_attachments: Vec<Value>,
+    selection: Value,
+) -> Value {
+    json!({
+        "type": "thread.turn.start",
+        "commandId": uuid(),
+        "threadId": tid,
+        "message": {
+            "messageId": uuid(),
+            "role": "user",
+            "text": text,
+            "attachments": uploaded_attachments,
+        },
+        "runtimeMode": runtime_mode(handle),
+        "interactionMode": interaction_mode(handle),
+        "modelSelection": selection,
+        "createdAt": now_iso(),
+    })
+}
+
 fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: String, attachments: Vec<String>) {
     let trimmed = text.trim();
     if let Some(rest) = trimmed.strip_prefix('/') {
@@ -4944,21 +4999,7 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
             return;
         }
     };
-    let cmd = json!({
-        "type": "thread.turn.start",
-        "commandId": uuid(),
-        "threadId": tid,
-        "message": {
-            "messageId": uuid(),
-            "role": "user",
-            "text": text,
-            "attachments": uploaded_attachments,
-        },
-        "runtimeMode": runtime_mode(handle),
-        "interactionMode": interaction_mode(handle),
-        "modelSelection": selection,
-        "createdAt": now_iso(),
-    });
+    let cmd = turn_command(handle, &tid, &text, uploaded_attachments, selection);
     // optimistic: upstream renders the user bubble immediately on send
     let optimistic = text.clone();
     handle.update(move |s, _tx| {
@@ -6550,9 +6591,14 @@ fn canvas_list(client: &Client, handle: &AppHandle<ShellState>, section: crate::
     }
 }
 
-fn canvas_get(client: &Client, handle: &AppHandle<ShellState>, id: String, open: bool, frame: Option<String>) {
+enum CanvasCreated {
+    Frame(String),
+    Layer(String, String),
+}
+
+fn canvas_get(client: &Client, handle: &AppHandle<ShellState>, id: String, open: bool, created: Option<CanvasCreated>) {
     match client.call_result("canvas.get", json!({ "id": id })) {
-        Ok(Some(v)) => handle.update(move |s, _| {
+        Ok(Some(v)) => handle.update(move |s, tx| {
             if !open && (s.canvas_library.visible || s.canvas.active_work_id != id) {
                 return;
             }
@@ -6563,14 +6609,16 @@ fn canvas_get(client: &Client, handle: &AppHandle<ShellState>, id: String, open:
             if open {
                 s.canvas_library.visible = false;
                 s.canvas.status_msg.clear();
+                if !s.canvas.read_only {
+                    canvas_chat::restore(s);
+                }
             }
-            if let Some(frame) = frame.filter(|id| {
-                s.canvas.active_page().is_some_and(|page| page.frames.iter().any(|f| &f.id == id))
-            }) {
-                s.canvas.selected_frame_id = Some(frame);
-                s.canvas.selected_layer_id = None;
-                s.canvas.status_msg = "Saved".into();
-            }
+            let (frame, layer) = match created {
+                Some(CanvasCreated::Frame(frame)) => (frame, None),
+                Some(CanvasCreated::Layer(frame, layer)) => (frame, Some(layer)),
+                None => return,
+            };
+            s.canvas.select_created(frame, layer, tx);
         }),
         Err(error) => canvas_error(handle, "canvas.get", error),
         Ok(None) => canvas_error(handle, "canvas.get", "Missing canvas document.".into()),
@@ -6579,10 +6627,15 @@ fn canvas_get(client: &Client, handle: &AppHandle<ShellState>, id: String, open:
 
 fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, method: &'static str, payload: Value) {
     let work_id = payload["workId"].as_str().unwrap_or_default().to_owned();
+    let target = payload["frameId"].as_str().map(str::to_owned);
     match client.call_result(method, payload) {
-        Ok(Some(_)) if method == "canvas.editLayers" => canvas_get(client, handle, work_id, false, None),
+        Ok(Some(v)) if method == "canvas.editLayers" => {
+            let created = target.zip(v.pointer("/createdNodeIds/0").and_then(Value::as_str))
+                .map(|(frame, layer)| CanvasCreated::Layer(frame, layer.into()));
+            canvas_get(client, handle, work_id, false, created);
+        }
         Ok(Some(v)) if method == "canvas.putFrame" => {
-            let frame = v.pointer("/frame/id").and_then(Value::as_str).map(str::to_owned);
+            let frame = v.pointer("/frame/id").and_then(Value::as_str).map(|id| CanvasCreated::Frame(id.into()));
             canvas_get(client, handle, work_id, false, frame);
         }
         Ok(Some(v)) => handle.update(move |s, _| {
@@ -6607,7 +6660,7 @@ fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, method: &'stati
                 s.canvas_library.search = Default::default();
             }
             if method == "canvas.changePages" {
-                s.canvas.active_page_idx = s.canvas.pages.len() - 1;
+                s.canvas.select_page(s.canvas.pages.len() - 1);
                 s.canvas.selected_frame_id = None;
                 s.canvas.selected_layer_id = None;
             }

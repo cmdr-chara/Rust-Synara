@@ -2345,27 +2345,16 @@ impl Rpc {
     fn take_buffered_notifications(&mut self) -> Vec<Value> {
         let mut out = Vec::new();
         loop {
-            let next = {
-                let chunk = match self.reader.fill_buf() {
-                    Ok(chunk) => chunk,
-                    Err(_) => break,
-                };
-                let Some(pos) = chunk.iter().position(|byte| *byte == b'\n') else {
-                    break;
-                };
-                let line = String::from_utf8_lossy(&chunk[..pos]).trim().to_string();
-                Some((line, pos + 1))
-            };
-            let Some((line, consumed)) = next else {
+            // The app-server stays alive between turns. Refilling an empty
+            // buffer here waits for the next request before settling this one.
+            let chunk = self.reader.buffer();
+            let Some(pos) = chunk.iter().position(|byte| *byte == b'\n') else {
                 break;
             };
-            self.reader.consume(consumed);
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+            if let Ok(value) = serde_json::from_slice::<Value>(&chunk[..pos]) {
                 out.push(value);
             }
+            self.reader.consume(pos + 1);
         }
         out
     }
@@ -5061,6 +5050,8 @@ exec python3 '{}' \"$@\"
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let previous_home = std::env::var_os("SYNARA_HOME");
+        let previous_cli = std::env::var_os("SYNARA_CODEX_CLI");
         unsafe {
             std::env::set_var("SYNARA_HOME", &home);
             std::env::set_var("SYNARA_CODEX_CLI", &wrapper);
@@ -5123,8 +5114,14 @@ exec python3 '{}' \"$@\"
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut child_text = String::new();
+        let mut parent_completed = false;
         while std::time::Instant::now() < deadline {
             if let Ok(c) = crate::orchestration_engine::open_state_rw() {
+                parent_completed = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projection_turns WHERE thread_id = 'codex-parent-1' AND state = 'completed')",
+                    [],
+                    |row| row.get(0),
+                ).unwrap();
                 let text: Option<String> = c
                     .query_row(
                         "SELECT text FROM projection_thread_messages                          WHERE thread_id = ?1 AND role = 'assistant' ORDER BY created_at DESC LIMIT 1",
@@ -5133,7 +5130,7 @@ exec python3 '{}' \"$@\"
                     )
                     .ok();
                 if let Some(t) = text {
-                    if t.contains("completed") {
+                    if parent_completed && t.contains("completed") {
                         child_text = t;
                         break;
                     }
@@ -5141,6 +5138,7 @@ exec python3 '{}' \"$@\"
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
+        assert!(parent_completed, "the parent must settle while app-server is still open");
         assert!(
             child_text.contains("Subagent started: map-auth-flow"),
             "missing start line: {child_text:?}"
@@ -5167,8 +5165,14 @@ exec python3 '{}' \"$@\"
                 "child content leaked into root transcript: {root_text:?}"
             );
         }
-        unsafe {
-            std::env::remove_var("SYNARA_CODEX_CLI");
+        super::drop_thread_resources("codex-parent-1");
+        for (key, value) in [("SYNARA_HOME", previous_home), ("SYNARA_CODEX_CLI", previous_cli)] {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(&home);
     }

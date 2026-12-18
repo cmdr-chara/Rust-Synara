@@ -13,7 +13,8 @@ npx e2e run            # whole suite
 npx e2e run tests/gpui-boot.e2e.ts:14 --retries 0   # one test while iterating
 ```
 
-The suite shares an isolated home (`.runtime/home`, port 8100) with onboarding
+The suite shares an isolated home (`.runtime/home`) and a loopback port chosen
+by `prepare-app`, with onboarding
 and the tour marked as seen. Each test launches and quits the app.
 `tests/helpers.ts` kills orphaned backends so the
 one-time bootstrap credential never goes stale between runs.

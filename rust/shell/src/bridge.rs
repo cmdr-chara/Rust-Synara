@@ -1937,6 +1937,14 @@ pub fn start(handle: AppHandle<ShellState>) {
                     });
                 });
             }
+            if std::env::var("SYNARA_DESIGN_CANVAS").as_deref() == Ok("1") {
+                handle.update(|s, _| {
+                    s.canvas.unlocked_local = true;
+                    if s.canvas.active_work_id == "work-local" {
+                        s.canvas_library.show(crate::canvas_library::Section::Recent);
+                    }
+                });
+            }
             {
                 // Live Synara Design canvas events stream (agent edits, comments, pages).
                 let canvas_streamer = client.clone();

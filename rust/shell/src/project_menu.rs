@@ -916,6 +916,7 @@ pub(super) fn close_space_creator(s: &mut ShellState) {
     if s.hub_form.saving || s.canvas_library.creating {
         return;
     }
+    s.canvas_library.close_menu();
     s.canvas_library.naming = None;
     s.hub_form = Default::default();
     s.space_creator_project = None;
@@ -998,15 +999,27 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
     let mut card = motion::dialog_pop_motion(
         col().key("space-creator-card")
             .modal(true, close_space_creator)
-            .w(400.0)
-            .radius(12.0)
+            .w_full()
+            .max_w(if canvas { 512.0 } else { 400.0 })
+            .radius(if canvas { 22.0 } else { 12.0 })
             .fill(k.c.layer_01)
             .border(1.0, k.c.border_base)
             .px(16.0)
             .py(16.0)
-            .gap(12.0),
+            .gap(12.0)
+            .shadow(12.0, 32.0, crate::theme::c("#000000").alpha(if canvas { 0.18 } else { 0.0 })),
     )
-    .child(text(title).font(type_::title()).color(k.c.text_base))
+    .child(if canvas {
+        row().key("canvas-dialog-title").w_full().items_center()
+            .child(text(title).font(rune::TextStyle::new(18.0, 600.0)).color(k.c.text_base))
+            .child(el().key("canvas-dialog-spacer").grow(1.0))
+            .child(el().key("canvas-dialog-close").role("button").label("Close")
+                .focusable(true).press_on_return().disabled(busy).size(24.0, 24.0).center()
+                .child(rune::icon(&rune_theme_opencode::icons::CLOSE, 14.0).color(k.c.text_muted))
+                .on_press(close_space_creator))
+    } else {
+        text(title).font(type_::title()).color(k.c.text_base)
+    })
     .children((!description.is_empty()).then(|| {
         text(description).w(366.0)
             .font(type_::body())
@@ -1021,8 +1034,9 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
             .child(
                 row().key("space-creator-input-row")
                     .w_full()
+                    .focus_within_ring(if canvas { 2.0 } else { 0.0 }, -1.0, k.c.text_accent)
                     .px(8.0)
-                    .py(6.0)
+                    .py(if canvas { 4.0 } else { 6.0 })
                     .radius(7.0)
                     .border(1.0, k.c.border_base)
                     .child(
@@ -1033,13 +1047,16 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
                             .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
                             .label(if canvas { "Name" } else if hub { "Hub name" } else { "Space name" })
                             .disabled(busy || s.hub_form.attempt.is_some())
-                            .placeholder(if canvas { "Name" } else if hub { "Hub name" } else { "Work" }, k.c.text_muted)
+                            .placeholder(if canvas { "" } else if hub { "Hub name" } else { "Work" }, k.c.text_muted)
                             .autofocus()
                             .on_edit(|s: &mut ShellState| &mut s.space_creator_input)
                             .on_submit(|s: &mut ShellState, _tx| submit_space_creator(s)),
                     ),
             ),
     );
+    if canvas {
+        card = card.child(crate::canvas_library::fields(s, k));
+    }
     if hub {
         card = card.child(crate::hubs::fields(s, k));
     }
@@ -1053,8 +1070,7 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
             ),
         );
     }
-    card = card.child(
-        row().key("space-creator-buttons")
+    let buttons = row().key("space-creator-buttons")
             .w_full()
             .gap(8.0)
             .child(el().key("space-creator-spacer").grow(1.0))
@@ -1065,7 +1081,9 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
                     .px(12.0)
                     .py(6.0)
                     .radius(7.0)
-                    .border(1.0, k.c.border_base)
+                    .disabled(busy)
+                    .focusable(true).press_on_return()
+                    .border(if canvas { 0.0 } else { 1.0 }, k.c.border_base)
                     .child(text("Cancel".to_string()).font(type_::body()).color(k.c.text_base))
                     .on_press(close_space_creator),
             )
@@ -1077,22 +1095,31 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
                     .px(12.0)
                     .py(6.0)
                     .radius(7.0)
-                    .fill(k.c.text_accent)
+                    .focusable(true).press_on_return()
+                    .fill(if canvas { k.c.text_base } else { k.c.text_accent })
                     .child(
                         text(create)
                             .font(type_::body())
-                            .color(crate::theme::c("#ffffff")),
+                            .color(if canvas { k.c.bg_base } else { crate::theme::c("#ffffff") }),
                     )
                     .on_press(|s: &mut ShellState| submit_space_creator(s)),
-            ),
-    );
+            );
+    if canvas {
+        card = card.pb(74.0).child(buttons.pin(Some(16.0), None, Some(16.0), Some(-84.0)));
+    } else {
+        card = card.child(buttons);
+    }
+    if let Some(menu) = crate::canvas_library::popup(s, k) {
+        card = card.child(menu);
+    }
     el().key("space-creator-layer")
+        .px(if canvas { 16.0 } else { 0.0 })
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .child(
             el().key("space-creator-backdrop")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(crate::theme::c("#000000").alpha(0.4))
+                .fill(crate::theme::c("#000000").alpha(if canvas { 0.6 } else { 0.4 }))
                 .on_press(close_space_creator),
         )
         .child(card)

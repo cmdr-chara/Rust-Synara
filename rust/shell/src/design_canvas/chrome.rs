@@ -1,0 +1,464 @@
+use super::*;
+use crate::central_icons::CI_PLUS as PLUS;
+use rune_theme_opencode::icons::CHEVRON_DOWN;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Menu {
+    Chats,
+    Pages,
+    Zoom,
+    More,
+}
+
+pub fn active(s: &ShellState) -> bool {
+    s.surface == "design" && !s.canvas_library.visible && s.canvas.active_work_id != "work-local"
+}
+
+pub fn selection_chip(s: &ShellState, t: &crate::theme::Synara) -> Option<El> {
+    if !active(s) {
+        return None;
+    }
+    let cs = &s.canvas;
+    let frame = cs
+        .active_page()?
+        .frames
+        .iter()
+        .find(|f| Some(&f.id) == cs.selected_frame_id.as_ref())?;
+    let layer = cs
+        .selected_layer_id
+        .as_ref()
+        .and_then(|id| frame.layers.nodes.iter().find(|node| node.id() == id));
+    let (name, kind, icon) = match layer {
+        Some(DesignLayer::Element { id, tag, .. }) => (
+            frame.layer_name(id, tag),
+            "Selected on canvas",
+            if tag == "p" {
+                &icons::TEXT
+            } else {
+                &icons::RECTANGLE
+            },
+        ),
+        _ => (frame.title.clone(), "Canvas frame", &icons::FRAME),
+    };
+    let subtitle = format!("{kind} · {}", cs.active_work_title);
+    Some(
+        row()
+            .key("canvas-selection-wrap")
+            .w_full()
+            .pt(10.0)
+            .px(10.0)
+            .child(
+                row()
+                    .key("canvas-selection")
+                    .items_center()
+                    .gap(8.0)
+                    .w_full()
+                    .max_w(234.0)
+                    .h(52.0)
+                    .px(8.0)
+                    .radius(12.0)
+                    .fill(t.card)
+                    .border(1.0, t.border)
+                    .child(
+                        el().size(36.0, 32.0)
+                            .radius(6.0)
+                            .center()
+                            .border(1.0, t.border)
+                            .child(rune::icon(icon, 16.0).color(t.muted_foreground)),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(name)
+                                    .font(type_::label_medium())
+                                    .color(t.foreground)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(subtitle)
+                                    .font(type_::ui_sm())
+                                    .color(t.muted_foreground)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        el().key("dc-clear-selection")
+                            .role("button")
+                            .label("Remove selection")
+                            .focusable(true)
+                            .press_on_return()
+                            .size(20.0, 20.0)
+                            .radius(10.0)
+                            .center()
+                            .fill(t.foreground)
+                            .child(
+                                rune::icon(&rune_theme_opencode::icons::CLOSE, 12.0).color(t.card),
+                            )
+                            .on_press(|s: &mut ShellState| {
+                                s.canvas.selected_frame_id = None;
+                                s.canvas.selected_layer_id = None;
+                            }),
+                    ),
+            ),
+    )
+}
+
+fn toggle(menu: Menu) -> impl Fn(&mut ShellState) {
+    move |s| {
+        s.canvas.menu = (s.canvas.menu != Some(menu)).then_some(menu);
+    }
+}
+
+fn button(label: &'static str, k: &Kit) -> El {
+    row()
+        .key(format!("dc-{label}"))
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .h(28.0)
+        .px(7.0)
+        .gap(5.0)
+        .center()
+        .radius(7.0)
+        .hover_fill(k.c.layer_02)
+}
+
+pub(super) fn chat_picker(cs: &CanvasEditorState, title: &str, k: &Kit) -> El {
+    button("Canvas chats", k)
+        .min_w(0.0)
+        .shrink()
+        .disabled(cs.sending || cs.chat_ids.is_empty() || cs.read_only)
+        .child(
+            text(title.to_owned())
+                .font(type_::ui_sm())
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink(),
+        )
+        .child(rune::icon(&CHEVRON_DOWN, 12.0).color(k.c.text_muted))
+        .on_press(toggle(Menu::Chats))
+}
+
+pub fn title(s: &ShellState, k: &Kit) -> El {
+    let cs = &s.canvas;
+    let page = cs
+        .active_page()
+        .map(|p| p.title.clone())
+        .unwrap_or_default();
+    row()
+        .key("dc-title")
+        .items_center()
+        .gap(8.0)
+        .min_w(0.0)
+        .shrink()
+        .child(
+            button("Back to library", k)
+                .child(text("←").font(type_::ui_lg()).color(k.c.text_muted))
+                .on_press(|s: &mut ShellState| {
+                    s.canvas.flush_viewport();
+                    s.canvas.menu = None;
+                    s.canvas_library
+                        .show(crate::canvas_library::Section::Recent);
+                }),
+        )
+        .child(
+            text(cs.active_work_title.clone())
+                .font(type_::ui_lg_semibold())
+                .color(k.c.text_base)
+                .truncate()
+                .shrink(),
+        )
+        .child(
+            button("Pages", k)
+                .child(
+                    text(page)
+                        .font(type_::ui_sm())
+                        .color(k.c.text_muted)
+                        .truncate(),
+                )
+                .child(rune::icon(&CHEVRON_DOWN, 10.0).color(k.c.text_muted))
+                .on_press(toggle(Menu::Pages)),
+        )
+        .children(
+            (cs.read_only || !matches!(cs.status_msg.as_str(), "" | "Saved")).then(|| {
+                text(if cs.read_only {
+                    "Read only".into()
+                } else {
+                    cs.status_msg.clone()
+                })
+                .font(type_::ui_sm())
+                .color(k.c.text_muted)
+            }),
+        )
+}
+
+pub fn controls(s: &ShellState, k: &Kit, compact: bool) -> El {
+    let zoom = s.canvas.active_page().map_or(1.0, |p| p.viewport.zoom);
+    row()
+        .key("dc-controls")
+        .items_center()
+        .gap(8.0)
+        .child(
+            button("Zoom", k)
+                .child(
+                    text(format!("{:.0}%", zoom * 100.0))
+                        .font(type_::label_medium())
+                        .color(k.c.text_base),
+                )
+                .child(rune::icon(&CHEVRON_DOWN, 10.0).color(k.c.text_muted))
+                .on_press(toggle(Menu::Zoom)),
+        )
+        .child(
+            button("Back to chat", k)
+                .border(1.0, k.c.border_base)
+                .child(rune::icon(&crate::central_icons::CI_ARROWS_HIDE, 15.0).color(k.c.text_base))
+                .children((!compact).then(|| {
+                    text("Back to chat")
+                        .font(type_::ui_sm())
+                        .color(k.c.text_base)
+                }))
+                .on_press(|s: &mut ShellState| {
+                    s.canvas.flush_viewport();
+                    s.canvas.menu = None;
+                    s.surface = "chat".into();
+                }),
+        )
+        .child(
+            button("Canvas actions", k)
+                .child(text("···").font(type_::body()).color(k.c.text_muted))
+                .on_press(toggle(Menu::More)),
+        )
+}
+
+pub fn menu(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> Option<El> {
+    let menu = s.canvas.menu?;
+    let left = match menu {
+        Menu::Chats => {
+            if win_w < 700.0 {
+                12.0
+            } else {
+                63.0
+            }
+        }
+        Menu::Pages => {
+            if cfg!(target_os = "macos") {
+                169.0
+            } else {
+                100.0
+            }
+        }
+        Menu::Zoom => win_w - 298.0,
+        Menu::More => win_w - 215.0,
+    }
+    .clamp(4.0, (win_w - 198.0).max(4.0));
+    let top = if menu == Menu::Chats { 118.0 } else { 40.0 };
+    let mut choices = col()
+        .key("dc-menu")
+        .pin(Some(left), Some(top), None, None)
+        .w(192.0)
+        .max_h((win_h - top - 16.0).max(32.0))
+        .scroll(rune::ScrollSpec::default())
+        .px(4.0)
+        .py(4.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .shadow(5.0, 15.0, crate::theme::c("#000000").alpha(0.16));
+    match menu {
+        Menu::Chats => {
+            for id in &s.canvas.chat_ids {
+                let Some(thread) = s
+                    .threads
+                    .iter()
+                    .find(|t| &t.id == id && t.archived_at.is_empty())
+                else {
+                    continue;
+                };
+                let id = id.clone();
+                choices = choices.child(
+                    button("Canvas conversation", k)
+                        .key(format!("dc-chat-{id}"))
+                        .label(thread.title.clone())
+                        .child(
+                            text(thread.title.clone())
+                                .font(type_::body())
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
+                        .on_press(move |s: &mut ShellState| {
+                            crate::commands::canvas_chat::select(s, id.clone())
+                        }),
+                );
+            }
+        }
+        Menu::Pages => {
+            for page in &s.canvas.pages {
+                let id = page.id.clone();
+                choices = choices.child(
+                    row()
+                        .key(format!("dc-page-{id}"))
+                        .role("button")
+                        .label(page.title.clone())
+                        .focusable(true)
+                        .press_on_return()
+                        .items_center()
+                        .w_full()
+                        .h(30.0)
+                        .min_h(30.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .hover_fill(k.c.layer_02)
+                        .child(
+                            text(page.title.clone())
+                                .font(type_::body())
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
+                        .on_press(move |s: &mut ShellState| {
+                            s.canvas.menu = None;
+                            if let Some(i) = s.canvas.pages.iter().position(|p| p.id == id) {
+                                s.canvas.select_page(i);
+                            }
+                        }),
+                );
+            }
+            choices = choices.child(
+                button("New page", k)
+                    .disabled(s.canvas.read_only)
+                    .child(rune::icon(&PLUS, 14.0).color(k.c.text_base))
+                    .child(text("New page").font(type_::body()).color(k.c.text_base))
+                    .on_press(|s: &mut ShellState| {
+                        s.canvas.menu = None;
+                        s.canvas.add_page();
+                    }),
+            );
+        }
+        Menu::Zoom => {
+            for label in ["Zoom in", "Zoom out", "Fit canvas", "100%", "200%"] {
+                choices = choices.child(
+                    button(label, k)
+                        .child(text(label).font(type_::body()).color(k.c.text_base))
+                        .on_press(move |s: &mut ShellState| {
+                            let cs = &mut s.canvas;
+                            cs.menu = None;
+                            let [w, h] = cs.stage_size;
+                            if let Some(p) = cs.active_page_mut() {
+                                let factor = match label {
+                                    "Zoom in" => p.viewport.zoom * 1.15,
+                                    "Zoom out" => p.viewport.zoom * 0.85,
+                                    "200%" => 2.0,
+                                    _ => 1.0,
+                                };
+                                p.viewport = if label == "Fit canvas" {
+                                    fit_frames(&p.frames, w, h, 80.0, 2.0)
+                                } else {
+                                    zoom_design_canvas(&p.viewport, w / 2.0, h / 2.0, factor)
+                                };
+                            }
+                            cs.persist_viewport();
+                        }),
+                );
+            }
+        }
+        Menu::More => {
+            choices = choices.child(export_button(k));
+        }
+    }
+    Some(
+        el().key("dc-menu-overlay")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .child(
+                el().key("dc-menu-dismiss")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .on_press(|s: &mut ShellState| s.canvas.menu = None),
+            )
+            .child(choices),
+    )
+}
+
+pub(super) fn export_button(k: &Kit) -> El {
+    button("Export PNG", k)
+        .key("dc-export-png")
+        .child(text("Export PNG").font(type_::body()).color(k.c.text_base))
+        .on_press(|s: &mut ShellState| {
+            s.canvas.menu = None;
+            if let Some(page) = s.canvas.active_page().cloned() {
+                s.canvas.status_msg = "Exporting PNG…".into();
+                crate::commands::send(crate::commands::ShellCommand::CanvasExportPng {
+                    page,
+                    dark: s.ui_dark_theme(),
+                });
+            }
+        })
+}
+
+pub(super) fn toolbar(cs: &CanvasEditorState, k: &Kit) -> El {
+    let mut toolbar = row()
+        .key("dc-floating-toolbar")
+        .px(4.0)
+        .h(36.0)
+        .gap(2.0)
+        .radius(13.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .shadow(2.0, 10.0, crate::theme::c("#000000").alpha(0.06))
+        .items_center();
+    for (tool, label, icon) in [
+        ("select", "Move", &icons::MOVE),
+        ("hand", "Hand", &icons::HAND),
+        ("frame", "Frame", &icons::FRAME),
+        ("rectangle", "Rectangle", &icons::RECTANGLE),
+        ("text", "Text", &icons::TEXT),
+        ("image", "Image", &icons::IMAGE),
+        ("comment", "Comment", &icons::COMMENT),
+        ("undo", "Undo", &icons::UNDO),
+        ("redo", "Redo", &icons::REDO),
+    ] {
+        if matches!(tool, "frame" | "comment" | "undo") {
+            toolbar = toolbar.child(
+                el().key(format!("dc-divider-{tool}"))
+                    .w(1.0)
+                    .h(16.0)
+                    .fill(k.c.border_base),
+            );
+        }
+        let disabled = matches!(tool, "undo" | "redo" | "image")
+            || (cs.read_only && !matches!(tool, "hand" | "select" | "comment"));
+        let active = cs.tool == tool;
+        toolbar = toolbar.child(
+            el().key(format!("dc-tool-{tool}"))
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .press_on_return()
+                .disabled(disabled)
+                .size(31.0, 28.0)
+                .center()
+                .radius(8.0)
+                .fill(if active {
+                    k.c.layer_02
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(k.c.layer_02)
+                .child(rune::icon(icon, 16.0).color(if disabled {
+                    k.c.text_faint
+                } else if active {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                }))
+                .on_press(move |s: &mut ShellState| {
+                    s.canvas.set_tool(tool);
+                    if tool == "comment" {
+                        s.canvas.left_tab = "comments".into();
+                    }
+                }),
+        );
+    }
+    toolbar
+}

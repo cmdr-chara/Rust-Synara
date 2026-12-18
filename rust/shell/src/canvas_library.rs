@@ -1,4 +1,5 @@
 //! Design library. The native list RPC returns one archive scope at a time.
+mod dialog;
 use crate::central_icons::{CI_COLOR_PALETTE, CI_PLUS};
 use crate::commands::{ShellCommand, send};
 use crate::design_canvas::CanvasWorkSummary;
@@ -44,6 +45,7 @@ pub struct Library {
     folders: Vec<Folder>,
     folder_id: Option<String>,
     pub creating: bool,
+    draft: dialog::Draft,
     pub list_view: bool,
 }
 
@@ -88,6 +90,9 @@ impl Library {
     }
 }
 
+pub use dialog::fields;
+pub use dialog::popup;
+
 pub fn new_button(resource: Resource, k: &Kit) -> El {
     let canvas = resource == Resource::Canvas;
     let color = if canvas { k.c.bg_base } else { k.c.text_base };
@@ -105,7 +110,13 @@ pub fn new_button(resource: Resource, k: &Kit) -> El {
         .fill(if canvas { k.c.text_base } else { k.c.layer_02 })
         .child(rune::icon(&CI_PLUS, 16.0).color(color))
         .child(text(resource.title()).font(type_::body()).color(color))
-        .on_press(move |s: &mut ShellState| {
+        .on_press_tx(move |s: &mut ShellState, tx| {
+            let library = &mut s.canvas_library;
+            library.draft = dialog::Draft::default();
+            if library.section == Section::Files && library.search.text.trim().is_empty() {
+                library.draft.folder = library.folder_id.clone();
+            }
+            tx.focus("space-creator-input", true);
             s.space_creator_input = TextEdit::default();
             s.space_creator_error.clear();
             s.canvas_library.naming = Some(resource);
@@ -118,24 +129,30 @@ pub fn submit(s: &mut ShellState) {
         return;
     }
     let title = s.space_creator_input.text.trim();
-    if title.is_empty() || title.len() > 120 {
-        s.space_creator_error = "Enter a name of up to 120 bytes.".into();
+    if title.is_empty() || title.encode_utf16().count() > 120 {
+        s.space_creator_error = "Enter a name of up to 120 characters.".into();
         return;
     }
     let Some(resource) = s.canvas_library.naming else {
         return;
     };
     let library = &mut s.canvas_library;
-    let folder = if library.section == Section::Files && library.search.text.trim().is_empty() {
-        library.folder_id.clone()
-    } else {
-        None
-    };
+    let folder = library.draft.folder.clone();
+    let project = library.draft.project.clone();
+    if folder.as_ref().is_some_and(|id| !library.folders.iter().any(|f| &f.id == id)) {
+        s.space_creator_error = "Choose an available folder.".into();
+        return;
+    }
+    if project.as_ref().is_some_and(|id| !s.projects.iter().any(|p| &p.id == id && p.kind != "chat")) {
+        s.space_creator_error = "Choose an available project.".into();
+        return;
+    }
     library.creating = true;
     send(ShellCommand::CanvasCreate {
         resource,
         title: title.to_owned(),
         folder,
+        project,
     });
 }
 

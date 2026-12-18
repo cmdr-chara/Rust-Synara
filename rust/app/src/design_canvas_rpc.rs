@@ -42,6 +42,7 @@ pub fn handles(tag: &str) -> bool {
             | "canvas.addFont"
             | "canvas.copyAssets"
             | "canvas.bindChat"
+            | "canvas.setChatSelection"
             | "canvas.turnActivity"
             | "canvas.restoreTurn"
             | "canvas.getAsset"
@@ -430,7 +431,11 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             let title = payload
                 .get("title")
                 .and_then(Value::as_str)
-                .unwrap_or("Untitled design");
+                .unwrap_or("Untitled design")
+                .trim();
+            if title.is_empty() || title.encode_utf16().count() > 120 {
+                return Err(err("canvas title out of bounds"));
+            }
             let folder_id = match payload.get("folderId") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(value)) if design_canvas::valid_id(value) => Some(value.clone()),
@@ -504,7 +509,7 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 }
                 if let Some(title) = payload.get("title").and_then(Value::as_str) {
                     let title = title.trim();
-                    if title.is_empty() || title.len() > 120 {
+                    if title.is_empty() || title.encode_utf16().count() > 120 {
                         return Err(err("canvas title out of bounds"));
                     }
                     folder.title = title.to_string();
@@ -536,7 +541,7 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             let mut work = load_work(id)?;
             if let Some(title) = payload.get("title").and_then(Value::as_str) {
                 let title = title.trim();
-                if title.is_empty() || title.len() > 120 {
+                if title.is_empty() || title.encode_utf16().count() > 120 {
                     return Err(err("canvas title out of bounds"));
                 }
                 work.title = title.to_string();
@@ -1363,7 +1368,7 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .unwrap_or("Untitled folder")
                 .trim()
                 .to_string();
-            if title.is_empty() || title.len() > 120 {
+            if title.is_empty() || title.encode_utf16().count() > 120 {
                 return Err(err("canvas folder title out of bounds"));
             }
             let folder_id = payload
@@ -3196,6 +3201,34 @@ mod tests {
             )
             .unwrap();
             assert_eq!(edited["work"]["pages"][0]["frames"][0]["width"], json!(400));
+        });
+    }
+
+    #[test]
+    fn canvas_creation_keeps_unicode_title_project_and_blank_drawn_frame() {
+        with_home(|| {
+            let name = "é".repeat(120);
+            assert!(handle("canvas.create", &json!({"title": " " })).is_err());
+            assert!(handle("canvas.create", &json!({"title": "é".repeat(121) })).is_err());
+            handle("canvas.createFolder", &json!({"title": name, "id": "design"})).unwrap();
+            let created = handle(
+                "canvas.create",
+                &json!({"title": name, "projectId": "app", "folderId": "design"}),
+            ).unwrap();
+            let work = &created["work"];
+            assert_eq!(work["title"], name);
+            assert_eq!(work["pages"][0]["frames"], json!([]));
+            handle("canvas.putFrame", &json!({
+                "title": "Frame 1", "workId": work["id"], "pageId": work["pages"][0]["id"],
+                "x": -186, "y": -224, "width": 289, "height": 214, "html": "",
+                "style": "background:#ffffff"
+            })).unwrap();
+            let loaded = handle("canvas.get", &json!({"id": work["id"]})).unwrap();
+            assert_eq!(loaded["work"]["projectId"], "app");
+            assert_eq!(loaded["work"]["folderId"], "design");
+            let frame = &loaded["work"]["pages"][0]["frames"][0];
+            assert_eq!(frame["width"], 289);
+            assert_eq!(frame["layers"]["nodes"], json!([]));
         });
     }
 

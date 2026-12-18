@@ -346,7 +346,10 @@ fn hero(s: &ShellState, k: &Kit, pane_width: f32, win_h: f32, env_scale: f32) ->
     // glyph + project-aware prompt.
     // upstream: the prompt names the active workspace project — pseudo-projects
     // (kind "chat"/"group" backing threads and bots) never qualify.
-    let project = s.projects.iter().find(|p| p.kind == "project").map(|p| p.name.clone());
+    let canvas = design_canvas::chrome::active(s);
+    let project = s.projects.iter()
+        .find(|p| p.kind == "project" && (!canvas || Some(&p.id) == s.canvas.project_id.as_ref()))
+        .map(|p| p.name.clone());
     let question = match project.as_deref() {
         Some(name) if !name.is_empty() => format!("What should we do in {name}?"),
         _ => "What should we work on?".to_string(),
@@ -354,7 +357,7 @@ fn hero(s: &ShellState, k: &Kit, pane_width: f32, win_h: f32, env_scale: f32) ->
     let mut out = col().key("hero")
         .grow(1.0)
         .w_full();
-    if s.appearance_bg_style != 2 && !terminal_workspace_terminal_tab_active(s) {
+    if s.appearance_bg_style != 2 && (canvas || !terminal_workspace_terminal_tab_active(s)) {
         let pane_height = win_h - HEADER_HEIGHT - FRAME_INSET;
         let grid_size = |px: f32| (px / 2.0).ceil() * 2.0;
         out = out.child(
@@ -390,6 +393,9 @@ fn hero(s: &ShellState, k: &Kit, pane_width: f32, win_h: f32, env_scale: f32) ->
                 .child(
                     // upstream h2: text-[30px] font-normal leading-[1.15] tracking tight
                     text(question)
+                        .max_w((pane_width - 40.0).max(1.0))
+                        .wrap()
+                        .align(rune::Align::Center)
                         .font(rune::TextStyle::new(30.0, 400.0).lh(34.5).tracking(-0.45))
                         .color(k.c.text_base),
                 ),
@@ -474,7 +480,10 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32, dock_width: f32, comp
         .gap(8.0)
         .items_center()
         .fill(bar_bg);
-    if s.surface == "design" {
+    let editor = design_canvas::chrome::active(s);
+    if editor {
+        bar = bar.child(design_canvas::chrome::title(s, k));
+    } else if s.surface == "design" {
         // upstream /canvas: the chrome row carries the palette glyph + bold title
         bar = bar.child(
             row().key("design-chrome-title")
@@ -621,7 +630,9 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32, dock_width: f32, comp
                 ),
         );
     }
-    if s.surface == "design" && s.canvas_library.visible {
+    if editor {
+        bar = bar.child(design_canvas::chrome::controls(s, k, compact));
+    } else if s.surface == "design" && s.canvas_library.visible {
         if s.canvas_library.section != canvas_library::Section::Archive {
             bar = bar.child(canvas_library::new_button(canvas_library::Resource::Canvas, k));
         }
@@ -1024,12 +1035,12 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
-fn design_surface(s: &ShellState, dark: bool, k: &Kit, pane_width: f32) -> El {
+fn design_surface(s: &ShellState, dark: bool, k: &Kit, pane_width: f32, win_h: f32, scale: f32) -> El {
     if s.canvas_library.visible {
         return canvas_library::surface(&s.canvas_library, k, pane_width);
     }
     if s.billing_access == "granted" || s.canvas.unlocked_local {
-        return crate::design_canvas::design_editor_surface(s, k);
+        return crate::design_canvas::design_editor_surface(s, k, pane_width, win_h, scale);
     }
     // upstream /canvas: empty state bottom-centered — palette glyph in a rounded
     // square, bold Alto (Pro) line, caption, black upgrade button. no sidebar.
@@ -1690,11 +1701,14 @@ fn render_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         );
     }
     onboarding::release_caches();
-    if !(s.surface == "chat" && s.selected_thread.is_none()) {
+    if !(s.surface == "chat" && s.selected_thread.is_none()) && !design_canvas::chrome::active(s) {
         release_hero_cache();
     }
     // Only build overlays that are actually open instead of allocating 19 empty overlay trees per frame.
     let mut overlays: Vec<El> = Vec::new();
+    if design_canvas::chrome::active(s) {
+        overlays.extend(design_canvas::chrome::menu(s, &k, win_w, win_h));
+    }
     if win_w < COMPACT_WIDTH && s.compact_rail_open {
         overlays.push(
             el().key("compact-rail-overlay")
@@ -1727,7 +1741,7 @@ fn render_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         overlays.push(composer::model_chip_tooltip_overlay(s, &th, &k));
     }
     let trimmed_prompt = s.prompt.text.trim_start();
-    if trimmed_prompt.starts_with('/') && !trimmed_prompt.contains([' ', '\n']) {
+    if !design_canvas::chrome::active(s) && trimmed_prompt.starts_with('/') && !trimmed_prompt.contains([' ', '\n']) {
         overlays.push(composer::slash_overlay(s, &th, &k));
     }
     if s.help_menu_open {
@@ -2026,7 +2040,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, env_scale: f32, ca
             "automations" => automations_surface(s, s.ui_dark_theme(), &k),
             "hubs" => hubs::surface(s, &k),
             "plugins" => plugins_surface(s, &k, win_w),
-            "design" => design_surface(s, s.ui_dark_theme(), &k, pane_width),
+            "design" => design_surface(s, s.ui_dark_theme(), &k, pane_width, win_h, env_scale),
             "synbot" => synbot_surface(s, &k),
             "settings" => settings_surface(s, &k),
             other => placeholder_surface(other, &k),
@@ -2907,6 +2921,25 @@ fn main() {
         ..AppSpec::new("Synara", (1320.0, 820.0), init_state, view)
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+        if s.canvas_library.naming.is_some() {
+            if ev.key == rune::Key::Escape {
+                if !s.canvas_library.close_menu() {
+                    close_space_creator(s);
+                }
+                return true;
+            }
+            return false;
+        }
+        if design_canvas::chrome::active(s) && ev.key == rune::Key::Escape && s.canvas.menu.take().is_some() {
+            return true;
+        }
+        if s.surface == "design" && !s.canvas_library.visible
+            && (s.canvas.unlocked_local || s.billing_access == "granted")
+            && !s.picker_open && !s.feedback_open && !s.sidebar_palette_open
+            && !matches!(tx.focused(), Some("prompt" | "dc-edit")) && s.canvas.handle_key(ev)
+        {
+            return true;
+        }
         if s.feedback_open {
             let bare = !ev.mods.logo && !ev.mods.ctrl && !ev.mods.alt;
             if ev.key == rune::Key::Escape && bare && !ev.mods.shift {

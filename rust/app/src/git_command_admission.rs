@@ -512,7 +512,9 @@ mod admission_tests {
             (GIT_READ_COMMAND_PERMITS, 3, 3)
         );
 
-        let (tx, rx) = mpsc::channel::<&'static str>();
+        // Hold each permit in the channel until the test observes the handoff.
+        // Otherwise the next waiter can advance before we inspect the queue.
+        let (tx, rx) = mpsc::channel();
         let waiters: Vec<_> = queued
             .iter()
             .map(|(label, queued_ticket)| {
@@ -521,8 +523,7 @@ mod admission_tests {
                 let sender = tx.clone();
                 std::thread::spawn(move || {
                     let permit = waiter.wait().unwrap();
-                    sender.send(label).unwrap();
-                    drop(permit);
+                    sender.send((label, permit)).unwrap();
                 })
             })
             .collect();
@@ -538,11 +539,9 @@ mod admission_tests {
             "FIFO head was promoted before ownership was transferred"
         );
         for expected in ["first", "second", "third"] {
-            assert_eq!(
-                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                expected,
-                "FIFO order"
-            );
+            let (label, permit) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(label, expected, "FIFO order");
+            drop(permit);
         }
         for waiter in waiters {
             waiter.join().unwrap();

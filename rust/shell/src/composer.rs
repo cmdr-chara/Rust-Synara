@@ -2615,8 +2615,14 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
 }
 
 fn send_button(s: &ShellState, t: &Synara) -> El {
-    let has_content = composer_has_sendable_content(s);
-    if s.working {
+    let canvas = crate::design_canvas::chrome::active(s);
+    let has_content = if canvas {
+        !s.canvas.read_only && !s.canvas.sending
+            && (!s.canvas.prompt.text.trim().is_empty() || !s.canvas.attachments.is_empty())
+    } else {
+        composer_has_sendable_content(s)
+    };
+    if s.working && (!canvas || (s.canvas.chat_id.is_some() && s.canvas.chat_id == s.selected_thread)) {
         // upstream: while a turn runs the send circle becomes a stop control —
         // prominent fill with a small filled square glyph inside
         return el().key("send-button")
@@ -2650,7 +2656,7 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
                 tx.live_only();
             });
     }
-    if composer_show_resume(s) {
+    if !canvas && composer_show_resume(s) {
         let disabled = composer_resume_disabled(s);
         let disabled_fill = crate::theme::c(if s.ui_dark_theme() { "#3a3a3a" } else { "#cdcdcd" });
         let disabled_icon = crate::theme::c(if s.ui_dark_theme() { "#141414" } else { "#ffffff" });
@@ -2714,6 +2720,9 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
             }),
         )
         .on_press(|s: &mut ShellState| {
+            if crate::design_canvas::chrome::active(s) {
+                return crate::commands::canvas_chat::submit(s);
+            }
             if !composer_has_sendable_content(s) {
                 return;
             }
@@ -3254,6 +3263,17 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
     } else {
         t.muted_foreground
     };
+    if crate::design_canvas::chrome::active(s) {
+        let field = text_input(&s.canvas.prompt, type_::body())
+            .key("prompt")
+            .label("Canvas message")
+            .w_full()
+            .disabled(s.canvas.read_only || s.canvas.sending)
+            .placeholder(placeholder, placeholder_color)
+            .on_edit(|s: &mut ShellState| &mut s.canvas.prompt)
+            .on_submit(|s: &mut ShellState, _| crate::commands::canvas_chat::submit(s));
+        return rune::auto_grow(field, min_lines, max_lines).grow(1.0);
+    }
     let field = text_input(&s.prompt, type_::body())
         .key("prompt")
         .label("Message composer")
@@ -3340,7 +3360,9 @@ fn started_status_right_controls(s: &ShellState, t: &Synara) -> El {
 /// Shared composer attachment chips (`ComposerReferenceAttachments`): upstream
 /// renders them above the editor in both the home and started-thread layouts.
 fn composer_attachments_row(s: &ShellState, t: &Synara, horizontal_padding: f32) -> El {
-    if s.attachments.is_empty() {
+    let canvas = crate::design_canvas::chrome::active(s);
+    let attachments = if canvas { &s.canvas.attachments } else { &s.attachments };
+    if attachments.is_empty() {
         return el().key("composer-attachments-none");
     }
     let mut chips = row()
@@ -3349,7 +3371,7 @@ fn composer_attachments_row(s: &ShellState, t: &Synara, horizontal_padding: f32)
         .pb(2.0)
         .gap(6.0)
         .items_center();
-    for (i, name) in s.attachments.iter().enumerate() {
+    for (i, name) in attachments.iter().enumerate() {
         let nm = name.clone();
         chips = chips.child(
             crate::motion::chip_motion(
@@ -3378,8 +3400,9 @@ fn composer_attachments_row(s: &ShellState, t: &Synara, horizontal_padding: f32)
             .focusable(true)
             .press_on_return()
             .on_press(move |s: &mut ShellState| {
-                if let Some(pos) = s.attachments.iter().position(|a| a == &nm) {
-                    s.attachments.remove(pos);
+                let attachments = if canvas { &mut s.canvas.attachments } else { &mut s.attachments };
+                if let Some(pos) = attachments.iter().position(|a| a == &nm) {
+                    attachments.remove(pos);
                 }
             }),
         );
@@ -3460,7 +3483,7 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         )
 }
 
-fn home_plus_button(t: &Synara, dark: bool) -> El {
+fn home_plus_button(t: &Synara, dark: bool, canvas: bool) -> El {
     crate::motion::interactive_button(
         el().key("composer-plus")
             .role("button")
@@ -3475,8 +3498,12 @@ fn home_plus_button(t: &Synara, dark: bool) -> El {
             ),
         t.button_secondary_hover,
     )
-    .on_press(|s: &mut ShellState| {
-        s.extras_menu_open = !s.extras_menu_open;
+    .on_press(move |s: &mut ShellState| {
+        if canvas {
+            crate::commands::send(crate::commands::ShellCommand::CanvasPaste(s.canvas.active_work_id.clone()));
+        } else {
+            s.extras_menu_open = !s.extras_menu_open;
+        }
     })
 }
 
@@ -3516,6 +3543,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // upstream home/empty-state composer: three rows inside the card —
     // project/branch + workspace row, editor row with change-model hint,
     // footer row with + / full-access / model chip / send.
+    let canvas = crate::design_canvas::chrome::active(s);
     let attach_row = composer_attachments_row(s, t, 12.0);
 
     // upstream: the editor row is only the input; "Change model" is the chip's
@@ -3547,7 +3575,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     }
     if !relocate_leading {
         leading = leading
-            .child(home_plus_button(t, s.ui_dark_theme()))
+            .child(home_plus_button(t, s.ui_dark_theme(), canvas))
             .child(home_runtime_mode_chip(s, t, false));
     }
     let footer = row().key("composer-footer")
@@ -3580,7 +3608,12 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // card — folder icon plus "Work in a project" or the picked project and path.
     // upstream: the composer chip targets the active workspace project —
     // pseudo-projects (kind chat/group) never qualify.
-    let pname = s.draft_project().filter(|p| p.kind == "project").map(|p| p.name.clone()).unwrap_or_default();
+    let project = if canvas {
+        s.projects.iter().find(|p| Some(&p.id) == s.canvas.project_id.as_ref())
+    } else {
+        s.draft_project().filter(|p| p.kind == "project")
+    };
+    let pname = project.map(|p| p.name.clone()).unwrap_or_default();
     let mode_label = if s.draft_mode() == "worktree" { "Worktree" } else { "Local" };
     // Electron COMPOSER_TOOLBAR_CHIP_TRIGGER_CLASS_NAME: borderless capsule triggers
     // (h-7 px-2.5 rounded-full hover:bg-button-secondary-hover, primary foreground text).
@@ -3661,6 +3694,14 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 })
                 .into()
         });
+    let proj_chip = if canvas {
+        row().key("canvas-project").w_full().h(36.0).px(12.0).gap(6.0).items_center()
+            .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 13.0).color(t.muted_foreground))
+            .child(text(project.map_or("Work in a project", |p| p.name.as_str()).to_owned())
+                .font(type_::ui_sm()).color(t.foreground).truncate())
+    } else {
+        proj_chip
+    };
     let outer_fill = if s.ui_dark_theme() {
         t.card
     } else {
@@ -3683,7 +3724,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
             .pl(5.0)
             .gap(4.0)
             .items_center()
-            .child(home_plus_button(t, s.ui_dark_theme()))
+            .child(home_plus_button(t, s.ui_dark_theme(), canvas))
             .child(home_runtime_mode_chip(s, t, true))
             .into()
     } else {
@@ -3691,7 +3732,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     };
     col().key("composer-column")
         .w_full()
-        .child(mentions_popover(s, t))
+        .children((!canvas).then(|| mentions_popover(s, t)))
         .child(
             col().key("composer-outer")
                 .w_full()
@@ -3710,6 +3751,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                         .fill(if s.ui_dark_theme() { t.card } else { crate::theme::c("#ffffff").alpha(0.55) })
                         .border(1.0, inner_border)
                         .radius(19.2)
+                        .children(crate::design_canvas::chrome::selection_chip(s, t))
                         .child(attach_row)
                         .child(editor)
                         .child(footer),
@@ -3719,7 +3761,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
 }
 
 pub fn composer(s: &ShellState, t: &Synara) -> El {
-    if s.selected_thread.is_some() {
+    if s.selected_thread.is_some() && !crate::design_canvas::chrome::active(s) {
         pill_composer(s, t)
     } else {
         block_composer(s, t)
@@ -3734,8 +3776,8 @@ pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
         .grow(1.0)
         .max_w(chat_column_max(s.appearance_chat_width))
         .min_w(0.0)
-        .child(crate::cache_review::panel(s, t))
-        .child(crate::mods_ui::render_composer_bands(s, t))
+        .children((!crate::design_canvas::chrome::active(s)).then(|| crate::cache_review::panel(s, t)))
+        .children((!crate::design_canvas::chrome::active(s)).then(|| crate::mods_ui::render_composer_bands(s, t)))
         .child(composer(s, t));
     row().key("composer-wrap")
         .w_full()

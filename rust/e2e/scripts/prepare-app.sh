@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the SynaraShell.app test bundle for the e2e desktop suite.
-# The bundle is a thin wrapper: it injects an isolated SYNARA_HOME, a fixed
+# The bundle is a thin wrapper: it injects an isolated SYNARA_HOME, a free
 # port and the backend path, then execs the real shell binary. Rebuild the
 # shell (`cargo build` in rust/shell) and re-run this script after changes.
 set -euo pipefail
@@ -42,12 +42,22 @@ PLIST
 
 cp "$SHELL_BIN" "$APP/Contents/MacOS/synara-shell-bin"
 
+# A fixed port can attach this suite to a different Synara home, including
+# a running Alto development backend. Pick a port for this bundle instead.
+E2E_PORT=$(node -e '
+  const server = require("node:net").createServer();
+  server.listen(0, "127.0.0.1", () => {
+    console.log(server.address().port);
+    server.close();
+  });
+')
+rm -f "$RUNTIME/home/userdata/backend.port"
 cat > "$APP/Contents/MacOS/synara-shell" <<WRAP
 #!/bin/bash
-# e2e test launcher: isolated home, fixed port, managed backend
+# e2e test launcher: isolated home and port, managed backend
 export SYNARA_HOME="$RUNTIME/home"
-export PORT=8100
-export SYNARA_HTTP=http://127.0.0.1:8100
+export PORT=$E2E_PORT
+unset SYNARA_HTTP SYNARA_WS
 export SYNARA_NATIVE=1
 export SYNARA_NO_UPSTREAM=1
 export SYNARA_BACKEND_BIN="$BACKEND_BIN"
