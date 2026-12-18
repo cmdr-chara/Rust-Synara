@@ -1,5 +1,5 @@
 use super::{
-    Connection, Map, OutEvent, Value, WsErr, cancel_any_provider_turn,
+    Connection, Map, OutEvent, Value, WsErr,
     command_receipt_verdict_on, commit_events, discard_claude_cache_held_intent, err, iso_now_ms,
     json, json_to_sql, open_state_rw, out_event, params, plan_usage_limit_stop_fence,
     replay_session_projection, require_command_id, require_thread, s, sanitize_provider_options,
@@ -92,6 +92,21 @@ pub(super) fn session_row(
     .ok()
 }
 
+pub(super) struct Edit<'a> {
+    pub command: &'a Map<String, Value>,
+    pub events: Vec<OutEvent>,
+    pub removed: Vec<String>,
+    pub revision: i64,
+}
+
+pub(super) fn revision(conn: &Connection, thread: &str) -> Result<i64, WsErr> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(stream_version), 0) FROM orchestration_events
+         WHERE aggregate_kind='thread' AND stream_id=?1",
+        params![thread], |r| r.get(0),
+    ).map_err(|e| err(e.to_string()))
+}
+
 pub(super) fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
     require_command_id(command)?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
@@ -101,14 +116,18 @@ pub(super) fn message_edit_resend(command: &Map<String, Value>) -> Result<Value,
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
-    require_thread(&conn, &thread_id)?;
+    let revision = revision(&conn, &thread_id)?;
+    let row = require_thread(&conn, &thread_id)?;
+    if text.trim().is_empty() {
+        return Err(err("Enter a message to resend."));
+    }
     require_sidechat_live(&conn, &thread_id)?;
     if thread_has_revert_in_progress(&conn, &thread_id)? {
         return Err(err(format!(
             "Thread '{thread_id}' already has a checkpoint revert in progress."
         )));
     }
-    let runtime_mode = s(command, "runtimeMode").unwrap_or_else(|| "full-access".into());
+    let runtime_mode = s(command, "runtimeMode").unwrap_or(row.runtime_mode);
     let model_sel = command
         .get("modelSelection")
         .cloned()
@@ -119,9 +138,12 @@ pub(super) fn message_edit_resend(command: &Map<String, Value>) -> Result<Value,
     }
     let mut st = conn
         .prepare(
-            "SELECT message_id, role, turn_id, source, async_user_input_json \
-             FROM projection_thread_messages WHERE thread_id = ?1 \
-             ORDER BY created_at, message_id",
+            "SELECT m.message_id, m.role, COALESCE(m.turn_id,
+               (SELECT turn_id FROM projection_turns t WHERE t.thread_id=m.thread_id
+                AND t.pending_message_id=m.message_id ORDER BY t.rowid DESC LIMIT 1)),
+               COALESCE(m.source,'native'), m.async_user_input_json
+             FROM projection_thread_messages m WHERE m.thread_id = ?1
+             ORDER BY m.created_at, m.message_id",
         )
         .map_err(|e| err(e.to_string()))?;
     let messages: Vec<(String, String, Option<String>, String, Option<String>)> = st
@@ -131,12 +153,6 @@ pub(super) fn message_edit_resend(command: &Map<String, Value>) -> Result<Value,
         .map_err(|e| err(e.to_string()))?
         .collect::<Result<_, _>>()
         .map_err(|e| err(e.to_string()))?;
-    let session = session_row(&conn, &thread_id);
-    let active_turn_id: Option<String> = session
-        .as_ref()
-        .filter(|(status, _, _)| status == "running")
-        .and_then(|(_, t, _)| t.clone());
-
     // resolveTailUserMessageEditTarget
     let idx = messages.iter().position(|(id, ..)| id == &message_id);
     let reject = |reason: &str| -> WsErr {
@@ -152,7 +168,7 @@ pub(super) fn message_edit_resend(command: &Map<String, Value>) -> Result<Value,
     if role != "user" {
         return Err(reject("not-user-message"));
     }
-    if source != "native" {
+    if source != "native" && !source.is_empty() {
         return Err(reject("non-native-message"));
     }
     let answered = messages.iter().any(|(_, _, _, _, aui)| {
@@ -172,7 +188,7 @@ pub(super) fn message_edit_resend(command: &Map<String, Value>) -> Result<Value,
     }
     let latest_native = messages
         .iter()
-        .rposition(|(_, role, _, src, _)| role == "user" && (src == "native" || src.is_empty()));
+        .rposition(|(_, role, _, src, _)| role == "user" && matches!(src.as_str(), "native" | "async-user-input" | ""));
     if latest_native != Some(i) {
         return Err(reject("not-latest-native-user-message"));
     }
@@ -188,14 +204,16 @@ pub(super) fn message_edit_resend(command: &Map<String, Value>) -> Result<Value,
         return Err(reject("spans-multiple-turns"));
     }
     let rollback_count = removed_turns.len() as i64;
-    if removed_turns.is_empty() && active_turn_id.is_none() {
-        return Err(reject("missing-turn-metadata"));
+    if removed_turns.is_empty() {
+        let failed: bool = conn.query_row(
+            "SELECT COALESCE(pending_message_id=?2 AND assistant_message_id IS NULL
+              AND state IN ('error','interrupted'),0) FROM projection_turns
+              WHERE thread_id=?1 ORDER BY requested_at DESC,rowid DESC LIMIT 1",
+            params![thread_id, message_id], |r| r.get(0),
+        ).unwrap_or(false);
+        if !failed { return Err(reject("missing-turn-metadata")); }
     }
-    let removed: Vec<String> = if removed_turns.is_empty() {
-        Vec::new()
-    } else {
-        removed_turns
-    };
+    let removed = removed_turns;
 
     let mut payload = Map::new();
     payload.insert("threadId".into(), json!(thread_id));
@@ -235,76 +253,32 @@ pub(super) fn message_edit_resend(command: &Map<String, Value>) -> Result<Value,
             .unwrap_or(Value::Null),
     );
     payload.insert("createdAt".into(), json!(created_at));
-    let mut requested = out_event(
-        "thread.message-edit-resend-requested",
-        &thread_id,
-        &created_at,
-        Value::Object(payload),
+    let requested = out_event(
+        "thread.message-edit-resend-requested", &thread_id, &created_at, Value::Object(payload),
     );
-    let session_status = session.as_ref().map(|(st, _, _)| st.as_str()).unwrap_or("");
-    let mut events: Vec<OutEvent> = Vec::new();
-    if session_status == "starting" || session_status == "running" {
-        events.push(requested);
-    } else {
-        let provider = session
-            .as_ref()
-            .and_then(|(_, _, p)| p.clone())
-            .or_else(|| {
-                model_sel
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-            });
-        let starting = out_event(
-            "thread.session-set",
-            &thread_id,
-            &created_at,
-            json!({
-                "threadId": thread_id,
-                "session": {
-                    "threadId": thread_id,
-                    "status": "starting",
-                    "providerName": provider,
-                    "runtimeMode": command.get("runtimeMode").cloned().unwrap_or(Value::Null),
-                    "activeTurnId": null,
-                    "lastError": null,
-                    "updatedAt": created_at,
-                }
-            }),
-        );
-        requested.causation_event_id = Some(starting.event_id.clone());
-        events.push(starting.clone_shallow());
-        events.push(requested);
+    let mut rollback = super::rollback::rollback_event(&thread_id, &message_id, &removed, &created_at, true);
+    rollback.causation_event_id = Some(requested.event_id.clone());
+
+    // Source the original attachments from the projection, never the edit request.
+    let fields: [Option<String>; 3] = conn.query_row(
+        "SELECT attachments_json, skills_json, mentions_json FROM projection_thread_messages
+         WHERE thread_id=?1 AND message_id=?2",
+        params![thread_id, message_id], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
+    ).map_err(|e| err(e.to_string()))?;
+    let mut message = json!({"messageId":message_id, "role":"user", "text":text});
+    for (key, field) in ["attachments", "skills", "mentions"].into_iter().zip(fields) {
+        if let Some(raw) = field {
+            message[key] = serde_json::from_str(&raw).map_err(|e| err(format!("{key}: {e}")))?;
+        }
     }
-    let seq = commit_events(&conn, &events, command)?;
-    cancel_any_provider_turn(&thread_id);
-    // Session projection when we wrote the starting event.
-    if events.len() == 2 {
-        let provider = events[0]
-            .payload
-            .get("session")
-            .and_then(|s| s.get("providerName"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        conn.execute(
-            "INSERT OR REPLACE INTO projection_thread_sessions \
-             (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
-              active_turn_id, last_error, updated_at, runtime_mode) \
-             VALUES (?1, 'starting', ?2, NULL, NULL, NULL, NULL, ?3, ?4)",
-            params![
-                thread_id,
-                if provider.is_null() {
-                    None
-                } else {
-                    provider.as_str().map(String::from)
-                },
-                created_at,
-                s(command, "runtimeMode").unwrap_or_else(|| "full-access".into())
-            ],
-        )
-        .map_err(|e| err(e.to_string()))?;
-    }
-    Ok(json!({ "sequence": seq }))
+    let mut start = requested.payload.as_object().unwrap().clone();
+    start.insert("commandId".into(), command["commandId"].clone());
+    start.insert("type".into(), command["type"].clone());
+    start.insert("message".into(), message);
+    start.insert("modelSelection".into(), model_sel);
+    start.insert("runtimeMode".into(), json!(runtime_mode));
+    let edit = Edit { command, events: vec![requested, rollback], removed, revision };
+    super::start_turn(&start, Some(edit))
 }
 
 pub(super) fn session_stop(command: &Map<String, Value>) -> Result<Value, WsErr> {

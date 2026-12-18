@@ -2157,7 +2157,7 @@ fn auto_runtime_mode_selection_issue(
     None
 }
 
-fn provider_supports_delegated_runtime_mode(provider: &str, runtime_mode: &str) -> bool {
+pub(crate) fn provider_supports_delegated_runtime_mode(provider: &str, runtime_mode: &str) -> bool {
     if provider == "antigravity" {
         return runtime_mode == "full-access";
     }
@@ -3746,7 +3746,7 @@ fn assert_caller_may_manage_automation(
     ))
 }
 
-fn deterministic_thread_id(request_id: &str) -> String {
+pub(crate) fn deterministic_thread_id(request_id: &str) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut h = DefaultHasher::new();
@@ -4023,7 +4023,7 @@ fn flatten_single_creation_result(batch: Value) -> Value {
 
 fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, SynaraToolError> {
     let normalized = normalized_single_thread_payload(args)?;
-    let result = create_threads_coordinator(&normalized, caller_thread, true)?;
+    let result = create_threads_coordinator(&normalized, caller_thread, true, None)?;
     if result.get("workItems").is_some() {
         return Ok(result);
     }
@@ -4316,7 +4316,7 @@ fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value,
     Ok(json!({"threadId": thread_id, "dispatched": dispatch_mode}))
 }
 
-fn accepted_thread_receipt_time(thread_id: &str, command_id: &str) -> Option<String> {
+pub(crate) fn accepted_thread_receipt_time(thread_id: &str, command_id: &str) -> Option<String> {
     let conn = state_conn().ok()?;
     conn.query_row(
         "SELECT status, aggregate_kind, aggregate_id, accepted_at \
@@ -5675,7 +5675,11 @@ fn create_prepared_thread(
     prepared: &PreparedCreation,
     caller_thread: Option<&str>,
     operation: Option<CreationOperationMeta<'_>>,
+    external_authority: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<Value, SynaraToolError> {
+    if let Some(check) = external_authority {
+        check()?;
+    }
     let mut worktree: Option<(String, String)> = None;
     if prepared.environment == "worktree" {
         let conn = state_conn()?;
@@ -5757,6 +5761,8 @@ fn create_prepared_thread(
         if let Some(caller) = caller_thread {
             object.insert("creationSource".into(), json!("synara_mcp"));
             object.insert("sourceThreadId".into(), json!(caller));
+        } else if external_authority.is_some() {
+            object.insert("creationSource".into(), json!("external_mcp"));
         }
         if let Some(operation) = operation.as_ref() {
             object.insert("gatewayOperationId".into(), json!(operation.operation_id));
@@ -5816,6 +5822,13 @@ fn create_prepared_thread(
                 .unwrap()
                 .insert("modelSelection".into(), target.clone());
         }
+        if let Some(check) = external_authority {
+            check()?;
+            if prepared.spec["enableComputerControl"] == true {
+                turn["enableComputerControl"] = json!(true);
+                turn["computerControlMode"] = json!("request");
+            }
+        }
         dispatch_command(turn).map_err(|error| {
             SynaraToolError::from(format!("turn start failed: {error}"))
         })?;
@@ -5826,10 +5839,19 @@ fn create_prepared_thread(
     Ok(creation_thread_result(prepared, worktree_ref))
 }
 
+#[cfg(unix)]
+pub(crate) fn create_external_task(
+    input: &Value,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<Value, String> {
+    create_threads_coordinator(input, None, true, Some(check)).map_err(|error| error.message())
+}
+
 fn create_threads_coordinator(
     args: &Value,
     caller_thread: Option<&str>,
     single: bool,
+    external_authority: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<Value, SynaraToolError> {
     let request_id = validate_thread_request_id(args)?;
     reject_unknown_thread_keys(
@@ -6001,7 +6023,9 @@ fn create_threads_coordinator(
         };
         let runtime_mode =
             resolve_thread_runtime_mode(&conn, caller_thread, item, resolved_target.as_ref())?;
-        validate_delegated_computer_control(item)?;
+        if external_authority.is_none() {
+            validate_delegated_computer_control(item)?;
+        }
         let wants_local = item.get("environment").and_then(Value::as_str) != Some("worktree");
         assert_may_drive_local(&conn, caller_thread, wants_local)?;
         let title = creation_title(item);
@@ -6102,7 +6126,7 @@ fn create_threads_coordinator(
     });
     let mut results = Vec::with_capacity(prepared.len());
     for item in &prepared {
-        match create_prepared_thread(item, caller_thread, operation_meta) {
+        match create_prepared_thread(item, caller_thread, operation_meta, external_authority) {
             Ok(result) => results.push(result),
             Err(error) => {
                 if operation_claimed {
@@ -6175,7 +6199,7 @@ fn create_threads_batch(
     args: &Value,
     caller_thread: Option<&str>,
 ) -> Result<Value, SynaraToolError> {
-    create_threads_coordinator(args, caller_thread, false)
+    create_threads_coordinator(args, caller_thread, false, None)
 }
 
 // Agent Gateway completion repository and passive delivery scan.
@@ -6264,7 +6288,7 @@ fn str_utf16_prefix(value: &str, max_units: usize) -> &str {
     value
 }
 
-fn summarize_wait_thread_text(text: Option<&str>) -> (Option<String>, bool) {
+pub(crate) fn summarize_wait_thread_text(text: Option<&str>) -> (Option<String>, bool) {
     let Some(text) = text else {
         return (None, false);
     };

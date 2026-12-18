@@ -1,4 +1,4 @@
-use crate::{El, Kit, ShellState, col, el, row, text, type_};
+use crate::{col, el, row, text, type_, El, Kit, ShellState};
 
 pub(super) fn kanban_project_selected(s: &ShellState) -> bool {
     if s.tasks_view != "kanban" {
@@ -10,78 +10,308 @@ pub(super) fn kanban_project_selected(s: &ShellState) -> bool {
     s.projects.iter().any(|project| project.id == project_id)
 }
 
-fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
-    // upstream kanban board: columns In progress / Awaiting you / Draft / Done.
-    // simple non-delegated todos land in Draft (open) or Done (completed);
-    // delegation-driven columns stay empty until tasks are handed to agents.
-    let scoped_project = s
-        .kanban_project_id
-        .as_deref()
-        .and_then(|project_id| s.projects.iter().find(|project| project.id == project_id));
-    let scoped_project_id = scoped_project.map(|project| project.id.as_str());
-    let in_scope = |project_id: &Option<String>| match scoped_project_id {
-        Some(id) => project_id.as_deref() == Some(id),
-        None => true,
+mod editor;
+mod model;
+use crate::{commands, state::ThreadRow};
+pub(crate) use editor::{Action, Editor, Request};
+pub(crate) use model::{apply_events, available_chat, Todo};
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Load {
+    Loading,
+    Ready,
+    Failed,
+}
+
+fn button(key: String, label: &str, title: &str, k: &Kit) -> El {
+    crate::motion::text_button(key, label, title, k)
+        .focusable(true)
+        .press_on_return()
+}
+
+fn quick_add(s: &ShellState, k: &Kit, inbox: bool) -> El {
+    let key = if inbox {
+        "inbox-task-input"
+    } else {
+        "task-input"
     };
-    let draft: Vec<&(String, String, bool, Option<String>)> = s
-        .todos
+    let placeholder = if inbox {
+        "Add a task for today, or press Tab to hand it to an agent"
+    } else {
+        "Add a task, or press Tab to hand it to an agent"
+    };
+    row()
+        .key("tasks-add")
+        .w_full()
+        .min_h(42.)
+        .px(12.)
+        .items_center()
+        .gap(12.)
+        .child(el().size(18., 18.).radius(9.).border(1.5, k.c.border_base))
+        .child(
+            rune::text_input(
+                if inbox { &s.inbox_input } else { &s.task_input },
+                type_::body(),
+            )
+            .single_line()
+            .key(key)
+            .label("New task")
+            .grow(1.)
+            .placeholder(placeholder, k.c.text_faint)
+            .on_edit(move |s: &mut ShellState| {
+                if inbox {
+                    &mut s.inbox_input
+                } else {
+                    &mut s.task_input
+                }
+            })
+            .on_input_key(
+                move |s: &mut ShellState, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                    ev.key == rune::Key::Tab
+                        && !ev.mods.shift
+                        && !ev.mods.ctrl
+                        && editor::create(s, inbox, true)
+                },
+            )
+            .on_submit(move |s: &mut ShellState, _| {
+                editor::create(s, inbox, false);
+            })
+            .into(),
+        )
+}
+
+fn task_row(s: &ShellState, k: &Kit, t: &Todo, card: bool) -> El {
+    let status = t.status(s);
+    let id = t.id.clone();
+    let key = if card {
+        format!("kanban-card-{}", id.chars().take(8).collect::<String>())
+    } else {
+        format!("todo-{id}")
+    };
+    let toggle_id = id.clone();
+    let open_id = id.clone();
+    let menu_id = id.clone();
+    let mut line = row().w_full().items_center().gap(8.);
+    let title = t.title.clone();
+    let label = if t.done() { "Reopen" } else { "Complete" };
+    line = line.child(
+        el().role("button")
+            .label(format!("{label} {title}"))
+            .focusable(true)
+            .press_on_return()
+            .child(task_circle_glyph(t.done(), k))
+            .on_press(move |s: &mut ShellState| {
+                if let Some(t) = s.todos.iter().find(|t| t.id == toggle_id).cloned() {
+                    editor::toggle(s, &t)
+                }
+            }),
+    );
+    let mut info = col().shrink().min_w(0.).grow(1.).gap(2.).child(
+        text(title.clone())
+            .font(type_::body())
+            .color(if t.done() {
+                k.c.text_muted
+            } else {
+                k.c.text_base
+            })
+            .truncate(),
+    );
+    let mut meta = Vec::new();
+    if !status.label().is_empty() {
+        meta.push(status.label())
+    }
+    if !matches!(t.priority.as_str(), "" | "none") {
+        meta.push(&t.priority)
+    }
+    if let Some(d) = &t.due_date {
+        meta.push(d)
+    }
+    if !meta.is_empty() {
+        info = info.child(
+            text(meta.join(" · "))
+                .font(type_::ui_sm())
+                .color(k.c.text_muted)
+                .truncate(),
+        )
+    }
+    line = line.child(
+        info.role("button")
+            .label(format!("Edit {title}"))
+            .focusable(true)
+            .press_on_return()
+            .on_press_tx(move |s: &mut ShellState, tx| {
+                if let Some(t) = s.todos.iter().find(|t| t.id == open_id).cloned() {
+                    editor::open(s, &t, false, tx)
+                }
+            }),
+    );
+    if !card {
+        if let Some(thread) = t.thread(s) {
+            let target = thread.id.clone();
+            line = line.child(
+                button(format!("task-open-{id}"), "Open chat", "Open chat", k).on_press_tx(
+                    move |s: &mut ShellState, tx| commands::open_thread(s, target.clone(), tx),
+                ),
+            );
+        } else if matches!(status, model::Status::Todo | model::Status::Missing) {
+            let target = id.clone();
+            line = line.child(
+                button(format!("task-delegate-{id}"), "Delegate", "Delegate", k).on_press_tx(
+                    move |s: &mut ShellState, tx| {
+                        if let Some(t) = s.todos.iter().find(|t| t.id == target).cloned() {
+                            editor::open(s, &t, true, tx)
+                        }
+                    },
+                ),
+            );
+        }
+    }
+    line = line.child(
+        button(
+            format!("task-more-{id}"),
+            &format!("Actions for {title}"),
+            "…",
+            k,
+        )
+        .on_press_tx(move |s: &mut ShellState, tx| editor::menu(s, &menu_id, tx)),
+    );
+    col()
+        .key(key)
+        .w_full()
+        .min_h(42.)
+        .radius(10.)
+        .px(10.)
+        .py(6.)
+        .fill(k.c.bg_base)
+        .hover_fill(k.c.layer_02)
+        .on_secondary_press(move |s: &mut ShellState, _, tx| editor::menu(s, &id, tx))
+        .child(line)
+}
+
+fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
+    let scoped_project = s
+        .projects
         .iter()
-        .filter(|(_, _, done, project_id)| !done && in_scope(project_id))
-        .collect();
-    let done: Vec<&(String, String, bool, Option<String>)> = s
-        .todos
-        .iter()
-        .filter(|(_, _, done, project_id)| *done && in_scope(project_id))
-        .collect();
-    let total = draft.len() + done.len();
-    let mut board = row().key("kanban-board").grow(1.0).w_full().px(16.0).py(16.0).gap(12.0).items_start();
-    let columns: [(&str, Vec<&(String, String, bool, Option<String>)>); 4] = [
-        ("In progress", Vec::new()),
-        ("Awaiting you", Vec::new()),
-        ("Draft", draft),
-        ("Done", done),
-    ];
-    for (i, (name, cards)) in columns.iter().enumerate() {
-        let mut c = col().key(format!("kanban-col-{i}"))
-            .grow(1.0)
+        .find(|p| Some(&p.id) == s.kanban_project_id.as_ref());
+    let scope = scoped_project.map(|p| &p.id);
+    let mut columns: [Vec<El>; 4] = Default::default();
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut linked = std::collections::HashSet::new();
+    for task in model::sorted(s) {
+        let thread = task.thread(s);
+        if scope.is_some()
+            && task
+                .project_id
+                .as_ref()
+                .or_else(|| thread.map(|t| &t.project_id))
+                != scope
+        {
+            continue;
+        }
+        if let Some(t) = thread {
+            linked.insert(&t.id);
+        }
+        let index = if task.done() {
+            3
+        } else if let Some(t) = thread {
+            model::column(t, now)
+        } else {
+            2
+        };
+        columns[index].push(task_row(s, k, task, true));
+    }
+    for t in &s.threads {
+        if !t.deleted_at.is_empty()
+            || !t.archived_at.is_empty()
+            || !t.parent_thread_id.is_empty()
+            || !t.sidechat_source_thread_id.is_empty()
+            || linked.contains(&t.id)
+        {
+            continue;
+        }
+        if !scope.map_or_else(|| s.thread_in_space(t), |id| id == &t.project_id) {
+            continue;
+        }
+        let target = t.id.clone();
+        columns[model::column(t, now)].push(
+            col()
+                .key(format!("kanban-chat-{target}"))
+                .w_full()
+                .radius(8.)
+                .px(10.)
+                .py(8.)
+                .fill(k.c.bg_base)
+                .hover_fill(k.c.layer_02)
+                .role("button")
+                .label(format!("Open chat {}", t.title))
+                .focusable(true)
+                .press_on_return()
+                .child(
+                    text(t.title.clone())
+                        .font(type_::body())
+                        .color(k.c.text_base)
+                        .truncate(),
+                )
+                .on_press_tx(move |s: &mut ShellState, tx| {
+                    commands::open_thread(s, target.clone(), tx)
+                }),
+        );
+    }
+    let total: usize = columns.iter().map(Vec::len).sum();
+    let mut board = row()
+        .key("kanban-board")
+        .grow(1.)
+        .min_h(0.)
+        .w_full()
+        .px(16.)
+        .py(16.)
+        .gap(12.)
+        .items_start();
+    for (i, cards) in columns.into_iter().enumerate() {
+        let name = ["In progress", "Awaiting you", "Draft", "Done"][i];
+        let mut column = col()
+            .key(format!("kanban-col-{i}"))
+            .grow(1.)
+            .min_w(0.)
+            .shrink()
             .h_full()
-            .px(8.0)
-            .py(8.0)
-            .gap(8.0)
-            .radius(10.0)
+            .px(8.)
+            .py(8.)
+            .gap(8.)
+            .radius(10.)
             .fill(k.c.layer_01)
             .child(
-                row().key(format!("kanban-col-{i}-header"))
-                    .gap(6.0)
+                row()
+                    .gap(6.)
                     .items_center()
-                    .child(text(name.to_string()).font(type_::title()).color(k.c.text_base))
-                    .child(text(format!("{}", cards.len())).font(type_::body()).color(k.c.text_muted)),
+                    .child(text(name).font(type_::title()).color(k.c.text_base))
+                    .child(
+                        text(cards.len().to_string())
+                            .font(type_::body())
+                            .color(k.c.text_muted),
+                    ),
             );
+        let mut list = col()
+            .w_full()
+            .min_h(0.)
+            .grow(1.)
+            .gap(8.)
+            .scroll(rune::ScrollSpec::default());
         if cards.is_empty() {
-            c = c.child(text("No tasks".to_string()).font(type_::body()).color(k.c.text_muted));
-        } else {
-            for (id, title, _, _) in cards.iter() {
-                c = c.child(
-                    col().key(format!("kanban-card-{}", &id[..8.min(id.len())]))
-                        .w_full()
-                        .px(10.0)
-                        .py(8.0)
-                        .radius(8.0)
-                        .fill(k.c.bg_base)
-                        .border(1.0, k.c.border_base)
-                        .child(text(title.clone()).font(type_::body()).color(k.c.text_base)),
-                );
-            }
+            list = list.child(text("No tasks").font(type_::body()).color(k.c.text_muted))
         }
-        board = board.child(c);
+        for card in cards {
+            list = list.child(card)
+        }
+        column = column.child(list);
+        board = board.child(column);
     }
-    let mut surface = col().key("tasks")
-        .grow(1.0)
-        .w_full()
-        .fill(k.c.bg_base);
+    let mut surface = col().key("tasks").grow(1.0).w_full().fill(k.c.bg_base);
     if let Some(project) = scoped_project {
         surface = surface.child(
-            row().key("kanban-project-header")
+            row()
+                .key("kanban-project-header")
                 .w_full()
                 .h(44.0)
                 .px(16.0)
@@ -95,7 +325,11 @@ fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
                         .radius(6.0)
                         .center()
                         .hover_fill(k.c.layer_02)
-                        .child(text("‹".to_string()).font(type_::title()).color(k.c.text_muted))
+                        .child(
+                            text("‹".to_string())
+                                .font(type_::title())
+                                .color(k.c.text_muted),
+                        )
                         .on_press(|s: &mut ShellState| {
                             s.kanban_project_id = None;
                         }),
@@ -115,7 +349,10 @@ fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
                 ),
         );
     }
-    surface.child(board).into()
+    if let Some(e) = &s.task_editor {
+        surface = surface.child(editor::panel(s, k, e))
+    }
+    surface.child(board).child(quick_add(s, k, false)).into()
 }
 
 fn task_circle_glyph(done: bool, k: &Kit) -> El {
@@ -126,102 +363,95 @@ fn task_circle_glyph(done: bool, k: &Kit) -> El {
         .border(1.5, if done { k.c.text_base } else { k.c.text_muted });
     if done {
         e = e.fill(k.c.text_base).child(
-            col().key("task-check").grow(1.0).items_center().justify_center().child(
-                text("\u{2713}").font(rune::TextStyle::new(10.0, 700.0)).color(k.c.bg_base),
-            ),
+            col()
+                .key("task-check")
+                .grow(1.0)
+                .items_center()
+                .justify_center()
+                .child(
+                    text("\u{2713}")
+                        .font(rune::TextStyle::new(10.0, 700.0))
+                        .color(k.c.bg_base),
+                ),
         );
     }
     e.into()
 }
 
-fn todo_rows(s: &ShellState, k: &Kit) -> El {
-    // upstream: rows gap-0.5, min-h-10.5 rounded-xl px-3, then quick-add with dashed circle below
-    let mut list = col().key("task-rows").gap(2.0);
-    let open: Vec<&(String, String, bool, Option<String>)> = s.todos.iter().filter(|(_, _, d, _)| !d).collect();
-    let done: Vec<&(String, String, bool, Option<String>)> = s.todos.iter().filter(|(_, _, d, _)| *d).collect();
-    for (id, title, d, _) in open.iter() {
-        let idc = id.to_string();
-        let dc = *d;
+pub(super) fn today_count(s: &ShellState) -> usize {
+    let today = chrono::Local::now().date_naive().to_string();
+    s.todos
+        .iter()
+        .filter(|t| !t.done() && t.today(s, &today))
+        .count()
+}
+
+pub(super) fn inbox(s: &ShellState, k: &Kit) -> El {
+    rows(s, k, true)
+}
+
+fn rows(s: &ShellState, k: &Kit, inbox: bool) -> El {
+    let today = chrono::Local::now().date_naive().to_string();
+    let mut list = col().key("task-rows").gap(2.).w_full();
+    if s.todos.is_empty() && s.task_load == Load::Failed {
         list = list.child(
-            row().key(format!("todo-{}", &id[..8.min(id.len())]))
-                .role("button")
-                .label(format!("Complete {}", title))
-                .min_h(42.0)
-                .radius(12.0)
-                .px(12.0)
-                .gap(12.0)
+            row()
                 .items_center()
-                .on_press(move |_s: &mut ShellState| {
-                    crate::commands::send(crate::commands::ShellCommand::ToggleTodo(idc.clone(), dc));
-                })
-                .child(task_circle_glyph(*d, k))
+                .gap(12.)
                 .child(
-                    text(title.clone())
+                    text("Couldn’t load your tasks")
                         .font(type_::body())
                         .color(k.c.text_base),
+                )
+                .child(
+                    button("tasks-retry".into(), "Try again", "Try again", k).on_press(
+                        |s: &mut ShellState| {
+                            s.task_load = Load::Loading;
+                            commands::send(commands::ShellCommand::FetchTodos);
+                        },
+                    ),
                 ),
         );
     }
-    // quick add row sits below the list upstream, with a dashed circle
-    list = list.child(
-        row().key("tasks-add")
-            .min_h(42.0)
-            .radius(12.0)
-            .px(12.0)
-            .gap(12.0)
-            .items_center()
-            .child(
-                el().key("tasks-add-circle")
-                    .size(18.0, 18.0)
-                    .radius(9.0)
-                    .border(1.5, k.c.border_base),
-            )
-            .child(
-                rune::text_input(&s.task_input, type_::body())
-                    .key("task-input")
-                    .label("New task")
-                    .grow(1.0)
-                    .placeholder("Add a task, or press Tab to hand it to an agent", k.c.text_faint)
-                    .on_edit(|s: &mut ShellState| &mut s.task_input)
-                    .on_submit(|s: &mut ShellState, _tx| {
-                        let t = s.task_input.text.clone();
-                        if !t.trim().is_empty() {
-                            s.task_input = rune::TextEdit::new("");
-                            crate::commands::send(crate::commands::ShellCommand::CreateTodo(t));
-                        }
-                    })
-                    .into(),
-            ),
-    );
-    let mut outer = col().key("task-lists").gap(2.0).child(list);
-    if !done.is_empty() {
-        let mut donecol = col().key("task-done-rows").gap(2.0);
-        for (id, title, d, _) in done.iter() {
-            let idc = id.to_string();
-            let dc = *d;
-            donecol = donecol.child(
-                row().key(format!("todo-done-{}", &id[..8.min(id.len())]))
-                    .role("button")
-                    .label(format!("Reopen {}", title))
-                    .min_h(42.0)
-                    .radius(12.0)
-                    .px(12.0)
-                    .gap(12.0)
-                    .items_center()
-                    .on_press(move |_s: &mut ShellState| {
-                        crate::commands::send(crate::commands::ShellCommand::ToggleTodo(idc.clone(), dc));
-                    })
-                    .child(task_circle_glyph(true, k))
-                    .child(
-                        text(title.clone())
-                            .font(type_::body())
-                            .color(k.c.text_muted),
-                    ),
-            );
+    let mut done = col().key("task-done-rows").gap(2.).w_full();
+    let mut completed = 0;
+    for task in model::sorted(s) {
+        if inbox && !task.today(s, &today) {
+            continue;
         }
-        outer = outer.child(donecol);
+        if task.done() {
+            completed += 1;
+            if !inbox && !s.tasks_show_done && completed > 2 {
+                continue;
+            }
+        }
+        let item = if let Some(e) = s.task_editor.as_ref().filter(|e| e.task.id == task.id) {
+            editor::panel(s, k, e)
+        } else {
+            task_row(s, k, task, false)
+        };
+        if task.done() {
+            done = done.child(item)
+        } else {
+            list = list.child(item)
+        }
     }
-    outer.into()
+    if !inbox && completed > 2 {
+        let label = if s.tasks_show_done {
+            "Show less".to_owned()
+        } else {
+            format!("Show all {completed} done")
+        };
+        done = done.child(
+            button("task-show-done".into(), &label, &label, k)
+                .on_press(|s: &mut ShellState| s.tasks_show_done = !s.tasks_show_done),
+        );
+    }
+    list = list.child(quick_add(s, k, inbox));
+    if completed > 0 {
+        list = list.child(done.mt(26.));
+    }
+    list
 }
 
 pub(super) fn tasks_surface(s: &ShellState, k: &Kit) -> El {
@@ -230,44 +460,50 @@ pub(super) fn tasks_surface(s: &ShellState, k: &Kit) -> El {
     if s.tasks_view == "kanban" {
         return tasks_kanban_surface(s, k);
     }
-    let open_count = s.todos.iter().filter(|(_, _, d, _)| !d).count();
-    let caption = if s.todos.is_empty() {
-        "Add anything you need to do".to_string()
-    } else if open_count == 0 {
-        "All done".to_string()
+    let caption = if s.task_load == Load::Loading {
+        "Loading…".into()
     } else {
-        format!("{} to do", open_count)
+        model::summary(s)
     };
-    col().key("tasks")
+    col()
+        .key("tasks")
         .grow(1.0)
         .w_full()
         .fill(k.c.bg_base)
         .child(
-            col().key("tasks-column")
+            col()
+                .key("tasks-column")
                 .min_h(0.0)
                 .scroll(rune::ScrollSpec::default())
                 .grow(1.0)
                 .w_full()
                 .items_center()
                 .child(
-                    col().key("tasks-inner")
+                    col()
+                        .key("tasks-inner")
                         .w_full()
                         .max_w(576.0)
                         .px(24.0)
                         .pt(40.0)
+                        .pb(80.0)
                         .gap(28.0)
                         .child(
-                            col().key("tasks-header")
+                            col()
+                                .key("tasks-header")
                                 .px(12.0)
                                 .gap(4.0)
-                                .child(text("Tasks").font(rune::TextStyle::new(24.0, 600.0).lh(32.0).tracking(-0.6)).color(k.c.text_base))
                                 .child(
-                                    text(caption)
-                                        .font(type_::body())
-                                        .color(k.c.text_muted),
-                                ),
+                                    text("Tasks")
+                                        .font(
+                                            rune::TextStyle::new(24.0, 600.0)
+                                                .lh(32.0)
+                                                .tracking(-0.6),
+                                        )
+                                        .color(k.c.text_base),
+                                )
+                                .child(text(caption).font(type_::body()).color(k.c.text_muted)),
                         )
-                        .child(todo_rows(s, k)),
+                        .child(rows(s, k, false)),
                 ),
         )
         .into()

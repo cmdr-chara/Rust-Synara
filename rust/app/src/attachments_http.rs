@@ -1070,12 +1070,11 @@ pub(crate) fn mark_cleanup_by_thread(
     reason: &str,
     requested_at: &str,
 ) -> rusqlite::Result<Vec<String>> {
-    let tx = rusqlite::Transaction::new_unchecked(
-        conn,
-        rusqlite::TransactionBehavior::Immediate,
-    )?;
+    let tx = conn.is_autocommit().then(|| {
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+    }).transpose()?;
     let marked = {
-        let mut statement = tx.prepare(
+        let mut statement = conn.prepare(
             "UPDATE managed_attachment_blobs
              SET state = 'deleting',
                  delete_reason = COALESCE(delete_reason, ?1),
@@ -1091,9 +1090,11 @@ pub(crate) fn mark_cleanup_by_thread(
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     if !marked.is_empty() {
-        enqueue_cleanup_rows(&tx, &marked, reason, requested_at)?;
+        enqueue_cleanup_rows(conn, &marked, reason, requested_at)?;
     }
-    tx.commit()?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
     Ok(marked)
 }
 
@@ -1114,10 +1115,10 @@ pub(crate) fn mark_unreferenced_claimed_for_cleanup(
             retained.push(attachment_id.clone());
         }
     }
-    let tx = rusqlite::Transaction::new_unchecked(
-        conn,
-        rusqlite::TransactionBehavior::Immediate,
-    )?;
+    // Revert and replay may already own the projection transaction.
+    let tx = conn.is_autocommit().then(|| {
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+    }).transpose()?;
     let (sql, values) = if retained.is_empty() {
         (
             "UPDATE managed_attachment_blobs
@@ -1162,16 +1163,18 @@ pub(crate) fn mark_unreferenced_claimed_for_cleanup(
         )
     };
     let marked = {
-        let mut statement = tx.prepare(&sql)?;
+        let mut statement = conn.prepare(&sql)?;
         let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
             row.get::<_, String>(0)
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     if !marked.is_empty() {
-        enqueue_cleanup_rows(&tx, &marked, reason, requested_at)?;
+        enqueue_cleanup_rows(conn, &marked, reason, requested_at)?;
     }
-    tx.commit()?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
     Ok(marked)
 }
 

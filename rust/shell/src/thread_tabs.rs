@@ -6,7 +6,10 @@ struct DragTab(String);
 
 pub(super) fn record(s: &mut ShellState, id: &str, tx: &mut rune::Tx) {
     #[cfg(target_os = "macos")]
-    { s.island.dirty = true; }
+    {
+        s.island.dirty = true;
+        s.appsnap.interact(Some(id.to_owned()));
+    }
     s.thread_visits
         .insert(id.to_owned(), chrono::Utc::now().timestamp_millis());
     if let Some(project) = s.threads.iter().find(|t| t.id == id).and_then(|t| {

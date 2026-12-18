@@ -6,6 +6,9 @@
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
+#[cfg(unix)]
+pub(crate) mod external_catalog;
+
 pub(crate) const PROVIDER_KINDS: &[&str] = &[
     "codex",
     "claudeAgent",
@@ -1030,7 +1033,16 @@ pub(crate) fn resolve_automation_target(
     }
     let settings = crate::server_settings::current();
     let statuses = crate::provider_cache::provider_statuses();
-    let discovery = |provider: &str, instance_id: Option<&str>, cwd: Option<&str>| {
+    resolve_automation_target_with(
+        target,
+        &settings,
+        &statuses,
+        Some(workspace_root),
+        &discover_models,
+    )
+}
+
+fn discover_models(provider: &str, instance_id: Option<&str>, cwd: Option<&str>) -> Result<Value,String> {
         let mut payload = Map::new();
         payload.insert("provider".into(), json!(provider));
         if let Some(instance_id) = instance_id {
@@ -1041,14 +1053,6 @@ pub(crate) fn resolve_automation_target(
         }
         crate::provider_cache::handle("provider.listModels", &Value::Object(payload))
             .map_err(|error| error.0)
-    };
-    resolve_automation_target_with(
-        target,
-        &settings,
-        &statuses,
-        Some(workspace_root),
-        &discovery,
-    )
 }
 
 #[cfg(test)]

@@ -122,6 +122,8 @@ pub(super) fn switch_thread(s: &mut ShellState, next: Option<&String>) {
     if s.selected_thread.as_ref() == next {
         return;
     }
+    s.voice = None;
+    crate::automations::setup::Setup::cancel(s);
     if let Some(current) = s.selected_thread.as_ref() {
         if contains(s, current) && !s.messages.is_empty() {
             s.split_chat.history.insert(current.clone(), std::mem::take(&mut s.messages));

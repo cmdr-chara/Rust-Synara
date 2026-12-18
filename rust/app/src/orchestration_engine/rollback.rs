@@ -13,12 +13,27 @@ pub(super) fn checkpoint_revert(command: &Map<String, Value>) -> Result<Value, W
     let turn_count = command
         .get("turnCount")
         .and_then(Value::as_i64)
-        .unwrap_or(0);
+        .filter(|count| *count >= 0)
+        .ok_or_else(|| err("Invalid checkpoint turn count."))?;
     let scope = s(command, "scope").unwrap_or_else(|| "thread".to_string());
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
+    let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| err(e.to_string()))?;
     require_thread(&conn, &thread_id)?;
+    if let Some(replay) = super::command_receipt_verdict_on(&conn, command)? {
+        return Ok(replay);
+    }
+    let root = workspace(&conn, &thread_id)?;
+    if scope == "thread" {
+        let (target, _) = revert_tail(&conn, &thread_id, turn_count)?;
+        if s(command, "messageId").is_some_and(|expected| expected != target) {
+            return Err(err("The selected checkpoint changed."));
+        }
+    } else if scope != "files" {
+        return Err(err("Invalid revert scope."));
+    }
     if thread_has_in_flight(&conn, &thread_id)? {
         return Err(err(format!(
             "Thread '{thread_id}' has an active turn. Interrupt the current turn before reverting checkpoints."
@@ -55,47 +70,78 @@ pub(super) fn checkpoint_revert(command: &Map<String, Value>) -> Result<Value, W
     );
     requested.causation_event_id = Some(started.event_id.clone());
     let events = vec![started, requested];
-    let seq = commit_events(&conn, &events, command)?;
-    // Projection: append the started activity with the thread's next sequence.
-    let next_seq: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM projection_thread_activities \
-             WHERE thread_id = ?1",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| err(e.to_string()))?;
-    conn.execute(
-        "INSERT OR REPLACE INTO projection_thread_activities \
-         (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
-         VALUES (?1, ?2, NULL, 'info', 'checkpoint.revert.started', 'Checkpoint revert started', ?3, ?4, ?5)",
-        params![
-            activity_id,
-            thread_id,
-            json!({"turnCount": turn_count, "scope": scope}).to_string(),
-            created_at,
-            next_seq,
-        ],
-    )
-    .map_err(|e| err(format!("activity projection: {e}")))?;
-    // Execute the actual worktree restore off-thread (upstream does this in
-    // the CheckpointReactor); completion is reported back through
-    // `thread.revert.complete` internally.
-    let workspace: Option<String> = conn
-        .query_row(
-            "SELECT p.workspace_root FROM projection_projects p              JOIN projection_threads t ON t.project_id = p.project_id              WHERE t.thread_id = ?1",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .ok();
-    if let Some(root) = workspace {
-        crate::checkpointing::spawn_revert(
-            thread_id.clone(),
-            turn_count,
-            std::path::PathBuf::from(root),
-        );
-    }
+    let seq = super::append_events(&tx, &events, command)?;
+    super::append_activity_projection(&tx, &thread_id, &events[0].payload["activity"], seq - 1)?;
+    tx.commit().map_err(|e| err(e.to_string()))?;
+    crate::orchestration_reads::notify_domain_event();
+    crate::checkpointing::spawn_revert(thread_id, turn_count, root, activity_id, scope);
     Ok(json!({ "sequence": seq }))
+}
+
+fn workspace(conn: &Connection, thread: &str) -> Result<std::path::PathBuf, WsErr> {
+    crate::checkpointing::workspace(conn, thread)
+        .map(Into::into)
+        .ok_or_else(|| err("Cannot locate checkpoint workspace."))
+}
+
+pub(super) fn revert_tail(conn: &Connection, thread: &str, count: i64) -> Result<(String, Vec<String>), WsErr> {
+    let (target, first): (String, i64) = conn.query_row(
+        "SELECT m.message_id, t.rowid FROM projection_turns t
+         JOIN projection_thread_messages m ON m.thread_id=t.thread_id AND m.role='user'
+          AND (m.message_id=t.pending_message_id OR (t.pending_message_id IS NULL AND m.turn_id=t.turn_id))
+         WHERE t.thread_id=?1 AND t.checkpoint_turn_count=?2+1
+         ORDER BY m.created_at, m.message_id LIMIT 1",
+        params![thread, count], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).map_err(|_| err("No message matches this checkpoint."))?;
+    let mut stmt = conn.prepare(
+        "SELECT turn_id FROM projection_turns WHERE thread_id=?1 AND rowid>=?2
+         AND turn_id IS NOT NULL ORDER BY rowid"
+    ).map_err(|e| err(e.to_string()))?;
+    let ids = stmt.query_map(params![thread,first], |r| r.get(0))
+        .map_err(|e| err(e.to_string()))?.collect::<Result<Vec<String>,_>>()
+        .map_err(|e| err(e.to_string()))?;
+    Ok((target, ids))
+}
+
+pub(super) fn rollback_event(thread: &str, message: &str, removed: &[String], at: &str, editing: bool) -> super::OutEvent {
+    out_event("thread.conversation-rolled-back", thread, at,
+        json!({"threadId":thread, "messageId":message, "removedTurnIds":removed,
+               "numTurns":removed.len(), "skipAttachmentPrune":editing, "resetContinuation":true}))
+}
+
+pub(super) fn edit_workspace(
+    conn: &Connection, thread: &str, removed: &[String],
+) -> Result<Option<crate::checkpointing::EditPatch>, WsErr> {
+    let Some(turn) = removed.first() else { return Ok(None) };
+    let count: Option<i64> = conn.query_row(
+        "SELECT checkpoint_turn_count FROM projection_turns WHERE thread_id=?1 AND turn_id=?2",
+        params![thread, turn], |r| r.get(0),
+    ).map_err(|e| err(e.to_string()))?;
+    let Some(count) = count else { return Ok(None) };
+    crate::checkpointing::EditPatch::prepare(workspace(conn, thread)?, thread, turn, count)
+}
+
+pub(super) fn prune_tail(
+    conn: &Connection, thread: &str, message: &str, removed: &[String],
+    sequence: i64, at: &str, editing: bool,
+) -> Result<(), WsErr> {
+    apply_conversation_rollback_projection(conn, thread, message, removed, sequence, at, !editing)?;
+    reset_continuation(conn, thread, message)
+}
+
+// The previous provider cursor still contains the discarded messages. Keep
+// account and launch bindings, but open a fresh session on the next turn.
+pub(super) fn reset_continuation(conn: &Connection, thread: &str, message: &str) -> Result<(), WsErr> {
+    conn.execute("DELETE FROM projection_turns WHERE thread_id=?1 AND pending_message_id=?2 AND turn_id IS NULL",
+        params![thread, message]).map_err(|e| err(e.to_string()))?;
+    conn.execute("DELETE FROM checkpoint_diff_blobs WHERE thread_id=?1 AND to_turn_count >
+         (SELECT COALESCE(MAX(checkpoint_turn_count),0) FROM projection_turns WHERE thread_id=?1)",
+        params![thread]).map_err(|e| err(e.to_string()))?;
+    conn.execute("UPDATE projection_thread_sessions SET provider_thread_id=NULL, provider_session_id=NULL,
+        active_turn_id=NULL, status='stopped' WHERE thread_id=?1", params![thread]).map_err(|e| err(e.to_string()))?;
+    conn.execute("UPDATE provider_session_runtime SET resume_cursor_json=NULL, status='stopped' WHERE thread_id=?1",
+        params![thread]).map_err(|e| err(e.to_string()))?;
+    Ok(())
 }
 
 pub(super) fn conversation_rollback(command: &Map<String, Value>) -> Result<Value, WsErr> {

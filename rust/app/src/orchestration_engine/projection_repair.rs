@@ -2,17 +2,14 @@ use super::{
     Connection, Value, WsErr, append_activity_projection, apply_conversation_rollback_projection,
     claim_pending_interaction_response, err, iso_now_ms, json, json_to_sql, open_state_rw, params,
     payload_after_persisted_upcast, project_message_sent, project_thread_created,
-    update_projection, upsert_proposed_plan_projection,
+    update_projection, write_proposed_plan_projection,
 };
 
 // ---- orchestration.repairState ----
 //
 // Rebuilds the derived projection state from the event log, matching upstream
-// runProjectionRepair: capture the durable event fence, stage spaces/projects/
-// projection_state into temp tables, clear them, replay every stored event
-// through the projection writers, stamp every required projector cursor at the
-// fence, then verify and return the refreshed read model. On any failure the
-// staged backup is restored.
+// runProjectionRepair: replay saved events to a durable fence and return
+// the refreshed read model. SQLite keeps a consistent view for other readers.
 
 const REPAIR_METADATA_PROJECTORS: &[&str] = &[
     "projection.hot",
@@ -701,10 +698,13 @@ pub(super) fn replay_projection_event_with_command(
                     occurred_at,
                     prune_attachments,
                 )?;
+                if payload.get("resetContinuation").and_then(Value::as_bool) == Some(true) {
+                    super::rollback::reset_continuation(conn, stream_id, ps("messageId"))?;
+                }
             }
         }
         "thread.proposed-plan-upserted" => {
-            upsert_proposed_plan_projection(stream_id, &pg("proposedPlan"))?;
+            write_proposed_plan_projection(conn, stream_id, &pg("proposedPlan"))?;
         }
         // Request/record events and lifecycle markers with no projection writes.
         _ => {}
@@ -713,10 +713,19 @@ pub(super) fn replay_projection_event_with_command(
 }
 
 pub(super) fn repair_state() -> Result<Value, WsErr> {
-    let conn = open_state_rw()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+    let mut conn = open_state_rw()?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| err(e.to_string()))?;
+    let snapshot = rebuild(&mut conn)?;
+    crate::orchestration_snapshot::invalidate_repaired_shell();
+    Ok(snapshot)
+}
 
+fn rebuild(db: &mut Connection) -> Result<Value, WsErr> {
+    // Acquire the write lock before reading the fence. Roll back every projection,
+    // including messages, pending interactions and attachment jobs, on any error.
+    let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| err(format!("Could not start local repair: {e}")))?;
     let repair_fence: i64 = conn
         .query_row(
             "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events",
@@ -729,47 +738,17 @@ pub(super) fn repair_state() -> Result<Value, WsErr> {
             ))
         })?;
 
-    // Stage the derived projection state for rollback.
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS temp_repair_projection_spaces;\
-         DROP TABLE IF EXISTS temp_repair_projection_projects;\
-         DROP TABLE IF EXISTS temp_repair_projection_state;\
-         CREATE TEMP TABLE temp_repair_projection_spaces AS SELECT * FROM projection_spaces;\
-         CREATE TEMP TABLE temp_repair_projection_projects AS SELECT * FROM projection_projects;\
-         CREATE TEMP TABLE temp_repair_projection_state AS SELECT * FROM projection_state;",
-    )
-    .map_err(|_| err("Failed to stage the current local state before rebuilding it."))?;
-
-    let restore = |conn: &Connection| {
-        let _ = conn.execute_batch(
-            "DELETE FROM projection_spaces;\
-             INSERT INTO projection_spaces SELECT * FROM temp_repair_projection_spaces;\
-             DELETE FROM projection_projects;\
-             INSERT INTO projection_projects SELECT * FROM temp_repair_projection_projects;\
-             DELETE FROM projection_state;\
-             INSERT INTO projection_state SELECT * FROM temp_repair_projection_state;",
-        );
-    };
-
-    // Clear the derived rows the replay rebuilds.
+    // Preserve imported rows for which this database has no creation event.
+    // The creation projectors replace their own rows during replay.
     let metadata_list = REPAIR_METADATA_PROJECTORS
         .iter()
         .map(|p| format!("'{p}'"))
         .collect::<Vec<_>>()
         .join(",");
-    if let Err(e) = conn.execute_batch(&format!(
-        "DELETE FROM projection_spaces;\
-         DELETE FROM projection_projects;\
-         DELETE FROM projection_state WHERE projector IN ({metadata_list});"
-    )) {
-        restore(&conn);
-        return Err(err(format!(
-            "Failed to clear the local projection cache before rebuilding it: {e}"
-        )));
-    }
+    conn.execute_batch(&format!("DELETE FROM projection_state WHERE projector IN ({metadata_list});"))
+        .map_err(|e| err(format!("Failed to reset local projection cursors: {e}")))?;
 
-    // Replay the whole event log through the projection writers.
-    let replay_result = (|| -> Result<(), WsErr> {
+    {
         let mut st = conn
             .prepare(
                 "SELECT event_type, stream_id, payload_json, sequence, occurred_at, \
@@ -786,7 +765,11 @@ pub(super) fn repair_state() -> Result<Value, WsErr> {
             let occurred_at: String = row.get(4).map_err(|e| err(e.to_string()))?;
             let metadata_json: String = row.get(5).map_err(|e| err(e.to_string()))?;
             let command_id: Option<String> = row.get(6).map_err(|e| err(e.to_string()))?;
-            let parsed: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+            let parsed: Value = serde_json::from_str(&payload_json)
+                .map_err(|_| err(format!("Invalid saved event at sequence {sequence}.")))?;
+            if !parsed.is_object() {
+                return Err(err(format!("Invalid saved event at sequence {sequence}.")));
+            }
             let payload = payload_after_persisted_upcast(&event_type, &parsed, &metadata_json);
             replay_projection_event_with_command(
                 &conn,
@@ -798,12 +781,6 @@ pub(super) fn repair_state() -> Result<Value, WsErr> {
                 command_id.as_deref(),
             )?;
         }
-        Ok(())
-    })();
-
-    if let Err(e) = replay_result {
-        restore(&conn);
-        return Err(e);
     }
 
     // Stamp every required projector cursor at the captured fence.
@@ -814,7 +791,6 @@ pub(super) fn repair_state() -> Result<Value, WsErr> {
              (projector, last_applied_sequence, updated_at) VALUES (?1, ?2, ?3)",
             params![name, repair_fence, now],
         ) {
-            restore(&conn);
             return Err(err(format!(
                 "Failed to rebuild local projections from the saved event history: {e}"
             )));
@@ -836,7 +812,6 @@ pub(super) fn repair_state() -> Result<Value, WsErr> {
         }
     }
     if !lagging.is_empty() {
-        restore(&conn);
         return Err(err(format!(
             "Rebuilt local projections did not reach captured event fence {repair_fence}. \
              Lagging projectors: {}.",
@@ -844,12 +819,46 @@ pub(super) fn repair_state() -> Result<Value, WsErr> {
         )));
     }
 
-    let _ = conn.execute_batch(
-        "DROP TABLE IF EXISTS temp_repair_projection_spaces;\
-         DROP TABLE IF EXISTS temp_repair_projection_projects;\
-         DROP TABLE IF EXISTS temp_repair_projection_state;",
-    );
+    let snapshot = crate::orchestration_snapshot::snapshot_from_connection(&conn)?;
+    conn.commit().map_err(|e| err(format!("Could not commit local repair: {e}")))?;
+    Ok(snapshot)
+}
 
-    // Return the refreshed read model (same shape as orchestration.getSnapshot).
-    crate::orchestration_snapshot::get_snapshot()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_rolls_back_partial_history_and_can_be_repeated() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::migrations::run_pending(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO projection_projects (project_id,title,workspace_root,scripts_json,created_at,updated_at)
+                VALUES ('p','Imported','/sample','[]',datetime('now'),datetime('now'));
+             INSERT INTO projection_threads (thread_id,project_id,title,created_at,updated_at)
+                VALUES ('t','p','First draft',datetime('now'),datetime('now'));
+             INSERT INTO orchestration_events (event_id,aggregate_kind,stream_id,stream_version,event_type,
+                occurred_at,actor_kind,payload_json,metadata_json) VALUES
+                ('one','thread','t',1,'thread.meta-updated',datetime('now'),'user','{\"title\":\"Recovered\"}','{}'),
+                ('two','thread','t',2,'thread.proposed-plan-upserted',datetime('now'),'user',
+                    '{\"proposedPlan\":{\"id\":\"plan\",\"planMarkdown\":\"Saved plan\"}}','{}'),
+                ('three','thread','t',3,'thread.meta-updated',datetime('now'),'user','null','{}');"
+        ).unwrap();
+        let read = |conn: &Connection| {
+            conn.query_row(
+                "SELECT title, (SELECT count(*) FROM projection_thread_proposed_plans)
+                 FROM projection_threads WHERE thread_id='t'",
+                [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            ).unwrap()
+        };
+        assert!(rebuild(&mut db).is_err());
+        assert_eq!(read(&db), ("First draft".into(), 0));
+        db.execute("DELETE FROM orchestration_events WHERE event_id='three'", []).unwrap();
+        for _ in 0..2 {
+            let snapshot = rebuild(&mut db).unwrap();
+            assert_eq!(snapshot["projects"][0]["title"], "Imported");
+            assert_eq!(read(&db), ("Recovered".into(), 1));
+            assert_eq!(snapshot["snapshotSequence"], 2);
+        }
+    }
 }

@@ -228,7 +228,12 @@ pub struct ShellState {
     pub terminal_font_family_input: TextEdit,
     pub terminal_searches: std::collections::HashMap<String, TerminalSearchState>,
     pub attachments: Vec<String>,
-    pub todos: Vec<(String, String, bool, Option<String>)>,
+    pub todos: Vec<crate::tasks::Todo>,
+    pub task_editor: Option<crate::tasks::Editor>,
+    pub tasks_show_done: bool,
+    pub task_pending: std::collections::HashSet<String>,
+    pub task_revision: u64,
+    pub task_load: crate::tasks::Load,
     pub automations: Vec<AutomationRow>,
     pub review_items: Vec<ReviewRow>,
     pub review_selected: Option<String>,
@@ -253,35 +258,15 @@ pub struct ShellState {
     pub review_detail_body: String,
     pub review_detail_meta: String,
     pub automation_selected: Option<String>,
+    pub resolving_proposal: Option<String>,
     pub automation_dialog_open: bool,
     pub provider_sign_in: Option<ProviderSignInState>,
     pub provider_sign_in_code_input: rune::TextEdit,
     pub automation_delete_confirm: Option<String>,
     pub automation_edit_name: rune::TextEdit,
-    pub automation_schedule_kind: String,
-    pub automation_schedule_menu_open: bool,
-    pub automation_worktree_mode: String,
-    pub automation_worktree_menu_open: bool,
-    pub automation_project_menu_open: bool,
-    pub automation_project_id: String,
-    pub automation_mode: String,
-    pub automation_mode_menu_open: bool,
-    pub automation_runtime: String,
-    pub automation_runtime_menu_open: bool,
-    pub automation_iterations: String,
-    pub automation_iterations_menu_open: bool,
-    pub automation_template_menu_open: bool,
-    pub automation_model: String,
-    pub automation_model_menu_open: bool,
-    pub automation_day_of_week: i32,
-    pub automation_day_menu_open: bool,
-    pub automation_interval: i64,
-    pub automation_interval_menu_open: bool,
-    pub automation_cron_input: rune::TextEdit,
-    pub automation_once_input: rune::TextEdit,
+    pub automation_form: crate::automations::Form,
+    pub automation_setup: crate::automations::setup::Setup,
     pub automation_edit_prompt: rune::TextEdit,
-    pub automation_name_input: rune::TextEdit,
-    pub automation_prompt_input: rune::TextEdit,
     pub task_input: rune::TextEdit,
     pub inbox_input: rune::TextEdit,
     pub review_comment_input: rune::TextEdit,
@@ -303,6 +288,14 @@ pub struct ShellState {
     pub profile_loading: bool,
     pub skill_catalog: crate::settings::skills::Catalog,
     pub profile_stats: Value,
+    pub analytics: crate::settings::analytics::State,
+    pub recovery: crate::settings::recovery::State,
+    pub worktrees: crate::settings::worktrees::State,
+    pub quit: crate::quit::State,
+    pub releases: crate::settings::releases::State,
+    pub connectors: crate::settings::connectors::State,
+    pub integrations: crate::settings::integrations::State,
+    pub account_editor: crate::settings::account_editor::State,
     pub profile_tokens: Value,
     pub mates: crate::mates::State,
     pub mates_intro_open: bool,
@@ -375,6 +368,8 @@ pub visuals: Vec<VisualRow>,
     pub project_run_dialog_cwd: String,
     pub preferred_editor: Option<String>,
     pub groups_workspace_root: String,
+    pub studio_workspace_root: String,
+    pub hubs: crate::hubs::Directory,
     pub hub_form: crate::hubs::HubForm,
     pub space_creator_project: Option<String>,
     pub space_creator_input: TextEdit,
@@ -506,7 +501,9 @@ pub hover_user_msg: Option<String>,
     pub working: bool,
     pub env_panel_open: bool,
     pub message_pins: crate::commands::message_actions::Pins,
+    pub revisions: crate::commands::message_actions::revisions::Revisions,
     pub predictions: crate::predictions::Predictions,
+    pub voice: Option<crate::composer::voice::Session>,
     pub toasts: Vec<ToastRow>,
     pub seen_provider_toast_keys: std::collections::HashSet<String>,
     pub surface: String,
@@ -522,6 +519,8 @@ pub hover_user_msg: Option<String>,
     pub quick_chat: crate::quick_chat::State,
     #[cfg(target_os = "macos")]
     pub island: crate::island::State,
+    #[cfg(target_os = "macos")]
+    pub appsnap: crate::appsnap::State,
     pub keybindings_config_path: String,
     pub keybindings_file_opening: bool,
     pub keybindings_file_error: String,
@@ -682,6 +681,8 @@ pub struct StarredModelPreset {
 }
 
 pub struct ProviderRow {
+    pub available: bool,
+    pub voice_available: bool,
     pub provider: String,
     pub instance_id: String,
     pub display: String,
@@ -780,6 +781,11 @@ pub struct ThreadRow {
     pub sort_times: crate::workspace_sidebar::order::Times,
     pub snoozed_until: Option<chrono::DateTime<chrono::Local>>,
     pub turn_status: String,
+    pub latest_turn_id: Option<String>,
+    pub turn_started: bool,
+    pub live_tail: bool,
+    pub session_updated: Option<i64>,
+    pub session_error: Option<String>,
     pub session_status: String,
     pub has_pending_approval: bool,
     pub has_pending_user_input: bool,
@@ -918,6 +924,7 @@ pub struct AutomationRunRow {
 
 #[derive(Clone)]
 pub struct AutomationRow {
+    pub definition: Value,
     pub id: String,
     pub name: String,
     pub enabled: bool,
@@ -1205,6 +1212,11 @@ impl Default for ShellState {
         terminal_searches: std::collections::HashMap::new(),
         attachments: Vec::new(),
         todos: Vec::new(),
+        task_editor: None,
+        tasks_show_done: false,
+        task_pending: Default::default(),
+        task_revision: 0,
+        task_load: crate::tasks::Load::Loading,
         automations: Vec::new(),
         review_items: Vec::new(),
         review_selected: None,
@@ -1229,35 +1241,15 @@ impl Default for ShellState {
         review_detail_body: String::new(),
         review_detail_meta: String::new(),
         automation_selected: None,
+        resolving_proposal: None,
         automation_dialog_open: false,
         provider_sign_in: None,
         provider_sign_in_code_input: rune::TextEdit::new(""),
         automation_delete_confirm: None,
         automation_edit_name: rune::TextEdit::new(""),
-        automation_schedule_kind: "hourly".to_string(),
-        automation_schedule_menu_open: false,
-        automation_worktree_mode: "auto".to_string(),
-        automation_worktree_menu_open: false,
-        automation_project_menu_open: false,
-        automation_project_id: String::new(),
-        automation_mode: "standalone".to_string(),
-        automation_mode_menu_open: false,
-        automation_runtime: "approval-required".to_string(),
-        automation_runtime_menu_open: false,
-        automation_iterations: String::new(),
-        automation_iterations_menu_open: false,
-        automation_template_menu_open: false,
-        automation_model: "deepseek/deepseek-v4.1-flash".to_string(),
-        automation_model_menu_open: false,
-        automation_day_of_week: 1,
-        automation_day_menu_open: false,
-        automation_interval: 1800,
-        automation_interval_menu_open: false,
-        automation_cron_input: rune::TextEdit::new("0 9 * * *"),
-        automation_once_input: rune::TextEdit::new(""),
+        automation_form: Default::default(),
+        automation_setup: Default::default(),
         automation_edit_prompt: rune::TextEdit::new(""),
-        automation_name_input: rune::TextEdit::new(""),
-        automation_prompt_input: rune::TextEdit::new(""),
         task_input: rune::TextEdit::new(""),
         inbox_input: rune::TextEdit::new(""),
             review_comment_input: rune::TextEdit::new(""),
@@ -1279,6 +1271,14 @@ impl Default for ShellState {
             profile_loading: false,
             skill_catalog: Default::default(),
             profile_stats: Value::Null,
+            analytics: Default::default(),
+            recovery: Default::default(),
+            worktrees: Default::default(),
+            quit: Default::default(),
+            releases: Default::default(),
+            connectors: Default::default(),
+            integrations: Default::default(),
+            account_editor: Default::default(),
             profile_tokens: Value::Null,
         mates: Default::default(),
         mates_intro_open: false,
@@ -1348,6 +1348,8 @@ impl Default for ShellState {
         project_run_dialog_cwd: String::new(),
         preferred_editor: None,
         groups_workspace_root: String::new(),
+        studio_workspace_root: String::new(),
+        hubs: Default::default(),
         hub_form: Default::default(),
         space_creator_project: None,
         space_creator_input: TextEdit::default(),
@@ -1427,7 +1429,9 @@ impl Default for ShellState {
             working: false,
             env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
             message_pins: Default::default(),
+            revisions: Default::default(),
             predictions: Default::default(),
+            voice: None,
             toasts: Vec::new(),
             seen_provider_toast_keys: std::collections::HashSet::new(),
             surface: "chat".into(),
@@ -1443,6 +1447,8 @@ impl Default for ShellState {
             quick_chat: Default::default(),
             #[cfg(target_os = "macos")]
             island: Default::default(),
+            #[cfg(target_os = "macos")]
+            appsnap: Default::default(),
             keybindings_config_path: String::new(),
             keybindings_file_opening: false,
             keybindings_file_error: String::new(),
@@ -1551,6 +1557,7 @@ pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
         .to_string();
     if let Some(thread) = detail.get("thread") {
         s.message_pins.sync(thread);
+        s.revisions.sync(thread);
         s.predictions.sync(thread);
         s.interactions.sync(thread);
         s.plans.sync(thread);
@@ -1568,6 +1575,12 @@ pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
             .iter_mut()
             .find(|row| row.id == detail_thread_id)
         {
+            row.latest_turn_id = thread["latestTurn"]["turnId"].as_str().map(str::to_owned);
+            row.turn_started = !thread["latestTurn"]["startedAt"].is_null();
+            row.completed_ms = crate::thread_actions::timestamp(&thread["latestTurn"]["completedAt"]);
+            row.live_tail = thread["hasLiveTailWork"] == true;
+            row.session_updated = crate::thread_actions::timestamp(&thread["session"]["updatedAt"]);
+            row.session_error = thread["session"]["lastError"].as_str().map(str::to_owned);
             row.turn_status = thread
                 .get("latestTurn")
                 .and_then(|turn| turn.get("status").or_else(|| turn.get("state")))
@@ -2706,6 +2719,8 @@ pub fn apply_provider_rows_snapshot(s: &mut ShellState, snap: &Value) {
                         return None;
                     }
                     Some(ProviderRow {
+                        available: r["available"] == true && r["enabled"] != false,
+                        voice_available: r["voiceTranscriptionAvailable"] == true,
                         display: r
                             .get("displayName")
                             .and_then(Value::as_str)
@@ -2784,6 +2799,12 @@ pub fn apply_provider_rows_snapshot(s: &mut ShellState, snap: &Value) {
 }
 
 pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
+    s.recovery.has_messages = snap["hasThreadMessages"].as_bool().unwrap_or_else(|| {
+        snap["threads"].as_array().is_some_and(|threads| threads.iter().any(|thread| {
+            thread["latestUserMessageAt"].is_string() || thread["latestReplyPreview"].is_string()
+                || thread["messages"].as_array().is_some_and(|messages| !messages.is_empty())
+        }))
+    });
     let had_prior_threads = !s.threads.is_empty();
     let prior_thread_alerts: std::collections::HashMap<String, (bool, String)> = s
         .threads
@@ -2913,6 +2934,11 @@ pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
                         snoozed_until: crate::thread_actions::timestamp(&r["snoozedUntil"])
                             .and_then(chrono::DateTime::from_timestamp_millis)
                             .map(|date| date.with_timezone(&chrono::Local)),
+                        latest_turn_id: r["latestTurn"]["turnId"].as_str().map(str::to_owned),
+                        turn_started: !r["latestTurn"]["startedAt"].is_null(),
+                        live_tail: r["hasLiveTailWork"] == true,
+                        session_updated: crate::thread_actions::timestamp(&r["session"]["updatedAt"]),
+                        session_error: r["session"]["lastError"].as_str().map(str::to_owned),
                         turn_status: r.get("latestTurn")
                             .and_then(|t| t.get("status").or_else(|| t.get("state")))
                             .and_then(Value::as_str)

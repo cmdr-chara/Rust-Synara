@@ -1011,6 +1011,11 @@ fn bare_name(key: &str) -> &str {
 
 /// `table.get(key)` — `table` is the `RateTable` Map (`{"$map": [[k, v], ...]}`).
 fn map_get<'a>(table: &'a Value, key: &str) -> Result<Option<&'a Value>, String> {
+    // The native backend already indexes rates by name, so per-event
+    // pricing doesn't need to rebuild and search the full JS Map.
+    if let Some(rates) = table.get("$rates").and_then(Value::as_object) {
+        return Ok(rates.get(key));
+    }
     if let Some(e) = read_err(table, "get") {
         return Err(e);
     }
@@ -1046,6 +1051,9 @@ fn lookup_rate<'a>(table: &'a Value, model: &Value) -> Result<Option<&'a Value>,
     }
     Ok(match map_get(table, strip_date_suffix(key))? {
         Some(v) if !is_nullish(v) => Some(v),
+        _ if key.starts_with("gemini-") => {
+            map_get(table, &format!("gemini/{}", strip_date_suffix(key)))?
+        }
         _ => None,
     })
 }
@@ -1054,6 +1062,7 @@ fn lookup_rate<'a>(table: &'a Value, model: &Value) -> Result<Option<&'a Value>,
 fn price_tokens(
     table: &Value,
     model: &str,
+    prompt: Option<f64>,
     input_tokens: f64,
     cache_read: f64,
     cache_write: f64,
@@ -1064,6 +1073,14 @@ fn price_tokens(
     };
     if !js_truthy(rate) {
         return Ok(None);
+    }
+    let mut rate = rate;
+    if let (Some(prompt), Some(tiers)) = (prompt, rate["tiers"].as_array()) {
+        for tier in tiers {
+            if prompt > js_to_number(&tier["aboveTokens"]) {
+                rate = &tier["rates"];
+            }
+        }
     }
     Ok(Some(
         input_tokens * js_to_number(member_err(rate, "input")?)
@@ -1093,7 +1110,8 @@ fn price_transcript_usage(table: &Value, usage: &Value) -> Result<Value, String>
     if !reported.is_null() {
         return Ok(reported.clone());
     }
-    let Some(rate) = lookup_rate(table, member(usage, "model"))? else {
+    let price_model = usage.get("priceModel").filter(|v| v.is_string()).unwrap_or_else(|| member(usage, "model"));
+    let Some(rate) = lookup_rate(table, price_model)? else {
         return Ok(Value::Null);
     };
     if !js_truthy(rate) {
@@ -1179,6 +1197,7 @@ fn estimate_cost_inner(
         price_tokens(
             member_err(prices, "table")?,
             model,
+            row.get("promptTokens").and_then(Value::as_f64),
             split - cache_read - output - cache_write,
             cache_read,
             cache_write,
@@ -1244,6 +1263,12 @@ pub fn needs_prices(
     };
     for row in rows {
         if num(member_err(row, "splitTokens")?) > 0.0 {
+            if let Some(reported) = row.get("reported") {
+                if !js_truthy(reported) {
+                    return Ok(true);
+                }
+                continue;
+            }
             if let Some(e) = read_err(&reporting, "has") {
                 return Err(e);
             }
@@ -1398,7 +1423,8 @@ pub fn build_usage_analytics(input: serde_json::Value) -> Result<serde_json::Val
             member_err(&row, "title")?,
         );
         let origin = analytics_origin(member_err(&row, "origin")?);
-        let (cost_usd, unpriced, unsplit) = if reporting.has_str(&provider) {
+        let reported = row.get("reported").map_or_else(|| reporting.has_str(&provider), js_truthy);
+        let (cost_usd, unpriced, unsplit) = if reported {
             (0.0, 0.0, 0.0)
         } else {
             estimate_cost_inner(member(&input, "prices"), &model, total, &row)?
@@ -1543,6 +1569,11 @@ pub fn build_usage_analytics(input: serde_json::Value) -> Result<serde_json::Val
 
     let mut tokens_out = tokens.values().cloned().collect::<Vec<_>>();
     tokens_out.extend(files_list(files, "tokens")?);
+    for row in &tokens_out {
+        if let Some(provider) = row["provider"].as_str().filter(|p| *p != "unknown") {
+            providers_with_tokens.insert(provider.to_owned());
+        }
+    }
     let mut turns_out = turns.values().cloned().collect::<Vec<_>>();
     turns_out.extend(files_list(files, "turns")?);
     let mut costs_out = costs.values().cloned().collect::<Vec<_>>();
@@ -1562,7 +1593,11 @@ pub fn build_usage_analytics(input: serde_json::Value) -> Result<serde_json::Val
         }
     };
 
-    let mut session_file_providers = files_list(files, "providers")?;
+    let mut session_file_providers = if files.get("listedProviders").is_some() {
+        files_list(files, "listedProviders")?
+    } else {
+        files_list(files, "providers")?
+    };
     sort_default(&mut session_file_providers);
 
     let mut merged_projects = JsMap::default();
@@ -1831,12 +1866,16 @@ pub fn build_transcript_rows(input: serde_json::Value) -> Result<serde_json::Val
                 continue;
             }
             let model = recap_model_name_str(provider, non_empty_string(model_v))?;
-            let pid = project_id_for(
-                &input,
-                &mut project_by_cwd,
-                &mut projects,
-                member_err(&record, "cwd")?,
-            )?;
+            let pid = if let Some(project) = record.get("project") {
+                json!(project_for(&mut projects, &project["projectId"], &project["title"]))
+            } else {
+                project_id_for(
+                    &input,
+                    &mut project_by_cwd,
+                    &mut projects,
+                    member_err(&record, "cwd")?,
+                )?
+            };
             if js_truthy(member_err(&record, "failed")?) {
                 let row = turn_row(&mut turns, &hour, provider, &model, &pid);
                 obj_add(row, "failedTurns", &number(1.0));
@@ -1856,6 +1895,7 @@ pub fn build_transcript_rows(input: serde_json::Value) -> Result<serde_json::Val
                 provider.clone(),
                 Value::String(model.clone()),
                 pid.clone(),
+                record["origin"].clone(),
             ]);
             if !tokens.has(&token_key) {
                 tokens.set(
@@ -1865,7 +1905,7 @@ pub fn build_transcript_rows(input: serde_json::Value) -> Result<serde_json::Val
                         "provider": provider,
                         "model": model,
                         "projectId": pid,
-                        "origin": Value::Null,
+                        "origin": record["origin"],
                         "tokens": 0,
                         "cacheReadTokens": 0,
                         "unpricedTokens": 0,
@@ -1924,20 +1964,22 @@ pub fn build_transcript_rows(input: serde_json::Value) -> Result<serde_json::Val
         }
     }
     let mut providers = JsSet::default();
-    for row in tokens.values().chain(turns.values()) {
+    // A prompt without usage must not mask native usage for the entire provider.
+    for row in tokens.values() {
         let p = member(row, "provider");
         if !js_str_eq(p, "unknown") {
             providers.add(p.clone());
         }
     }
-    let mut provider_list = providers.values;
+    let kept = |row: &&Value| providers.has(&row["provider"]);
+    let mut provider_list = providers.values.clone();
     sort_default(&mut provider_list);
 
     Ok(json!({
         "providers": provider_list,
-        "tokens": tokens.values().cloned().collect::<Vec<_>>(),
-        "turns": turns.values().cloned().collect::<Vec<_>>(),
-        "costs": costs.values().cloned().collect::<Vec<_>>(),
+        "tokens": tokens.values().filter(kept).cloned().collect::<Vec<_>>(),
+        "turns": turns.values().filter(kept).cloned().collect::<Vec<_>>(),
+        "costs": costs.values().filter(kept).cloned().collect::<Vec<_>>(),
         "projects": projects.values().cloned().collect::<Vec<_>>(),
     }))
 }

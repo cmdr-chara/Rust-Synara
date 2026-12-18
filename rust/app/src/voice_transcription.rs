@@ -159,12 +159,13 @@ fn transcribe(payload: &Value) -> Result<Value, WsErr> {
         )));
     }
     let audio = decode_voice_audio(payload)?;
-    let auth = crate::codex_usage::resolve_codex_auth()
+    let instance = payload["providerInstanceId"].as_str().unwrap_or("codex");
+    let auth = crate::codex_usage::account_auth(instance)
         .ok_or_else(|| err("Voice transcription requires a ChatGPT sign-in through Codex."))?;
     let (mut status, mut body) = post_transcription(&audio, &auth.access_token)?;
     if status == 401 || status == 403 {
         // One retry after re-resolving: the file may carry a newer rotation.
-        if let Some(fresh) = crate::codex_usage::resolve_codex_auth() {
+        if let Some(fresh) = crate::codex_usage::account_auth(instance) {
             if fresh.access_token != auth.access_token {
                 let retry = post_transcription(&audio, &fresh.access_token)?;
                 status = retry.0;
@@ -188,11 +189,11 @@ fn transcribe(payload: &Value) -> Result<Value, WsErr> {
     Ok(json!({ "text": text }))
 }
 
-fn prewarm() -> Result<Value, WsErr> {
+fn prewarm(payload: &Value) -> Result<Value, WsErr> {
     // Upstream warms the connection with a HEAD to the origin root; auth
     // resolution is the half that matters for first-use latency, and the
     // warm request itself is best-effort either way.
-    let _ = crate::codex_usage::resolve_codex_auth();
+    let _ = crate::codex_usage::account_auth(payload["providerInstanceId"].as_str().unwrap_or("codex"));
     let ua = user_agent();
     std::thread::spawn(move || {
         if let Ok(client) = reqwest::blocking::Client::builder()
@@ -212,7 +213,7 @@ fn prewarm() -> Result<Value, WsErr> {
 pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
     match tag {
         "server.transcribeVoice" => transcribe(payload),
-        "server.prewarmVoice" => prewarm(),
+        "server.prewarmVoice" => prewarm(payload),
         _ => Err(err("unhandled voice tag")),
     }
 }

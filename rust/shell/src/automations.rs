@@ -1,8 +1,7 @@
-use crate::accounts::provider_enabled;
 use crate::{Color, El, Kit, ShellState, col, display_font, el, motion, row, text, type_};
 
 fn open_automation_dialog(s: &mut ShellState) {
-    s.automation_dialog_open = true;
+    Form::open(s, None);
 }
 
 pub(super) fn list_section_surface(
@@ -258,7 +257,8 @@ fn automation_detail_group(key: &str, title: &str, rows: Vec<El>, k: &Kit) -> El
 }
 
 fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark: bool, k: &Kit) -> El {
-    let status_label = if a.enabled { "Active" } else { "Paused" };
+    let pending = a.definition["proposalState"] == "pending";
+    let status_label = if pending { "Proposed" } else if a.enabled { "Active" } else { "Paused" };
     let status_dot = if a.enabled { crate::theme::c("#10b981") } else { crate::theme::c("#f59e0b") };
     let status_value = row().key("automation-status-value")
         .items_center()
@@ -411,7 +411,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
             }
             let thread_id = r.thread_id.clone();
             if !thread_id.is_empty() {
-                row_el = row_el.on_press(move |s: &mut ShellState| {
+                row_el = row_el.role("button").label("Open run chat").on_press(move |s: &mut ShellState| {
                     let _ = s;
                     crate::commands::send(crate::commands::ShellCommand::OpenThread(thread_id.clone()));
                 });
@@ -454,6 +454,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                                 .child(
                                     rune::text_input(&s.automation_edit_name, rune::TextStyle::new(24.0, 400.0))
                                         .key("automation-edit-name")
+                                        .disabled(pending)
                                         .w(526.0)
                                         .color(k.c.text_base)
                                         .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
@@ -470,6 +471,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                                 .child(
                                     rune::text_input(&s.automation_edit_prompt, rune::TextStyle::new(15.0, 400.0))
                                         .key("automation-edit-prompt")
+                                        .disabled(pending)
                                         .w(526.0)
                                         .color(k.c.text_muted)
                                         .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
@@ -484,7 +486,22 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                                         })
                                 )
                                 .child(text("Run on this computer. Keep Synara running on that computer.".to_string()).font(type_::ui_sm()).color(k.c.text_muted))
-                                .child(el().key("automation-save-status-space").h(16.0)),
+                                .children(pending.then(|| {
+                                    row().key("proposal-actions").items_center().gap(6.)
+                                        .child(text("Automation proposal").font(type_::label_medium()).color(k.c.text_base))
+                                        .child(el().grow(1.))
+                                        .children([("Dismiss", "dismissed"), ("Accept", "accepted")].map(|(label, resolution)| {
+                                            let id = a.id.clone();
+                                            motion::text_button(format!("proposal-{resolution}"), label, label, k)
+                                                .disabled(s.resolving_proposal.is_some())
+                                                .on_press(move |s: &mut ShellState| {
+                                                    if s.resolving_proposal.is_none() {
+                                                        s.resolving_proposal = Some(id.clone());
+                                                        crate::commands::send(crate::commands::ShellCommand::ResolveProposal(id.clone(), resolution));
+                                                    }
+                                                })
+                                        }))
+                                })),
                         ),
                 ),
         )
@@ -500,7 +517,9 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                         .items_center()
                         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
                         .child(el().key("automation-actions-spacer").grow(1.0))
-                        .child(
+                        .children((!pending).then(|| motion::text_button("automation-configure".into(), "Edit automation", "Edit", k)
+                            .on_press(|s: &mut ShellState| Form::open(s, s.automation_selected.clone()))))
+                        .children((!pending).then(||
                             el().key("automation-pause-button")
                                 .role("button")
                                 .label(if a.enabled { "Pause" } else { "Resume" })
@@ -512,7 +531,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                                     let _ = s;
                                     crate::commands::send(crate::commands::ShellCommand::SetAutomationEnabled(automation_id.clone(), !automation_enabled));
                                 }),
-                        )
+                        ))
                         .child(
                             el().key("automation-delete-button")
                                 .role("button")
@@ -527,6 +546,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                         )
                         .child(
                             row().key("automation-run-now")
+                                .disabled(pending || a.definition["disabledReason"] == "failures")
                                 .role("button")
                                 .label("Run now")
                                 .px(10.0)
@@ -654,18 +674,20 @@ pub(super) fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
                                 .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
                         )
                         .child(el().key("automations-header-spacer").grow(1.0))
-                        .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0).color(k.c.text_muted)),
+                        .child(el().key("automations-search").role("button").label("Search threads")
+                            .size(20., 20.).center()
+                            .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0).color(k.c.text_muted))
+                            .on_press(crate::palette::open_sidebar_palette)),
                 )
                 .child(
                     row().key("automations-new")
                         .role("button")
+                        .label("New automation")
                         .gap(6.0)
                         .items_center()
                         .child(rune::icon(&rune_theme_opencode::icons::PLUS, 11.0).color(k.c.text_base))
                         .child(text("New automation".to_string()).font(type_::body()).color(k.c.text_base))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_dialog_open = true;
-                        }),
+                        .on_press(open_automation_dialog),
                 )
                 .child(el().key("automations-gap").h(6.0))
                 .child(automation_section("Active", active_rows, k))
@@ -686,839 +708,14 @@ pub(super) fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
         .into()
 }
 
-pub(super) fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
-    if !s.automation_dialog_open {
-        return el().key("automation-dialog-none").w(0.0).h(0.0).into();
-    }
-    let dark = s.ui_dark_theme();
-    let project_name = s.projects.iter()
-        .find(|p| p.id == s.automation_project_id)
-        .or_else(|| s.projects.first())
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| "Project".into());
-    let card = motion::dialog_pop_motion(
-        col().key("automation-dialog-card")
-            .w(768.0)
-            .radius(14.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base),
-    )
-        .child(
-            row().key("automation-dialog-head")
-                .w_full()
-                .px(20.0)
-                .pt(20.0)
-                .items_center()
-                .child(
-                    rune::text_input(&s.automation_name_input, rune::TextStyle::new(18.0, 500.0))
-                        .key("automation-name-input")
-                        .grow(1.0)
-                        .color(k.c.text_base)
-                        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
-                        .placeholder("Automation title", k.c.text_muted)
-                        .on_edit(|s: &mut ShellState| &mut s.automation_name_input)
-                )
-                .child(
-                    el().key("automation-dialog-info")
-                        .size(28.0, 28.0)
-                        .center()
-                        .child(rune::icon(&crate::central_icons::CI_CIRCLE_INFO, 16.0).color(k.c.text_muted)),
-                )
-                .child(
-                    el().key("automation-dialog-template")
-                        .role("button")
-                        .label("Use template")
-                        .px(10.0)
-                        .py(5.0)
-                        .radius(7.0)
-                        .border(1.0, k.c.border_base)
-                        .child(text("Use template".to_string()).font(type_::body()).color(k.c.text_base))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_template_menu_open = !s.automation_template_menu_open;
-                        }),
-                )
-                .child(
-                    el().key("automation-dialog-close")
-                        .role("button")
-                        .label("Close")
-                        .size(28.0, 28.0)
-                        .center()
-                        .radius(6.0)
-                        .child(rune::icon(&rune_theme_opencode::icons::CLOSE, 12.0).color(k.c.text_muted))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_dialog_open = false;
-                        }),
-                ),
-        )
-        .child(
-            col().key("automation-dialog-body")
-                .w_full()
-                .px(20.0)
-                .py(12.0)
-                .child(
-                    el().key("automation-prompt-area")
-                        .w_full()
-                        .h(240.0)
-                        .child(
-                            rune::text_input(&s.automation_prompt_input, type_::body())
-                                .key("automation-prompt-input")
-                                .w(728.0)
-                                .color(k.c.text_base)
-                                .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
-                                .placeholder("Add prompt e.g. look for crashes in $sentry", k.c.text_muted)
-                                .on_edit(|s: &mut ShellState| &mut s.automation_prompt_input)
-                        ),
-                ),
-        )
-        .child(if s.automation_schedule_kind == "cron" {
-            col().key("automation-cron-row")
-                .w_full()
-                .px(20.0)
-                .pb(8.0)
-                .gap(4.0)
-                .child(text("Cron expression".to_string()).font(type_::body()).color(k.c.text_muted))
-                .child(
-                    rune::text_input(&s.automation_cron_input, type_::body())
-                        .key("automation-cron-input")
-                        .w(300.0)
-                        .color(k.c.text_base)
-                        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
-                        .placeholder("0 9 * * *", k.c.text_muted)
-                        .on_edit(|s: &mut ShellState| &mut s.automation_cron_input)
-                )
-                .into()
-        } else if s.automation_schedule_kind == "once" {
-            col().key("automation-once-row")
-                .w_full()
-                .px(20.0)
-                .pb(8.0)
-                .gap(4.0)
-                .child(text("Run at".to_string()).font(type_::body()).color(k.c.text_muted))
-                .child(
-                    rune::text_input(&s.automation_once_input, type_::body())
-                        .key("automation-once-input")
-                        .w(300.0)
-                        .color(k.c.text_base)
-                        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
-                        .placeholder("YYYY-MM-DD HH:MM", k.c.text_muted)
-                        .on_edit(|s: &mut ShellState| &mut s.automation_once_input)
-                )
-                .into()
-        } else {
-            el().key("automation-cron-none").w(0.0).h(0.0).into()
-        })
-        .child(
-            col().key("automation-dialog-runon")
-                .w_full()
-                .px(20.0)
-                .pb(12.0)
-                .gap(2.0)
-                .child(
-                    row().key("automation-dialog-runon-row")
-                        .gap(6.0)
-                        .child(text("Run on".to_string()).font(type_::ui_sm()).color(k.c.text_muted))
-                        .child(text("This computer".to_string()).font(type_::ui_sm()).color(k.c.text_base)),
-                )
-                .child(text("This computer must stay awake with Synara running. Other computers can be closed.".to_string()).font(type_::ui_sm()).color(k.c.text_muted)),
-        )
-        .child(
-            row().key("automation-dialog-footer")
-                .w_full()
-                .px(16.0)
-                .pb(16.0)
-                .pt(4.0)
-                .items_center()
-                .gaps(6.0, 6.0)
-                .flex_wrap()
-                .child(
-                    row().key("automation-chip-worktree")
-                        .role("button")
-                        .label("Worktree mode")
-                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_WORKTREE, 12.0).color(k.c.text_muted))
-                        .child(text(s.automation_worktree_mode.clone()).font(type_::body()).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_worktree_menu_open = !s.automation_worktree_menu_open;
-                            s.automation_schedule_menu_open = false;
-                            s.automation_project_menu_open = false;
-                            s.automation_mode_menu_open = false;
-                            s.automation_runtime_menu_open = false;
-                            s.automation_iterations_menu_open = false;
-                        }),
-                )
-                .child(
-                    row().key("automation-chip-project")
-                        .role("button")
-                        .label("Project")
-                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0).color(k.c.text_muted))
-                        .child(text(project_name).font(type_::body()).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_project_menu_open = !s.automation_project_menu_open;
-                            s.automation_schedule_menu_open = false;
-                            s.automation_worktree_menu_open = false;
-                            s.automation_mode_menu_open = false;
-                            s.automation_runtime_menu_open = false;
-                            s.automation_iterations_menu_open = false;
-                        }),
-                )
-                .child({
-                    let kind_label = match s.automation_schedule_kind.as_str() {
-                        "manual" => "Manual",
-                        "once" => "Once",
-                        "hourly" => "Hourly",
-                        "daily" => "Daily",
-                        "weekdays" => "Weekdays",
-                        "weekly" => "Weekly",
-                        "custom" => "Custom",
-                        "cron" => "Cron",
-                        _ => "Hourly",
-                    };
-                    row().key("automation-chip-schedule")
-                        .role("button")
-                        .label("Schedule")
-                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(rune::icon(&crate::central_icons::CI_CLOCK, 12.0).color(k.c.text_muted))
-                        .child(text(kind_label.to_string()).font(type_::body()).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_schedule_menu_open = !s.automation_schedule_menu_open;
-                            s.automation_worktree_menu_open = false;
-                            s.automation_project_menu_open = false;
-                            s.automation_mode_menu_open = false;
-                            s.automation_runtime_menu_open = false;
-                            s.automation_iterations_menu_open = false;
-                        })
-                })
-                .child(if s.automation_schedule_kind == "weekly" {
-                    let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-                    let day_label = days[(s.automation_day_of_week.clamp(0, 6)) as usize];
-                    row().key("automation-chip-day")
-                        .role("button")
-                        .label("Day of week")
-                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(text(day_label.to_string()).font(type_::body()).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_day_menu_open = !s.automation_day_menu_open;
-                            s.automation_schedule_menu_open = false;
-                            s.automation_worktree_menu_open = false;
-                            s.automation_project_menu_open = false;
-                            s.automation_model_menu_open = false;
-                            s.automation_mode_menu_open = false;
-                            s.automation_runtime_menu_open = false;
-                            s.automation_iterations_menu_open = false;
-                            s.automation_interval_menu_open = false;
-                        })
-                        .into()
-                } else {
-                    el().key("automation-chip-day-none").w(0.0).h(0.0).into()
-                })
-                .child(if s.automation_schedule_kind == "custom" {
-                    let interval_label = if s.automation_interval % 3600 == 0 {
-                        format!("Every {}h", s.automation_interval / 3600)
-                    } else if s.automation_interval % 60 == 0 {
-                        format!("Every {}m", s.automation_interval / 60)
-                    } else {
-                        format!("Every {}s", s.automation_interval)
-                    };
-                    row().key("automation-chip-interval")
-                        .role("button")
-                        .label("Interval")
-                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(text(interval_label).font(type_::body()).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_interval_menu_open = !s.automation_interval_menu_open;
-                            s.automation_schedule_menu_open = false;
-                            s.automation_worktree_menu_open = false;
-                            s.automation_project_menu_open = false;
-                            s.automation_model_menu_open = false;
-                            s.automation_mode_menu_open = false;
-                            s.automation_runtime_menu_open = false;
-                            s.automation_iterations_menu_open = false;
-                            s.automation_day_menu_open = false;
-                        })
-                        .into()
-                } else {
-                    el().key("automation-chip-interval-none").w(0.0).h(0.0).into()
-                })
-                .child({
-                    let model_label = s.automation_model.rsplit('/').next().unwrap_or(&s.automation_model).to_string();
-                    row().key("automation-chip-model")
-                        .role("button")
-                        .label("Model")
-                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 12.0).color(k.c.text_muted))
-                        .child(text(model_label).font(type_::body()).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_model_menu_open = !s.automation_model_menu_open;
-                            s.automation_schedule_menu_open = false;
-                            s.automation_worktree_menu_open = false;
-                            s.automation_project_menu_open = false;
-                            s.automation_mode_menu_open = false;
-                            s.automation_runtime_menu_open = false;
-                            s.automation_iterations_menu_open = false;
-                        })
-                })
-                .child({
-                    let mode_label = match s.automation_mode.as_str() {
-                        "heartbeat" => "Heartbeat",
-                        "dedicated" => "Dedicated",
-                        _ => "Standalone",
-                    };
-                    row().key("automation-chip-mode")
-                        .role("button")
-                        .label(mode_label)
-                        .size(28.0, 28.0).center().radius(6.0)
-                        .child(rune::icon(&rune_theme_opencode::icons::CUBE, 14.0).color(k.c.text_muted))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_mode_menu_open = !s.automation_mode_menu_open;
-                            s.automation_schedule_menu_open = false;
-                            s.automation_worktree_menu_open = false;
-                            s.automation_project_menu_open = false;
-                            s.automation_runtime_menu_open = false;
-                            s.automation_iterations_menu_open = false;
-                        })
-                })
-                .child({
-                    let rt_label = if s.automation_runtime == "full-access" { "Full access" } else { "Approval required" };
-                    row().key("automation-chip-runtime")
-                        .role("button")
-                        .label(rt_label)
-                        .size(28.0, 28.0).center().radius(6.0)
-                        .child(rune::icon(if s.automation_runtime == "full-access" { &crate::central_icons::CI_SHIELD } else { &crate::central_icons::CI_BRAIN }, 14.0).color(k.c.text_muted))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_runtime_menu_open = !s.automation_runtime_menu_open;
-                            s.automation_schedule_menu_open = false;
-                            s.automation_worktree_menu_open = false;
-                            s.automation_project_menu_open = false;
-                            s.automation_mode_menu_open = false;
-                            s.automation_iterations_menu_open = false;
-                        })
-                })
-                .child(el().key("automation-dialog-footer-spacer").grow(1.0))
-                .child(
-                    el().key("automation-dialog-cancel")
-                        .role("button")
-                        .label("Cancel")
-                        .px(12.0)
-                        .py(5.0)
-                        .radius(7.0)
-                        .child(text("Cancel".to_string()).font(type_::body()).color(k.c.text_base))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_dialog_open = false;
-                        }),
-                )
-                .child(
-                    el().key("automation-dialog-create")
-                        .role("button")
-                        .label("Create")
-                        .px(12.0)
-                        .py(5.0)
-                        .radius(7.0)
-                        .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
-                        .child(text("Create".to_string()).font(type_::body()).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })))
-                        .on_press(|s: &mut ShellState| {
-                            let name = s.automation_name_input.text.clone();
-                            let prompt = s.automation_prompt_input.text.clone();
-                            let project = if s.automation_project_id.is_empty() {
-                                s.projects.first().map(|p| p.id.clone()).unwrap_or_default()
-                            } else {
-                                s.automation_project_id.clone()
-                            };
-                            if !name.trim().is_empty() && !project.is_empty() {
-                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt, s.automation_schedule_kind.clone(), s.automation_worktree_mode.clone(), s.automation_mode.clone(), s.automation_runtime.clone(), s.automation_iterations.clone(), s.automation_model.clone(), s.automation_day_of_week, s.automation_interval, s.automation_cron_input.text.clone(), s.automation_once_input.text.clone()));
-                            }
-                        }),
-                ),
-        );
-    // upstream modal: dim backdrop + centered card. the 1200x800 offsets are the
-    // reference layout; extra window space is split equally on both sides.
-    let x_shift = (win_w - 1200.0) * 0.5;
-    let y_shift = (win_h - 800.0) * 0.5;
-    let mut root = el().key("automation-dialog-overlay")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(crate::theme::c(if dark { "#00000066" } else { "#00000033" }))
-        .child(
-            el().key("automation-dialog-pos")
-                .pin(Some(216.0 + x_shift), Some(110.0 + y_shift), None, None)
-                .child(card),
-        );
-    if s.automation_schedule_menu_open {
-        let kinds: [(&str, &str); 8] = [
-            ("manual", "Manual"),
-            ("once", "Once"),
-            ("hourly", "Hourly"),
-            ("daily", "Daily"),
-            ("weekdays", "Weekdays"),
-            ("weekly", "Weekly"),
-            ("custom", "Custom"),
-            ("cron", "Cron"),
-        ];
-        let mut menu = col().key("automation-schedule-menu")
-            .w(160.0)
-            .py(4.0)
-            .radius(8.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base);
-        for (value, label) in kinds {
-            let selected = s.automation_schedule_kind == value;
-            let v = value.to_string();
-            menu = menu.child(
-                row().key(format!("automation-schedule-{value}"))
-                    .role("button")
-                    .label(label)
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .items_center()
-                    .child(
-                        el().key(format!("automation-schedule-label-{value}")).grow(1.0).child(
-                            text(label.to_string()).font(type_::body()).color(k.c.text_base),
-                        ),
-                    )
-                    .child(if selected {
-                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
-                    } else {
-                        el().key(format!("automation-schedule-no-{value}")).w(8.0).into()
-                    })
-                    .on_press(move |s: &mut ShellState| {
-                        s.automation_schedule_kind = v.clone();
-                        s.automation_schedule_menu_open = false;
-                    }),
-            );
-        }
-        // the schedule chip sits in the dialog footer; card is pinned at (216,110) and
-        // the footer row lands near y 690, so the menu opens just above it.
-        root = root.child(
-            el().key("automation-schedule-menu-pos")
-                .pin(Some(420.0 + x_shift), Some(266.0 + y_shift), None, None)
-                .child(menu),
-        );
-    }
-    if s.automation_worktree_menu_open {
-        let mut menu = col().key("automation-worktree-menu")
-            .w(160.0)
-            .py(4.0)
-            .radius(8.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base);
-        for value in ["auto", "worktree", "local"] {
-            let selected = s.automation_worktree_mode == value;
-            let v = value.to_string();
-            menu = menu.child(
-                row().key(format!("automation-worktree-{value}"))
-                    .role("button")
-                    .label(value)
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .items_center()
-                    .child(
-                        el().key(format!("automation-worktree-label-{value}")).grow(1.0).child(
-                            text(value.to_string()).font(type_::body()).color(k.c.text_base),
-                        ),
-                    )
-                    .child(if selected {
-                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
-                    } else {
-                        el().key(format!("automation-worktree-no-{value}")).w(8.0).into()
-                    })
-                    .on_press(move |s: &mut ShellState| {
-                        s.automation_worktree_mode = v.clone();
-                        s.automation_worktree_menu_open = false;
-                    }),
-            );
-        }
-        root = root.child(
-            el().key("automation-worktree-menu-pos")
-                .pin(Some(232.0 + x_shift), Some(392.0 + y_shift), None, None)
-                .child(menu),
-        );
-    }
-    if s.automation_project_menu_open {
-        let mut menu = col().key("automation-project-menu")
-            .w(220.0)
-            .py(4.0)
-            .radius(8.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base);
-        for proj in &s.projects {
-            let selected = s.automation_project_id == proj.id
-                || (s.automation_project_id.is_empty() && s.projects.first().map(|p| p.id.clone()) == Some(proj.id.clone()));
-            let pid = proj.id.clone();
-            let pname = proj.name.clone();
-            menu = menu.child(
-                row().key(format!("automation-project-{}", proj.id))
-                    .role("button")
-                    .label(&proj.name)
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .items_center()
-                    .child(
-                        el().key(format!("automation-project-label-{}", proj.id)).grow(1.0).child(
-                            text(pname).font(type_::body()).color(k.c.text_base),
-                        ),
-                    )
-                    .child(if selected {
-                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
-                    } else {
-                        el().key(format!("automation-project-no-{}", proj.id)).w(8.0).into()
-                    })
-                    .on_press(move |s: &mut ShellState| {
-                        s.automation_project_id = pid.clone();
-                        s.automation_project_menu_open = false;
-                    }),
-            );
-        }
-        root = root.child(
-            el().key("automation-project-menu-pos")
-                .pin(Some(310.0 + x_shift), Some(392.0 + y_shift), None, None)
-                .child(menu),
-        );
-    }
-    if s.automation_mode_menu_open {
-        let mut menu = col().key("automation-mode-menu")
-            .w(160.0)
-            .py(4.0)
-            .radius(8.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base);
-        for (value, label) in [("standalone", "Standalone"), ("dedicated", "Dedicated"), ("heartbeat", "Heartbeat")] {
-            let selected = s.automation_mode == value;
-            let v = value.to_string();
-            menu = menu.child(
-                row().key(format!("automation-mode-{value}"))
-                    .role("button")
-                    .label(label)
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .items_center()
-                    .child(
-                        el().key(format!("automation-mode-label-{value}")).grow(1.0).child(
-                            text(label.to_string()).font(type_::body()).color(k.c.text_base),
-                        ),
-                    )
-                    .child(if selected {
-                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
-                    } else {
-                        el().key(format!("automation-mode-no-{value}")).w(8.0).into()
-                    })
-                    .on_press(move |s: &mut ShellState| {
-                        s.automation_mode = v.clone();
-                        s.automation_mode_menu_open = false;
-                    }),
-            );
-        }
-        menu = menu
-            .child(el().key("automation-mode-menu-sep").w_full().h(1.0).my(3.0).fill(k.c.border_base))
-            .child(
-                text("Max iterations".to_string())
-                    .font(type_::mono_caption())
-                    .color(k.c.text_faint)
-                    .px(10.0)
-                    .py(3.0),
-            );
-        for (value, label) in [("", "Unlimited"), ("10", "10 runs"), ("25", "25 runs"), ("50", "50 runs"), ("100", "100 runs"), ("250", "250 runs")] {
-            let selected = s.automation_iterations == value;
-            let v = value.to_string();
-            let key = if value.is_empty() { "unlimited".to_string() } else { value.to_string() };
-            menu = menu.child(
-                row().key(format!("automation-iterations-{key}"))
-                    .role("button")
-                    .label(label)
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .items_center()
-                    .child(
-                        el().key(format!("automation-iterations-label-{key}")).grow(1.0).child(
-                            text(label.to_string()).font(type_::body()).color(k.c.text_base),
-                        ),
-                    )
-                    .child(if selected {
-                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
-                    } else {
-                        el().key(format!("automation-iterations-no-{key}")).w(8.0).into()
-                    })
-                    .on_press(move |s: &mut ShellState| {
-                        s.automation_iterations = v.clone();
-                        s.automation_mode_menu_open = false;
-                    }),
-            );
-        }
-        root = root.child(
-            el().key("automation-mode-menu-pos")
-                .pin(Some(520.0 + x_shift), Some(392.0 + y_shift), None, None)
-                .child(menu),
-        );
-    }
-    if s.automation_runtime_menu_open {
-        let mut menu = col().key("automation-runtime-menu")
-            .w(180.0)
-            .py(4.0)
-            .radius(8.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base);
-        for (value, label) in [("approval-required", "Approval required"), ("full-access", "Full access")] {
-            let selected = s.automation_runtime == value;
-            let v = value.to_string();
-            menu = menu.child(
-                row().key(format!("automation-runtime-{value}"))
-                    .role("button")
-                    .label(label)
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .items_center()
-                    .child(
-                        el().key(format!("automation-runtime-label-{value}")).grow(1.0).child(
-                            text(label.to_string()).font(type_::body()).color(k.c.text_base),
-                        ),
-                    )
-                    .child(if selected {
-                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
-                    } else {
-                        el().key(format!("automation-runtime-no-{value}")).w(8.0).into()
-                    })
-                    .on_press(move |s: &mut ShellState| {
-                        s.automation_runtime = v.clone();
-                        s.automation_runtime_menu_open = false;
-                    }),
-            );
-        }
-        root = root.child(
-            el().key("automation-runtime-menu-pos")
-                .pin(Some(610.0 + x_shift), Some(418.0 + y_shift), None, None)
-                .child(menu),
-        );
-    }
-    if s.automation_day_menu_open {
-        let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-        let mut menu = col().key("automation-day-menu")
-            .w(160.0)
-            .py(4.0)
-            .radius(8.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base);
-        for (i, day) in days.iter().enumerate() {
-            let selected = s.automation_day_of_week == i as i32;
-            let idx = i as i32;
-            menu = menu.child(
-                row().key(format!("automation-day-{i}"))
-                    .role("button")
-                    .label(day.to_string())
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .items_center()
-                    .child(
-                        el().key(format!("automation-day-label-{i}")).grow(1.0).child(
-                            text(day.to_string()).font(type_::body()).color(k.c.text_base),
-                        ),
-                    )
-                    .child(if selected {
-                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
-                    } else {
-                        el().key(format!("automation-day-no-{i}")).w(8.0).into()
-                    })
-                    .on_press(move |s: &mut ShellState| {
-                        s.automation_day_of_week = idx;
-                        s.automation_day_menu_open = false;
-                    }),
-            );
-        }
-        root = root.child(
-            el().key("automation-day-menu-pos")
-                .pin(Some(500.0 + x_shift), Some(290.0 + y_shift), None, None)
-                .child(menu),
-        );
-    }
-    if s.automation_interval_menu_open {
-        let presets: [(i64, &str); 6] = [
-            (300, "Every 5m"),
-            (900, "Every 15m"),
-            (1800, "Every 30m"),
-            (3600, "Every 1h"),
-            (7200, "Every 2h"),
-            (21600, "Every 6h"),
-        ];
-        let mut menu = col().key("automation-interval-menu")
-            .w(160.0)
-            .py(4.0)
-            .radius(8.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base);
-        for (seconds, label) in presets {
-            let selected = s.automation_interval == seconds;
-            menu = menu.child(
-                row().key(format!("automation-interval-{seconds}"))
-                    .role("button")
-                    .label(label)
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .items_center()
-                    .child(
-                        el().key(format!("automation-interval-label-{seconds}")).grow(1.0).child(
-                            text(label.to_string()).font(type_::body()).color(k.c.text_base),
-                        ),
-                    )
-                    .child(if selected {
-                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
-                    } else {
-                        el().key(format!("automation-interval-no-{seconds}")).w(8.0).into()
-                    })
-                    .on_press(move |s: &mut ShellState| {
-                        s.automation_interval = seconds;
-                        s.automation_interval_menu_open = false;
-                    }),
-            );
-        }
-        root = root.child(
-            el().key("automation-interval-menu-pos")
-                .pin(Some(520.0 + x_shift), Some(300.0 + y_shift), None, None)
-                .child(menu),
-        );
-    }
-    if s.automation_template_menu_open {
-        // verbatim upstream AUTOMATION_TEMPLATES (en locale).
-        let templates: [(&str, &str, &str); 3] = [
-            ("triage", "Triage new crashes", "Triage crashes"),
-            ("deps", "Update dependencies", "Update dependencies"),
-            ("standup", "Daily standup summary", "Daily summary"),
-        ];
-        let prompts: [(&str, &str); 3] = [
-            ("triage", "Look for new crashes in $sentry and open a fix PR for the most impactful one."),
-            ("deps", "Check for outdated dependencies, bump the safe minor and patch versions, then run the tests."),
-            ("standup", "Summarize what changed on the main branch in the last 24 hours as a short standup update."),
-        ];
-        let mut menu = col().key("automation-template-menu")
-            .w(240.0)
-            .py(4.0)
-            .radius(8.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base);
-        for (key, label, name) in templates {
-            let prompt = prompts.iter().find(|(k2, _)| *k2 == key).map(|(_, p)| p.to_string()).unwrap_or_default();
-            let name_owned = name.to_string();
-            menu = menu.child(
-                row().key(format!("automation-template-{key}"))
-                    .role("button")
-                    .label(label)
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .child(text(label.to_string()).font(type_::body()).color(k.c.text_base))
-                    .on_press(move |s: &mut ShellState| {
-                        s.automation_name_input = rune::TextEdit::new(&name_owned);
-                        s.automation_prompt_input = rune::TextEdit::new(&prompt);
-                        s.automation_template_menu_open = false;
-                    }),
-            );
-        }
-        // the Use template button sits in the dialog header at the right; menu opens below it.
-        root = root.child(
-            el().key("automation-template-menu-pos")
-                .pin(Some(730.0 + x_shift), Some(190.0 + y_shift), None, None)
-                .child(menu),
-        );
-    }
-    if s.automation_model_menu_open {
-        let mut menu = col().key("automation-model-menu")
-            .w(240.0)
-            .py(4.0)
-            .radius(8.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base);
-        for m in s
-            .models
-            .iter()
-            .filter(|model| provider_enabled(s, &model.provider))
-            .take(12)
-        {
-            let selected = s.automation_model == m.slug;
-            let slug = m.slug.clone();
-            let label = if m.name.is_empty() { m.slug.clone() } else { m.name.clone() };
-            menu = menu.child(
-                row().key(format!("automation-model-{}", m.slug.replace('/', "-")))
-                    .role("button")
-                    .label(&label)
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .items_center()
-                    .child(
-                        el().key(format!("automation-model-label-{}", m.slug.replace('/', "-"))).grow(1.0).child(
-                            text(label.clone()).font(type_::body()).color(k.c.text_base),
-                        ),
-                    )
-                    .child(if selected {
-                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
-                    } else {
-                        el().key(format!("automation-model-no-{}", m.slug.replace('/', "-"))).w(8.0).into()
-                    })
-                    .on_press(move |s: &mut ShellState| {
-                        s.automation_model = slug.clone();
-                        s.automation_model_menu_open = false;
-                    }),
-            );
-        }
-        root = root.child(
-            el().key("automation-model-menu-pos")
-                .pin(Some(460.0 + x_shift), Some(170.0 + y_shift), None, None)
-                .child(menu),
-        );
-    }
-    if s.automation_iterations_menu_open {
-        let mut menu = col().key("automation-iterations-menu")
-            .w(160.0)
-            .py(4.0)
-            .radius(8.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base);
-        for (value, label) in [("", "Unlimited"), ("10", "10 runs"), ("25", "25 runs"), ("50", "50 runs"), ("100", "100 runs"), ("250", "250 runs")] {
-            let selected = s.automation_iterations == value;
-            let v = value.to_string();
-            let key = if value.is_empty() { "unlimited".to_string() } else { value.to_string() };
-            menu = menu.child(
-                row().key(format!("automation-iterations-{key}"))
-                    .role("button")
-                    .label(label)
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .items_center()
-                    .child(
-                        el().key(format!("automation-iterations-label-{key}")).grow(1.0).child(
-                            text(label.to_string()).font(type_::body()).color(k.c.text_base),
-                        ),
-                    )
-                    .child(if selected {
-                        text("✓".to_string()).font(type_::body()).color(k.c.text_accent).into()
-                    } else {
-                        el().key(format!("automation-iterations-no-{key}")).w(8.0).into()
-                    })
-                    .on_press(move |s: &mut ShellState| {
-                        s.automation_iterations = v.clone();
-                        s.automation_iterations_menu_open = false;
-                    }),
-            );
-        }
-        root = root.child(
-            el().key("automation-iterations-menu-pos")
-                .pin(Some(760.0 + x_shift), Some(314.0 + y_shift), None, None)
-                .child(menu),
-        );
-    }
-    root.into()
-}
+mod schedule;
+mod cadence;
+mod intent;
+mod markers;
+pub(crate) mod setup;
+mod form;
+pub(crate) use form::Form;
+pub(crate) use form::dialog::automation_dialog_overlay;
 
 pub(super) fn automation_delete_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
     let Some(id) = &s.automation_delete_confirm else {

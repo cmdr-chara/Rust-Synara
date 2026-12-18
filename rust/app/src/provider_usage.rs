@@ -199,7 +199,8 @@ fn with_live_codex(mut snapshot: Value) -> Value {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    match crate::codex_usage::fetch_live_codex_usage_cached(now_ms) {
+    let id = snapshot["instanceId"].as_str().unwrap_or("codex");
+    match crate::codex_usage::fetch_live_codex_usage_cached(id, now_ms) {
         Ok(live) => {
             snapshot["limits"] = live.get("limits").cloned().unwrap_or(json!([]));
             snapshot["usageLines"] = live.get("usageLines").cloned().unwrap_or(json!([]));
@@ -248,24 +249,19 @@ fn all_snapshots() -> Vec<Value> {
                 if record_key(provider, instance) != key {
                     continue;
                 }
-                let mut snap = snapshot_from(provider, &record);
-                if provider == "codex" && instance == provider {
-                    snap = with_live_codex(snap);
-                }
-                out.push(snap);
+                out.push(snapshot_from(provider, &record));
             }
         }
     }
-    if !out
-        .iter()
-        .any(|snap| snap["provider"] == "codex" && snap["instanceId"] == "codex")
-    {
-        out.push(with_live_codex(json!({
-            "provider": "codex",
-            "instanceId": "codex",
-            "limits": [],
-            "usageLines": [],
-        })));
+    for account in crate::provider_instances::derive_instances(&crate::server_settings::current()) {
+        if account.driver != "codex" || !account.enabled {
+            continue;
+        }
+        let id = account.instance_id;
+        let base = out.iter().position(|v| v["provider"] == "codex" && v["instanceId"] == id)
+            .map(|index| out.swap_remove(index))
+            .unwrap_or_else(|| json!({"provider":"codex","instanceId":id,"limits":[],"usageLines":[]}));
+        out.push(with_live_codex(base));
     }
     out.sort_by(|a, b| {
         a["provider"].as_str().cmp(&b["provider"].as_str())
@@ -312,13 +308,13 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .filter(|r| r["provider"].as_str().unwrap_or(provider) == provider
                     && r["instanceId"].as_str().unwrap_or(provider) == instance)
                 .map(|record| snapshot_from(provider, &record));
-            if provider == "codex" && instance == provider {
+            if provider == "codex" {
                 // Live-first like upstream: passive evidence is the fallback,
                 // not a precondition.
                 let base = base.unwrap_or_else(|| {
                     json!({
                         "provider": "codex",
-                        "instanceId": "codex",
+                        "instanceId": instance,
                         "limits": [],
                         "usageLines": [],
                     })

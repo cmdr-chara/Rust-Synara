@@ -1,3 +1,10 @@
+pub(crate) mod analytics;
+pub(crate) mod connectors;
+pub(crate) mod integrations;
+pub(crate) mod recovery;
+pub(crate) mod worktrees;
+pub(crate) mod releases;
+pub(crate) mod account_editor;
 mod profile;
 use crate::workspace_sidebar::usage;
 pub(crate) mod skills;
@@ -12,7 +19,7 @@ use crate::claude_settings::{
     claude_cache_resume_setting_row, claude_home_path_setting_row,
 };
 use crate::{
-    Color, El, Kit, ShellState, TextEdit, col, el, motion, platform_shortcut_label, row, state,
+    Color, El, Kit, ShellState, TextEdit, col, el, motion, row, state,
     text, type_,
 };
 use crate::plugin_library::{
@@ -155,12 +162,20 @@ pub(super) fn settings_search_entries() -> &'static [SettingsSearchEntry] {
         settings_entry!("usage", "Usage", "Sidebar usage rings", "sidebar weekly 5h quota usage", "Show both limits as two rings, or a single ring for one of them."),
         settings_entry!("usage", "Usage", "Rate limit warnings", "provider close to rate limit warning", "Warn when a provider reports that you are close to a rate limit."),
         settings_entry!("computer", "Computer use", "Live preview", "desktop control computer preview agent acts", "Show the live preview the first time an agent acts on the desktop."),
+        settings_entry!("integrations", "External agents", "Connect a coding agent", "external MCP setup pairing permissions shared local checkout", "Create a connection for a coding agent."),
+        settings_entry!("integrations", "External agents", "Connected agents", "external MCP revoke connections", "Review project access and expiry."),
+        settings_entry!("appsnap", "AppSnap", "Enable AppSnap", "appsnap screen recording input monitoring permissions", "Capture the active window and attach it to the composer."),
+        settings_entry!("appsnap", "AppSnap", "Shortcut", "appsnap capture shortcut option", "Choose a two-key shortcut."),
         settings_entry!("appsnap", "AppSnap", "Capture sound", "shutter sound appsnap capture", "Play a sound when an AppSnap is captured."),
+        settings_entry!("worktrees", "Worktrees", "Fetch before creating worktrees", "latest upstream remote base branch", "Start new worktrees from the latest remote commit of their base branch."),
         settings_entry!("worktrees", "Worktrees", "Delete worktree on archive", "archive undo clean worktree delete task stopped", "Remove a clean worktree only if the task has stopped."),
-        settings_entry!("worktrees", "Worktrees", "Use the shared local checkout", "share dependencies build outputs worktrees project", "Share dependencies and build outputs across worktrees of the same project."),
         settings_entry!("archive", "Archive", "Archive completed threads", "automatically archive threads completed idle week", "Automatically archive threads when their task completes and they have been idle for a week."),
         settings_entry!("privacy", "Privacy", "Share error reports", "anonymous crash error reports diagnostics", "Send anonymized crash and error reports to help fix bugs."),
         settings_entry!("privacy", "Privacy", "Share usage statistics", "anonymous product usage statistics analytics", "Send anonymized product usage statistics."),
+        settings_entry!("about", "About", "Version", "app build", "Current application version."),
+        settings_entry!("about", "About", "Release history", "changelog updates what's new", "A running log of every update, newest first."),
+        settings_entry!("advanced", "Advanced", "Ask before quitting", "running chats exit close preferences", "Show the quit question while chats are running. When this is off, quitting never asks."),
+        settings_entry!("advanced", "Advanced", "Recovery tools", "repair local state recover rebuild project indexes snapshots", "Rebuild local project indexes without clearing existing chats when the local state gets out of sync."),
     ]
 }
 
@@ -205,16 +220,26 @@ pub(super) fn ranked_settings_search_entries(query: &str) -> Vec<&'static Settin
 }
 
 pub(super) fn select_settings_section(s: &mut ShellState, section: &str) {
+    s.recovery.expanded = false;
     s.general.git_model_open = false;
     s.settings_section = section.to_string();
     s.settings_search_input = rune::TextEdit::default();
+    #[cfg(target_os = "macos")]
+    if matches!(section, "appsnap" | "computer") {
+        crate::appsnap::check(s, crate::appsnap::Check::Refresh);
+    }
     if section == "profile" {
         profile::refresh(s);
+    } else if section == "worktrees" {
+        worktrees::refresh(s);
+    } else if section == "connectors" {
+        connectors::refresh(s);
     } else if section == "skills" {
         skills::refresh(s);
     } else if section == "alto" {
         crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
     } else if s.settings_section == "usage" {
+        s.analytics.active = false;
         usage::refresh(s);
     }
 }
@@ -1326,6 +1351,11 @@ fn set_effort_display_row(k: &Kit, toggles: &std::collections::HashMap<String, b
 
 fn set_tog(key: &'static str, label: &str, caption: &str, k: &Kit, toggles: &std::collections::HashMap<String, bool>) -> El {
     let on = toggles.get(key).copied().unwrap_or(false);
+    let reset: Option<fn(&mut ShellState)> = match (key, on) {
+        ("wt-fetch", false) => Some(|s| toggle_setting_key(s, "wt-fetch")),
+        ("wt-delete-on-archive", true) => Some(|s| toggle_setting_key(s, "wt-delete-on-archive")),
+        _ => None,
+    };
     col().key(setting_row_anchor_id(label))
         .w_full()
         .py(6.0)
@@ -1335,7 +1365,11 @@ fn set_tog(key: &'static str, label: &str, caption: &str, k: &Kit, toggles: &std
                 .w_full()
                 .items_center()
                 .child(el().key(format!("st-{key}-l")).grow(1.0).child(
-                    text(label.to_string()).font(type_::body()).color(k.c.text_base),
+                    if key.starts_with("wt-") {
+                        setting_title(label, reset, k)
+                    } else {
+                        text(label.to_string()).font(type_::body()).color(k.c.text_base).into()
+                    },
                 ))
                 .child(
                     rune_kit::Switch::new(on).label(label).hide_label()
@@ -1811,7 +1845,11 @@ fn select_row(label: &str, caption: &str, control: &str, menu: Option<Menu>, dir
         .into()
 }
 
-fn set_row_action(label: &str, caption: &str, control: &str, k: &Kit, action: fn(&mut ShellState)) -> El {
+fn set_row_action(label: &str, caption: &str, control: &str, k: &Kit, action: impl Fn(&mut ShellState) + 'static) -> El {
+    action_row(label, caption, control, k, false, action)
+}
+
+fn action_row(label: &str, caption: &str, control: &str, k: &Kit, disabled: bool, action: impl Fn(&mut ShellState) + 'static) -> El {
     row().key(setting_row_anchor_id(label))
         .w_full()
         .gap(10.0)
@@ -1828,6 +1866,8 @@ fn set_row_action(label: &str, caption: &str, control: &str, k: &Kit, action: fn
             row().key(format!("src-{label}-c"))
                 .role("button")
                 .label(control)
+                .disabled(disabled)
+                .opacity(if disabled { 0.5 } else { 1.0 })
                 .h(32.0)
                 .px(12.0)
                 .radius(8.0)
@@ -1848,12 +1888,24 @@ enum Segment {
     SidechatExpiry,
     VoiceEnter,
     UsageWindow,
+    Metric,
+    Period,
+    Scope,
 }
 
 impl Segment {
     fn select(self, s: &mut ShellState, index: usize) {
         match self {
             Self::Power => general::set_power(index),
+            Self::Metric => s.analytics.cost = Some(index == 0),
+            Self::Period => {
+                s.analytics.range = index;
+                analytics::refresh(s);
+            }
+            Self::Scope => {
+                s.analytics.device = index == 1;
+                analytics::refresh(s);
+            }
             Self::VoiceEnter => {
                 s.general.voice_enter = if index == 1 { "send" } else { "stop" };
                 save_appearance_settings(s);
@@ -1964,6 +2016,11 @@ fn conn_item(idx: usize, name: &str, desc: &str, k: &Kit) -> El {
             .into(),
     };
     row().key(format!("conn-item-{idx}"))
+        .role("button")
+        .label(format!("Connect {name}"))
+        .focusable(true)
+        .press_on_return()
+        .on_press(move |s: &mut ShellState| connectors::choose(s, idx))
         .w(338.0)
         .py(7.0)
         .px(6.0)
@@ -2002,40 +2059,30 @@ fn conn_item(idx: usize, name: &str, desc: &str, k: &Kit) -> El {
         .into()
 }
 
-fn connectors_grid(k: &Kit) -> El {
-    // verbatim upstream catalog (packages/shared/src/mcpConnectors.ts)
-    let catalog: [(&str, &str); 18] = [
-        ("Supabase", "Query Postgres, manage projects, and deploy Edge Functions."),
-        ("Vercel", "Manage projects and deployments, and read deployment logs."),
-        ("WorkOS", "Manage users, organizations, SSO, and AuthKit in your dashboard."),
-        ("Convex", "Start Convex apps and get setup and scaling guidance."),
-        ("Cloudflare", "Build with Workers, KV, R2, and D1 on your account."),
-        ("Slack", "Search, read, and post in your workspace. Needs your own Slack app."),
-        ("Linear", "Find, create, and update issues, projects, and comments."),
-        ("Notion", "Search, read, and edit pages and databases."),
-        ("Sentry", "Investigate errors, issues, and releases."),
-        ("Stripe", "Work with customers, payments, and Stripe docs."),
-        ("Neon", "Manage serverless Postgres projects and branches."),
-        ("Atlassian", "Work with Jira issues and Confluence pages."),
-        ("Todoist", "Find, add, and complete tasks and projects."),
-        ("PostHog", "Query product analytics, feature flags, and errors."),
-        ("Netlify", "Create, deploy, and manage Netlify sites."),
-        ("Railway", "Deploy and manage Railway projects and services."),
-        ("Prisma", "Manage Prisma Postgres databases and backups."),
-        ("Hugging Face", "Search models, datasets, Spaces, and papers."),
-    ];
-    let mut grid = col().key("conn-grid").gap(2.0);
-    let mut i = 0;
-    while i < catalog.len() {
-        let mut r = row().key(format!("conn-row-{i}")).gap(8.0);
-        r = r.child(conn_item(i, catalog[i].0, catalog[i].1, k));
-        if i + 1 < catalog.len() {
-            r = r.child(conn_item(i + 1, catalog[i + 1].0, catalog[i + 1].1, k));
+
+fn permission_rows(s: &ShellState, k: &Kit) -> Vec<El> {
+    #[cfg(target_os = "macos")]
+    if s.island.supported() {
+        use crate::appsnap::{self, Check};
+        let mut permissions = Vec::new();
+        for (key, title, grant) in [
+            ("screenRecording", "Screen Recording", "Grant Screen Recording"),
+            ("inputMonitoring", "Input Monitoring", "Grant Input Monitoring"),
+            ("accessibility", "Accessibility", "Grant Accessibility"),
+        ] {
+            if key == "accessibility" && s.settings_section != "computer" { continue; }
+            let status = s.appsnap.permission(key);
+            permissions.push(if status == "Permission required" {
+                set_row_action(title, status, grant, k, move |s| appsnap::check(s, Check::Grant(key)))
+            } else {
+                settings_row(title, status, k)
+            });
         }
-        grid = grid.child(r);
-        i += 2;
+        permissions.push(set_row_action("Recheck permissions", "", "Recheck", k, |s| appsnap::check(s, Check::Refresh)));
+        return permissions;
     }
-    grid.into()
+    let _ = s;
+    vec![settings_caption("Desktop permissions require the Synara desktop app on macOS.", k)]
 }
 
 fn settings_body(s: &ShellState, k: &Kit) -> El {
@@ -3084,22 +3131,10 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                 .child(set_card("sb-kb-file", k, density_scale, vec![keybindings_file_row(s, k)]))
                 .into()
         }
+        "usage" if s.analytics.active => analytics::panel(s, k, density_scale),
         "usage" => col().key("sb-usage")
             .gap(4.0)
-            .child(
-                row().key("usage-tabs")
-                    .gap(14.0)
-                    .pb(6.0)
-                    .child(
-                        col().key("usage-tab-overview")
-                            .gap(3.0)
-                            .child(text("Overview".to_string()).font(type_::body()).color(k.c.text_base))
-                            .child(el().key("usage-tab-ov-line").h(2.0).w(44.0).fill(crate::theme::c(if s_dark_theme { "#f5f5f5" } else { "#0e0e0e" }))),
-                    )
-                    .child(
-                        text("Analytics".to_string()).font(type_::body()).color(k.c.text_faint),
-                    ),
-            )
+            .child(analytics::tabs(s,k))
             .child(set_subhead("Sidebar · up to 4 accounts", k))
             .child(set_card("sb-usage-providers", k, density_scale, usage::available(s)
                 .map(|account| usage_account(s, account, k))
@@ -3275,18 +3310,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                 .into()
         }
 
-"connectors" => col().key("sb-connectors")
-            .gap(4.0)
-            .child(set_subhead("Connectors", k))
-            .child(set_card("sb-conn-main", k, density_scale, vec![
-                settings_row("Search connectors", "", k),
-                settings_row("Add custom", "Add", k),
-                settings_caption("Agents in new chats can use the services you connect here. Popular connectors are suggested below; use Add custom for any MCP server URL.", k),
-            ]))
-            .child(set_subhead("Popular connectors", k))
-            .child(connectors_grid(k))
-            .child(settings_caption("No connectors match? Use Add custom to connect any MCP server.", k))
-            .into(),
+        "connectors" => connectors::panel(s, k),
         "devices" => col().key("sb-devices")
             .gap(4.0)
             .child(set_subhead("Connections", k))
@@ -3331,45 +3355,36 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                     settings_caption("The agent shares your Mac desktop and works in the background. Every computer action the agent takes is logged with a screenshot.", k),
                 ]))
                 .child(set_subhead("Desktop abilities", k))
-                .child(set_card("sb-computer-abilities", k, density_scale, vec![
-                    settings_row("Screen capture", "Checking\u{2026}", k),
-                    settings_row("Accessibility", "Checking\u{2026}", k),
-                    settings_caption("The agent can act on the desktop but cannot see it until screen capture is allowed in System Settings.", k),
-                ]))
+                .child(set_card("sb-computer-abilities", k, density_scale, permission_rows(s, k)))
                 .into()
         },
-        "integrations" => col().key("sb-integrations")
-            .gap(4.0)
-            .child(set_subhead("Connect a coding agent", k))
-            .child(set_card("sb-int-main", k, density_scale, vec![
-                settings_row("Access all of Synara", "", k),
-                settings_caption("The agent can discover and work in every project, including creating and following Synara tasks.", k),
-                settings_row("1. Give your agent this prompt", "Copy", k),
-                settings_caption("Copy the prompt and paste it into the agent you want to connect.", k),
-                settings_row("2. Try it", "", k),
-                settings_caption("Open a new chat in the agent you just connected and send it a task.", k),
-                settings_row("Create connection", "Create", k),
-                settings_caption("The connection lasts 30 days and can be revoked at any time.", k),
-            ]))
-            .child(set_subhead("Connected agents", k))
-            .child(set_card("sb-int-agents", k, density_scale, vec![
-                settings_row("No connected agents", "", k),
-                settings_caption("Agents you connect appear here with their connection status and expiry.", k),
-            ]))
-            .into(),
-        "appsnap" => col().key("sb-appsnap")
-            .gap(4.0)
-            .child(set_subhead("AppSnap", k))
-            .child(set_card("sb-appsnap-main", k, density_scale, vec![
-                set_tog("appsnap-sound", "Capture sound", "Play a sound when an AppSnap is captured.", k, toggles),
-                settings_row("Capture shortcut", platform_shortcut_label("\u{21e7}\u{2318}S", "Ctrl+Shift+S"), k),
-                settings_row("Screen recording", "Permission granted", k),
-                settings_row("Input Monitoring", "Grant", k),
-                settings_caption("Lets Synara notice the double-Option chord while another app owns the keyboard. Use Grant next to a permission to walk through setup.", k),
-                settings_row("Recheck permissions", "Recheck", k),
-                settings_caption("AppSnap captures a window and attaches it to the composer so the agent can see it.", k),
-            ]))
-            .into(),
+        "integrations" => integrations::panel(s, k, density_scale),
+        #[cfg(target_os = "macos")]
+        "appsnap" if s.island.supported() => {
+            use crate::appsnap;
+            let mut capture = vec![
+                set_tog("appsnap-enabled", "Enable AppSnap", s.appsnap.status(), k, toggles),
+                set_row_action("Shortcut", &s.appsnap.label(), if s.appsnap.recording { "Press two keys…" } else { "Change shortcut" }, k, |s| {
+                    s.appsnap.recording = !s.appsnap.recording;
+                    s.appsnap.error.clear();
+                }),
+            ];
+            if s.appsnap.shortcut.is_some() {
+                capture.push(set_row_action("Default shortcut", "⌥ left + ⌥ right", "Reset shortcut", k, appsnap::default_shortcut));
+            }
+            capture.push(settings_row("Destination", "Automatic", k));
+            capture.push(set_tog("appsnap-sound", "Capture sound", "Play a short shutter cue when a window is captured.", k, toggles));
+            capture.push(set_row_action("Preview sound", "", "Preview", k, |_| appsnap::play()));
+            let permissions = permission_rows(s, k);
+            col().key("sb-appsnap").gap(4.)
+                .child(settings_caption("Press your two-key shortcut while another app is active to attach its window to your most recent chat.", k))
+                .child(set_subhead("Capture", k))
+                .child(set_card("sb-appsnap-main", k, density_scale, capture))
+                .child(set_subhead("Permissions", k))
+                .child(set_card("sb-appsnap-permissions", k, density_scale, permissions))
+                .into()
+        }
+        "appsnap" => settings_caption("AppSnap requires the Synara desktop app on macOS.", k),
         "archive" => col().key("sb-archive-unreachable").into(),
         "synbot" => crate::mates::settings(s, k),
         "profile" => profile::body(s, k, density_scale),
@@ -3447,39 +3462,33 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
             .into(),
         "advanced" => col().key("sb-advanced")
             .gap(4.0)
+            .child(set_subhead("Preferences", k))
+            .child(set_card("sb-adv-preferences", k, density_scale, vec![
+                set_tog("quit-ask", "Ask before quitting", "Show the quit question while chats are running. When this is off, quitting never asks.", k, toggles),
+            ]))
             .child(set_subhead("Developer tools", k))
-            .child(set_card("sb-adv-dev", k, density_scale, vec![
-                settings_row("Keybindings file", "Open", k),
-                settings_caption("Open the persisted keybindings.json file to edit advanced bindings directly. Opens in your preferred editor.", k),
-                settings_row("Version", "View release history", k),
-                settings_caption("A running log of every update, newest first.", k),
-            ]))
-            .child(set_subhead("Recovery tools", k))
-            .child(set_card("sb-adv-recovery", k, density_scale, vec![
-                settings_row("Repair local state", "Repair", k),
-                settings_caption("Rebuild local project indexes without clearing existing chats when the local state looks inconsistent.", k),
-                settings_row("Restore defaults", "Restore", k),
-            ]))
-            .child(set_subhead("Session", k))
-            .child(set_card("sb-adv-session", k, density_scale, vec![
-                settings_row("Sign out", "Sign out", k),
-                settings_caption("Revoke this browser session and close every live Synara connection it owns.", k),
-            ]))
+            .child(recovery::panel(s, k, density_scale))
             .into(),
         "worktrees" => col().key("sb-worktrees")
             .gap(4.0)
-            .child(set_subhead("Conversations", k))
+            .child(set_subhead("Defaults", k))
             .child(set_card("sb-wt-conv", k, density_scale, vec![
+                set_tog("wt-fetch", "Fetch before creating worktrees", "Start new worktrees from the latest remote commit of their base branch. Your local branch doesn't move. When off, they start from the local branch as it is.", k, toggles),
                 set_tog("wt-delete-on-archive", "Delete worktree on archive", "After Archive's Undo period, remove a clean worktree only if the task has stopped and no other task uses it. Its branch remains available for recovery.", k, toggles),
-                set_tog("wt-shared-checkout", "Use the shared local checkout", "Share dependencies and build outputs across worktrees of the same project instead of copying them into each one.", k, toggles),
-                settings_row("Shared credential directory", "Optional", k),
-                settings_caption("No app-managed worktrees found yet.", k),
             ]))
+            .child(worktrees::panel(s, k, density_scale))
             .into(),
         "about" => col().key("sb-about")
             .gap(4.0)
-            .child(settings_row("Version", "0.1.0", k))
-            .child(settings_row("Channel", "Stable", k))
+            .child(set_subhead("About", k))
+            .child(set_card("sb-about-versions", k, density_scale, vec![
+                row().key(setting_row_anchor_id("Version")).w_full().items_center()
+                    .child(col().grow(1.).gap(2.)
+                        .child(setting_title("Version", None, k))
+                        .child(settings_caption("Current application version.", k)))
+                    .child(text(crate::desktop_identity::version()).font(type_::mono_caption()).color(k.c.text_muted)).into(),
+                set_row_action("Release history", "A running log of every update, newest first. Same notes the post-update dialog shows, kept here so you can revisit them any time.", "View release history", k, releases::open_history),
+            ]))
             .into(),
         _ => col().key(format!("sb-{section}"))
             .child(

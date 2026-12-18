@@ -73,6 +73,16 @@ fn thread_token(thread_id: &str) -> String {
     encoded_token(thread_id)
 }
 
+/// Capture and restore must resolve the same repository, including linked worktrees.
+pub(crate) fn workspace(conn: &Connection, thread: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT COALESCE(NULLIF(t.worktree_path,''), NULLIF(t.associated_worktree_path,''), p.workspace_root)
+         FROM projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
+         WHERE t.thread_id=?1 AND t.deleted_at IS NULL",
+        params![thread], |r| r.get::<_, String>(0),
+    ).ok().filter(|path| !path.trim().is_empty())
+}
+
 pub(crate) fn ref_for_turn(thread_id: &str, turn_count: i64) -> String {
     format!(
         "{REFS_PREFIX}/{}/turn/{turn_count}",
@@ -963,6 +973,10 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
     if let Some(existing) = ref_commit(cwd, reference) {
         return Ok(Some(existing));
     }
+    capture_fresh(cwd, reference)
+}
+
+fn capture_fresh(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
     if !is_git_repo(cwd) {
         return Ok(None);
     }
@@ -1977,7 +1991,9 @@ fn capture_turn_checkpoint_with_conn(
         max_other + 1
     };
     let reference = ref_for_turn(thread_id, turn_count);
-    let commit = capture(root, &reference)?;
+    // A turn number can be reused after rollback. The projection check
+    // above protects completed turns, while a replacement needs a new tree.
+    let commit = capture_fresh(root, &reference)?;
     let Some(_commit) = commit else {
         return Ok(());
     };
@@ -1991,12 +2007,14 @@ fn capture_turn_checkpoint_with_conn(
     if turn_count == 1 {
         // First checkpoint of the thread: capture the parent state as turn/0
         // when HEAD exists, so the full-thread range has a real anchor.
-        if head_commit(root).is_some() {
-            let base_ref = ref_for_turn(thread_id, 0);
-            // turn/0 mirrors the pre-turn tree: HEAD plus nothing else. When
-            // the working tree already differed from HEAD before the first
-            // turn, that drift is attributed to the first turn — the same
-            // simplification noted in the projection comments.
+        let base_ref = ref_for_turn(thread_id, 0);
+        if let Some(start) = ref_commit(root, &ref_for_turn_start(thread_id, turn_id)) {
+            let args = ["update-ref", &base_ref, &start];
+            let out = git(root, OP_CAPTURE, &args, None)?;
+            if !out.status.success() {
+                return Err(git_command_failed(OP_CAPTURE, root, &args, &out));
+            }
+        } else if head_commit(root).is_some() {
             let _ = capture_tree_at_head(root, &base_ref);
         }
     }
@@ -2101,33 +2119,30 @@ pub(crate) fn spawn_capture(thread_id: String, turn_id: String, root: PathBuf) {
 /// report completion through the internal command channel so the projection
 /// lifecycle matches upstream (`checkpoint.revert.succeeded` /
 /// `.failed` activities). Runs off the caller thread.
-pub(crate) fn spawn_revert(thread_id: String, turn_count: i64, root: PathBuf) {
+pub(crate) fn spawn_revert(thread_id: String, turn_count: i64, root: PathBuf, request: String, scope: String) {
     std::thread::spawn(move || {
-        let outcome = revert_inner(&thread_id, turn_count, &root);
-        crate::projects_search::clear_workspace_index_cache(&root);
         let now = crate::todo::iso_now_ms();
         let mut command = serde_json::Map::new();
         command.insert("type".into(), json!("thread.revert.complete"));
         command.insert(
             "commandId".into(),
-            json!(format!("revert-complete:{thread_id}:{turn_count}")),
+            json!(format!("revert-complete:{request}")),
         );
         command.insert("threadId".into(), json!(thread_id));
         command.insert("createdAt".into(), json!(now));
         command.insert("turnCount".into(), json!(turn_count));
-        match outcome {
-            Ok(()) => {
-                let _ = crate::orchestration_engine::handle(
-                    "orchestration.dispatchCommand",
-                    &serde_json::Value::Object(command),
-                );
-            }
-            Err(e) => {
+        command.insert("scope".into(), json!(scope));
+        let completion = revert_inner(&thread_id, turn_count, &root, || crate::orchestration_engine::handle(
+            "orchestration.dispatchCommand",
+            &serde_json::Value::Object(command),
+        ).map(|_| ()));
+        crate::projects_search::clear_workspace_index_cache(&root);
+        if let Err(e) = completion {
                 let mut fail = serde_json::Map::new();
                 fail.insert("type".into(), json!("thread.activity.append"));
                 fail.insert(
                     "commandId".into(),
-                    json!(format!("revert-failed:{thread_id}:{turn_count}")),
+                    json!(format!("revert-failed:{request}")),
                 );
                 fail.insert("threadId".into(), json!(thread_id.clone()));
                 fail.insert("createdAt".into(), json!(crate::todo::iso_now_ms()));
@@ -2147,7 +2162,6 @@ pub(crate) fn spawn_revert(thread_id: String, turn_count: i64, root: PathBuf) {
                     "orchestration.dispatchCommand",
                     &serde_json::Value::Object(fail),
                 );
-            }
         }
     });
 }
@@ -2239,7 +2253,60 @@ fn restore_checkpoint(cwd: &Path, reference: &str, fallback_to_head: bool) -> Re
     Ok(true)
 }
 
-fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsErr> {
+/// Editing only undoes the selected turn's patch. Git refuses a conflicting
+/// patch atomically and leaves unrelated workspace changes and staging alone.
+pub(crate) struct EditPatch {
+    root: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl EditPatch {
+pub(crate) fn prepare(root: PathBuf, thread: &str, turn: &str, count: i64) -> Result<Option<Self>, WsErr> {
+    let start = ref_for_turn_start(thread, turn);
+    let end = ref_for_turn(thread, count);
+    // Older threads have only numbered checkpoints.
+    let start = if ref_commit(&root, &start).is_some() { start } else { ref_for_turn(thread, count - 1) };
+    if ref_commit(&root, &start).is_none() || ref_commit(&root, &end).is_none() {
+        return Err(err("Missing workspace checkpoint for this edit."));
+    }
+    let args = ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", &end, &start, "--", "."];
+    let patch = git(&root, OP_DIFF, &args, None)?;
+    if !patch.status.success() {
+        return Err(git_command_failed(OP_DIFF, &root, &args, &patch));
+    }
+    if patch.stdout.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Self {root, bytes:patch.stdout}))
+}
+
+pub(crate) fn apply(&self, reverse: bool) -> Result<(), WsErr> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let root = &self.root;
+    let mut args = vec!["apply", "--whitespace=nowarn"];
+    if reverse { args.push("--reverse"); }
+    args.push("-");
+    let _admission = admit(root, OP_RESTORE, &args)?;
+    let mut child = Command::new("git").arg("-C").arg(root).args(&args)
+        .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| err(e.to_string()))?;
+    let mut input = child.stdin.take().ok_or_else(|| err("Missing git apply input."))?;
+    let (written, out) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || input.write_all(&self.bytes));
+        let out = child.wait_with_output();
+        (writer.join(), out)
+    });
+    let out = out.map_err(|e| err(e.to_string()))?;
+    if !out.status.success() {
+        return Err(git_command_failed(OP_RESTORE, root, &args, &out));
+    }
+    written.map_err(|_|err("git apply input failed"))?.map_err(|e| err(e.to_string()))?;
+    crate::projects_search::clear_workspace_index_cache(root);
+    Ok(())
+}
+}
+
+fn revert_inner(thread_id: &str, turn_count: i64, root: &Path, complete: impl FnOnce() -> Result<(), WsErr>) -> Result<(), WsErr> {
     let reference = ref_for_turn(thread_id, turn_count);
     if ref_commit(root, &reference).is_none() {
         return Err(err(format!("checkpoint ref {reference} not found")));
@@ -2252,14 +2319,23 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
         thread_token(thread_id),
         uuid_v4()
     );
-    let _ = capture(root, &rescue);
-
-    if !restore_checkpoint(root, &reference, false)? {
-        return Err(err(format!("checkpoint ref {reference} not found")));
+    let index = git_stdout(root, OP_CAPTURE, &["write-tree"])
+        .ok_or_else(|| err("Unable to save the pre-revert index."))?;
+    capture(root, &rescue)?.ok_or_else(|| err("Unable to save pre-revert workspace."))?;
+    let failure = match restore_checkpoint(root, &reference, false) {
+        Ok(false) => return Err(err(format!("checkpoint ref {reference} not found"))),
+        Ok(true) => complete(),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = failure {
+        let recovered = restore_checkpoint(root, &rescue, false).unwrap_or(false)
+            && git(root, OP_RESTORE, &["read-tree", &index], None).is_ok_and(|out| out.status.success());
+        if !recovered {
+            return Err(err(format!("{} Recovery incomplete. Workspace saved at {rescue}, index tree {index}.", error.0)));
+        }
+        return Err(error);
     }
-    // The rescue ref stays in place — it is the user's only copy of the
-    // pre-revert state. Upstream deletes it after the conversation rollback
-    // commits; the Rust port keeps it since refs cost nothing and are hidden.
+    // Keep the rescue ref so a user can still recover local changes.
     Ok(())
 }
 
@@ -2303,6 +2379,48 @@ mod tests {
         run_git(&dir, &["add", "."]);
         run_git(&dir, &["commit", "-q", "-m", "init"]);
         dir
+    }
+
+    #[test]
+    fn failed_conversation_revert_restores_staging_and_untracked_files() {
+        let dir = temp_repo();
+        capture(&dir, &ref_for_turn("chat", 1)).unwrap().unwrap();
+        std::fs::write(dir.join("a.txt"), "staged").unwrap();
+        run_git(&dir, &["add", "a.txt"]);
+        std::fs::write(dir.join("a.txt"), "working").unwrap();
+        std::fs::write(dir.join("notes"), "untracked").unwrap();
+        let error = revert_inner("chat", 1, &dir, || {
+            assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one");
+            Err(err("projection failed"))
+        }).unwrap_err();
+        assert_eq!(error.0,"projection failed");
+        assert_eq!(git_capture(&dir, &["show",":a.txt"]), "staged");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "working");
+        assert_eq!(std::fs::read_to_string(dir.join("notes")).unwrap(), "untracked");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn edit_undo_preserves_unrelated_edits_and_refuses_conflicts() {
+        let dir = temp_repo();
+        capture_turn_start_baseline("chat", "turn", &dir).unwrap().unwrap();
+        assert!(EditPatch::prepare(dir.clone(), "chat", "turn", 1).is_err());
+        std::fs::write(dir.join("a.txt"), "provider").unwrap();
+        std::fs::write(dir.join("b.txt"), "new file").unwrap();
+        capture(&dir, &ref_for_turn("chat", 1)).unwrap().unwrap();
+        let patch = EditPatch::prepare(dir.clone(), "chat", "turn", 1).unwrap().unwrap();
+        std::fs::write(dir.join("notes"), "local").unwrap();
+        run_git(&dir, &["add", "notes"]);
+        patch.apply(false).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one");
+        assert!(!dir.join("b.txt").exists());
+        assert_eq!(git_capture(&dir, &["show",":notes"]), "local");
+        patch.apply(true).unwrap();
+        std::fs::write(dir.join("a.txt"), "conflict").unwrap();
+        assert!(patch.apply(false).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "conflict");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "new file");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

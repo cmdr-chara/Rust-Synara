@@ -36,6 +36,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Record voice notes for the chat composer.</string>
 </dict>
 </plist>
 PLIST
@@ -43,7 +44,10 @@ PLIST
 cp "$SHELL_BIN" "$APP/Contents/MacOS/synara-shell-bin"
 swiftc "$E2E_DIR/scripts/island-ax.swift" -o "$RUNTIME/island-ax"
 node "$RUST_DIR/native/scripts/build-appsnap-helper.mjs" --arch "$(node -p process.arch)" \
-  --output "$APP/Contents/Helpers/synara-appsnap-helper"
+  --output "$APP/Contents/Helpers/appsnap-native"
+cp "$E2E_DIR/scripts/appsnap-test.sh" "$APP/Contents/Helpers/synara-appsnap-helper"
+cp "$E2E_DIR/scripts/appsnap-fixture.mjs" "$APP/Contents/Helpers/"
+chmod +x "$APP/Contents/Helpers/synara-appsnap-helper"
 
 # A fixed port can attach this suite to a different Synara home, including
 # a running Alto development backend. Pick a port for this bundle instead.

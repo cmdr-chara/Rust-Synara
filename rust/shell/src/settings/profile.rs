@@ -257,31 +257,57 @@ pub(super) fn body(s: &ShellState, k: &Kit, scale: f32) -> El {
 }
 
 pub(super) fn accounts(s: &ShellState, k: &Kit, scale: f32) -> El {
+    if let Some(editor) = super::account_editor::panel(s, k, scale) {
+        return editor;
+    }
     let mut rows = Vec::new();
-    for r in &s.provider_rows {
-        let label = s
-            .provider_account_options
+    for account in &s.provider_account_options {
+        let live = s
+            .provider_rows
             .iter()
-            .find(|a| a.instance_id == r.instance_id)
-            .map(|a| a.label.as_str())
-            .filter(|label| !label.is_empty())
-            .unwrap_or(&r.display);
-        let status = if !super::provider_enabled(s, &r.provider) {
-            "Disabled"
-        } else if !r.installed {
-            "Not installed"
-        } else if r.auth_status == "authenticated" {
-            if r.auth_label.is_empty() {
-                "Connected"
-            } else {
+            .find(|r| r.instance_id == account.instance_id);
+        let status = match live {
+            _ if !account.enabled => "Disabled",
+            Some(r) if !r.installed => "Not installed",
+            Some(r) if r.auth_status == "authenticated" && !r.auth_label.is_empty() => {
                 &r.auth_label
             }
-        } else if r.auth_status == "unauthenticated" {
-            "Not signed in"
-        } else {
-            "Authentication unknown"
+            Some(r) if r.auth_status == "authenticated" => "Connected",
+            Some(r) if r.auth_status == "unauthenticated" => "Not signed in",
+            _ => "Authentication unknown",
         };
-        rows.push(settings_row(label, status, k));
+        let provider = provider_display_name(&account.provider);
+        let label = if account.is_default && account.label == provider {
+            format!("{provider} · Default")
+        } else {
+            format!("{provider} · {}", account.label)
+        };
+        let entry = account.clone();
+        rows.push(
+            row()
+                .w_full()
+                .items_center()
+                .gap(12.)
+                .child(col().grow(1.).child(settings_row(&label, status, k)))
+                .child(
+                    crate::motion::text_button(
+                        format!("edit-account-{}", account.instance_id),
+                        &format!("Edit {label}"),
+                        "Edit",
+                        k,
+                    )
+                    .on_press(move |s: &mut ShellState| s.account_editor.open(&entry)),
+                ),
+        );
+    }
+    for row in &s.provider_rows {
+        if !s
+            .provider_account_options
+            .iter()
+            .any(|a| a.instance_id == row.instance_id)
+        {
+            rows.push(settings_row(&row.display, &row.auth_label, k));
+        }
     }
     rows.push(set_row_action(
         "Manage agents",

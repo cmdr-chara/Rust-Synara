@@ -6,11 +6,15 @@ use crate::{col, el, row, text, type_, El, Kit, ShellState};
 use rune::AppHandle;
 use serde_json::{json, Value};
 use std::sync::Arc;
+pub(crate) mod revisions;
 
 pub(super) fn dispatch(client: &Arc<Client>, handle: &AppHandle<ShellState>, command: Value) {
     let target = command["threadId"].as_str().unwrap_or_default().to_owned();
     let fork = command["sourceThreadId"].as_str().map(str::to_owned);
+    let id = command["commandId"].as_str().unwrap_or_default().to_owned();
     let result = client.call_result("orchestration.dispatchCommand", command);
+    let success = matches!(result, Ok(Some(_)));
+    handle.update(move |s, _| s.revisions.finish(&id, success));
     if !matches!(result, Ok(Some(_))) {
         let error = result
             .err()

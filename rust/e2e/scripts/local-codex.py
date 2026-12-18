@@ -27,6 +27,22 @@ if sys.argv[1:2] == ["exec"]:
     result = Path(sys.argv[sys.argv.index("--output-last-message") + 1])
     assert result == home / "answer.json"
     prompt = sys.stdin.read()
+    if prompt.startswith("You extract structured Synara automation creation intents."):
+        message = prompt.split("User message:\n")[-1]
+        if "review the inbox" in message:
+            assert sys.argv[sys.argv.index("--model") + 1] == "gpt-5.3-codex"
+            result.write_text(json.dumps({
+                "isAutomation": True, "confidence": 0.7, "language": "en",
+                "name": "Inbox review", "taskPrompt": "Review the inbox using $triage.",
+                "schedule": {"type": "weekdays", "timeOfDay": "14:30"},
+                "mode": "dedicated", "maxIterations": 5,
+                "completionPolicy": {"type": "none"}, "needsConfirmation": True,
+                "reason": "Confirm time", "missingFields": [],
+            }))
+        else:
+            result.write_text(json.dumps({"isAutomation": False, "confidence": 0,
+                                          "missingFields": [], "needsConfirmation": False}))
+        sys.exit()
     if prompt.startswith("You write GitHub pull request content."):
         assert "const answer = 42" in prompt and "stillLocal" not in prompt
         result.write_text(json.dumps({"title": "Add TypeScript examples", "body": "Document the answer."}))
@@ -85,6 +101,7 @@ for line in sys.stdin:
         result = {"userAgent": "offline-fixture"}
     elif method == "model/list":
         result = {"data": [{"id": "gpt-5.3-codex", "displayName": "Local Codex",
+                            "serviceTiers": [{"id": "priority"}, {"id": "ultrafast"}],
                             "supportedReasoningEfforts": [{"reasoningEffort": "medium"}],
                             "defaultReasoningEffort": "medium"}]}
     elif method in ("thread/start", "thread/resume"):
@@ -104,6 +121,19 @@ for line in sys.stdin:
         assert params["threadId"] == context["threadId"]
         emit(method="turn/completed", params={**context, "turn": {"id": turn, "status": "interrupted"}})
     if method == "turn/start":
+        prompt = "\n".join(entry.get("text", "") for entry in params["input"])
+        if "Synara was closed while this chat was still running." in prompt:
+            finish("Resumed after quit")
+            continue
+        if "Replace the second question" in prompt or "Continue after restoring" in prompt:
+            assert "<thread_context>" in prompt and "Caffè trovato" in prompt
+            assert "Quick chat test obsolete" not in prompt and "Quick chat reply" not in prompt
+            assert "<latest_user_message>" in prompt
+            finish("Context restored" if "Continue after restoring" in prompt else "Context retained")
+            continue
+        if any("SynBot report for work you delegated:" in entry.get("text", "") for entry in params["input"]):
+            finish("The delegated work ended when the mate was removed.")
+            continue
         if any("Wait for steering" in entry.get("text", "") for entry in params["input"]):
             emit(method="turn/started", params={**context, "turn": {"id": turn, "status": "inProgress"}})
             emit(method="item/agentMessage/delta", params={**context, "itemId": str(uuid4()), "delta": "Ready for steering"})

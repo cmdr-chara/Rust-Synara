@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 
 use crate::todo::WsErr;
 
+mod pricing;
+mod sessions;
+
 fn err(msg: impl Into<String>) -> WsErr {
     WsErr(msg.into(), Some("STATS"))
 }
@@ -35,10 +38,11 @@ impl Drop for StateCopy {
 
 fn open_state_copy() -> Option<StateCopy> {
     let db = PathBuf::from(crate::todo::state_dir()).join("state.sqlite");
-    let tmp = std::env::temp_dir().join(format!("synara-stats-{}.sqlite", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!(
+        "synara-stats-{}.sqlite",
+        crate::orchestration_engine::uuid_v4()
+    ));
     let tmp_wal = PathBuf::from(format!("{}-wal", tmp.display()));
-    let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(&tmp_wal);
     std::fs::copy(&db, &tmp).ok()?;
     let wal = db.with_file_name("state.sqlite-wal");
     if wal.exists() {
@@ -746,6 +750,8 @@ fn thread_projects(conn: &Connection) -> (HashMap<String, String>, HashMap<Strin
 
 struct DeltaRow {
     created_at: Value,
+    turn: Option<String>,
+    prompt_tokens: Option<f64>,
     provider: Option<String>,
     instance_id: Option<String>,
     model: Option<String>,
@@ -1541,10 +1547,11 @@ fn pm_key(sel: &(Option<String>, Option<String>, Option<String>)) -> String {
 }
 
 fn session_key(row: &Value) -> String {
-    member(row, "usageSessionId")
-        .as_str()
-        .unwrap_or("")
-        .to_string()
+    let id = row["usageSessionId"].as_str().unwrap_or_default();
+    if row["provider"] == "codex" && let Some((session, _)) = id.split_once(':') {
+        return session.into();
+    }
+    id.into()
 }
 
 fn counter_key(row: &Value, fb: &Value) -> String {
@@ -1552,11 +1559,20 @@ fn counter_key(row: &Value, fb: &Value) -> String {
     format!("{}\u{0}{}", counter.unwrap_or_default(), session_key(row))
 }
 
+fn cumulative_total(row: &Value) -> Option<f64> {
+    finite_counter(row, "totalProcessedTokens").or_else(|| {
+        let usage = &row["cumulativeUsage"];
+        let total = finite_counter(row, "usedTokens")?;
+        let split = finite_counter(usage, "inputTokens")? + finite_counter(usage, "outputTokens")?;
+        (row["provider"] == "codex" && total == split).then_some(total)
+    })
+}
+
 /// Token deltas for one thread's activity rows (already in stream order),
 /// across all dispatch origins. `claudeAgent` context-window rows are skipped
 // like the ported aggregate — Claude usage comes from `turn.completed`
 // `modelUsage` instead.
-fn token_deltas(rows: &[Value], fb: &Value) -> Vec<DeltaRow> {
+fn token_deltas<'a>(rows: &'a [Value], fb: &Value) -> Vec<DeltaRow> {
     let non_claude: Vec<&Value> = rows
         .iter()
         .filter(|r| resolve_pm(r, fb).0.as_deref() != Some("claudeAgent"))
@@ -1564,13 +1580,29 @@ fn token_deltas(rows: &[Value], fb: &Value) -> Vec<DeltaRow> {
 
     let cumulative_pms: HashSet<String> = non_claude
         .iter()
-        .filter(|r| finite_counter(r, "totalProcessedTokens").is_some())
+        .filter(|r| cumulative_total(r).is_some())
         .map(|r| format!("{}\u{0}{}", pm_key(&resolve_pm(r, fb)), session_key(r)))
         .collect();
 
     let mut out: Vec<DeltaRow> = Vec::new();
-    let push = |out: &mut Vec<DeltaRow>, row: &Value, delta: f64, cache: f64| {
+    let mut previous_usage = HashMap::<(bool, String), &Value>::new();
+    let mut push = |out: &mut Vec<DeltaRow>, row: &'a Value, delta: f64, restarted: bool, cumulative: bool| {
         let sel = resolve_pm(row, fb);
+        let previous = previous_usage.insert((cumulative, counter_key(row, fb)), row);
+        if delta <= 0.0 || member(row, "createdAt").is_null() {
+            return;
+        }
+        let counter = |r: &Value, name: &str| {
+            non_negative_counter(&r["cumulativeUsage"][name]).or_else(|| {
+                (name == "cachedInputTokens").then(|| non_negative_counter(&r[name])).flatten()
+            })
+        };
+        let difference = |name: &str| -> Option<f64> {
+            let baseline = if restarted { 0. } else { counter(previous?, name)? };
+            Some((counter(row, name)? - baseline).clamp(0., delta))
+        };
+        let cache = difference("cachedInputTokens").unwrap_or_default();
+        let output = difference("outputTokens");
         let split = match (
             finite_counter(row, "splitTokens"),
             finite_counter(row, "splitCacheTokens"),
@@ -1583,25 +1615,27 @@ fn token_deltas(rows: &[Value], fb: &Value) -> Vec<DeltaRow> {
                 c.unwrap_or(0.0),
                 d.unwrap_or(0.0),
             )),
-            _ => None,
+            _ => output.map(|output| (delta, cache, difference("cacheCreationInputTokens").unwrap_or_default(), output)),
         };
         out.push(DeltaRow {
             created_at: member(row, "createdAt").clone(),
+            turn: str_field(row, "turnId"),
+            prompt_tokens: output.filter(|_| cumulative && sel.0.as_deref() == Some("codex")
+                && finite_counter(row, "usedTokens") == Some(delta)).map(|out| delta - out),
             provider: sel.0,
             instance_id: sel.1,
             model: sel.2,
             origin: str_field(row, "dispatchOrigin").unwrap_or_else(|| "user".to_string()),
             tokens: delta,
-            cache_tokens: cache,
+            cache_tokens: if cumulative { cache } else { 0. },
             split,
         });
     };
 
     // Cumulative `totalProcessedTokens` deltas per (counterProvider, session).
     let mut prev_total: HashMap<String, f64> = HashMap::new();
-    let mut prev_cache: HashMap<String, f64> = HashMap::new();
     for row in &non_claude {
-        let Some(total) = finite_counter(row, "totalProcessedTokens") else {
+        let Some(total) = cumulative_total(row) else {
             continue;
         };
         let key = counter_key(row, fb);
@@ -1610,20 +1644,8 @@ fn token_deltas(rows: &[Value], fb: &Value) -> Vec<DeltaRow> {
             Some(prev) if total < prev => total,
             Some(prev) => (total - prev).max(0.0),
         };
-        prev_total.insert(key.clone(), total);
-        let cache = finite_counter(row, "cachedInputTokens").map_or(0.0, |c| {
-            let d = match prev_cache.get(&key).copied() {
-                None => c,
-                Some(prev) if c < prev => c,
-                Some(prev) => (c - prev).max(0.0),
-            };
-            prev_cache.insert(key.clone(), c);
-            d
-        });
-        if delta <= 0.0 || member(row, "createdAt").is_null() {
-            continue;
-        }
-        push(&mut out, row, delta, cache);
+        let restarted = prev_total.insert(key, total).is_none_or(|prev| total < prev);
+        push(&mut out, row, delta, restarted, true);
     }
 
     // `usedTokens` deltas for provider/models that never report a cumulative
@@ -1644,11 +1666,9 @@ fn token_deltas(rows: &[Value], fb: &Value) -> Vec<DeltaRow> {
             Some((prev, prev_pmk)) if total < *prev && pmk != *prev_pmk => total,
             Some((prev, _)) => (total - prev).max(0.0),
         };
+        let restarted = prev_used.get(&key).is_none_or(|(prev, model)| total < *prev && pmk != *model);
         prev_used.insert(key, (total, pmk));
-        if delta <= 0.0 || member(row, "createdAt").is_null() {
-            continue;
-        }
-        push(&mut out, row, delta, 0.0);
+        push(&mut out, row, delta, restarted, false);
     }
     out
 }
@@ -1690,6 +1710,7 @@ fn token_activity_rows(
             obj = json!({});
         }
         obj["createdAt"] = member(&row, "createdAt").clone();
+        obj["turnId"] = member(&row, "turnId").clone();
         let key = format!("{}\u{0}{}", thread, s(member(&row, "turnId")).unwrap_or(""));
         if let Some(ms) = turn_sel.get(&key) {
             // The emitting provider stays stamped on the payload; model and
@@ -1959,6 +1980,7 @@ pub(crate) fn snapshot_thread_profile_stats(
         )
         .map_err(archive_error("skills"))?;
     }
+    let digest = sessions::archive_digest(conn, thread_id);
     for row in &token_rows {
         let Some(created_at) = member(row, "createdAt").as_str() else {
             continue;
@@ -1968,8 +1990,8 @@ pub(crate) fn snapshot_thread_profile_stats(
         conn.execute(
             "INSERT INTO profile_stats_deleted_tokens \
              (thread_id, created_at, provider, provider_instance_id, model, tokens, \
-              token_accounting_version) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+              token_accounting_version, antigravity_session_digest) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             rusqlite::params![
                 thread_id,
                 created_at,
@@ -1978,6 +2000,7 @@ pub(crate) fn snapshot_thread_profile_stats(
                 member(row, "model").as_str(),
                 n(member(row, "tokens")),
                 version,
+                digest.as_deref().filter(|_| provider == Some("antigravity")),
             ],
         )
         .map_err(archive_error("tokens"))?;
@@ -2298,12 +2321,14 @@ fn archive_usage_analytics_for_thread(
             );
         }
     }
+    let digest = sessions::archive_digest(conn, thread_id);
     for ((created_at, origin, provider, model), tokens) in grouped {
         conn.execute(
             "INSERT INTO usage_analytics_deleted_tokens \
-             (thread_id, project_id, created_at, dispatch_origin, provider, model, tokens) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            rusqlite::params![thread_id, project_id, created_at, origin, provider, model, tokens],
+             (thread_id, project_id, created_at, dispatch_origin, provider, model, tokens, antigravity_session_digest) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![thread_id, project_id, created_at, origin, provider, model, tokens,
+                digest.as_deref().filter(|_| provider == "antigravity")],
         )
         .map_err(archive_error("analytics insert"))?;
     }
@@ -3181,6 +3206,8 @@ fn get_recap(payload: &Value) -> Result<Value, WsErr> {
                 continue;
             }
             let d = DeltaRow {
+                turn: None,
+                prompt_tokens: None,
                 created_at: member(&row, "createdAt").clone(),
                 provider: Some(provider.clone()),
                 instance_id: str_field(&ms_sel, "instanceId"),
@@ -3203,6 +3230,8 @@ fn get_recap(payload: &Value) -> Result<Value, WsErr> {
         ),
     ) {
         let d = DeltaRow {
+            turn: None,
+            prompt_tokens: None,
             created_at: member(&row, "createdAt").clone(),
             provider: str_field(&row, "provider"),
             instance_id: None,
@@ -3271,6 +3300,8 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
     let to_ms = date_parse_ms(&Value::String(to.clone()));
     let in_window = |ms: f64| ms.is_finite() && ms >= from_ms && ms < to_ms;
     // Token rows: quarter-hour buckets over all-origins deltas + Claude usage.
+    let agy_ids = sessions::conversation_ids(conn);
+    let mut covered = HashSet::new();
     let mut token_rows: Vec<Value> = Vec::new();
     for (thread, fb, rows) in token_activity_rows(conn, &turn_sel, &selections, None) {
         let (pid, title) = project_of(&thread);
@@ -3281,6 +3312,10 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
             }
             token_rows.push(json!({
                 "hour": hour_bucket(ms),
+                "conversationId": agy_ids.get(&thread).filter(|_| d.provider.as_deref() == Some("antigravity")),
+                "threadId": thread,
+                "turnId": d.turn,
+                "promptTokens": d.prompt_tokens,
                 "provider": d.provider.clone().map(Value::String).unwrap_or(Value::Null),
                 "model": d.model.clone().map(Value::String).unwrap_or(Value::Null),
                 "projectId": pid,
@@ -3335,6 +3370,8 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
         };
         let ClaudeCompletedRow {
             thread,
+            turn,
+            turn_id_present,
             created_at,
             payload,
             ms,
@@ -3386,8 +3423,12 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
                     .unwrap_or(provider_column.as_str())
             };
             let claude_cost_excluded =
-                cost_provider == "claudeAgent" && (is_cumulative || !version_one);
+                cost_provider == "claudeAgent"
+                    && (is_cumulative || !version_one || resumed_first_turns.contains(&key));
             if !claude_cost_excluded {
+                if turn_id_present && cost.is_some_and(|value| value >= 0.) {
+                    covered.insert((thread.clone(), turn.clone(), provider.clone()));
+                }
                 if let Some(cost) = cost.filter(|cost| *cost > 0.0) {
                     let hour_ms = date_parse_ms(&created_at);
                     if in_window(hour_ms) {
@@ -3422,6 +3463,8 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
                     token_rows.push(json!({
                         "hour": hour,
                         "provider": "claudeAgent",
+                        "threadId": thread,
+                        "turnId": turn,
                         "model": token_row.model.as_str(),
                         "projectId": pid,
                         "title": title,
@@ -3455,6 +3498,10 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
                     }
                     token_rows.push(json!({
                         "hour": hour_bucket(hour_ms),
+                        "threadId": thread,
+                        "turnId": turn,
+                        "conversationId": agy_ids.get(&thread).filter(|_| provider == "antigravity"),
+                        "promptTokens": input + cache_read + cache_write,
                         "provider": s(member(&payload, "provider"))
                             .map(str::to_string)
                             .or_else(|| str_field(&ms, "provider"))
@@ -3479,7 +3526,7 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
         conn,
         &format!(
             "SELECT created_at AS createdAt, tokens, dispatch_origin AS dispatchOrigin, provider, \
-             model, project_id AS projectId FROM usage_analytics_deleted_tokens \
+             model, antigravity_session_digest AS digest, project_id AS projectId FROM usage_analytics_deleted_tokens \
              WHERE created_at >= '{from}' AND created_at < '{to}'"
         ),
     ) {
@@ -3494,6 +3541,8 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
             .unwrap_or(Value::Null);
         token_rows.push(json!({
             "hour": hour_bucket(ms),
+            "archived": true,
+            "archivedAntigravityDigest": row["digest"],
             "provider": member(&row, "provider"),
             "model": member(&row, "model"),
             "projectId": pid,
@@ -3513,7 +3562,7 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
         &format!(
             "SELECT d.created_at AS createdAt, COALESCE(d.provider, 'unknown') AS provider, \
              COALESCE(d.model, 'unknown') AS model, d.tokens AS tokens, \
-             dt.project_id AS projectId \
+             d.antigravity_session_digest AS digest, dt.project_id AS projectId \
              FROM profile_stats_deleted_tokens d \
              LEFT JOIN profile_stats_deleted_threads dt ON dt.thread_id = d.thread_id \
              WHERE d.created_at >= '{from}' AND d.created_at < '{to}' \
@@ -3532,6 +3581,8 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
             .unwrap_or(Value::Null);
         token_rows.push(json!({
             "hour": hour_bucket(ms),
+            "archived": true,
+            "archivedAntigravityDigest": row["digest"],
             "provider": member(&row, "provider"),
             "model": member(&row, "model"),
             "projectId": pid,
@@ -3591,19 +3642,57 @@ fn get_usage_analytics(payload: &Value) -> Result<Value, WsErr> {
         if !member(&row, "completedAt").is_null() {
             entry["completedTurns"] = json!(n(member(entry, "completedTurns")) + 1.0);
         }
-        if s(member(&row, "state")) == Some("failed") {
+        if matches!(s(member(&row, "state")), Some("failed" | "error")) {
             entry["failedTurns"] = json!(n(member(entry, "failedTurns")) + 1.0);
         }
     }
     let turn_rows: Vec<Value> = turn_groups.into_values().collect();
+
+    let device = scope == "mac";
+    let mut reported = HashSet::new();
+    for row in &mut token_rows {
+        let key = (str_field(row, "threadId"), str_field(row, "turnId"), str_field(row, "provider"));
+        let paid = match key {
+            (Some(t), Some(id), Some(p)) => covered.contains(&(t, id, p)),
+            _ => false,
+        };
+        row["reported"] = json!(paid);
+        if paid && let Some(id) = row["conversationId"].as_str() {
+            reported.insert(id.to_owned());
+        }
+    }
+    let roots = if device { sessions::roots(conn) } else { Vec::new() };
+    drop(state);
+    let mut files = sessions::conversations(device, from_ms as i64, to_ms as i64, &mut token_rows, &reported);
+    if device {
+        files.extend(sessions::scan(from_ms as i64));
+    }
+    let needs_prices = token_rows.iter().any(|row| {
+        n(&row["splitTokens"]) > 0. && row["reported"] != true
+    }) || files
+        .iter()
+        .flatten()
+        .any(|r| r["kind"] == "usage" && r["reportedCostUsd"].is_null());
+    let prices = pricing::load(needs_prices);
+    let session_rows = if files.is_empty() {
+        Value::Null
+    } else {
+        let mut rows = sessions::summarize(files, &window, &prices, &roots).map_err(err)?;
+        rows["listedProviders"] = if device { rows["providers"].clone() } else { json!([]) };
+        // Only Claude and Codex transcripts replace a whole provider.
+        if let Some(providers) = rows["providers"].as_array_mut() {
+            providers.retain(|provider| provider != "antigravity");
+        }
+        rows
+    };
 
     usageanalyticsstats_rs::port::build_usage_analytics(json!({
         "window": {"from": from, "to": to},
         "tokenRows": token_rows,
         "turnRows": turn_rows,
         "costRows": cost_rows,
-        "sessionFiles": Value::Null,
-        "prices": {"status": "unavailable", "fetchedAt": Value::Null},
+        "sessionFiles": session_rows,
+        "prices": prices,
         "scope": scope,
         "nowMs": now_ms(),
     }))
@@ -4211,6 +4300,45 @@ mod usage_analytics_tests {
 
     fn usage_analytics(from: &str, to: &str) -> Value {
         get_usage_analytics(&json!({"from": from, "to": to})).expect("usage analytics")
+    }
+
+    #[test]
+    fn reported_cost_covers_only_its_turn_and_zero_is_a_real_report() {
+        let _lock = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = HomeGuard::new("synara-mixed-turns");
+        let dir = home.dir.join("userdata/usage-pricing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut document = json!({});
+        for id in 0..100 {
+            document[format!("gpt-test-{id}")] = json!({
+                "input_cost_per_token": 0.01, "output_cost_per_token": 0.02,
+                "input_cost_per_token_above_1k_tokens": 0.03
+            });
+        }
+        let prices = json!({"document":document,"fetchedAt":crate::todo::iso_from_ms(now_ms() as i64)});
+        std::fs::write(dir.join("litellm-prices.json"), prices.to_string()).unwrap();
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        insert_project_and_thread(&conn, "t", "codex", "gpt-test-1");
+        for (index, cost) in [Some(0.75), Some(0.), None].into_iter().enumerate() {
+            let sequence = index as i64 + 1;
+            let turn = format!("turn-{index}");
+            insert_turn_start_payload(&conn, sequence, "t", json!({
+                "turnId": turn, "modelSelection":{"provider":"codex", "model":"gpt-test-1"}
+            }));
+            insert_completed(&conn, sequence, "t", &turn, "2026-01-01T00:01:00.000Z", json!({
+                "provider":"codex", "totalCostUsd":cost,
+                "modelUsage":{"gpt-test-1":{"inputTokens":1100,"outputTokens":5}}
+            }));
+        }
+        let stats = usage_analytics("2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z");
+        let costs = stats["costs"].as_array().unwrap();
+        assert_eq!(costs.len(), 2, "{stats}");
+        for (source, expected) in [("reported", 0.75), ("estimated", 33.10)] {
+            let cost = costs.iter().find(|row| row["source"] == source).unwrap();
+            assert!((cost["costUsd"].as_f64().unwrap() - expected).abs() < 1e-8, "{stats}");
+        }
     }
 
     #[test]

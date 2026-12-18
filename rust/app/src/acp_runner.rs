@@ -44,6 +44,13 @@ pub(crate) fn adopt_or_insert_turn(
     assistant_message_id: &str,
     now: &str,
 ) -> Result<PendingPlan, WsErr> {
+    if let Some(root) = crate::checkpointing::workspace(conn, thread_id)
+        && let Err(error) = crate::checkpointing::capture_turn_start_baseline(
+            thread_id, turn_id, std::path::Path::new(&root),
+        )
+    {
+        eprintln!("turn-start checkpoint baseline failed: {}", error.0);
+    }
     let adopted = conn
         .query_row(
             "UPDATE projection_turns \
@@ -447,15 +454,7 @@ pub(crate) fn set_turn_state(
 ) -> Result<(), WsErr> {
     let now = iso_now_ms();
     let format_context = if completed {
-        let workspace: Option<String> = conn
-            .query_row(
-                "SELECT p.workspace_root FROM projection_projects p \
-                 JOIN projection_threads t ON t.project_id = p.project_id \
-                 WHERE t.thread_id = ?1",
-                params![thread_id],
-                |row| row.get(0),
-            )
-            .ok();
+        let workspace = crate::checkpointing::workspace(conn, thread_id);
         let started_at: Option<String> = conn
             .query_row(
                 "SELECT started_at FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2",
@@ -493,7 +492,14 @@ pub(crate) fn set_turn_state(
         // Capture the post-turn workspace checkpoint (upstream CheckpointStore
         // capture trigger) so turn diffs and revert have a real anchor.
         if state == "completed" {
-            crate::checkpointing::spawn_capture(thread_id.to_string(), turn_id.to_string(), root);
+            // Codex and Claude capture synchronously before releasing the session.
+            let provider = conn.query_row(
+                "SELECT provider_name FROM projection_thread_sessions WHERE thread_id=?1",
+                params![thread_id], |row| row.get::<_,String>(0),
+            ).ok();
+            if !matches!(provider.as_deref(), Some("codex" | "claudeAgent")) {
+                crate::checkpointing::spawn_capture(thread_id.to_string(), turn_id.to_string(), root);
+            }
             crate::thread_git_metadata::spawn_capture(thread_id.to_string());
             crate::hub_outputs::capture_outputs(thread_id, turn_id);
         }

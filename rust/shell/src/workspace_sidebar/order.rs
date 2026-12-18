@@ -76,7 +76,7 @@ pub(super) fn hover(s: &mut ShellState, inside: bool, _: &mut rune::Tx) {
     }
 }
 
-pub(super) fn threads(s: &ShellState) -> Vec<&ThreadRow> {
+pub(crate) fn threads(s: &ShellState) -> Vec<&ThreadRow> {
     let mut rows: Vec<_> = s
         .threads
         .iter()

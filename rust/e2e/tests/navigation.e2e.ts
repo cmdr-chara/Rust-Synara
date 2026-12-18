@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { throws } from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +22,9 @@ test.beforeEach(async ({ app, screen, desktop }) => {
   killOrphanBackends();
   home = mkdtempSync(runtime + 'home/library-');
   mkdirSync(home + '/bin');
+  // An installed agy can keep writing its SQLite cache after the test app exits.
+  // Analytics supplies its own archived conversation fixtures.
+  writeFileSync(home + '/bin/agy', '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   writeFileSync(home + '/bin/gh', readFileSync(new URL('../scripts/local-gh.py', import.meta.url)), { mode: 0o755 });
   mkdirSync(home + '/samples');
   execFileSync('git', ['init', '-q', home + '/samples']);
@@ -90,6 +94,360 @@ test.afterEach(async ({ desktop }) => {
   }
 });
 
+test('Tasks edits a draft, delegates once and keeps the chat after unlink', async ({ screen, desktop }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  const box = (label: string) => screen.getByRole('textbox', label);
+  const query = (sql: string) => execFileSync('sqlite3', ['-readonly', home + '/userdata/state.sqlite',
+    '.timeout 1000', "ATTACH DATABASE 'file:" + home + "/userdata/native.sqlite?mode=ro' AS local", sql],
+    { encoding: 'utf8' }).trim();
+  await openFromMore(screen, 'Tasks');
+  await box('New task').fill('Review coffee');
+  await desktop.keyboard.press('Tab');
+  await expect(box('Task prompt')).toHaveValue('Review coffee');
+  await button('Cancel').tap();
+  await button('Edit Review coffee').tap();
+  await box('Task title').fill('Review beans');
+  await box('Notes').fill('Check roast');
+  await box('Due date (YYYY-MM-DD)').fill('2026-11-30');
+  await button('Save task').tap();
+  await expect(button('Complete Review beans')).toBeVisible();
+  await expect.poll(() => query('SELECT notes || due_date FROM local.todos')).toBe('Check roast2026-11-30');
+  await button('Delegate').tap();
+  await expect(box('Task prompt')).toHaveValue('Review beans\n\nCheck roast');
+  await box('Task prompt').fill('Quick chat test');
+  await button('Start task').tap();
+  await expect(button('Open chat')).toBeVisible();
+  await expect.poll(() => query("SELECT count(*) FROM projection_thread_messages WHERE role='assistant' AND thread_id IN (SELECT thread_id FROM local.todos)")).toBe('1');
+  const chat = query('SELECT thread_id FROM local.todos');
+  await button('Kanban view').tap();
+  await expect(button('Actions for Review beans')).toBeVisible();
+  await button('List view').tap();
+  await button('Open chat').tap();
+  await expect(box('Message composer')).toBeVisible();
+  await openFromMore(screen, 'Tasks');
+  await button('Actions for Review beans').tap();
+  await screen.getByRole('menuitem', 'Unlink chat').tap();
+  await expect(button('Delegate')).toBeVisible();
+  await button('Complete Review beans').tap();
+  await button('Reopen Review beans').tap();
+  await button('Actions for Review beans').tap();
+  await screen.getByRole('menuitem', 'Delete').tap();
+  await expect.poll(() => query('SELECT count(*) FROM local.todos')).toBe('0');
+  await expect.poll(() => query("SELECT count(*) FROM projection_threads WHERE thread_id='" + chat + "' AND deleted_at IS NULL")).toBe('1');
+});
+
+test('Tasks delegates to the chosen existing chat and surfaces an approval', async ({ screen, desktop }) => {
+  const button = (name: string) => screen.getByRole('button', name);
+  await openFromMore(screen, 'Tasks');
+  await screen.getByRole('textbox', 'New task').fill('Request island approval');
+  await desktop.keyboard.press('Tab');
+  await button('Target chat').tap();
+  await screen.getByRole('menuitem', 'First draft').tap();
+  await button('Start task').tap();
+  await expect.poll(() => execFileSync('sqlite3', ['-readonly', home + '/userdata/state.sqlite',
+    '.timeout 1000', "SELECT pending_approval_count, (SELECT count(*) FROM projection_pending_interactions WHERE thread_id='first' AND status='pending') FROM projection_threads WHERE thread_id='first'"],
+    { encoding: 'utf8' }).trim()).toBe('1|1');
+  await expect(screen.getByText('Waiting for your approval')).toBeVisible();
+  await expect(screen.getByText('1 thing needs you')).toBeVisible();
+  await button('Kanban view').tap();
+  await expect(screen.getByTestId('kanban-col-1').getByRole('button', 'Edit Request island approval')).toBeVisible();
+  await button('List view').tap();
+  await button('Open chat').tap();
+  await expect(screen.getByText('Caffè trovato')).toBeVisible();
+  await button('Allow once').tap();
+  await expect.poll(() => execFileSync('sqlite3', ['-readonly', home + '/userdata/state.sqlite',
+    '.timeout 1000', "SELECT count(*) FROM projection_thread_messages WHERE thread_id='first' AND role='user' AND text='Request island approval'"],
+    { encoding: 'utf8' }).trim()).toBe('1');
+});
+
+test('Hubs opens its coordinator, manages linked projects and restores the chat', async ({ screen, desktop, app }) => {
+  await desktop.closeApp();
+  killOrphanBackends();
+  configureMateProvider();
+  requestLaunch();
+  await app.open();
+  await waitRail(screen);
+  const button = (name: string) => screen.getByRole('button', name);
+  const field = (name: string) => screen.getByRole('textbox', name);
+  const pick = async (name: string) => {
+    await button('Hub actions for Caffè Ops').tap();
+    const item = screen.getByRole('menuitem', name);
+    await item.tap();
+    await expect(item).not.toBeVisible();
+  };
+  await openFromMore(screen, 'Hubs');
+  await expect(screen.getByTestId('hubs-empty')).toBeVisible();
+  await button('New hub').tap();
+  await field('Hub name').fill('Caffè Ops');
+  await field('Goal (optional)').fill('Review the build');
+  await field('Instructions (optional)').fill('Always check tests.');
+  await button('Coordinator model').tap();
+  await button('model GPT-5.3 Codex').tap();
+  await button('Create hub').tap();
+  await expect(button('Hub actions for Caffè Ops')).toBeVisible();
+  const read = (sql: string) => execFileSync('sqlite3', [
+    '-readonly', home + '/userdata/state.sqlite', '.timeout 1000', sql,
+  ], { encoding: 'utf8' }).trim();
+  expect(read("SELECT workspace_root FROM projection_projects WHERE title='Caffè Ops'")).toMatch(/\/caffe-ops$/);
+  expect(read('SELECT goal FROM project_agent_configs')).toBe('Review the build');
+  expect(JSON.parse(read('SELECT coordinator_model_selection_json FROM project_agent_configs')))
+    .toMatchObject({ provider: 'codex', model: 'gpt-5.3-codex' });
+  await pick('Link Samples');
+  await pick('Pause hub');
+  await expect(screen.getByText('Paused')).toBeVisible();
+  expect(read('SELECT linked_project_id FROM project_agent_linked_projects')).toBe('p');
+  await pick('Resume hub');
+  await expect(screen.getByText('Paused')).not.toBeVisible();
+  await pick('Unlink Samples');
+  await pick('Archive hub');
+  await expect(screen.getByText('Archived')).toBeVisible();
+  expect(read('SELECT count(*) FROM project_agent_linked_projects')).toBe('0');
+  await pick('Restore hub');
+  await expect(screen.getByText('Archived')).not.toBeVisible();
+  const coordinator = read('SELECT coordinator_thread_id FROM project_agent_configs');
+  expect(coordinator).toBeTruthy();
+  const tab = button('Active tab: Caffè Ops');
+  await expect(tab).toBeVisible();
+  await openFromMore(screen, 'Tasks');
+  await openFromMore(screen, 'Hubs');
+  await expect(button('Hub actions for Caffè Ops')).toBeVisible();
+  await expect(tab).toBeVisible();
+  await expect(screen.getByTestId('hub-main')).not.toBeVisible();
+  await desktop.closeApp();
+  killOrphanBackends();
+  const change = (sql: string) => execFileSync('sqlite3', [
+    '-bail', '-cmd', '.timeout 1000', home + '/userdata/state.sqlite', sql,
+  ]);
+  change(`
+    INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at)
+      SELECT 'hub-message',coordinator_thread_id,'user','Check the build',0,datetime('now'),datetime('now')
+      FROM project_agent_configs;
+    INSERT INTO project_agent_work_items(work_item_id,project_id,scope_key,task_index,state,revision,record_json)
+      SELECT 'build',project_id,'build-check',0,'queued',1,json_object(
+        'sourceThreadId',coordinator_thread_id,'sourceMessageId','hub-message',
+        'title','Run checks','queueReason','Waiting for a worker',
+        'progress',json('{"summary":"Preparing tests","steps":[{"id":"compile","text":"Compile","status":"inProgress"}]}'))
+      FROM project_agent_configs;
+  `);
+  requestLaunch();
+  await app.open();
+  await waitRail(screen);
+  await openFromMore(screen, 'Hubs');
+  await expect(tab).toBeVisible();
+  await expect(screen.getByText('Waiting for a worker')).toBeVisible();
+  await button('Show progress for Run checks').tap();
+  await expect(screen.getByText('Preparing tests')).toBeVisible();
+  change(`UPDATE project_agent_work_items SET state='completed',revision=2,
+    record_json=json_set(record_json,'$.resultSummary','All checks passed')`);
+  await expect(screen.getByText('All checks passed')).toBeVisible();
+  await expect(screen.getByText('Waiting for a worker')).not.toBeVisible();
+  await button('Hide progress for Run checks').tap();
+  await expect(screen.getByText('Preparing tests')).not.toBeVisible();
+  await expect(button('Hub actions for Caffè Ops')).toBeVisible();
+  execFileSync('sqlite3', [home + '/userdata/state.sqlite', '.timeout 1000',
+    "UPDATE project_agent_configs SET paused_at=datetime('now')"]);
+  await expect(screen.getByText('Paused')).toBeVisible();
+});
+
+test('Automations saves a bounded heartbeat and edits it as a weekly run', async ({ screen }) => {
+  const button = (name: string) => screen.getByRole('button', name);
+  const field = (name: string) => screen.getByRole('textbox', name);
+  const pick = async (name: string, choice: string | RegExp) => {
+    await button(name).tap();
+    const item = screen.getByRole('menuitem', choice);
+    await item.tap();
+    await expect(item).not.toBeVisible();
+    await expect(button('Choosing…')).not.toBeVisible();
+  };
+  const read = () => JSON.parse(execFileSync('sqlite3', [
+    '-readonly', '-json', home + '/userdata/state.sqlite', '.timeout 1000',
+    'SELECT * FROM automation_definitions WHERE archived_at IS NULL',
+  ], { encoding: 'utf8' }))[0];
+  await openFromMore(screen, 'Automations');
+  await screen.getByTestId('automations-new').tap();
+  await field('Automation title').fill('Daily build');
+  await field('Automation prompt').fill('Quick chat test');
+  await pick('Automation model', 'Codex · GPT-5.3 Codex');
+  await button('Fast mode').tap();
+  await pick('Run mode', 'Heartbeat');
+  await pick('Target chat', 'First draft');
+  await pick('Schedule', 'Custom');
+  await field('Interval').fill('45');
+  await button('Interval unit').tap();
+  await pick('Failure policy', 'Keep running');
+  await pick('Notifications', 'Failed runs only');
+  await field('Stop when').fill('The tests pass');
+  await screen.getByRole('switch', 'Acknowledge Fast recurring loop').tap();
+  await button('Create').tap();
+  await expect(screen.getByText('Fast intervals require a limit of 10 runs or fewer.')).toBeVisible();
+  await field('Run limit').fill('4');
+  await button('Enable automation').tap();
+  await button('Create').tap();
+  await expect(button('Daily build')).toBeVisible();
+  const saved = read();
+  expect(JSON.parse(saved.model_selection_json)).toMatchObject({
+    provider: 'codex', instanceId: 'codex', model: 'gpt-5.3-codex', options: { fastMode: true },
+  });
+  expect(JSON.parse(saved.schedule_json)).toEqual({ type: 'interval', everySeconds: 45 });
+  expect(JSON.parse(saved.acknowledged_risks_json)).toContain('fast-interval');
+  expect(saved.mode).toBe('heartbeat');
+  expect(saved.target_thread_id).toBe('first');
+  expect(saved.notification_policy).toBe('failed-runs-only');
+  expect(saved.stop_after_consecutive_failures).toBeNull();
+  expect(saved.max_iterations).toBe(4);
+  expect(saved.enabled).toBe(0);
+  expect(JSON.parse(saved.completion_policy_json).stopWhen).toBe('The tests pass');
+  await button('Edit automation').tap();
+  await expect(field('Stop when')).toHaveValue('The tests pass');
+  await pick('Schedule', 'Weekly');
+  await pick('Day of week', 'Friday');
+  await field('Time of day').fill('15:45');
+  await field('Timezone').fill('Europe/Rome');
+  await pick('Run mode', 'Standalone');
+  await pick('Checkout', 'Worktree');
+  await button('Save').tap();
+  await expect(field('Automation title')).not.toBeVisible();
+  const edited = read();
+  expect(edited.automation_id).toBe(saved.automation_id);
+  expect(edited.target_thread_id).toBeNull();
+  expect(edited.model_selection_json).toBe(saved.model_selection_json);
+  expect(JSON.parse(edited.schedule_json)).toEqual({
+    type: 'weekly', dayOfWeek: 5, timeOfDay: '15:45', timezone: 'Europe/Rome',
+  });
+  await button('Edit automation').tap();
+  await pick('Run mode', 'Dedicated');
+  await pick('Automation model', 'Cursor · GPT-5.3 Codex');
+  await button('Save').tap();
+  await expect(field('Automation title')).not.toBeVisible();
+  const dedicated = read();
+  expect(dedicated.mode).toBe('dedicated');
+  expect(JSON.parse(dedicated.model_selection_json).options?.fastMode).toBeUndefined();
+  expect(JSON.parse(dedicated.model_selection_json)).toMatchObject({
+    provider: 'cursor', instanceId: 'cursor',
+  });
+});
+
+test('Automations receives external proposals and enables Run now after acceptance', async ({ screen }) => {
+  const button = (name: string) => screen.getByRole('button', name);
+  await openFromMore(screen, 'Automations');
+  await expect(screen.getByTestId('automations-new')).toBeVisible();
+  const database = home + '/userdata/state.sqlite';
+  execFileSync('sqlite3', ['-bail', '-cmd', '.timeout 1000', database], { input: `
+    INSERT INTO automation_definitions (automation_id,project_id,name,prompt,schedule_json,enabled,
+      model_selection_json,runtime_mode,interaction_mode,worktree_mode,mode,stop_on_error,
+      minimum_interval_seconds,retry_policy_json,misfire_policy,acknowledged_risks_json,
+      iteration_count,created_at,updated_at,proposal_state)
+    SELECT id,'p',id,'Review results','{"type":"manual"}',0,'{"provider":"codex","model":"gpt-5.3-codex"}',
+      'approval-required','default','worktree','standalone',0,60,'{"type":"none"}','coalesce',
+      '[]',0,datetime('now'),datetime('now'),'pending'
+    FROM (SELECT 'Report A' AS id UNION ALL SELECT 'Report B');
+  ` });
+  await button('Report A').tap();
+  await expect(button('Run now')).toBeDisabled();
+  await expect(button('Edit automation')).not.toBeVisible();
+  await button('Accept').tap();
+  await expect(button('Pause')).toBeVisible();
+  await expect(button('Run now')).toBeEnabled();
+  await button('Report B').tap();
+  await button('Dismiss').tap();
+  await expect(button('Report B')).not.toBeVisible();
+  expect(execFileSync('sqlite3', ['-readonly', database, '.timeout 1000',
+    'SELECT proposal_state,enabled,archived_at IS NULL FROM automation_definitions ORDER BY automation_id',
+  ], { encoding: 'utf8' }).trim()).toBe('accepted|1|1\ndismissed|0|0');
+});
+
+test('Tasks focuses quick add and expands the two most recent completions', async ({ screen, desktop }) => {
+  const button = (name: string) => screen.getByRole('button', name);
+  await openFromMore(screen, 'Tasks');
+  await expect(screen.getByRole('textbox', 'New task')).toBeVisible();
+  for (const title of ['Alpha', 'Beta', 'Gamma']) {
+    await desktop.keyboard.press('ControlOrMeta+Alt+t');
+    await desktop.keyboard.press('x');
+    await expect(screen.getByRole('textbox', 'New task')).toHaveValue('x');
+    await screen.getByRole('textbox', 'New task').fill(title);
+    await desktop.keyboard.press('Enter');
+    await button('Complete ' + title).tap();
+    await expect(button('Reopen ' + title)).toBeVisible();
+  }
+  await expect(button('Reopen Alpha')).not.toBeVisible();
+  await button('Show all 3 done').tap();
+  await expect(button('Reopen Alpha')).toBeVisible();
+  await button('Show less').tap();
+  await expect(button('Reopen Alpha')).not.toBeVisible();
+});
+
+test('Usage analytics separates calendar periods and switches between tokens and cost', async ({ screen }) => {
+  const timestamp = new Date().toISOString();
+  const pricing = home + '/userdata/usage-pricing';
+  mkdirSync(pricing, { recursive: true });
+  const document = Object.fromEntries(Array.from({ length: 100 }, (_, id) => [
+    'gpt-test-' + id, { input_cost_per_token: 0.01, output_cost_per_token: 0.02 },
+  ]));
+  document['gemini-3.1-pro-preview'] = document['gpt-test-1'];
+  writeFileSync(pricing + '/litellm-prices.json', JSON.stringify({ fetchedAt: timestamp, document }));
+  const archived = home + '/.codex/archived_sessions';
+  mkdirSync(archived, { recursive: true });
+  const usage = { type: 'token_usage_record', timestamp, payload: {
+    response_id: 'response', model: 'gpt-test-1', usage: { input_tokens: 60, output_tokens: 5 },
+  }};
+  writeFileSync(archived + '/session.jsonl', [usage, usage].map(row => JSON.stringify(row)).join('\n'));
+  const projects = home + '/userdata/provider-homes/claude/work/.claude/projects/demo';
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(projects + '/session.jsonl', JSON.stringify({
+    type: 'assistant', timestamp, costUSD: 0.14,
+    message: { id: 'msg', model: 'claude-sonnet-4', usage: { input_tokens: 8, output_tokens: 2 } },
+  }));
+  const conversations = home + '/.gemini/antigravity-cli/conversations';
+  mkdirSync(conversations, { recursive: true });
+  // Step field 9 holds model 1016, three input tokens and two output tokens.
+  execFileSync('sqlite3', [conversations + '/local.db', `
+    CREATE TABLE steps(idx, step_type, metadata);
+    INSERT INTO steps VALUES (1, 1, x'4a0708f80710031802');
+  `]);
+  const account = home + '/userdata/provider-homes/gemini/work/.gemini/antigravity-cli/conversations';
+  mkdirSync(account, { recursive: true });
+  execFileSync('sqlite3', [account + '/deleted.db', `
+    CREATE TABLE steps(idx, step_type, metadata);
+    INSERT INTO steps VALUES (1, 1, x'4a0708f80710031802');
+  `]);
+  execFileSync('sqlite3', [home + '/userdata/state.sqlite', '.timeout 1000', `
+    INSERT INTO usage_analytics_deleted_tokens
+      (thread_id, project_id, created_at, dispatch_origin, provider, model, tokens, antigravity_session_digest) VALUES
+      ('deleted', 'p', strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'agent', 'antigravity', 'gemini-3.1-pro', 5,
+       '${createHash('sha256').update('deleted').digest('hex')}');
+    INSERT INTO usage_analytics_deleted_tokens
+      (thread_id, project_id, created_at, dispatch_origin, provider, model, tokens) VALUES
+      ('recent', 'p', strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'automation', 'codex', 'unknown', 426),
+      ('earlier', 'p', strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 days'), 'agent', 'codex', 'unknown', 107);
+  `]);
+  const button = (name: string) => screen.getByRole('button', name);
+  await button('Help').tap();
+  await button('Keyboard shortcuts').tap();
+  await button('Usage').tap();
+  await button('Analytics').tap();
+  await expect(screen.getByText('Tokens processed')).toBeVisible();
+  await expect(screen.getByText('538').first()).toBeVisible();
+  await button('Period: 7d').tap();
+  await expect(screen.getByText('431').first()).toBeVisible();
+  await expect(screen.getByText('+303%')).toBeVisible();
+  await button('Metric: Cost').tap();
+  await expect(screen.getByText('API cost')).toBeVisible();
+  await button('Period: 1y').tap();
+  await button('Metric: Tokens').tap();
+  await expect(screen.getByText('538').first()).toBeVisible();
+  await button('Usage scope: This Mac').tap();
+  await expect(screen.getByText('85').first()).toBeVisible();
+  await expect(screen.getByText('Local session files')).toBeVisible();
+  await button('Metric: Cost').tap();
+  await expect(screen.getByText('$0.91').first()).toBeVisible();
+  await expect(screen.getByText('LiteLLM prices updated')).toBeVisible();
+  await button('Usage scope: In Synara').tap();
+  await button('Metric: Tokens').tap();
+  await expect(screen.getByText('538').first()).toBeVisible();
+  await button('Overview').tap();
+  await expect(button('Sidebar usage rings: Weekly')).toBeVisible();
+});
+
 test('Usage rings follow the selected account and window across restarts', async ({ desktop, app, screen }) => {
   await desktop.closeApp();
   killOrphanBackends();
@@ -155,6 +513,672 @@ function installReviewSkills() {
     writeFileSync(dir + '/SKILL.md', '---\nname: review-examples\ndescription: Review sample files.\n---\nCheck examples.');
   }
 }
+
+test('Worktrees rechecks linked conversations and deletes only archived chats on confirmation', async ({ screen, desktop, app }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  const repo = home + '/samples';
+  const checkout = home + '/worktrees/samples/topic';
+  const db = home + '/userdata/state.sqlite';
+  const query = (sql: string) => execFileSync('sqlite3', [db, '.timeout 1000', sql], { encoding: 'utf8' }).trim();
+  await desktop.closeApp();
+  killOrphanBackends();
+  execFileSync('git', ['-C', repo, 'add', 'example.ts']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.test', 'commit', '-qm', 'base']);
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '--detach', checkout]);
+  const path = checkout.replaceAll("'", "''");
+  query(`UPDATE projection_threads SET worktree_path='${path}' WHERE thread_id='first';
+    UPDATE projection_threads SET associated_worktree_path='${path}', archived_at=datetime('now') WHERE thread_id='second'`);
+  requestLaunch();
+  await app.open();
+  await waitRail(screen);
+  await button('Help').tap();
+  await button('Keyboard shortcuts').tap();
+  const label = 'Fetch before creating worktrees';
+  await screen.getByRole('textbox', 'Search settings').fill(label);
+  await button(label).tap();
+  const toggle = screen.getByRole('switch', label);
+  await expect(toggle).toBeChecked();
+  await toggle.tap();
+  await expect.poll(() => JSON.parse(readFileSync(home + '/appearance-settings.json', 'utf8')).fetchBeforeCreatingWorktree).toBe(false);
+  await button('Reset Fetch before creating worktrees to default').tap();
+  await expect(toggle).toBeChecked();
+  await button('Delete').tap();
+  await expect(screen.getByText('Delete worktree "topic"?')).toBeVisible();
+  await button('Cancel').tap();
+  const remaining = () => query('SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL ORDER BY thread_id');
+  expect(remaining()).toBe('first\nsecond');
+  expect(existsSync(checkout)).toBe(true);
+  await button('Delete').tap();
+  await button('Confirm').tap();
+  await expect(screen.getByText('No app-managed worktrees found yet.')).toBeVisible();
+  expect(remaining()).toBe('first');
+  expect(existsSync(checkout)).toBe(false);
+  expect(existsSync(repo + '/example.ts')).toBe(true);
+});
+
+test('Recovery tools replay saved messages only after confirmation and refresh the selected chat', async ({ screen, desktop, app }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  const advanced = async () => {
+    await button('Help').tap();
+    await button('Keyboard shortcuts').tap();
+    await screen.getByRole('textbox', 'Search settings').fill('Recovery tools');
+    await button('Recovery tools').tap();
+    await button('Repair state').waitFor();
+  };
+  await advanced();
+  await expect(screen.getByText('What this does')).not.toBeVisible();
+  await desktop.closeApp();
+  killOrphanBackends();
+  const db = home + '/userdata/state.sqlite';
+  execFileSync('sqlite3', [db], { input: `
+    DELETE FROM projection_thread_messages;
+    INSERT INTO orchestration_events (event_id,aggregate_kind,stream_id,stream_version,event_type,
+      occurred_at,actor_kind,payload_json,metadata_json) VALUES
+      ('msg-event','thread','first',1,'thread.message-sent','2025-11-02T00:00:00Z','user',
+       '{"threadId":"first","messageId":"repaired","text":"Recovered from history","role":"user",
+         "createdAt":"2025-11-02T00:00:00Z","updatedAt":"2025-11-02T00:00:00Z"}','{}');
+  ` });
+  requestLaunch();
+  await app.open();
+  await waitRail(screen);
+  await button('First draft').tap();
+  await advanced();
+  await button('Show').tap();
+  await expect(button('Hide')).toBeVisible();
+  await button('Repair state').tap();
+  await button('Cancel').tap();
+  const messages = () => execFileSync('sqlite3', [db, '.timeout 1000',
+    'SELECT text FROM projection_thread_messages'], { encoding: 'utf8' }).trim();
+  expect(messages()).toBe('');
+  await button('Repair state').tap();
+  await button('Confirm').tap();
+  await expect(screen.getByText('Local state repaired')).toBeVisible();
+  expect(messages()).toBe('Recovered from history');
+  await expect(screen.getByText('What this does')).not.toBeVisible();
+  await button('Close settings').tap();
+  await expect(button('Message actions: Recovered from history')).toBeVisible();
+});
+
+function quitIsolatedShell() {
+  // Request a normal, cancellable quit of the isolated bundle only.
+  execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', `
+    ObjC.import('AppKit');
+    const bundle = ${JSON.stringify(fileURLToPath(new URL('../SynaraShell.app', import.meta.url)))};
+    const apps = ObjC.unwrap($.NSWorkspace.sharedWorkspace.runningApplications)
+      .filter(app => ObjC.unwrap(app.bundleURL.path) === bundle ||
+        ObjC.unwrap(app.executableURL.path) === bundle + '/Contents/MacOS/synara-shell-bin');
+    if (apps.length !== 1) throw new Error('Expected one isolated shell, found ' + apps.length);
+    if (!apps[0].terminate) throw new Error('macOS rejected the quit request');
+  `]);
+}
+
+test('Quit resumes a running turn once and clears the claim after dispatch', async ({ screen, app }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  await button('First draft').tap();
+  await screen.getByRole('textbox', 'Message composer').fill('Wait for steering');
+  await button('Send message').tap();
+  await expect(screen.getByText('Ready for steering')).toBeVisible();
+  quitIsolatedShell();
+  await expect(screen.getByRole('checkbox', 'Resume chat automatically')).toBeChecked();
+  await button('Quit').tap();
+  const path = home + '/userdata/quit-resume.json';
+  await expect.poll(() => existsSync(path)).toBe(true);
+  const record = JSON.parse(readFileSync(path, 'utf8'));
+  expect(record.threads.map((row: {threadId: string}) => row.threadId)).toEqual(['first']);
+  requestLaunch();
+  await app.open();
+  await waitRail(screen);
+  await button('First draft').tap();
+  await expect(screen.getByText('Resumed after quit')).toBeVisible();
+  expect(existsSync(path)).toBe(false);
+  expect(existsSync(path + '.claimed')).toBe(false);
+  const counts = execFileSync('sqlite3', [home + '/userdata/state.sqlite', '.timeout 1000',
+    "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id='first' AND text='Resumed after quit'"], { encoding: 'utf8' });
+  expect(counts.trim()).toBe('1');
+});
+
+test('Quit rechecks running chats and honors the resume opt-out across restart', async ({ screen, desktop, app }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  await button('First draft').tap();
+  await screen.getByRole('textbox', 'Message composer').fill('Wait for steering');
+  await button('Send message').tap();
+  await expect(screen.getByText('Ready for steering')).toBeVisible();
+  quitIsolatedShell();
+  await expect(screen.getByText('A chat is still running')).toBeVisible();
+  await desktop.keyboard.press('Escape');
+  await expect(button('Quit')).not.toBeVisible();
+  await expect(screen.getByText('Ready for steering')).toBeVisible();
+  quitIsolatedShell();
+  await screen.getByRole('checkbox', 'Resume chat automatically').tap();
+  await screen.getByRole('checkbox', 'Quit without asking').tap();
+  await button('Quit').tap();
+  const path = home + '/userdata/quit-resume.json';
+  await expect.poll(() => existsSync(path)).toBe(true);
+  expect(JSON.parse(readFileSync(path, 'utf8')).threads).toEqual([]);
+  const settings = () => JSON.parse(readFileSync(home + '/appearance-settings.json', 'utf8'));
+  await expect.poll(() => settings().askBeforeQuitting).toBe(false);
+  expect(settings().resumeChatsAfterQuit).toBe(false);
+  requestLaunch();
+  await app.open();
+  await waitRail(screen);
+  await expect.poll(() => existsSync(path)).toBe(false);
+  const states = execFileSync('sqlite3', [home + '/userdata/state.sqlite', '.timeout 1000',
+    "SELECT state FROM projection_turns WHERE thread_id='first' ORDER BY requested_at"], { encoding: 'utf8' });
+  expect(states.trim()).toBe('completed\ninterrupted');
+});
+
+test('About opens the release archive and acknowledges an update only on dismissal', async ({ screen, desktop, app }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  const path = home + '/appearance-settings.json';
+  const settings = () => JSON.parse(readFileSync(path, 'utf8'));
+  const version = readFileSync(new URL('../../VERSION', import.meta.url), 'utf8').trim();
+  expect(settings().lastSeenVersion).toBe(version);
+  await button('Help').tap();
+  await button('Keyboard shortcuts').tap();
+  await screen.getByRole('textbox', 'Search settings').fill('Release history');
+  await button('Release history').tap();
+  await expect(screen.getByText(version)).toBeVisible();
+  await button('View release history').tap();
+  const first = button('Version 2.4.1');
+  const heading = screen.getByText('Follow a run from the Mac notch');
+  await first.tap();
+  await expect(heading).toBeVisible();
+  await first.tap();
+  await expect(heading).not.toBeVisible();
+  await desktop.keyboard.press('Escape');
+  await button('Close settings').tap();
+  await desktop.closeApp();
+  killOrphanBackends();
+  writeFileSync(path, JSON.stringify({ ...settings(), lastSeenVersion: '1.6.6' }));
+  requestLaunch();
+  await app.open();
+  await waitRail(screen);
+  await button("Open What's new in v" + version).tap();
+  await button('View changelog').tap();
+  await expect(first).toBeVisible();
+  await button('Back').tap();
+  expect(settings().lastSeenVersion).toBe('1.6.6');
+  await button('Got it').tap();
+  await expect.poll(() => settings().lastSeenVersion).toBe(version);
+});
+
+test('AppSnap checks macOS permissions and restores the shortcut and sound', async ({ screen, desktop, app }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  const open = async () => {
+    await button('Help').tap();
+    await button('Keyboard shortcuts').tap();
+    await screen.getByTestId('settings-nav-appsnap').tap();
+    await button('Change shortcut').waitFor();
+  };
+  const prefs = () => JSON.parse(readFileSync(home + '/appearance-settings.json', 'utf8'));
+  await open();
+  const snapshot = home + '/appsnap-permissions.json';
+  await expect.poll(() => existsSync(snapshot) && readFileSync(snapshot, 'utf8').trim().endsWith('}')).toBe(true);
+  const permissions = JSON.parse(readFileSync(snapshot, 'utf8'));
+  await button('Recheck').tap();
+  for (const [key, title] of [['inputMonitoring', 'Input Monitoring'], ['screenRecording', 'Screen Recording']]) {
+    if (permissions[key] === 'denied') await expect(button('Grant ' + title)).toBeVisible();
+    else await expect(button('Grant ' + title)).not.toBeVisible();
+  }
+  await button('Change shortcut').tap();
+  await desktop.keyboard.press('Control+c');
+  await expect(screen.getByText(/interrupts the running program/)).toBeVisible();
+  await desktop.keyboard.press('Control+8');
+  await expect(button('Reset shortcut')).toBeVisible();
+  await screen.getByRole('switch', 'Capture sound').tap();
+  await expect.poll(() => prefs().appSnapPlaySound).toBe(false);
+  expect(prefs().appSnapShortcut).toEqual({ kind: 'key-chord', modifier: 'control', key: 'Digit8' });
+  await desktop.closeApp();
+  killOrphanBackends();
+  requestLaunch();
+  await app.open();
+  await waitRail(screen);
+  await open();
+  await expect(screen.getByText('⌃ Control + 8')).toBeVisible();
+  expect(prefs().appSnapPlaySound).toBe(false);
+  writeFileSync(home + '/appsnap-fixture', readFileSync(new URL('../../shell/assets/brand-paper.png', import.meta.url)));
+  await screen.getByRole('switch', 'Enable AppSnap').tap();
+  await expect(screen.getByText('Ready')).toBeVisible();
+  await button('Close settings').tap();
+  await button('First draft').tap();
+  await expect(screen.getByText('Caffè trovato')).toBeVisible();
+  // macOS dispatches registered global hotkeys before per-process keyboard events.
+  execFileSync('/usr/bin/osascript', ['-e', 'tell application "System Events" to key code 28 using control down']);
+  await button('Remove Preview — AppSnap test fixture').tap();
+  await open();
+  await screen.getByRole('switch', 'Enable AppSnap').tap();
+  await expect.poll(() => prefs().enableAppSnap).toBe(false);
+  await button('Reset shortcut').tap();
+  await expect.poll(() => prefs().appSnapShortcut.kind).toBe('both-option-keys');
+});
+
+test('AppSnap picker restores a simulated capture and uploads its PNG to the selected thread', async ({ screen, desktop, app }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  writeFileSync(home + '/appsnap-fixture', readFileSync(new URL('../../shell/assets/brand-paper.png', import.meta.url)));
+  await button('First draft').tap();
+  await expect(screen.getByText('Caffè trovato')).toBeVisible();
+  await button('Add attachment').tap();
+  await button('Attach a window').tap();
+  await screen.getByTestId('extras-win-42').tap();
+  const chip = button('Remove Preview — AppSnap test fixture');
+  await expect(chip).toBeVisible();
+  await desktop.closeApp();
+  killOrphanBackends();
+  requestLaunch();
+  await app.open();
+  await waitRail(screen);
+  await button('Second draft').tap();
+  await expect(chip).not.toBeVisible();
+  await button('First draft').tap();
+  await expect(chip).toBeVisible();
+  await screen.getByRole('textbox', 'Message composer').fill('Describe this test window');
+  await button('Send message').tap();
+  const query = () => execFileSync('sqlite3', ['-readonly', home + '/userdata/state.sqlite', '.timeout 1000',
+    "SELECT attachments_json FROM projection_thread_messages WHERE thread_id='first' AND text='Describe this test window'"],
+    { encoding: 'utf8' }).trim();
+  await expect.poll(query).toContain('AppSnap - Preview - AppSnap test fixture - ');
+  const [image] = JSON.parse(query());
+  expect(image.mimeType).toBe('image/png');
+  await expect.poll(() => readdirSync(home + '/paste-cache').filter(name => name.startsWith('appsnap-')).length).toBe(0);
+});
+
+test('External agents scopes a connection, renews pairing and revokes it', async ({ screen, desktop, app }) => {
+  await desktop.closeApp();
+  killOrphanBackends();
+  configureMateProvider();
+  writeFileSync(home + '/theme-mode', 'light');
+  requestLaunch();
+  await app.open();
+  await waitRail(screen);
+  const button = (label: string) => screen.getByRole('button', label);
+  const toggle = (label: string) => screen.getByRole('switch', label);
+  const query = (sql: string) => execFileSync('sqlite3', [home + '/userdata/state.sqlite', '.timeout 1000', sql],
+    { encoding: 'utf8' }).trim();
+  await button('Help').tap();
+  await button('Keyboard shortcuts').tap();
+  await screen.getByTestId('settings-nav-integrations').tap();
+  await expect(screen.getByText('No connected agents')).toBeVisible();
+  await screen.getByRole('textbox', 'Connection name').fill('Sandbox agent');
+  await toggle('Access all of Synara').tap();
+  await toggle('Samples').tap();
+  await button('Review').tap();
+  await expect(toggle('Run without approval prompts')).not.toBeChecked();
+  await toggle('Use the shared local checkout').tap();
+  await toggle('Send follow-up messages').tap();
+  await button('Hide').tap();
+  await button('Create connection').tap();
+  await expect(button('Copy setup prompt')).toBeVisible();
+  await expect(screen.getByText(/Connect this coding agent to Synara via MCP/)).toBeVisible();
+  await expect(button('Copy example prompt')).toBeDisabled();
+  expect(query('SELECT name, project_scope, capabilities_json FROM external_mcp_integrations')).toBe(
+    'Sandbox agent|selected|["projects:read","tasks:create","tasks:wait","tasks:read","tasks:message","runtime:local"]');
+  expect(query('SELECT project_id FROM external_mcp_integration_projects')).toBe('p');
+  const created = query('SELECT created_at FROM external_mcp_pairing_codes');
+  await button('Show').tap();
+  await expect(screen.getByText(/^'.*'mcp' 'pair' '--code'/)).toBeVisible();
+  const configuration = screen.getByText(/^\{\s*"mcpServers"/);
+  await screen.getByTestId('external-config-scroll').scrollIntoView();
+  await expect(configuration).toBeVisible();
+  await button('Copy configuration').tap();
+  await expect.poll(() => {
+    const copied = execFileSync('pbpaste', { encoding: 'utf8' });
+    return copied.includes('synara-external') && copied.includes('"serve"') && !copied.includes('--code');
+  }).toBe(true);
+  const server = JSON.parse(execFileSync('pbpaste', { encoding: 'utf8' })).mcpServers['synara-external'];
+  const backend = fileURLToPath(new URL('../../app/target/debug/index', import.meta.url));
+  expect(server.command).toBe(backend);
+  const integration = query('SELECT integration_id FROM external_mcp_integrations');
+  expect(server.args).toEqual(['mcp', 'serve', '--integration', integration, '--home-dir', home]);
+  await button('Hide').tap();
+  await button('Resume pairing').tap();
+  await button('Copy setup prompt').scrollIntoView();
+  await expect.poll(() => query('SELECT created_at FROM external_mcp_pairing_codes')).not.toBe(created);
+  expect(query('SELECT count(*) FROM external_mcp_integrations')).toBe('1');
+  await button('Copy setup prompt').tap();
+  try {
+    await expect.poll(() => {
+      const prompt = execFileSync('pbpaste', { encoding: 'utf8' });
+      return prompt.includes('synara_overview') && prompt.includes('codex mcp add') &&
+        prompt.includes('claude mcp add') && prompt.includes('--code');
+    }).toBe(true);
+    const code = execFileSync('pbpaste', { encoding: 'utf8' }).match(/syn_pair_v1_[\w-]+/)?.[0];
+    if (!code) throw new Error('Setup prompt did not include a pairing command');
+    const pair = () => spawnSync(backend, ['mcp', 'pair', '--code', code, '--home-dir', home],
+      { timeout: 5000, stdio: 'ignore' }).status;
+    expect(pair()).toBe(0);
+    expect(pair()).toBe(1);
+  } finally {
+    execFileSync('pbcopy', { input: '' });
+  }
+  await expect(button('Done')).toBeVisible();
+  await expect(screen.getByText(/Pairing is already completed/)).toBeVisible();
+  await expect(screen.getByText(/'mcp' 'pair' '--code'/)).not.toBeVisible();
+  await app.screenshot('external-agents-light');
+  const example = screen.getByText(/Use Synara to create a new task in the project named/);
+  await screen.getByTestId('external-example-scroll').scrollIntoView();
+  await expect(example).toBeVisible();
+  await button('Done').scrollIntoView();
+  const rpc = (method: string, params = {}) => {
+    const input = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) + '\n';
+    const response = JSON.parse(execFileSync(backend, server.args, { input, encoding: 'utf8', timeout: 15000 }));
+    if (response.error) throw new Error(response.error.message);
+    return response.result;
+  };
+  const call = (name: string, args = {}) => {
+    const result = rpc('tools/call', { name, arguments: args });
+    if (result.isError) throw new Error(result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  };
+  expect(rpc('initialize').serverInfo.name).toBe('synara-external');
+  expect(rpc('tools/list').tools).toHaveLength(7);
+  const overview = call('synara_overview');
+  expect(overview.projects).toMatchObject([{ projectId: 'p', title: 'Samples' }]);
+  expect(overview.projects[0].recentThreads).toBeUndefined();
+  throws(() => call('synara_read_task', { threadId: 'first' }), /tasks:read-project/);
+  const task = { projectId: 'p', requestId: 'local-task', model: 'gpt-5.3-codex', provider: 'codex',
+    instanceId: 'codex', prompt: 'Quick chat test', environment: 'local' };
+  throws(() => call('synara_create_task', { ...task, runtimeMode: 'full-access' }), /runtime:full-access/);
+  throws(() => call('synara_create_task', { ...task, enableComputerControl: true }), /computer:control/);
+  const createdTask = call('synara_create_task', task);
+  expect(call('synara_create_task', task)).toEqual(createdTask);
+  throws(() => call('synara_create_task', { ...task, prompt: 'Another plan' }), /different plan/);
+  const threadId = createdTask.threadIds[0];
+  expect(query("SELECT creation_source,env_mode,runtime_mode FROM projection_threads WHERE creation_source='external_mcp'"))
+    .toBe('external_mcp|local|approval-required');
+  expect(call('synara_wait_for_task', { threadId, timeoutMs: 6000 }).state).toBe('completed');
+  expect(call('synara_read_task', { threadId }).messages.at(-1).text).toContain('Quick chat reply');
+  const followUp = { threadId, requestId: 'second', message: 'Quick chat test again' };
+  expect(call('synara_send_message', followUp)).toEqual(call('synara_send_message', followUp));
+  expect(query("SELECT count(*) FROM projection_thread_messages WHERE text='Quick chat test again'")).toBe('1');
+  await expect(screen.getByText(/Connection verified by Synara/)).toBeVisible();
+  await screen.getByText('Connected').scrollIntoView();
+  await expect(screen.getByText('Connected')).toBeVisible();
+  await button('Done').tap();
+  await desktop.closeApp();
+  killOrphanBackends();
+  writeFileSync(home + '/theme-mode', 'dark');
+  requestLaunch();
+  await app.open();
+  await waitRail(screen);
+  await button('Help').tap();
+  await button('Keyboard shortcuts').tap();
+  await screen.getByTestId('settings-nav-integrations').tap();
+  await button('Continue setup').scrollIntoView();
+  await button('Continue setup').tap();
+  await button('Copy setup prompt').scrollIntoView();
+  await expect(screen.getByText(/Pairing is already completed/)).toBeVisible();
+  await button('Show').tap();
+  await expect(button('Copy pairing command')).not.toBeVisible();
+  await screen.getByTestId('external-config-scroll').scrollIntoView();
+  await expect(configuration).toBeVisible();
+  await app.screenshot('external-agents-dark');
+  await button('Done').scrollIntoView();
+  await button('Done').tap();
+  await button('Revoke').scrollIntoView();
+  await button('Revoke').tap();
+  await expect.poll(() => query('SELECT revoked_at IS NOT NULL FROM external_mcp_integrations')).toBe('1');
+  expect(spawnSync(backend, server.args, { stdio: 'ignore', timeout: 5000 }).status).toBe(1);
+  await expect(button('Create connection')).toBeVisible();
+  await expect(button('Revoke')).not.toBeVisible();
+});
+
+test('Accounts keeps advanced overrides separate across edits and relaunch', async ({ screen, desktop, app }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  const field = (label: string) => screen.getByRole('textbox', label);
+  const path = home + '/userdata/settings.json';
+  const saved = () => JSON.parse(readFileSync(path, 'utf8')).settings;
+  const open = async (mode: string) => {
+    writeFileSync(home + '/theme-mode', mode);
+    requestLaunch();
+    await app.open();
+    await waitRail(screen);
+    await button('Help').tap();
+    await button('Keyboard shortcuts').tap();
+    await screen.getByTestId('settings-nav-accounts').tap();
+    await button('Edit Claude · Studio').tap();
+    await expect(field('Command override')).not.toBeVisible();
+    await button('Advanced').tap();
+    await field('Claude credential directory').scrollIntoView();
+    await expect(field('Claude credential directory')).toBeVisible();
+  };
+  await desktop.closeApp();
+  killOrphanBackends();
+  const settings = {
+    providers: { codex: { accounts: [{ id: 'work', label: 'Work' }] } },
+    providerInstances: {
+      claudeAgent_studio: { driver: 'claudeAgent', displayName: 'Studio', config: { configDir: home + '/studio' } },
+      claudeAgent_other: { driver: 'claudeAgent', displayName: 'Other', config: { cliAlias: 'shared' } },
+    },
+  };
+  writeFileSync(path, JSON.stringify({ revision: 1, migrationVersion: 3, settings }));
+  await open('light');
+  await button('Accent color #2563eb for Studio').tap();
+  await expect(button('Clear accent color')).toBeVisible();
+  await field('Command override').fill('claude');
+  await expect(screen.getByText(/Bare provider commands are reserved/)).toBeVisible();
+  await field('Command override').fill('shared');
+  await expect(screen.getByText(/already assigned to another account/)).toBeVisible();
+  await field('Command override').fill('studio-cli');
+  await field('Claude credential directory').fill(home + '/credentials');
+  await app.screenshot('accounts-light');
+  await button('Back').tap();
+  await button('Edit Codex · Work').tap();
+  await field('Shadow auth home').fill(home + '/shadow');
+  await button('Advanced').tap();
+  await field('Codex binary path').fill(home + '/codex-work');
+  await button('Back').tap();
+  await expect.poll(() => saved().providerInstances.codex_work?.config?.binaryPath).toBe(home + '/codex-work');
+  expect(saved().providers.codex.accounts[0].shadowHomePath).toBe(home + '/shadow');
+  expect(saved().providerInstances.claudeAgent_other.config).toEqual({ cliAlias: 'shared' });
+  expect(saved().providerInstances.claudeAgent_studio.accentColor).toBe('#2563eb');
+  expect(saved().providerInstances.claudeAgent_studio.config).toEqual({
+    configDir: home + '/studio', cliAlias: 'studio-cli', secureStorageDir: home + '/credentials',
+  });
+  await desktop.closeApp();
+  killOrphanBackends();
+  await open('dark');
+  await expect(screen.getByText('studio-cli')).toBeVisible();
+  await app.screenshot('accounts-dark');
+  await button('Copy').tap();
+  await expect.poll(() => execFileSync('pbpaste', { encoding: 'utf8' })).toBe('studio-cli');
+  await button('Clear accent color').tap();
+  await expect(button('Clear accent color')).not.toBeVisible();
+  await expect.poll(() => saved().providerInstances.claudeAgent_studio.accentColor).toBe(null);
+  expect(saved().providerInstances.claudeAgent_studio.config.cliAlias).toBe('studio-cli');
+});
+
+test('MCP connectors filter presets, validate server URLs and review local commands', async ({ screen, desktop, app }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  const field = (label: string) => screen.getByRole('textbox', label);
+  const open = async () => {
+    await button('Help').tap();
+    await button('Keyboard shortcuts').tap();
+    await screen.getByTestId('settings-nav-connectors').tap();
+    await field('Search connectors').waitFor();
+  };
+  const path = home + '/userdata/secrets/mcp-connectors.bin';
+  const saved = () => JSON.parse(readFileSync(path, 'utf8'));
+  const probe = home + '/bin/probe.py';
+  writeFileSync(probe, [
+    'import json, os, sys',
+    'request = json.loads(input())',
+    'assert request["method"] == "initialize"',
+    'assert sys.argv[1:] == ["one argument"]',
+    'assert os.environ["REGION"] == "Rome"',
+    'assert os.path.basename(os.getcwd()) == "samples"',
+    'print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": "2024-11-05", "capabilities": {}}}), flush=True)',
+  ].join('\n'));
+  await open();
+  await field('Search connectors').fill('SLACK');
+  await expect(button('Connect Supabase')).not.toBeVisible();
+  await button('Connect Slack').tap();
+  await expect(field('Client ID')).toBeVisible();
+  await expect(button('Open app setup')).toBeVisible();
+  await desktop.keyboard.press('Escape');
+  await field('Search connectors').fill('');
+  await button('Add custom').tap();
+  await field('Server URL').fill('http://example.com/mcp');
+  await button('Continue').tap();
+  await expect(screen.getByText(/Use https/)).toBeVisible();
+  await field('Server URL').fill('https://mcp.supabase.com/mcp#fragment');
+  await button('Continue').tap();
+  await expect(screen.getByText('Connect Supabase')).toBeVisible();
+  await button('Documentation').waitFor();
+  await button('Cancel').tap();
+  await button('Add local server').tap();
+  await field('Local MCP URL').fill('https://example.com/mcp');
+  await button('Continue').tap();
+  await expect(screen.getByText(/Use a loopback address/)).toBeVisible();
+  await button('Command (stdio)').tap();
+  await field('Name').fill('Local example');
+  await field('Command').fill('/usr/bin/python3');
+  const args = field('Arguments (JSON array)');
+  await args.fill('[1]');
+  await button('Add server').tap();
+  await expect(screen.getByText('Arguments must be an array of strings.')).toBeVisible();
+  await args.fill(JSON.stringify([probe, 'one argument']));
+  await field('Working directory').fill(home + '/samples');
+  await field('Environment (JSON object, values hidden)').fill('{"REGION":"Rome"}');
+  await button('Add server').tap();
+  await expect(button('Disconnect Local example')).toBeVisible();
+  await button('Details for Local example').tap();
+  await expect(screen.getByText(/Environment keys .*REGION/)).toBeVisible();
+  await expect(screen.getByText('Rome')).not.toBeVisible();
+  expect(saved().stdio[0].status).toBe('connected');
+  await desktop.closeApp();
+  killOrphanBackends();
+  const doc = saved();
+  doc.proposals = [
+    { proposal: { proposalId: 'remove', state: 'pending', action: 'remove', connector: doc.stdio[0] } },
+    { proposal: { proposalId: 'new', state: 'pending', action: 'add' }, input: { ...doc.stdio[0], name: 'Updated example' } },
+  ];
+  writeFileSync(path, JSON.stringify(doc));
+  requestLaunch();
+  await app.open();
+  await waitRail(screen);
+  await open();
+  await button('Dismiss Local example').tap();
+  await expect(button('Dismiss Local example')).not.toBeVisible();
+  await button('Review Updated example').tap();
+  await expect(screen.getByText(/Adding this server runs/)).toBeVisible();
+  await button('Approve').tap();
+  await button('Disconnect Updated example').tap();
+  await button('Cancel').tap();
+  expect(saved().stdio.length).toBe(1);
+  expect(saved().stdio[0].connectorId).toBe(doc.stdio[0].connectorId);
+  expect(saved().proposals.map((p: typeof doc.proposals[number]) => p.proposal.state)).toEqual(['dismissed', 'accepted']);
+  await button('Disconnect Updated example').tap();
+  await button('Disconnect').tap();
+  await expect(button('Disconnect Updated example')).not.toBeVisible();
+  expect(saved().stdio.length).toBe(0);
+});
+
+test('MCP local HTTP servers connect without OAuth and release the probe session', async ({ screen }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  const calls: string[] = [];
+  const server = createServer((req, res) => {
+    calls.push(req.method + ' ' + req.url);
+    if (req.method === 'DELETE' && req.headers['mcp-session-id'] === 'example-session') {
+      res.writeHead(204).end();
+      return;
+    }
+    if (req.method !== 'POST' || req.url !== '/mcp') {
+      res.writeHead(404).end();
+      return;
+    }
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', data => { body += data; });
+    req.on('end', () => {
+      const request = JSON.parse(body);
+      if (request.method !== 'initialize') {
+        res.writeHead(400).end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'example-session' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: {
+        protocolVersion: request.params.protocolVersion, capabilities: {}, serverInfo: { name: 'test', version: '1' },
+      } }));
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing loopback address');
+    const url = 'http://127.0.0.1:' + address.port + '/mcp';
+    await button('Help').tap();
+    await button('Keyboard shortcuts').tap();
+    await screen.getByTestId('settings-nav-connectors').tap();
+    await button('Add local server').tap();
+    await screen.getByRole('textbox', 'Local MCP URL').fill(url + '#ignored');
+    await button('Continue').tap();
+    await button('Connect').tap();
+    await expect(button('Disconnect 127.0.0.1')).toBeVisible();
+    const saved = JSON.parse(readFileSync(home + '/userdata/secrets/mcp-connectors.bin', 'utf8'));
+    expect(saved.connectors.map((row: { url: string; status: string; authKind: string }) =>
+      [row.url, row.status, row.authKind])).toEqual([[url, 'connected', 'none']]);
+    expect(calls).toEqual(['POST /mcp', 'DELETE /mcp']);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('MCP proposals request an OAuth app only after a challenge and preserve saved states', async ({ screen, desktop, app }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  const calls: string[] = [];
+  const server = createServer((req, res) => {
+    calls.push(req.method + ' ' + req.url);
+    if (req.url === '/mcp') {
+      res.writeHead(401).end();
+    } else if (req.url === '/.well-known/oauth-authorization-server') {
+      const origin = 'http://' + req.headers.host;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ authorization_endpoint: origin + '/login', token_endpoint: origin + '/token' }));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing loopback address');
+    const url = 'http://127.0.0.1:' + address.port + '/mcp';
+    await desktop.closeApp();
+    killOrphanBackends();
+    const path = home + '/userdata/secrets/mcp-connectors.bin';
+    mkdirSync(home + '/userdata/secrets', { recursive: true });
+    writeFileSync(path, JSON.stringify({
+      version: 1,
+      connectors: [
+        { connectorId: 'one', name: 'Cloud', status: 'needs-auth', url: 'https://example.org/mcp' },
+        { connectorId: 'two', name: 'Offline', status: 'unreachable', url: url + '/offline' },
+      ],
+      proposals: [{ proposal: { action: 'add', state: 'pending', proposalId: 'pending' }, input: { name: 'Example', url } }],
+    }));
+    requestLaunch();
+    await app.open();
+    await waitRail(screen);
+    await button('Help').tap();
+    await button('Keyboard shortcuts').tap();
+    await screen.getByTestId('settings-nav-connectors').tap();
+    await expect(screen.getByText(/Needs sign-in/)).toBeVisible();
+    await expect(screen.getByText(/Not running/)).toBeVisible();
+    await button('Reconnect Cloud').tap();
+    await expect(screen.getByText('https://example.org/mcp')).toBeVisible();
+    await button('Cancel').tap();
+    await button('Review Example').tap();
+    await button('Connect').tap();
+    await expect(screen.getByRole('textbox', 'Client ID')).toBeVisible();
+    expect(calls).toEqual(['POST /mcp', 'GET /.well-known/oauth-authorization-server']);
+    await button('Cancel').tap();
+    expect(JSON.parse(readFileSync(path, 'utf8')).proposals[0].proposal.state).toBe('pending');
+    await button('Dismiss Example').tap();
+    await expect(button('Dismiss Example')).not.toBeVisible();
+    expect(JSON.parse(readFileSync(path, 'utf8')).proposals[0].proposal.state).toBe('dismissed');
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
 
 test('Skills shares one preference across portable and provider copies after restart', async ({ desktop, app, screen }) => {
   installReviewSkills();
@@ -352,6 +1376,49 @@ test('Mates manages the roster and keeps a separate conversation and draft per m
   await expect.poll(() => setting('mergeProofEnabled')).toBe('0');
 });
 
+test('Composer clarifies an automation and reviews generated fields without sending a turn', async ({ screen, desktop }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  const field = (label: string) => screen.getByRole('textbox', label);
+  const read = (sql: string) => execFileSync('sqlite3', [
+    '-readonly', home + '/userdata/state.sqlite', '.timeout 1000', sql,
+  ], { encoding: 'utf8' }).trim();
+  await button('First draft').tap();
+  await expect(screen.getByText('Caffè trovato')).toBeVisible();
+  const input = field('Message composer');
+  await input.fill('/automation controlla il build');
+  await desktop.keyboard.press('Enter');
+  await expect(screen.getByText('When should the automation run?')).toBeVisible();
+  await input.fill('ogni venerdì alle 15:45 per 4 volte finché passa');
+  await desktop.keyboard.press('Enter');
+  await expect(field('Stop when')).toHaveValue('passa');
+  expect(read('SELECT count(*) FROM automation_definitions')).toBe('0');
+  await button('Cancel').tap();
+  await expect(input).toHaveValue('/automation controlla il build ogni venerdì alle 15:45 per 4 volte finché passa');
+  await desktop.keyboard.press('Enter');
+  await expect.poll(() => read('SELECT count(*) FROM automation_definitions')).toBe('1');
+  await expect.poll(() => read('SELECT source_thread_id, target_thread_id, max_iterations, mode FROM automation_definitions'))
+    .toBe('first|first|4|heartbeat');
+  await expect(input).toHaveValue('');
+  expect(JSON.parse(read('SELECT schedule_json FROM automation_definitions'))).toMatchObject({
+    type: 'weekly', timeOfDay: '15:45', dayOfWeek: 5,
+  });
+  expect(JSON.parse(read('SELECT completion_policy_json FROM automation_definitions')).stopWhen).toBe('passa');
+  await input.fill('please @automation: review the inbox on business days');
+  await desktop.keyboard.press('Enter');
+  await expect(field('Automation title')).toHaveValue('Inbox review');
+  await expect(field('Automation prompt')).toHaveValue('Review the inbox using $triage.');
+  await expect(field('Run limit')).toHaveValue('5');
+  await expect(screen.getByText('Synara was not fully confident about the parsed automation fields.')).toBeVisible();
+  await expect(screen.getByText('Skill reference kept in prompt')).toBeVisible();
+  await screen.getByRole('switch', 'Acknowledge Auto fallback may use local checkout').tap();
+  await button('Create').tap();
+  await expect(input).toHaveValue('');
+  expect(read("SELECT mode, source_thread_id, target_thread_id IS NULL FROM automation_definitions WHERE name='Inbox review'"))
+    .toBe('dedicated|first|1');
+  expect(read("SELECT count(*) FROM projection_thread_messages WHERE thread_id='first'")).toBe('2');
+  expect(read("SELECT count(*) FROM projection_thread_activities WHERE thread_id='first' AND kind='automation.created' AND json_extract(payload_json,'$.cadenceLabel') IS NOT NULL")).toBe('2');
+});
+
 test('rename sets an exact title or generates one without starting a turn', async ({ screen, desktop }) => {
   const button = (label: string) => screen.getByRole('button', label);
   await button('First draft').tap();
@@ -534,6 +1601,86 @@ test('archive and delete confirmation settings apply to thread actions', async (
   expect(result.trim()).toBe('first');
 });
 
+test('Edit message resends the tail and Revert restores the workspace and conversation', async ({ screen, desktop }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  const db = (sql: string) => execFileSync('sqlite3', [home + '/userdata/state.sqlite', '.timeout 1000', sql], { encoding: 'utf8' }).trim();
+  const workspace = home + '/samples';
+  const original = readFileSync(workspace + '/example.ts', 'utf8');
+  execFileSync('git', ['-C', workspace, 'add', '.']);
+  execFileSync('git', ['-C', workspace, 'commit', '-qm', 'Initial']);
+  for (const count of [0, 1]) {
+    const ref = 'refs/synara/checkpoints/' + Buffer.from('first').toString('base64url') + '/turn/' + count;
+    execFileSync('git', ['-C', workspace, 'update-ref', ref, 'HEAD']);
+  }
+  await button('First draft').tap();
+  const user = button('Message actions: Caffè [42] e caffè');
+  await user.tap();
+  await button('Edit message').tap();
+  const editor = screen.getByRole('textbox', 'Edit message');
+  await expect(editor).toHaveValue('Caffè [42] e caffè');
+  await editor.fill('Discarded change');
+  await desktop.keyboard.press('Escape');
+  await user.tap();
+  await button('Edit message').tap();
+  await editor.fill('Quick chat test revision');
+  await button('Save and resend').tap();
+  await expect(screen.getByText('Quick chat reply')).toBeVisible();
+  await expect(screen.getByText('Caffè trovato')).not.toBeVisible();
+  expect(db("SELECT text FROM projection_thread_messages WHERE message_id='m1'")).toBe('Quick chat test revision');
+  expect(db("SELECT count(*) FROM projection_thread_messages WHERE thread_id='first'")).toBe('2');
+  await expect.poll(() => db("SELECT checkpoint_turn_count FROM projection_turns WHERE thread_id='first' AND checkpoint_status='ready'")).toBe('1');
+  writeFileSync(workspace + '/example.ts', 'after checkpoint\n');
+  const revised = button('Message actions: Quick chat test revision');
+  await revised.tap();
+  await button('Revert to message').tap();
+  await expect(screen.getByText('Revert this thread to checkpoint 0?')).toBeVisible();
+  await button('Cancel').tap();
+  expect(readFileSync(workspace + '/example.ts', 'utf8')).toBe('after checkpoint\n');
+  await revised.tap();
+  await button('Revert to message').tap();
+  await button('Confirm').tap();
+  await expect.poll(() => db("SELECT kind || coalesce(json_extract(payload_json,'$.error'),'') FROM projection_thread_activities WHERE thread_id='first' AND kind LIKE 'checkpoint.revert.%' ORDER BY sequence DESC LIMIT 1")).toBe('checkpoint.revert.succeeded');
+  expect(db("SELECT count(*) FROM projection_thread_messages WHERE thread_id='first'")).toBe('0');
+  expect(db("SELECT count(*) FROM projection_turns WHERE thread_id='first'")).toBe('0');
+  expect(readFileSync(workspace + '/example.ts', 'utf8')).toBe(original);
+  await expect(revised).not.toBeVisible();
+  await expect(screen.getByText('Quick chat reply')).not.toBeVisible();
+});
+
+test('edit and revert pass only retained turns to the next provider session', async ({ screen }) => {
+  const button = (label: string) => screen.getByRole('button', label);
+  const db = (sql: string) => execFileSync('sqlite3', [home + '/userdata/state.sqlite', '.timeout 1000', sql], { encoding: 'utf8' }).trim();
+  const workspace = home + '/samples';
+  execFileSync('git', ['-C', workspace, 'add', '.']);
+  execFileSync('git', ['-C', workspace, 'commit', '-qm', 'Initial']);
+  const checkpoint = 'refs/synara/checkpoints/' + Buffer.from('first').toString('base64url') + '/turn/1';
+  execFileSync('git', ['-C', workspace, 'update-ref', checkpoint, 'HEAD']);
+  await button('First draft').tap();
+  await expect(screen.getByText('Caffè trovato')).toBeVisible();
+  const input = screen.getByRole('textbox', 'Message composer');
+  await input.fill('Quick chat test obsolete');
+  await button('Send message').tap();
+  await expect(screen.getByText('Quick chat reply')).toBeVisible();
+  const ready = "SELECT count(*) FROM projection_turns WHERE thread_id='first' AND checkpoint_status='ready' AND checkpoint_turn_count=2";
+  await expect.poll(() => db(ready)).toBe('1');
+  await button('Message actions: Quick chat test obsolete').tap();
+  await button('Edit message').tap();
+  await screen.getByRole('textbox', 'Edit message').fill('Replace the second question');
+  await button('Save and resend').tap();
+  await expect(screen.getByText('Context retained')).toBeVisible();
+  await expect.poll(() => db(ready)).toBe('1');
+  expect(db("SELECT text FROM projection_thread_messages WHERE thread_id='first' AND role='user' ORDER BY created_at DESC LIMIT 1")).toBe('Replace the second question');
+  await button('Message actions: Replace the second question').tap();
+  await button('Revert to message').tap();
+  await button('Confirm').tap();
+  await expect(screen.getByText('Context retained')).not.toBeVisible();
+  await expect(screen.getByText('Caffè trovato')).toBeVisible();
+  expect(db("SELECT count(*) FROM projection_thread_messages WHERE thread_id='first'")).toBe('2');
+  await input.fill('Continue after restoring');
+  await button('Send message').tap();
+  await expect(screen.getByText('Context restored')).toBeVisible();
+});
+
 test('message pins survive restart and forks stop at the selected answer', async ({ app, screen, desktop }) => {
   const button = (label: string) => screen.getByRole('button', label);
   const db = (sql: string) => execFileSync('sqlite3', [home + '/userdata/state.sqlite', '.timeout 1000', sql], { encoding: 'utf8' }).trim();
@@ -556,7 +1703,8 @@ test('message pins survive restart and forks stop at the selected answer', async
   await app.open();
   await waitRail(screen);
   await button('First draft').tap();
-  await expect(screen.getByText('Outside the fork')).toBeVisible();
+  const outside = button('Message actions: Outside the fork');
+  await expect(outside).toBeVisible();
   await button('Toggle environment panel').tap();
   await expect(button('Mark as incomplete')).toBeVisible();
   await expect(button('Jump to Rivedere domani')).toBeVisible();
@@ -574,7 +1722,7 @@ test('message pins survive restart and forks stop at the selected answer', async
   await button('Fork from message').tap();
   await expect(button('Active tab: First draft (2)')).toBeVisible();
   await expect(screen.getByText('Caffè trovato')).toBeVisible();
-  await expect(screen.getByText('Outside the fork')).not.toBeVisible();
+  await expect(outside).not.toBeVisible();
   expect(db(`SELECT fork_source_message_id, count(m.message_id)
       FROM projection_threads t JOIN projection_thread_messages m USING(thread_id)
       WHERE t.fork_source_thread_id='first' GROUP BY t.thread_id`)).toBe('m2|2');
@@ -1293,7 +2441,7 @@ for (const adapter of ['cursor', 'droid', 'opencode-v1', 'opencode-v2']) {
     const server = createServer(async (req, res) => {
       const path = req.url!;
       if (native && path === '/session') return res.writeHead(404).end();
-      const chunks = [];
+      const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
       const raw = Buffer.concat(chunks).toString();
       requests[req.method + ' ' + path] = raw ? JSON.parse(raw) : true;

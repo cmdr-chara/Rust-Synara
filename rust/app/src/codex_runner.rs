@@ -2896,6 +2896,35 @@ pub fn parse_codex_models_response(response: &Value) -> Vec<Value> {
             "name": name,
             "supportedReasoningEfforts": efforts,
         });
+        let tiers = ["serviceTiers", "service_tiers", "additionalSpeedTiers", "additional_speed_tiers"]
+            .iter()
+            .find_map(|key| model[*key].as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let tier = |names: &[&str]| {
+            tiers.iter().find(|entry| {
+                entry.as_str().or_else(|| entry["id"].as_str()).is_some_and(|id| {
+                    names.iter().any(|name| id.trim().eq_ignore_ascii_case(name))
+                })
+            })
+        };
+        let fast = tier(&["priority", "fast"]);
+        let ultrafast = tier(&["ultrafast"]);
+        let fast_flag = ["supportsFastMode", "supports_fast_mode", "fastMode", "fast_mode",
+            "fastServiceTier", "fast_service_tier"]
+            .iter()
+            .find_map(|key| model[*key].as_bool());
+        if let Some(enabled) = fast_flag.or_else(|| fast.map(|_| true)) {
+            out["supportsFastMode"] = json!(enabled);
+        }
+        if ultrafast.is_some() {
+            out["supportsUltrafastMode"] = json!(true);
+        }
+        for (key, entry) in [("fastModeDescription", fast), ("ultrafastModeDescription", ultrafast)] {
+            if let Some(description) = entry.and_then(|row| trimmed_field(row, "description")) {
+                out[key] = json!(description);
+            }
+        }
         if let Some(default_effort) = model
             .get("defaultReasoningEffort")
             .or_else(|| model.get("default_reasoning_effort"))
@@ -3756,13 +3785,6 @@ fn run_turn(
     } else {
         std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
     };
-    if let Err(error) = crate::checkpointing::capture_turn_start_baseline(
-        thread_id,
-        &turn_id,
-        std::path::Path::new(&cwd),
-    ) {
-        eprintln!("codex_runner: turn-start checkpoint baseline failed: {}", error.0);
-    }
     let (model_selection_raw, interaction_mode): (Option<String>, String) = conn
         .query_row(
             "SELECT model_selection_json, interaction_mode FROM projection_threads WHERE thread_id = ?1",

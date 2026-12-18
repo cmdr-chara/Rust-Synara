@@ -327,6 +327,10 @@ fn clear_managed_supervisor(supervisor: &BackendSupervisor) {
     }
 }
 
+pub(crate) fn manages_backend() -> bool {
+    current_managed_supervisor().is_some()
+}
+
 /// Stop the shell-owned backend during Rune's fast process exit, when ordinary
 /// destructors do not run.
 pub(crate) fn shutdown_managed_backend() {

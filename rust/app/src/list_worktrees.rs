@@ -54,7 +54,7 @@ pub fn list_worktrees() -> Result<Value, WsErr> {
     };
     for repo in repos.flatten() {
         let repo_path = repo.path();
-        if !repo_path.is_dir() {
+        if !repo.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&repo_path) else {
@@ -62,7 +62,7 @@ pub fn list_worktrees() -> Result<Value, WsErr> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !path.join(".git").is_file() {
                 continue;
             }
             let Some(root) = workspace_root(&path) else {

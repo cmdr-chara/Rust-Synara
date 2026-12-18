@@ -1104,6 +1104,7 @@ pub(super) fn turn_interrupt_usage_limit_recovery(
 }
 
 pub(super) struct UsageLimitStopFence {
+    pub(super) preserve_cancellation: bool,
     recovery_present: bool,
     cancelled_at: String,
     cancelled_turn_id: Option<String>,
@@ -1117,6 +1118,9 @@ impl UsageLimitStopFence {
         fields: &mut Map<String, Value>,
         sets: &mut Vec<(&'static str, Value)>,
     ) {
+        if self.preserve_cancellation {
+            return;
+        }
         let at = json!(self.cancelled_at);
         let turn = json!(self.cancelled_turn_id);
         fields.insert("usageLimitRecoveryCancelledAt".into(), at.clone());
@@ -1195,6 +1199,7 @@ pub(super) fn plan_usage_limit_stop_fence(
         .or(latest)
         .or_else(|| ctx.latest_turn_id.clone());
     Ok(Some(UsageLimitStopFence {
+        preserve_cancellation: false,
         recovery_present: ctx.recovery.is_object(),
         cancelled_at: now.to_string(),
         cancelled_turn_id,

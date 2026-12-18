@@ -3,7 +3,7 @@
 //! discover the authorization server metadata, dynamically register the
 //! Synara client, build the authorize URL with PKCE S256, park the pending
 //! sign-in keyed by state, and complete it when `/oauth/mcp/callback`
-//! returns the user with a code. Tokens live in the state database; the
+//! returns the user with a code. Tokens live in the connector store; the
 //! callback route lives in main.rs.
 use crate::todo::WsErr;
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ struct PendingSignIn {
     code_verifier: String,
     client_id: String,
     token_endpoint: String,
+    redirect_url: String,
     created_at_ms: i64,
 }
 
@@ -84,12 +85,11 @@ fn http_json(
                         .header("Content-Type", "application/x-www-form-urlencoded")
                         .body(f);
                 }
-                let resp = req
-                    .send()
-                    .map_err(|e| err(format!("OAuth request failed: {e}")))?;
+                let resp = req.send().map_err(|_| err("OAuth request failed."))?;
                 let status = resp.status().as_u16();
-                let text = resp.text().unwrap_or_default();
-                let parsed = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({}));
+                use std::io::Read;
+                let parsed =
+                    serde_json::from_reader(resp.take(1024 * 1024)).unwrap_or_else(|_| json!({}));
                 Ok((status, parsed))
             })
             .join()
@@ -97,7 +97,7 @@ fn http_json(
     })
 }
 
-fn endpoint_origin(url: &str) -> Result<String, WsErr> {
+pub(crate) fn endpoint_origin(url: &str) -> Result<String, WsErr> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|_| err("Connector URL must be an absolute http(s) URL."))?;
     let host = parsed
@@ -107,12 +107,14 @@ fn endpoint_origin(url: &str) -> Result<String, WsErr> {
         .to_ascii_lowercase();
     let loopback_http = parsed.scheme() == "http"
         && (host == "localhost"
-            || host.ends_with(".localhost")
             || host
                 .parse::<std::net::Ipv4Addr>()
                 .map(|ip| ip.octets()[0] == 127)
                 .unwrap_or(false)
-            || host == "::1");
+            || host == "[::1]");
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(err("Remove credentials from the connector URL."));
+    }
     if parsed.scheme() != "https" && !loopback_http {
         return Err(err(
             "Connector URL must be an https URL (loopback http allowed).",
@@ -124,7 +126,10 @@ fn endpoint_origin(url: &str) -> Result<String, WsErr> {
 fn require_same_origin(endpoint: &str, origin: &str, field: &str) -> Result<String, WsErr> {
     let parsed = reqwest::Url::parse(endpoint)
         .map_err(|_| err(format!("OAuth metadata has an invalid {field}")))?;
-    if parsed.origin().ascii_serialization() != origin {
+    if parsed.origin().ascii_serialization() != origin
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return Err(err(format!(
             "OAuth metadata {field} must stay on the connector origin."
         )));
@@ -182,7 +187,13 @@ pub fn begin_sign_in(connector_input: &Value, redirect_url: &str) -> Result<Stri
     let registration_endpoint = metadata
         .get("registration_endpoint")
         .and_then(Value::as_str);
-    let client_id = if let Some(reg) = registration_endpoint {
+    let client_id = if let Some(id) = connector_input["clientId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        id.to_owned()
+    } else if let Some(reg) = registration_endpoint {
         let reg = require_same_origin(reg, &origin, "registration_endpoint")?;
         let (reg_status, reg_body) = http_json("POST", &reg, Some(client_metadata), None)?;
         if !(200..300).contains(&reg_status) {
@@ -207,6 +218,7 @@ pub fn begin_sign_in(connector_input: &Value, redirect_url: &str) -> Result<Stri
         code_verifier,
         client_id: client_id.clone(),
         token_endpoint,
+        redirect_url: redirect_url.into(),
         created_at_ms: now_ms(),
     };
     {
@@ -221,45 +233,32 @@ pub fn begin_sign_in(connector_input: &Value, redirect_url: &str) -> Result<Stri
         map.insert(state.clone(), pending_entry);
     }
 
-    let mut authorize = format!(
-        "{}?response_type=code&client_id={}&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256",
-        authorization_endpoint,
-        urlencode(&client_id),
-        urlencode(redirect_url),
-        urlencode(&state),
-        urlencode(&challenge),
-    );
-    // RFC 8707 resource indicator binds the grant to this MCP server.
-    authorize.push_str(&format!("&resource={}", urlencode(server_url)));
-    Ok(authorize)
-}
-
-fn urlencode(v: &str) -> String {
-    v.chars()
-        .map(|c| match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
-            _ => format!("%{:02X}", c as u32),
-        })
-        .collect()
+    let mut authorize = reqwest::Url::parse(&authorization_endpoint)
+        .map_err(|_| err("Invalid authorization endpoint."))?;
+    authorize
+        .query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_url)
+        .append_pair("state", &state)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("resource", server_url);
+    Ok(authorize.to_string())
 }
 
 /// Complete a sign-in from the callback query string. On success returns the
 /// stored tokens and the original connector input.
 pub fn complete_sign_in(query: &str) -> Result<(Value, Value), WsErr> {
-    let mut code = None;
-    let mut state = None;
-    for pair in query.split('&') {
-        let mut kv = pair.splitn(2, '=');
-        match (kv.next(), kv.next()) {
-            (Some("code"), Some(v)) => code = Some(urldecode(v)),
-            (Some("state"), Some(v)) => state = Some(v.to_string()),
-            _ => {}
-        }
-    }
-    let (code, state) = match (code, state) {
-        (Some(c), Some(s)) => (c, s),
-        _ => return Err(err("missing code or state")),
+    let callback = reqwest::Url::parse(&format!("http://localhost/?{query}"))
+        .map_err(|_| err("Malformed OAuth callback."))?;
+    let parameter = |key: &str| {
+        callback
+            .query_pairs()
+            .find(|(name, _)| name == key)
+            .map(|(_, v)| v.into_owned())
     };
+    let state = parameter("state").ok_or_else(|| err("Missing sign-in state."))?;
     let entry = {
         let mut map = pending().lock().map_err(|_| err("pending sign-in lock"))?;
         map.remove(&state)
@@ -268,25 +267,34 @@ pub fn complete_sign_in(query: &str) -> Result<(Value, Value), WsErr> {
     if now_ms() - entry.created_at_ms > 10 * 60 * 1000 {
         return Err(err("The sign-in timed out. Start again."));
     }
-    let redirect_url = format!(
-        "http://127.0.0.1:{}/oauth/mcp/callback",
-        crate::mcp_connectors::server_port()
-    );
-    let form = format!(
-        "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
-        urlencode(&code),
-        urlencode(&redirect_url),
-        urlencode(&entry.client_id),
-        urlencode(&entry.code_verifier),
-    );
-    let (status, tokens) = http_json("POST", &entry.token_endpoint, None, Some(&form))?;
+    if parameter("error").is_some() {
+        return Err(err("Sign-in was declined or canceled."));
+    }
+    let code = parameter("code")
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| err("Sign-in canceled or missing authorization code."))?;
+    let mut fields = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", entry.redirect_url.as_str()),
+        ("client_id", entry.client_id.as_str()),
+        ("code_verifier", entry.code_verifier.as_str()),
+    ];
+    if entry.connector_input["clientId"].is_string() {
+        if let Some(secret) = entry.connector_input["clientSecret"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            fields.push(("client_secret", secret));
+        }
+    }
+    let form = reqwest::Url::parse_with_params("http://localhost/", fields)
+        .map_err(|_| err("Cannot encode OAuth request."))?;
+    let (status, tokens) = http_json("POST", &entry.token_endpoint, None, form.query())?;
     if !(200..300).contains(&status) {
-        let desc = tokens
-            .get("error_description")
-            .or_else(|| tokens.get("error"))
-            .and_then(Value::as_str)
-            .unwrap_or("token exchange failed");
-        return Err(err(format!("OAuth token exchange failed: {desc}")));
+        return Err(err(format!(
+            "OAuth token exchange failed (status {status})."
+        )));
     }
     if tokens.get("access_token").and_then(Value::as_str).is_none() {
         return Err(err("OAuth token response is missing access_token"));
@@ -294,31 +302,64 @@ pub fn complete_sign_in(query: &str) -> Result<(Value, Value), WsErr> {
     Ok((entry.connector_input, tokens))
 }
 
-fn urldecode(v: &str) -> String {
-    let mut out = String::new();
-    let bytes = v.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(n) = u8::from_str_radix(&v[i + 1..i + 3], 16) {
-                out.push(n as char);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(if bytes[i] == b'+' {
-            ' '
-        } else {
-            bytes[i] as char
-        });
-        i += 1;
-    }
-    out
-}
-
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn explicit_client_uses_pkce_and_the_original_redirect() {
+        use axum::{
+            Form, Json, Router,
+            routing::{get, post},
+        };
+        use std::collections::HashMap;
+        type Params = HashMap<String, String>;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let metadata = json!({"authorization_endpoint":format!("{origin}/login?from=test"),
+            "token_endpoint":format!("{origin}/token")});
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = Router::new()
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move || async move { Json(metadata) }),
+            )
+            .route(
+                "/token",
+                post(move |Form(input): Form<Params>| async move {
+                    tx.send(input).unwrap();
+                    Json(json!({"access_token":"fixture"}))
+                }),
+            );
+        let server = rt.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let input = json!({"url":format!("{origin}/mcp"),"clientId":"app+test","clientSecret":"sample & è"});
+        let redirect = format!("{origin}/callback");
+        let url = begin_sign_in(&input, &redirect).unwrap();
+        let query: Params = reqwest::Url::parse(&url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(query["from"], "test");
+        assert_eq!(query["client_id"], "app+test");
+        assert!(!query.contains_key("client_secret"));
+        let callback = format!("code=code%2B1&state={}", query["state"]);
+        let (_, tokens) = complete_sign_in(&callback).unwrap();
+        assert!(tokens["access_token"].is_string());
+        let body = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(body["redirect_uri"], redirect);
+        assert_eq!(body["code"], "code+1");
+        assert_eq!(body["client_secret"], "sample & è");
+        assert_eq!(
+            pkce_challenge(&body["code_verifier"]),
+            query["code_challenge"]
+        );
+        assert!(complete_sign_in(&callback).is_err());
+        server.abort();
+    }
 
     #[test]
     fn endpoint_origin_rejects_loopback_prefix_confusion() {

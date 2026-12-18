@@ -1762,8 +1762,10 @@ fn prop_automation_overlays_track_window_size() {
     assert_eq!(rt.presented("automation-dialog-overlay").expect("dialog overlay").0, [0.0, 0.0, 1600.0, 1200.0]);
     let card = rt.presented("automation-dialog-card").expect("dialog card").0;
     assert_eq!(card[0], 416.0);
-    assert_eq!(card[1], 310.0);
+    // Each review warning adds a row. Center the measured card.
+    assert_eq!(card[1], (1200.0 - card[3]) / 2.0);
     let create = rt.presented("automation-dialog-create").expect("create button").0;
+    assert!(create[1] + create[3] <= card[1] + card[3], "create button below the dialog card");
     assert!(create[0] + create[2] <= card[0] + card[2], "create button overflows the dialog card");
 
     let mut s = crate::state::ShellState::default();

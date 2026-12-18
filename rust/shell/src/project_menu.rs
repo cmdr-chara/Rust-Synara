@@ -1155,6 +1155,17 @@ pub(super) fn archive_project_confirm_overlay(s: &ShellState, k: &Kit, win_w: f3
     } else {
         return el().key("archive-project-confirm-none").w(0.0).h(0.0).into();
     };
+    confirmation_overlay(s,k,win_w,win_h,title,description,cancel_project_bulk_archive,|s| {
+        if let Some(command) = take_project_bulk_archive_command(s) {
+            crate::commands::send(command);
+        }
+    })
+}
+
+pub(super) fn confirmation_overlay(
+    s: &ShellState, k: &Kit, win_w: f32, win_h: f32, title: String, description: String,
+    cancel: fn(&mut ShellState), confirm: fn(&mut ShellState),
+) -> El {
     let dark = s.ui_dark_theme();
     let card = motion::dialog_pop_motion(
         col().key("archive-project-confirm")
@@ -1195,7 +1206,7 @@ pub(super) fn archive_project_confirm_overlay(s: &ShellState, k: &Kit, win_w: f3
                                 .font(type_::body())
                                 .color(k.c.text_base),
                         )
-                        .on_press(|s: &mut ShellState| cancel_project_bulk_archive(s)),
+                        .on_press(cancel),
                 )
                 .child(
                     el().key("archive-project-confirm-submit")
@@ -1210,11 +1221,7 @@ pub(super) fn archive_project_confirm_overlay(s: &ShellState, k: &Kit, win_w: f3
                                 .font(type_::body())
                                 .color(crate::theme::c("#ffffff")),
                         )
-                        .on_press(|s: &mut ShellState| {
-                            if let Some(command) = take_project_bulk_archive_command(s) {
-                                crate::commands::send(command);
-                            }
-                        }),
+                        .on_press(confirm),
                 ),
         );
     let x_shift = (win_w - 1200.0) * 0.5;

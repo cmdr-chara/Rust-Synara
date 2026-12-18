@@ -101,6 +101,7 @@ fn eligible(s: &ShellState) -> Option<&Key> {
         || s.surface != "chat"
         || s.settings_toggles.get("chats-suggestions") == Some(&false)
         || s.working
+        || s.voice.is_some()
         || !s.prompt.text.is_empty()
         || s.prompt.is_composing()
         || !s.attachments.is_empty()

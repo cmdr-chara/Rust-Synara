@@ -152,7 +152,7 @@ pub fn inbox_summary_line(s: &crate::state::ShellState) -> String {
         .map(|a| a.runs.iter().filter(|r| r.unread).count())
         .sum();
     let needs = threads_n + reviews_n + automation_n;
-    let open_tasks = s.todos.iter().filter(|(_, _, d, _)| !d).count();
+    let open_tasks = s.todos.iter().filter(|t| !t.done()).count();
     let task_summary = if open_tasks > 0 {
         format!(" {} {} to do.", open_tasks, if open_tasks == 1 { "task" } else { "tasks" })
     } else { String::new() };
@@ -247,7 +247,7 @@ pub(super) fn inbox_surface(s: &ShellState, k: &Kit, pane_width: f32) -> El {
                                     row().key("inbox-tab-today")
                                         .gap(6.0)
                                         .child(text("Today's tasks").font(type_::ui_sm()).color(k.c.text_muted))
-                                        .child(text(format!("{}", s.todos.iter().filter(|(_, _, d, _)| !d).count())).font(type_::ui_sm()).color(k.c.text_muted)),
+                                        .child(text(crate::tasks::today_count(s).to_string()).font(type_::ui_sm()).color(k.c.text_muted)),
                                 )
                                 .child(el().key("inbox-tabs-spacer").grow(1.0))
                                 .child(
@@ -260,38 +260,7 @@ pub(super) fn inbox_surface(s: &ShellState, k: &Kit, pane_width: f32) -> El {
                                         }),
                                 ),
                         )
-                        .child(
-                            row().key("inbox-add")
-                                .w_full()
-                                .h(40.0)
-                                .gap(12.0)
-                                .items_center()
-                                .child(
-                                    el().key("inbox-add-circle")
-                                        .size(18.0, 18.0)
-                                        .radius(9.0)
-                                        .border(1.5, k.c.text_faint),
-                                )
-                                .child(
-                                    el().key("inbox-add-text").shrink().grow(1.0).child(
-                                        rune::text_input(&s.inbox_input, type_::body())
-                                            .single_line()
-                                            .key("inbox-task-input")
-                                            .label("New task")
-                                            .grow(1.0)
-                                            .placeholder("Add a task for today, or press Tab to hand it to an agent", k.c.text_faint)
-                                            .on_edit(|s: &mut ShellState| &mut s.inbox_input)
-                                            .on_submit(|s: &mut ShellState, _tx| {
-                                                let t = s.inbox_input.text.clone();
-                                                if !t.trim().is_empty() {
-                                                    s.inbox_input = rune::TextEdit::new("");
-                                                    crate::commands::send(crate::commands::ShellCommand::CreateTodo(t));
-                                                }
-                                            })
-                                            .into(),
-                                    ),
-                                ),
-                        ),
+                        .child(crate::tasks::inbox(s, k)),
                 )
                 )
                 .child(

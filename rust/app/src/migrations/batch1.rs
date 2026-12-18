@@ -3308,6 +3308,16 @@ fn m156(conn: &Connection) -> Result<(), WsErr> {
     Ok(())
 }
 
+// Upstream 153, following the existing native migration lineage.
+fn m157(conn: &Connection) -> Result<(), WsErr> {
+    for table in ["profile_stats_deleted_tokens", "usage_analytics_deleted_tokens"] {
+        if !column_exists(conn, table, "antigravity_session_digest") {
+            execute(conn, &format!("ALTER TABLE {table} ADD COLUMN antigravity_session_digest TEXT"))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
     vec![
         (1, "OrchestrationEvents", m001),
@@ -3466,5 +3476,6 @@ pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
         (154, "ProjectionThreadsAutoReview", m154),
         (155, "ProjectionThreadsMethodology", m155),
         (156, "ManagedAttachmentThumbnailQuota", m156),
+        (157, "ArchivedAntigravityUsageIdentity", m157),
     ]
 }

@@ -98,6 +98,21 @@ fn flavor_for_executable_name(name: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn bundle_id() -> Option<String> {
+    plist_value(&current_app_info_plist()?, "CFBundleIdentifier")
+}
+
+pub(crate) fn version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        current_app_info_plist()
+            .and_then(|path| plist_value(&path, "CFBundleShortVersionString"))
+            .unwrap_or_else(|| option_env!("SYNARA_DESKTOP_VERSION")
+                .unwrap_or(include_str!("../../VERSION")).trim().to_owned())
+    })
+}
+
 fn packaged_flavor() -> Option<&'static str> {
     if let Some(plist) = current_app_info_plist() {
         if let Some(value) = plist_value(&plist, "SynaraDesktopFlavor") {

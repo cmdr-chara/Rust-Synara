@@ -1167,6 +1167,19 @@ fn update_attempt_on(
         .and_then(Value::as_str)
         .unwrap_or("");
     validate_dedicated_provider_update(conn, &existing, updated_mode, updated_provider)?;
+    // Lists intentionally omit providerOptions. An edit that moves a run to
+    // another account or model must not inherit the previous launch options.
+    let identity = |selection: &Value| {
+        let provider = selection["provider"].as_str().unwrap_or_default();
+        (
+            provider.to_owned(),
+            selection["instanceId"].as_str().unwrap_or(provider).to_owned(),
+            selection["model"].clone(),
+        )
+    };
+    let provider_options = payload.get("providerOptions").filter(|v| v.is_object()).cloned()
+        .or_else(|| (identity(updated_model_selection) != identity(&existing["modelSelection"]))
+            .then(|| json!({})));
     before_save(conn, attempt)?;
     let tx = conn
         .unchecked_transaction()
@@ -1190,11 +1203,11 @@ fn update_attempt_on(
             "model_selection_json",
             payload.get("modelSelection").cloned(),
         ),
+        ("provider_options_json", provider_options),
         ("runtime_mode", payload.get("runtimeMode").cloned()),
         ("interaction_mode", payload.get("interactionMode").cloned()),
         ("worktree_mode", payload.get("worktreeMode").cloned()),
         ("mode", payload.get("mode").cloned()),
-        ("target_thread_id", payload.get("targetThreadId").cloned()),
     ]
     .into_iter()
     .filter(|(_, v)| v.is_some())
@@ -1209,6 +1222,13 @@ fn update_attempt_on(
         };
         tx.execute(&sql, rusqlite::params![id, bound])
             .map_err(|e| err(e.to_string()))?;
+    }
+    if let Some(target) = payload.get("targetThreadId") {
+        tx.execute(
+            "UPDATE automation_definitions SET target_thread_id = ?2 WHERE automation_id = ?1",
+            rusqlite::params![id, target.as_str()],
+        )
+        .map_err(|e| err(e.to_string()))?;
     }
     let next_run_at: Option<String> = if matches!(schedule_type, "manual" | "project-event") {
         None
@@ -3136,6 +3156,34 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn switching_automation_account_resets_launch_options_and_clears_heartbeat_target() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "move", "heartbeat", Some("first"));
+        let mut patch = json!({
+            "id":"move", "modelSelection":{"provider":"codex", "model":"example"},
+            "providerOptions":{"codex":{"profile":"one"}}, "acknowledgedRisks":["local-checkout"]
+        });
+        update_on(&conn, &patch, now).unwrap();
+        patch.as_object_mut().unwrap().remove("providerOptions");
+        patch["modelSelection"]["instanceId"] = json!("codex");
+        patch["modelSelection"]["options"] = json!({"reasoningEffort":"low"});
+        let options = || -> Value {
+            let raw: String = conn.query_row("SELECT provider_options_json FROM automation_definitions WHERE automation_id='move'", [], |row| row.get(0)).unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        update_on(&conn, &patch, now).unwrap();
+        assert_eq!(options()["codex"]["profile"], "one");
+        patch["modelSelection"]["instanceId"] = json!("work");
+        patch["mode"] = json!("standalone");
+        patch["targetThreadId"] = Value::Null;
+        let updated = update_on(&conn, &patch, now).unwrap();
+        assert!(updated["targetThreadId"].is_null());
+        assert_eq!(options(), json!({}));
+        assert!(updated.get("providerOptions").is_none());
     }
 
     #[test]

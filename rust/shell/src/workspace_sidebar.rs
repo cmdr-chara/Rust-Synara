@@ -324,6 +324,9 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
 }
 
 pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
+    if s.sidebar_mode == "hubs" && crate::hubs::enabled(s) {
+        return crate::hubs::sidebar(s, k);
+    }
     let density_scale = crate::type_scale::ui_density_scale(s.appearance_density);
     // upstream: threads grouped under their project header rows — unless the
     // spaces rail lens is active, which groups projects under space headers.
@@ -871,6 +874,15 @@ pub(super) fn open_rail_item(s: &mut ShellState, surface: &str) {
     }
     match surface {
         "more" => return,
+        "hubs" => {
+            if crate::hubs::enabled(s) {
+                s.surface = "hubs".into();
+                s.sidebar_mode = "hubs".into();
+                s.sidebar_hidden = false;
+                crate::hubs::refresh(s, true);
+            }
+            return;
+        }
         "spaces" => {
             s.sidebar_mode = if s.sidebar_mode == "spaces" { "home".into() } else { "spaces".into() };
             s.sidebar_hidden = false;
@@ -909,8 +921,8 @@ pub(super) fn rail(s: &ShellState, k: &Kit) -> El {
     if !translucent_sidebar_on(s) {
         strip = strip.fill(theme.chrome);
     }
-    let active_surface = if s.surface == "chat" && s.sidebar_mode == "spaces" {
-        "spaces"
+    let active_surface = if s.surface == "chat" && matches!(s.sidebar_mode.as_str(), "spaces" | "hubs") {
+        &s.sidebar_mode
     } else {
         &s.surface
     };
@@ -1212,19 +1224,20 @@ pub(super) fn sidebar_surface_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .border(1.0, k.c.border_base),
     )
         .child(
-            item("ssm-synara", "Synara", "Build, debug, ship", s.surface == "chat")
+            item("ssm-synara", "Synara", "Build, debug, ship", s.surface == "chat" && s.sidebar_mode != "hubs")
                 .on_press(|s: &mut ShellState| {
                     s.surface = "chat".into();
+                    s.sidebar_mode = "home".into();
                     s.sidebar_surface_menu_open = false;
                 }),
         )
-        .child(
-            item("ssm-hubs", "Hubs", "Coordinated across repos", s.surface == "hubs")
+        .children(crate::hubs::enabled(s).then(||
+            item("ssm-hubs", "Hubs", "Coordinated across repos", s.surface == "hubs" || s.sidebar_mode == "hubs")
                 .on_press(|s: &mut ShellState| {
-                    s.surface = "hubs".into();
                     s.sidebar_surface_menu_open = false;
+                    open_rail_item(s, "hubs");
                 }),
-        )
+        ))
         .child(el().key("ssm-div").w_full().h(1.0).fill(k.c.border_base))
         .child(
             item("ssm-alto", "Synara Alto (Pro)", "Design, Remote & Pro plan", s.surface == "settings" && s.settings_section == "alto")
@@ -1279,7 +1292,7 @@ pub(super) fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     crate::commands::send(crate::commands::ShellCommand::FetchPluginLibrary);
                 }),
         )
-        .children(RAIL_ITEMS.iter().filter(|item| !item.3).map(|&(surface, label, icon, _)| {
+        .children(RAIL_ITEMS.iter().filter(|item| !item.3 && (item.0 != "hubs" || crate::hubs::enabled(s))).map(|&(surface, label, icon, _)| {
             row().key(format!("more-{surface}"))
                 .role("button")
                 .label(label)
@@ -1433,23 +1446,35 @@ pub(super) fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
         panel = panel.child(
             el().key("extras-win-sep").w_full().h(1.0).my(3.0).fill(k.c.border_base),
         );
-        panel = panel.child(
-            menu_row("win-choose", &rune_theme_opencode::icons::WORKSPACE, "Choose a window\u{2026}", k, "")
-                .on_press(|s: &mut ShellState| {
-                    s.extras_menu_open = false;
-                    s.extras_view = "main".to_string();
-                    crate::commands::send(crate::commands::ShellCommand::CaptureWindow);
-                }),
-        );
-        panel = panel.child(
-            el().key("extras-win-caption").px(8.0).py(5.0).child(
-                text("Click the window you want to capture; it is attached to the composer.".to_string())
-                    .w(200.0)
-                    .wrap()
-                    .font(type_::mono_caption())
-                    .color(k.c.text_faint),
-            ),
-        );
+        #[cfg(target_os = "macos")]
+        if s.appsnap.windows.is_empty() {
+            let caption = if s.appsnap.window_status.is_empty() { "Loading windows…" } else { &s.appsnap.window_status };
+            panel = panel.child(el().key("extras-win-caption").px(8.).py(5.).child(
+                text(caption.to_owned()).w(238.).wrap().font(type_::body()).color(k.c.text_muted)));
+        } else {
+            let mut windows = col().key("appsnap-window-list").w_full()
+                .h((s.appsnap.windows.len() as f32 * 32.).min(256.))
+                .scroll(rune::ScrollSpec::default());
+            for (id, label) in &s.appsnap.windows {
+                let id = *id;
+                let short = if label.chars().count() > 31 {
+                    format!("{}…", label.chars().take(30).collect::<String>())
+                } else {
+                    label.clone()
+                };
+                windows = windows.child(menu_row(&format!("win-{id}"), &rune_theme_opencode::icons::WORKSPACE, &short, k, "")
+                    .label(label.clone()).h(32.).on_press(move |s: &mut ShellState| {
+                        close_extras_menu(s);
+                        crate::appsnap::windows(s, Some(id));
+                    }));
+            }
+            panel = panel.child(windows);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            panel = panel.child(el().key("extras-win-caption").px(8.).py(5.).child(
+                text("Window capture requires macOS.").font(type_::body()).color(k.c.text_muted)));
+        }
         return rune_kit::popover::anchored(
             k,
             panel.on_background_press(|_s: &mut ShellState| {}),
@@ -1503,7 +1528,13 @@ pub(super) fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
     panel = panel.child(
         menu_hint_row("attach-window", &rune_theme_opencode::icons::WORKSPACE, "Attach a window", "Capture", k)
             .on_press(|s: &mut ShellState| {
-                s.extras_view = "windows".to_string();
+                #[cfg(target_os = "macos")]
+                {
+                    s.extras_view = "windows".to_string();
+                    crate::appsnap::windows(s, None);
+                }
+                #[cfg(not(target_os = "macos"))]
+                crate::commands::push_error_toast(s, "AppSnap unavailable", "Window capture requires macOS.");
             }),
     );
     panel = panel.child(

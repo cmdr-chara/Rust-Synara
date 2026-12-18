@@ -117,6 +117,8 @@ pub(super) fn sync_theme_fonts(s: &mut ShellState, tx: &mut rune::Tx) {
 
 pub(super) fn save_appearance_settings(s: &ShellState) {
     let mut object = read_settings_file_object();
+    #[cfg(target_os = "macos")]
+    object.insert("appSnapShortcut".into(), crate::appsnap::shortcut_setting(s));
     for (variant, fonts) in ["light", "dark"].into_iter().zip(&s.theme_fonts) {
         object.insert(format!("{variant}ThemeFonts"), serde_json::json!({
             "ui": fonts.ui.text.trim(), "code": fonts.code.text.trim(),
@@ -167,8 +169,15 @@ pub(super) fn save_appearance_settings(s: &ShellState) {
     write_settings_file_object(object);
 }
 
+pub(crate) fn acknowledge_release() {
+    let mut object = read_settings_file_object();
+    object.insert("lastSeenVersion".into(), crate::desktop_identity::version().into());
+    write_settings_file_object(object);
+}
+
 pub(super) fn apply_startup_appearance(s: &mut ShellState) {
     let object = read_settings_file_object();
+    s.releases.start(object.get("lastSeenVersion").and_then(|v| v.as_str()));
     apply_settings_object(s, &object);
     s.restore_navigation = true;
     s.thread_visits = serde_json::from_value(object.get("threadVisits").cloned().unwrap_or_default()).unwrap_or_default();
@@ -192,6 +201,8 @@ fn apply_settings_object(s: &mut ShellState, object: &serde_json::Map<String, se
     s.settings_toggles = default_layout_toggles();
     merge_settings_toggles_from_object(&mut s.settings_toggles, object);
     s.rail_usage.load(object, &s.settings_toggles);
+    #[cfg(target_os = "macos")]
+    crate::appsnap::load_shortcut(s, object.get("appSnapShortcut"));
     s.general.voice_enter = if object.get("voiceEnterBehavior").is_some_and(|v| v == "send") {
         "send"
     } else {
@@ -304,6 +315,8 @@ pub(super) fn shortcut_any_customized(s: &ShellState) -> bool {
 
 pub(super) fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static str> {
     let mut labels = Vec::new();
+    #[cfg(target_os = "macos")]
+    if s.appsnap.shortcut.is_some() {labels.push("AppSnap shortcut");}
     use crate::general::Menu;
     for menu in [Menu::TitleWords, Menu::ProjectOrder, Menu::ThreadOrder] {
         if menu.current(s).0 != menu.default_key() {
@@ -403,6 +416,9 @@ pub(super) fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static st
         ("usage-rate-warnings", "Rate limit warnings"),
         ("trail-sound", "Message trail sound"),
         ("appsnap-sound", "AppSnap capture sound"),
+        ("quit-ask", "Ask before quitting"),
+        ("quit-resume", "Resume chats automatically"),
+        ("appsnap-enabled", "Enable AppSnap"),
         ("computer-preview", "Computer preview"),
         ("chats-diff-wrap", "Diff line wrapping"),
         ("chats-pr-colors", "Pull request diff colors"),
@@ -416,8 +432,8 @@ pub(super) fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static st
         ("usage-banked-resets", "Banked reset credits"),
         ("usage-credits-totals", "Usage credits and totals"),
         ("usage-sidebar-bottom", "Sidebar usage"),
+        ("wt-fetch", "Fetch before creating worktrees"),
         ("wt-delete-on-archive", "Delete worktree on archive"),
-        ("wt-shared-checkout", "Shared local checkout"),
         ("archive-auto", "Archive completed threads"),
         ("privacy-error-reports", "Share error reports"),
         ("privacy-usage-stats", "Share usage statistics"),
@@ -457,6 +473,12 @@ pub(super) fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static st
 }
 
 pub(super) fn apply_default_settings_state(s: &mut ShellState) {
+    s.recovery.expanded = false;
+    #[cfg(target_os = "macos")]
+    {
+        crate::appsnap::reset(s);
+        s.appsnap.shortcut = None;
+    }
     s.general.project_order = crate::general::Menu::ProjectOrder.default_key();
     s.general.thread_order = crate::general::Menu::ThreadOrder.default_key();
     s.sidebar_order.held.clear();
@@ -589,11 +611,14 @@ pub(super) fn default_layout_toggles() -> std::collections::HashMap<String, bool
         ("layout-sect-automation", true),
         ("computer-preview", true),
         ("appsnap-sound", true),
+        ("quit-ask", true),
+        ("quit-resume", true),
+        ("appsnap-enabled", false),
         ("models-attribution", true),
         ("privacy-error-reports", false),
         ("privacy-usage-stats", false),
+        ("wt-fetch", true),
         ("wt-delete-on-archive", false),
-        ("wt-shared-checkout", false),
         ("trail-sound", false),
         ("system-ui-font", true),
         ("font-smoothing", cfg!(target_os = "macos")),
@@ -660,11 +685,14 @@ fn settings_toggle_persisted_key(key: &str) -> Option<&'static str> {
         "layout-sect-automation" => "showAutomationRunThreads",
         "computer-preview" => "autoOpenComputerPane",
         "appsnap-sound" => "appSnapPlaySound",
+        "quit-ask" => "askBeforeQuitting",
+        "quit-resume" => "resumeChatsAfterQuit",
+        "appsnap-enabled" => "enableAppSnap",
         "models-attribution" => "gitAttributionEnabled",
         "privacy-error-reports" => "shareErrorReports",
         "privacy-usage-stats" => "shareUsageStatistics",
+        "wt-fetch" => "fetchBeforeCreatingWorktree",
         "wt-delete-on-archive" => "archiveDeletesOrphanedWorktree",
-        "wt-shared-checkout" => "useSharedLocalCheckout",
         "trail-sound" => "messageTrailSoundEnabled",
         "system-ui-font" => "systemUiFont",
         "font-smoothing" => "enableNativeFontSmoothing",
@@ -1107,6 +1135,14 @@ pub(super) fn toggle_setting_key(s: &mut ShellState, key: &str) {
         s.sidebar_order.held.clear();
     }
     let current = s.settings_toggles.get(key).copied().unwrap_or(false);
+    #[cfg(target_os = "macos")]
+    if key == "appsnap-enabled" {
+        if !current {
+            crate::appsnap::check(s,crate::appsnap::Check::Enable);
+            return;
+        }
+        crate::appsnap::reset(s);
+    }
     if key == "models-attribution" {
         s.settings_toggles.insert(key.to_string(), !current);
         update_attribution(!current);

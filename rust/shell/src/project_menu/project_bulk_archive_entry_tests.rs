@@ -180,9 +180,9 @@ fn project_menu_open_in_kanban_scopes_board_to_project_and_back_returns_to_overv
         ..Default::default()
     });
     s.todos = vec![
-        ("alpha0001".into(), "Alpha task".into(), false, Some("project-1".into())),
-        ("beta0002".into(), "Beta task".into(), true, Some("project-2".into())),
-        ("gamma0003".into(), "Unscoped".into(), false, None),
+        crate::tasks::Todo { id: "alpha0001".into(), title: "Alpha task".into(), project_id: Some("project-1".into()), ..Default::default() },
+        crate::tasks::Todo { id: "beta0002".into(), title: "Beta task".into(), completed_at: Some("2026-01-01".into()), project_id: Some("project-2".into()), ..Default::default() },
+        crate::tasks::Todo { id: "gamma0003".into(), title: "Unscoped".into(), ..Default::default() },
     ];
     s.tour_step = -1;
     s.onboarding_step = -1;

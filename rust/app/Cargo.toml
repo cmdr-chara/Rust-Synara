@@ -51,6 +51,7 @@ ab_glyph = "0.2"
 fontdb = "0.16"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 regex = "1"
+prost = "0.13.5"
 unicode-segmentation = "1"
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 sha2 = "0.10"

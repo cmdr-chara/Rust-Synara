@@ -128,6 +128,33 @@ pub fn resolve_codex_auth() -> Option<CodexOAuth> {
     None
 }
 
+// A secondary account must never inherit the desktop's default Codex login.
+fn configured_home(instance: &crate::provider_instances::ResolvedInstance) -> Option<PathBuf> {
+    if let Some(home) = crate::provider_instances::instance_home_path(instance) {
+        return Some(crate::provider_cache::expand_probe_home_path(&home).into());
+    }
+    let lookup = |name: &str| {
+        instance.environment.iter().rev()
+            .find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.trim().is_empty())
+            .map(|(_, value)| PathBuf::from(value))
+    };
+    lookup("CODEX_HOME").or_else(|| lookup("HOME").or_else(|| lookup("USERPROFILE")).map(|h| h.join(".codex")))
+}
+
+pub(crate) fn account_auth(id: &str) -> Option<CodexOAuth> {
+    let instance = crate::provider_instances::resolve_instance(
+        &crate::server_settings::current(), Some(id), Some("codex")
+    ).filter(|i| i.enabled)?;
+    match configured_home(&instance) {
+        Some(home) => {
+            let path = home.join("auth.json");
+            parse_auth_record(&read_auth_file(&path)?, Some(path))
+        }
+        None if instance.is_default => resolve_codex_auth(),
+        None => None,
+    }
+}
+
 fn decode_jwt_exp_ms(token: &str) -> Option<i64> {
     use base64::Engine;
     let payload = token.split('.').nth(1)?;
@@ -529,9 +556,8 @@ fn is_auth_failure(status: u16) -> bool {
 /// Live usage fetch with the full rotation discipline. Returns the shaped
 /// snapshot body or an error string; the caller combines it with passive
 /// evidence exactly like upstream does.
-pub fn fetch_live_codex_usage() -> Result<Value, WsErr> {
+fn fetch_live_codex_usage(mut auth: CodexOAuth) -> Result<Value, WsErr> {
     let now = now_ms();
-    let mut auth = resolve_codex_auth().ok_or_else(|| err("codex auth required"))?;
     let mut allow_redeem = true;
     if needs_refresh(&auth, now) {
         match refresh_auth(&auth, allow_redeem, now) {
@@ -571,51 +597,44 @@ pub fn fetch_live_codex_usage() -> Result<Value, WsErr> {
 // TTL cache mirroring upstream: 5 minutes for healthy snapshots, 60 seconds
 // for degraded ones. The mutex doubles as the in-flight join — concurrent
 // panel refreshes serialize instead of racing the rotating-token endpoint.
-static FETCH_CACHE: LazyLock<Mutex<Option<(i64, Result<Value, String>)>>> =
-    LazyLock::new(|| Mutex::new(None));
-static FETCH_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+type CachedUsage = (i64, Result<Value, String>);
+static FETCH_CACHE: LazyLock<Mutex<std::collections::HashMap<(String, [u8; 32]), CachedUsage>>> =
+    LazyLock::new(Default::default);
 const SNAPSHOT_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
 const SNAPSHOT_CACHE_DEGRADED_TTL_MS: i64 = 60 * 1000;
 
-pub fn fetch_live_codex_usage_cached(now: i64) -> Result<Value, WsErr> {
-    {
-        if let Ok(cache) = FETCH_CACHE.lock() {
-            if let Some((fetched_at, outcome)) = cache.as_ref() {
-                let ttl = if outcome.is_ok() {
-                    SNAPSHOT_CACHE_TTL_MS
-                } else {
-                    SNAPSHOT_CACHE_DEGRADED_TTL_MS
-                };
-                if now - fetched_at < ttl {
-                    return outcome.clone().map_err(|e| err(&e));
-                }
-            }
-        }
+pub fn fetch_live_codex_usage_cached(id: &str, now: i64) -> Result<Value, WsErr> {
+    use sha2::Digest;
+    let mut cache = FETCH_CACHE.lock().map_err(|_| err("usage fetch lock"))?;
+    let auth = account_auth(id).ok_or_else(|| err("codex auth required"))?;
+    let key = (id.to_owned(), sha2::Sha256::digest(auth.access_token.as_bytes()).into());
+    cache.retain(|_, (at, result)| {
+        let ttl = if result.is_ok() { SNAPSHOT_CACHE_TTL_MS } else { SNAPSHOT_CACHE_DEGRADED_TTL_MS };
+        now - *at < ttl
+    });
+    if let Some((_, outcome)) = cache.get(&key) {
+        return outcome.clone().map_err(|e| err(&e));
     }
-    let _guard = FETCH_LOCK.lock().map_err(|_| err("usage fetch lock"))?;
-    // Re-check inside the lock: a serialized predecessor may have just filled it.
-    if let Ok(cache) = FETCH_CACHE.lock() {
-        if let Some((fetched_at, outcome)) = cache.as_ref() {
-            let ttl = if outcome.is_ok() {
-                SNAPSHOT_CACHE_TTL_MS
-            } else {
-                SNAPSHOT_CACHE_DEGRADED_TTL_MS
-            };
-            if now - fetched_at < ttl {
-                return outcome.clone().map_err(|e| err(&e));
-            }
-        }
-    }
-    let outcome = fetch_live_codex_usage().map_err(|e| e.0);
-    if let Ok(mut cache) = FETCH_CACHE.lock() {
-        *cache = Some((now, outcome.clone()));
-    }
+    let outcome = fetch_live_codex_usage(auth).map_err(|e| e.0);
+    cache.insert(key, (now, outcome.clone()));
     outcome.map_err(|e| err(&e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_account_never_inherits_desktop_home() {
+        let settings = json!({"providers":{"codex":{"accounts":[
+            {"id":"work","homePath":"/profiles/work"}, {"id":"blank"}
+        ]}}});
+        let home = |id| configured_home(&crate::provider_instances::resolve_instance(
+            &settings, Some(id), Some("codex")
+        ).unwrap());
+        assert_eq!(home("codex_work"), Some("/profiles/work".into()));
+        assert_eq!(home("codex_blank"), None);
+    }
 
     #[test]
     fn usage_parsing_matches_upstream_shape() {

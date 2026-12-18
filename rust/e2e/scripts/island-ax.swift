@@ -3,7 +3,7 @@ import AppKit
 // The desktop driver only sees the shell's own windows. Query the helper
 // from this test bundle directly, without touching any installed instance.
 let helper = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-    .appendingPathComponent("SynaraShell.app/Contents/Helpers/synara-appsnap-helper").standardizedFileURL
+    .appendingPathComponent("SynaraShell.app/Contents/Helpers/appsnap-native").standardizedFileURL
 let action = CommandLine.arguments[1]
 let target = CommandLine.arguments[2]
 

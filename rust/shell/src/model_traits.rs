@@ -345,7 +345,7 @@ fn select_descriptor_by_id<'a>(descriptor: &'a Value, id: &str) -> Option<&'a Va
     })
 }
 
-fn parse_select_trait(row: &Value) -> Option<ModelSelectTrait> {
+pub(crate) fn parse_select_trait(row: &Value) -> Option<ModelSelectTrait> {
     let id = row.get("id").and_then(Value::as_str)?.trim();
     if id.is_empty() {
         return None;

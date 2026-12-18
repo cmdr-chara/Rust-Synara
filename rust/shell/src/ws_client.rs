@@ -395,7 +395,7 @@ impl Client {
         payload: Value,
         on_chunk: impl FnMut(&Value),
     ) -> Result<Option<Value>, RpcFailure> {
-        self.call_inner(tag, payload, on_chunk, None)
+        self.call_inner(tag, payload, on_chunk, None, Duration::from_secs(60))
     }
 
     pub fn call_cancellable(
@@ -404,8 +404,12 @@ impl Client {
         payload: Value,
         cancel: &Receiver<()>,
     ) -> Result<Option<Value>, String> {
-        self.call_inner(tag, payload, |_| {}, Some(cancel))
+        self.call_inner(tag, payload, |_| {}, Some(cancel), Duration::from_secs(60))
             .map_err(RpcFailure::message)
+    }
+
+    pub(crate) fn call_bounded(&self, tag: &str, payload: Value, timeout: Duration) -> Option<Value> {
+        self.call_inner(tag, payload, |_| {}, None, timeout).ok().flatten()
     }
 
     fn call_inner(
@@ -414,6 +418,7 @@ impl Client {
         payload: Value,
         mut on_chunk: impl FnMut(&Value),
         cancel: Option<&Receiver<()>>,
+        timeout: Duration,
     ) -> Result<Option<Value>, RpcFailure> {
         let Some((id, rx)) = self.request(tag, payload) else {
             return Err(RpcFailure::Unconfirmed(
@@ -422,13 +427,14 @@ impl Client {
         };
         let mut out = None;
         let mut failure = None;
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
             if cancel.is_some_and(|rx| rx.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty)) {
                 self.interrupt_stream(&id);
                 return Err(RpcFailure::Unconfirmed("Cancelled".into()));
             }
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
                 Ok(msg) => {
                     if msg["_tag"] == "Chunk" {
                         if let Some(values) = msg["values"].as_array() {
@@ -465,6 +471,7 @@ impl Client {
                     | "server.generateThreadTitle"
                     | "server.generateBranchName"
                     | "server.generateComposerPrediction"
+                    | "server.generateAutomationIntent"
                     | "git.summarizeDiff"
             )
         {

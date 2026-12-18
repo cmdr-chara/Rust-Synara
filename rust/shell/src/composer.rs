@@ -8,6 +8,7 @@ use crate::theme::Synara;
 use crate::type_scale::type_;
 use rune::{Color, El, col, el, row, text, text_input};
 use rune_theme_opencode::icons::{ARROW_UP, CHEVRON_DOWN};
+pub(crate) mod voice;
 
 pub const CHAT_COLUMN_MAX: f32 = 736.0;
 pub const CHAT_COLUMN_WIDE: f32 = 1152.0;
@@ -1929,6 +1930,9 @@ fn send_draft(s: &mut ShellState, opposite: bool) {
     if s.selected_thread.as_ref().is_some_and(|id| s.split_chat.pending_modes.contains_key(id)) {
         return;
     }
+    if !crate::design_canvas::chrome::chat_active(s) && crate::automations::setup::intercept(s) {
+        return;
+    }
     let text = std::mem::take(&mut s.prompt.text);
     s.prompt = rune::TextEdit::default();
     let attachments = std::mem::take(&mut s.attachments);
@@ -1936,6 +1940,13 @@ fn send_draft(s: &mut ShellState, opposite: bool) {
 }
 
 pub(crate) fn handle_composer_input_key(s: &mut ShellState, ev: &rune::KeyEvent) -> bool {
+    if s.automation_setup.label().is_some() && ev.key == rune::Key::Escape {
+        crate::automations::setup::Setup::cancel(s);
+        return true;
+    }
+    if voice::key(s, ev) {
+        return true;
+    }
     if crate::predictions::accept(s, ev) {
         return true;
     }
@@ -3306,12 +3317,15 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
         .placeholder(suggestion.unwrap_or(placeholder), placeholder_color)
         .on_edit(|s: &mut ShellState| &mut s.prompt)
         .on_input_change(|s: &mut ShellState, _tx: &mut rune::Tx| {
+            #[cfg(target_os = "macos")]
+            s.appsnap.interact(s.selected_thread.clone());
             crate::composer::sync_composer_menu_highlight(s);
         })
         .on_input_key(|s: &mut ShellState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
             crate::composer::handle_composer_input_key(s, ev)
         })
         .on_submit(|s: &mut ShellState, _tx| match composer_submit_intent(s) {
+            _ if s.voice.is_some() => voice::stop(s, s.general.voice_enter == "send"),
             ComposerSubmitIntent::Send => send_draft(s, false),
             ComposerSubmitIntent::Resume => {
                 crate::commands::send(crate::commands::ShellCommand::ResumeTurn);
@@ -3397,13 +3411,23 @@ fn composer_attachments_row(s: &ShellState, t: &Synara, horizontal_padding: f32)
         .items_center();
     for (i, name) in attachments.iter().enumerate() {
         let nm = name.clone();
+        #[cfg(target_os = "macos")]
+        let label = s.appsnap.attachment_label(name).unwrap_or_else(|| name.clone());
+        #[cfg(not(target_os = "macos"))]
+        let label = name.clone();
+        let icon = rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.muted_foreground);
+        #[cfg(target_os = "macos")]
+        let icon: El = match s.appsnap.icons.get(name) {
+            Some(pixels) => el().w(16.).h(16.).pixels_fit(pixels, rune::SurfaceFit::Fit),
+            None => icon.into(),
+        };
         chips = chips.child(
             crate::motion::chip_motion(
                 crate::motion::interactive_button(
                     row()
                         .key(format!("composer-attach-{i}"))
                         .role("button")
-                        .label(format!("Remove {name}"))
+                        .label(format!("Remove {label}"))
                         .px(8.0)
                         .py(3.0)
                         .gap(5.0)
@@ -3411,8 +3435,8 @@ fn composer_attachments_row(s: &ShellState, t: &Synara, horizontal_padding: f32)
                         .radius(9999.0)
                         .border(1.0, t.border)
                         .fill(t.chip_fill)
-                        .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.muted_foreground))
-                        .child(text(name.clone()).font(type_::body()).color(t.foreground))
+                        .child(icon)
+                        .child(text(label.chars().take(48).collect::<String>()).font(type_::body()).color(t.foreground))
                         .child(
                             text("\u{00d7}".to_string())
                                 .font(type_::body())
@@ -3427,6 +3451,12 @@ fn composer_attachments_row(s: &ShellState, t: &Synara, horizontal_padding: f32)
                 let attachments = if canvas { &mut s.canvas.attachments } else { &mut s.attachments };
                 if let Some(pos) = attachments.iter().position(|a| a == &nm) {
                     attachments.remove(pos);
+                    #[cfg(target_os = "macos")]
+                    if !canvas {
+                        crate::appsnap::drafts::forget(&nm);
+                        s.appsnap.icons.remove(&nm);
+                        s.appsnap.sources.remove(&nm);
+                    }
                 }
             }),
         );
@@ -3465,7 +3495,7 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
                 }),
         ).child(el().grow(1.0).on_press_tx(|_: &mut ShellState, tx| tx.focus("prompt", false)));
     }
-    let pill = pill.child(send_button(s, t));
+    let pill = pill.child(voice::controls(s, t));
     let strip: El = if s.composer_footer_status_wrap {
         col().key("composer-strip")
             .w_full()
@@ -3640,7 +3670,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                             .child(effort_bars(s, t))
                     },
                 )
-                .child(send_button(s, t)),
+                .child(voice::controls(s, t)),
         );
 
     // upstream home composer: a slim project-chip card sits above the input
@@ -3800,11 +3830,20 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
 }
 
 pub fn composer(s: &ShellState, t: &Synara) -> El {
-    if s.selected_thread.is_some() && !crate::design_canvas::chrome::chat_active(s) {
+    let input = if s.selected_thread.is_some() && !crate::design_canvas::chrome::chat_active(s) {
         pill_composer(s, t)
     } else {
         block_composer(s, t)
-    }
+    };
+    let Some(question) = s.automation_setup.label() else { return input };
+    col().key("automation-composer").w_full().gap(8.)
+        .child(row().key("automation-setup").w_full().items_center().gap(8.)
+            .child(text(question.to_owned()).font(type_::body()).color(t.muted_foreground).grow(1.).wrap())
+            .child(el().key("automation-setup-cancel").role("button").label("Cancel automation setup")
+                .focusable(true).press_on_return()
+                .child(text("Cancel").font(type_::body()).color(t.foreground))
+                .on_press(crate::automations::setup::Setup::cancel)))
+        .child(input).into()
 }
 
 /// Centered wrapper: the composer column fills the available chat pane up to

@@ -4,6 +4,8 @@ mod account_usage;
 mod acp_runner;
 mod agent_canvas_tools;
 mod agent_gateway_mcp;
+#[cfg(unix)]
+mod external_mcp;
 mod agent_gateway_synara;
 mod secret_requests;
 mod attachments_http;
@@ -181,8 +183,18 @@ static DATABASE_LIFECYCLE_LOCK: std::sync::OnceLock<
 
 #[tokio::main]
 async fn main() {
-    secret_requests::sweep_expired_secret_files();
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "mcp") {
+        #[cfg(unix)]
+        match external_mcp::cli(&args[2..]) {
+            Ok(()) => return,
+            Err(error) => eprintln!("Synara MCP: {error}"),
+        }
+        #[cfg(not(unix))]
+        eprintln!("Synara MCP requires a local Unix socket.");
+        std::process::exit(1);
+    }
+    secret_requests::sweep_expired_secret_files();
     if args
         .get(1)
         .is_some_and(|arg| arg == "--remote-test-controller")
@@ -366,6 +378,7 @@ async fn main() {
         if cancelled_secret_requests > 0 {
             eprintln!("startup recovery: cancelled {cancelled_secret_requests} orphaned secret request(s)");
         }
+        let resume_record = orchestration_engine::claim_resume_record();
         let orphans = orchestration_engine::recover_orphaned_turns();
         let recovered_cache_reviews = orchestration_engine::recover_claude_cache_reviews();
         if recovered_cache_reviews > 0 {
@@ -374,9 +387,8 @@ async fn main() {
             );
         }
         if !orphans.is_empty() {
-            let crash_resumed = orchestration_engine::resume_orphaned_turns(&orphans);
             eprintln!(
-                "startup recovery: settled {} orphaned thread(s), resumed {crash_resumed}",
+                "startup recovery: settled {} orphaned thread(s)",
                 orphans.len()
             );
         }
@@ -399,7 +411,11 @@ async fn main() {
         provider_cache::start_session_reaper();
         provider_cache::start_settings_refresh_watch();
         automation_executor::start();
-        let resumed = orchestration_engine::consume_quit_resume_record();
+        #[cfg(unix)]
+        if let Err(error) = external_mcp::start() {
+            eprintln!("External MCP unavailable: {error}");
+        }
+        let resumed = resume_record.map(orchestration_engine::consume_quit_resume_record).unwrap_or_default();
         if resumed > 0 {
             eprintln!("startup recovery: resumed {resumed} thread(s) from the quit-resume record");
         }
@@ -613,14 +629,9 @@ async fn oauth_mcp_callback(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> axum::response::Response {
     let query = query.unwrap_or_default();
-    let result = tokio::task::spawn_blocking(move || mcp_oauth::complete_sign_in(&query)).await;
+    let result = tokio::task::spawn_blocking(move || mcp_connectors::complete_authorization(&query)).await;
     let html = match result {
-        Ok(Ok((connector_input, tokens))) => {
-            match persist_oauth_connector(&connector_input, &tokens) {
-                Ok(()) => "<html><body><h2>Connector connected</h2><p>You can close this tab and return to Synara.</p></body></html>".to_string(),
-                Err(e) => format!("<html><body><h2>Sign-in failed</h2><p>{}</p></body></html>", html_escape(&e)),
-            }
-        }
+        Ok(Ok(_)) => "<html><body><h2>Connector connected</h2><p>You can close this tab and return to Synara.</p></body></html>".to_string(),
         Ok(Err(e)) => format!(
             "<html><body><h2>Sign-in failed</h2><p>{}</p></body></html>",
             html_escape(&e.0)
@@ -684,24 +695,4 @@ fn html_escape(v: &str) -> String {
     v.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-}
-
-/// Persist the OAuth-completed HTTP connector: unique server name, tokens in
-/// the same secrets-backed document the stdio rows use (0600 by construction),
-/// deduped on url. Mirrors the stdio insertion in mcp_connectors.
-fn persist_oauth_connector(
-    input: &serde_json::Value,
-    tokens: &serde_json::Value,
-) -> Result<(), String> {
-    let url = input
-        .get("url")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("missing url")?;
-    let name = input
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("Connector");
-    mcp_connectors::insert_http_connector(url, name, input, tokens)
-        .map_err(|e| e.0)
-        .map(|_| ())
 }

@@ -3652,7 +3652,7 @@ fn mcp_home_dir() -> String {
     state_dir().trim_end_matches("/userdata").to_string()
 }
 
-fn hash_external_mcp_secret(secret: &str) -> String {
+pub(crate) fn hash_external_mcp_secret(secret: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(EXTERNAL_MCP_AUDIENCE.as_bytes());
@@ -3680,7 +3680,7 @@ fn base64url(data: &[u8]) -> String {
     out
 }
 
-fn random_opaque(prefix: &str) -> String {
+pub(crate) fn random_opaque(prefix: &str) -> String {
     format!("{prefix}{}", base64url(&crate::os_random::random_bytes(32)))
 }
 
@@ -3904,7 +3904,7 @@ fn make_setup(
         "pairingCode": pairing_code,
         "pairingExpiresAt": pairing_expires_at,
         "setupCommand": mcp_shell_command(&pair),
-        "stdio": pair,
+        "stdio": mcp_serve_stdio(&rec.integration_id),
     }))
 }
 
@@ -4094,6 +4094,10 @@ fn revoke_external_mcp_integration(payload: &Value) -> Result<Value, WsErr> {
                 "Could not revoke the external MCP integration. {e}"
             ))
         })?;
+    #[cfg(unix)]
+    if n > 0 {
+        crate::external_mcp::forget(integration_id);
+    }
     Ok(json!({"revoked": n > 0}))
 }
 
@@ -6054,7 +6058,7 @@ fn apply_antigravity_probe_result(
     apply_provider_version_advisory(snap, "antigravity", binary, version.as_deref(), settings);
 }
 
-fn expand_probe_home_path(binary: &str) -> String {
+pub(crate) fn expand_probe_home_path(binary: &str) -> String {
     if binary != "~" && !binary.starts_with("~/") && !binary.starts_with("~\\") {
         return binary.to_string();
     }

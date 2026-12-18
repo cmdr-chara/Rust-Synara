@@ -29,8 +29,11 @@ mod thread_tabs;
 mod split_chat;
 #[cfg(target_os = "macos")]
 mod quick_chat;
+mod quit;
 #[cfg(target_os = "macos")]
 mod island;
+#[cfg(target_os = "macos")]
+mod appsnap;
 mod thread_find;
 mod diff;
 mod editor_debug;
@@ -1467,7 +1470,7 @@ fn render_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         let onboarding = onboarding::onboarding_overlay(s, &k, win_w, win_h, cx.env().scale, caption_trailing);
         let base = el().key("onboarding-underlay").fill(k.c.bg_base).grow(1.0);
         return frame_root_for_platform(
-            rune_kit::root(base, [onboarding]),
+            rune_kit::root(base, std::iter::once(onboarding).chain(quit::dialog(s, &k, win_w, win_h))),
             k.c.text_base,
             window_maximized,
             cx.env().scale,
@@ -1537,6 +1540,9 @@ fn render_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.general.git_model_open {
         overlays.push(settings::git_model_menu(s, &k));
     }
+    if let Some(dialog) = settings::connectors::dialog(s, &k, win_w, win_h) {
+        overlays.push(dialog);
+    }
     if s.default_account_menu_open {
         overlays.push(default_account_menu_overlay(s, &k));
     }
@@ -1574,6 +1580,12 @@ fn render_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.settings_restore_confirm {
         overlays.push(settings_restore_overlay(s, &k, win_w, win_h));
     }
+    if s.recovery.confirming {
+        overlays.push(settings::recovery::confirmation(s, &k, win_w, win_h));
+    }
+    if let Some(dialog) = settings::worktrees::confirmation(s, &k, win_w, win_h) {
+        overlays.push(dialog);
+    }
     if s.feedback_open {
         overlays.push(feedback_dialog_overlay(s, &k, win_w, win_h));
     }
@@ -1604,6 +1616,9 @@ fn render_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.project_menu.is_some() {
         overlays.push(project_menu_overlay(s, &k));
     }
+    if let Some(dialog) = commands::message_actions::revisions::confirmation(s, &k, win_w, win_h) {
+        overlays.push(dialog);
+    }
     if s.archive_project_confirm.is_some() || s.archive_thread_confirm.is_some() {
         overlays.push(archive_project_confirm_overlay(s, &k, win_w, win_h));
     }
@@ -1633,6 +1648,8 @@ fn render_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if !s.toasts.is_empty() {
         overlays.push(toast_overlay(s, &k));
     }
+    overlays.extend(settings::releases::overlay(s, &k, win_w, win_h));
+    overlays.extend(quit::dialog(s, &k, win_w, win_h));
     let reduced = cx.is_reduced_motion() || cx.system_reduced_motion();
     if s.backdrop.reduced_motion.replace(reduced) != reduced {
         s.backdrop.cache.take();
@@ -1702,10 +1719,17 @@ fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= crate::composer::composer_footer_poll(s, clock, tx);
     editor_debug::poll(s,clock,tx);
     changed |= mates::poll(s);
+    changed |= hubs::poll(s, clock, tx);
+    changed |= settings::connectors::poll(s, tx);
+    changed |= settings::integrations::poll(s, tx);
+    settings::account_editor::poll(s, tx);
+    changed |= automations::setup::poll(s, tx);
     changed |= workspace_sidebar::usage::poll(s,clock,tx);
     changed |= diff::poll(s,clock,tx);
     changed |= commands::message_actions::poll_jump(s, tx);
     changed |= predictions::poll(s, tx);
+    changed |= settings::releases::poll(s, clock, tx);
+    changed |= composer::voice::poll(s, tx);
 
     changed |= terminal_search_poll(s, clock, tx);
     changed |= effort_bars_ladder_poll(s, clock, tx);
@@ -1719,6 +1743,8 @@ fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= crate::commands::sync_archive_cleanup_timers(s, clock, tx);
     #[cfg(target_os = "macos")]
     island::reconcile(s, tx);
+    #[cfg(target_os = "macos")]
+    appsnap::reconcile(s, tx);
     changed
 }
 
@@ -2138,6 +2164,9 @@ fn cycle_model(s: &mut ShellState, direction: isize) -> bool {
 }
 
 fn open_new_chat_landing(s: &mut ShellState) {
+    if s.sidebar_mode == "hubs" {
+        s.sidebar_mode = "home".into();
+    }
     split_chat::switch_thread(s, None);
     s.surface = "chat".into();
     s.reset_draft_workspace();
@@ -2707,6 +2736,8 @@ fn main() {
         let mut s = ShellState::default();
         apply_startup_theme(&mut s);
         apply_startup_appearance(&mut s);
+        #[cfg(target_os = "macos")]
+        appsnap::drafts::restore(&mut s);
         s.terminal_workspaces = load_terminal_workspaces();
         if std::env::var("SYNARA_DEMO_SPLIT").as_deref() == Ok("1") {
             s.dark_theme = true;
@@ -2837,6 +2868,51 @@ fn main() {
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         s.backdrop.activity();
+        if s.quit.visible() {
+            return quit::key(s, ev);
+        }
+        if s.releases.modal() {
+            if ev.key == rune::Key::Escape {
+                settings::releases::close(s);
+                return true;
+            }
+            return false;
+        }
+        if s.worktrees.confirming() {
+            if ev.key == rune::Key::Escape {
+                settings::worktrees::cancel(s);
+                return true;
+            }
+            return false;
+        }
+        if s.recovery.confirming {
+            if ev.key == rune::Key::Escape {
+                s.recovery.confirming = false;
+                return true;
+            }
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if appsnap::key(s, ev, tx) { return true; }
+            if s.surface == "chat" && s.selected_thread.is_some() {
+                s.appsnap.interact(s.selected_thread.clone());
+            }
+        }
+        if let Some(handled) = settings::connectors::key(s, ev) {
+            return handled;
+        }
+        if composer::voice::key(s, ev) {
+            return true;
+        }
+        if s.revisions.confirming() || s.revisions.editing() {
+            if ev.key == rune::Key::Escape {
+                s.revisions.cancel();
+                tx.blur();
+                return true;
+            }
+            return false;
+        }
         if s.env_panel_open && s.message_pins.editing() {
             if ev.key == rune::Key::Escape {
                 s.message_pins.cancel_edit();
@@ -3059,6 +3135,13 @@ fn main() {
             open_settings_surface(s);
             return true;
         }
+        if s.surface == "tasks" && !s.sidebar_palette_open && !s.picker_open
+            && primary_chord('t', false, true)
+            && !(cfg!(target_os = "macos") && ev.mods.ctrl)
+        {
+            tx.focus("task-input", false);
+            return true;
+        }
         if dispatch_dynamic_keybinding(s, ev, tx) {
             return true;
         }
@@ -3189,7 +3272,7 @@ fn main() {
             if s.compact_rail_open { s.compact_rail_open = false; closed = true; }
             if s.canvas_library.naming.is_some() || s.hub_form.open || s.space_creator_project.is_some() { close_space_creator(s); closed = true; }
             if s.project_run_dialog_project.is_some() { close_project_run_dialog(s); closed = true; }
-            if s.automation_dialog_open { s.automation_dialog_open = false; closed = true; }
+            if s.automation_dialog_open { automations::Form::dismiss(s); closed = true; }
             if s.automation_delete_confirm.is_some() { s.automation_delete_confirm = None; closed = true; }
             if s.terminal_close_confirm.is_some() { s.terminal_close_confirm = None; closed = true; }
             if s.settings_restore_confirm { s.settings_restore_confirm = false; s.settings_restore_focus_pending = false; closed = true; }
@@ -3314,11 +3397,14 @@ fn main() {
                 recorder.held_modifiers = mods;
             }
         })
+        .on_quit_request_with_reason(quit::request)
         .on_key_capture(app_keys);
     #[cfg(target_os = "windows")]
     let app = app.windows_window(rune::WindowsWindowOptions::default().undecorated_shadow(true));
     let handle = app.handle();
     let app = app.init(move || {
+        let mut initial_state = initial_state;
+        initial_state.quit.handle = Some(handle.clone());
         if std::env::var("SYNARA_DEMO_SPLIT").as_deref() != Ok("1") {
             bridge::start(handle.clone());
         }

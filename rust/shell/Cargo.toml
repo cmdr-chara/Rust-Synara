@@ -25,11 +25,14 @@ tungstenite = "0.26"
 ureq = { version = "2", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+iana-time-zone = "0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "avif"] }
 browserhost-rs = { path = "../browserhost-rs" }
 keybindingrules-rs = { path = "../keybindingrules-rs" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 base64 = "0.22"
+cpal = "0.16"
+hound = "3.5"
 urlencoding = "2"
 qrcode = { version = "0.14", default-features = false }
 url = "2"

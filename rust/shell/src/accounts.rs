@@ -269,10 +269,14 @@ pub(crate) fn derive_provider_account_options(
                 continue;
             }
             let is_default = instance_id == driver;
-            let derived_label = options
+            let derived = options
                 .iter()
-                .find(|option| option.instance_id == *instance_id && option.provider == driver)
-                .map(|option| option.label.clone());
+                .find(|option| option.instance_id == *instance_id && option.provider == driver);
+            let derived_label = derived.map(|option| option.label.clone());
+            let accent_color = match raw.get("accentColor") {
+                Some(value) => value.as_str().unwrap_or_default().trim().to_string(),
+                None => derived.map(|option| option.accent_color.clone()).unwrap_or_default(),
+            };
             let label = raw
                 .get("displayName")
                 .and_then(serde_json::Value::as_str)
@@ -303,13 +307,7 @@ pub(crate) fn derive_provider_account_options(
                     label,
                     enabled,
                     is_default,
-                    accent_color: raw
-                        .get("accentColor")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|color| !color.is_empty())
-                        .unwrap_or("")
-                        .to_string(),
+                    accent_color,
                 },
             );
         }
@@ -468,6 +466,26 @@ pub(crate) fn sticky_model_for_independent_draft(s: &ShellState) -> Option<state
         return None;
     }
     Some(selection)
+}
+
+pub(super) fn independent_draft_model(s: &ShellState) -> Option<state::StickyModelSelection> {
+    sticky_model_for_independent_draft(s)
+        .filter(|m| {
+            crate::picker::model_available_for_instance(s, &m.provider, &m.slug, &m.instance_id)
+        })
+        .or_else(|| {
+            let preferred = resolve_new_chat_default_instance_id(s);
+            account_models(s)
+                .into_iter()
+                .min_by_key(|(_, m)| {
+                    (
+                        Some(&m.instance_id) != preferred.as_ref(),
+                        m.provider != s.default_provider,
+                        m.slug != s.model_slug,
+                    )
+                })
+                .map(|(_, m)| m)
+        })
 }
 
 pub(crate) fn apply_sticky_model_selection(s: &mut ShellState) -> bool {

@@ -957,23 +957,42 @@ fn build_automation_intent_prompt(payload: &Value) -> String {
 }
 
 fn automation_intent_schema() -> Value {
+    // Structured-output providers require closed objects, including each
+    // schedule variant. Missing optional fields are represented with null.
+    let variant = |properties: Value| {
+        let required = properties.as_object().into_iter().flat_map(|o|o.keys()).collect::<Vec<_>>();
+        json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
+    };
     json!({
         "type": "object",
+        "additionalProperties": false,
         "properties": {
             "isAutomation": {"type": "boolean"},
             "confidence": {"type": "number", "minimum": 0, "maximum": 1},
             "language": {"type": ["string", "null"]},
             "name": {"type": ["string", "null"]},
             "taskPrompt": {"type": ["string", "null"]},
-            "schedule": {"type": ["object", "null"]},
+            "schedule": {"anyOf":[
+                {"type":"null"},
+                variant(json!({"type":{"type":"string","enum":["manual"]}})),
+                variant(json!({"type":{"type":"string","enum":["interval"]},"everySeconds":{"type":"integer","minimum":1}})),
+                variant(json!({"type":{"type":"string","enum":["once"]},"runAt":{"type":"string"}})),
+                variant(json!({"type":{"type":"string","enum":["daily","weekdays"]},"timeOfDay":{"type":"string"}})),
+                variant(json!({"type":{"type":"string","enum":["weekly"]},"dayOfWeek":{"type":"integer","minimum":0,"maximum":6},"timeOfDay":{"type":"string"}})),
+                variant(json!({"type":{"type":"string","enum":["cron"]},"expression":{"type":"string"},"timezone":{"type":"string"}}))
+            ]},
             "mode": {"type": ["string", "null"], "enum": ["heartbeat", "dedicated", "standalone", null]},
             "maxIterations": {"type": ["integer", "null"]},
-            "completionPolicy": {"type": "object"},
+            "completionPolicy": {"anyOf":[
+                variant(json!({"type":{"type":"string","enum":["none"]}})),
+                variant(json!({"type":{"type":"string","enum":["ai-evaluated"]},"stopWhen":{"type":"string"},"confidenceThreshold":{"type":"number"}}))
+            ]},
             "missingFields": {"type": "array", "items": {"type": "string"}},
             "needsConfirmation": {"type": "boolean"},
             "reason": {"type": ["string", "null"]},
         },
-        "required": ["isAutomation", "confidence", "missingFields", "needsConfirmation"],
+        "required": ["isAutomation","confidence","language","name","taskPrompt","schedule","mode",
+            "maxIterations","completionPolicy","missingFields","needsConfirmation","reason"],
     })
 }
 
@@ -1124,11 +1143,15 @@ pub(crate) fn handle_cancellable(tag: &str, payload: &Value, cancel: Option<CliC
             }
             let prompt = build_automation_intent_prompt(payload);
             let schema = automation_intent_schema();
-            let structured = claude_json_generate_with_payload(&prompt, &schema, payload)?;
+            let structured = if payload["textGenerationModelSelection"].is_object() {
+                generate_json(&prompt, &schema, payload, cancel)?
+            } else {
+                claude_generate(&prompt, &schema, payload, std::time::Duration::from_secs(180), cancel)?
+            };
             let is_automation = structured
                 .get("isAutomation")
                 .and_then(Value::as_bool)
-                .ok_or_else(|| err("Claude generation did not return isAutomation"))?;
+                .ok_or_else(|| err("Text generation did not return isAutomation"))?;
             let mut result = structured;
             // Contract defaults: maxIterations/completionPolicy fill in when absent.
             if !result

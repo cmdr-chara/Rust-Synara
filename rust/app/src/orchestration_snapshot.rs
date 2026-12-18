@@ -1551,7 +1551,17 @@ pub fn get_snapshot() -> Result<Value, WsErr> {
     let Some(copy) = open_state_copy() else {
         return Err(err("state.sqlite is unavailable"));
     };
-    let mut model = read_model(&copy.conn)?;
+    snapshot_from_connection(&copy.conn)
+}
+
+pub(crate) fn invalidate_repaired_shell() {
+    // A repair can change the projected rows at the same event sequence.
+    let _rebuild = SHELL_SNAPSHOT_REBUILD.lock().unwrap_or_else(|e| e.into_inner());
+    *SHELL_SNAPSHOT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub(crate) fn snapshot_from_connection(conn: &Connection) -> Result<Value, WsErr> {
+    let mut model = read_model(conn)?;
     if let Some(threads) = model.get_mut("threads").and_then(Value::as_array_mut) {
         for thread in threads {
             apply_derived_thread_summary(thread);
@@ -3160,12 +3170,16 @@ fn shell_snapshot_from_read_model(
         .into_iter()
         .map(strip_deleted_at)
         .collect::<Vec<_>>();
-    let threads = live_rows(snap.get("threads"))
-        .iter()
+    let live_threads = live_rows(snap.get("threads"));
+    let has_messages = live_threads.iter().any(|thread| {
+        thread["messages"].as_array().is_some_and(|messages| !messages.is_empty())
+    });
+    let threads = live_threads.iter()
         .map(to_thread_shell)
         .collect::<Vec<_>>();
     let mut shell = json!({
         "snapshotSequence": snap.get("snapshotSequence"),
+        "hasThreadMessages": has_messages,
         "requiresEmptyProjectShellRepair": requires_empty_project_shell_repair,
         "spaces": spaces,
         "projects": projects,

@@ -2777,6 +2777,34 @@ fn generated_detached_worktree_path(cwd: &str, ref_arg: &str) -> Result<String, 
     Ok(parent.join("synara").to_string_lossy().to_string())
 }
 
+// Keep the local branch untouched. A failed fetch can still leave a usable
+// tracking ref, but an ahead or diverged checkout must retain its own commits.
+fn worktree_upstream(cwd: &str, base: &str) -> Option<String> {
+    let branch = if base == "HEAD" { current_branch(cwd)? } else { base.to_owned() };
+    let local = format!("refs/heads/{branch}");
+    let tracking = stdout(cwd, &[
+        "for-each-ref", "--count=1",
+        "--format=%(refname)%09%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)",
+        &local,
+    ], "git").ok()?;
+    let mut fields = tracking.trim_end().split('\t');
+    if fields.next()? != local {
+        return None;
+    }
+    let upstream = fields.next()?;
+    let key = StatusUpstreamRefreshKey {
+        cwd: cwd.to_owned(),
+        upstream_ref: upstream.strip_prefix("refs/remotes/")?.to_owned(),
+        remote_name: fields.next()?.to_owned(),
+        upstream_branch: fields.next()?.strip_prefix("refs/heads/")?.to_owned(),
+    };
+    if key.remote_name.is_empty() || key.remote_name.starts_with('-') {
+        return None;
+    }
+    fetch_upstream_ref_for_status(&key);
+    resolve_commit_object_id(cwd, upstream).ok()
+}
+
 /// Upstream `GitCore.createDetachedWorktree`: resolve the ref to a commit,
 /// optionally validate and copy working-tree changes, create an optional
 /// branch, then add either a detached or branch-backed managed worktree.
@@ -2790,6 +2818,11 @@ pub(crate) fn create_detached_worktree_core(
     let new_branch = optional_trimmed_nonempty(payload, "newBranch")?;
     let explicit_path = optional_trimmed_nonempty(payload, "path")?;
     let copy_from = optional_trimmed_nonempty(payload, "copyChangesFrom")?;
+    let upstream = if optional_bool_arg(payload, "startFromUpstream")? {
+        worktree_upstream(cwd, &ref_arg)
+    } else {
+        None
+    };
 
     let resolve_object = format!("{ref_arg}^{{commit}}");
     let resolve_args = [
@@ -2798,7 +2831,7 @@ pub(crate) fn create_detached_worktree_core(
         "--end-of-options",
         resolve_object.as_str(),
     ];
-    let resolved_ref = crate::git_pr::git_default_required(
+    let mut resolved_ref = crate::git_pr::git_default_required(
         "GitCore.createDetachedWorktree.resolveRef",
         cwd,
         &resolve_args,
@@ -2837,6 +2870,18 @@ pub(crate) fn create_detached_worktree_core(
         }
     }
 
+    if let Some(commit) = upstream.filter(|commit| *commit != resolved_ref) {
+        let behind = run(cwd, &["merge-base", "--is-ancestor", &resolved_ref, &commit])?
+            .status.success();
+        let can_copy = match copy_from.as_deref() {
+            None => true,
+            Some(source) => stdout(source, &["status", "--porcelain", "--untracked-files=all", "-z"], "git")?
+                .split('\0').all(|entry| entry.is_empty() || entry.ends_with('/')),
+        };
+        if behind && can_copy {
+            resolved_ref = commit;
+        }
+    }
     let worktree_path = match explicit_path {
         Some(path) => path,
         None => generated_detached_worktree_path(cwd, &ref_arg)?,
@@ -3114,7 +3159,7 @@ fn canonicalize_removed_path(path: &std::path::Path) -> std::path::PathBuf {
     resolved
 }
 
-fn is_managed_worktree_path_canonical(worktrees_dir: &str, worktree_path: &str) -> bool {
+pub(crate) fn is_managed_worktree_path_canonical(worktrees_dir: &str, worktree_path: &str) -> bool {
     let Ok(real_dir) = std::fs::canonicalize(worktrees_dir) else {
         return false;
     };
@@ -3210,6 +3255,30 @@ fn validate_archive_worktree_removal(
         return Err(err("Archive cleanup kept a worktree without a branch."));
     }
 
+    verify_worktree_owner(conn, thread_id, worktree_path)?;
+    // Archive's terminal reactor is asynchronous. Close only sessions opened
+    // before this archive event, preserving a newer restored one.
+    crate::terminal::close_thread_sessions_opened_at_or_before(thread_id, &archived_at)
+        .map_err(|error| err(format!("Failed to close archived thread terminals: {}", error.0)))?;
+
+    let current_archived: Option<Option<String>> = conn
+        .query_row(
+            "SELECT archived_at FROM projection_threads WHERE thread_id = ?1",
+            rusqlite::params![thread_id],
+            |row| row.get(0),
+        )
+        .ok();
+    match current_archived {
+        Some(value) if value.as_deref() == Some(archived_at.as_str()) => Ok(()),
+        _ => Err(err("The task was restored during archive cleanup.")),
+    }
+}
+
+pub(crate) fn verify_worktree_owner(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    worktree_path: &str,
+) -> Result<(), WsErr> {
     let target = std::fs::canonicalize(worktree_path)
         .map_err(|_| err("Archive cleanup is no longer safe for this task."))?;
     let owners_error = || err("Another task still refers to this worktree.");
@@ -3231,7 +3300,7 @@ fn validate_archive_worktree_removal(
             if recorded.is_empty() {
                 continue;
             }
-            if canonicalize_removed_path(std::path::Path::new(&recorded)) != target {
+            if canonicalize_removed_path(std::path::Path::new(recorded.trim())) != target {
                 continue;
             }
             if owner_thread_id != thread_id {
@@ -3243,23 +3312,7 @@ fn validate_archive_worktree_removal(
     if !target_owns_path {
         return Err(owners_error());
     }
-
-    // Archive's terminal reactor is asynchronous. Close only sessions opened
-    // before this archive event, preserving a newer restored one.
-    crate::terminal::close_thread_sessions_opened_at_or_before(thread_id, &archived_at)
-        .map_err(|error| err(format!("Failed to close archived thread terminals: {}", error.0)))?;
-
-    let current_archived: Option<Option<String>> = conn
-        .query_row(
-            "SELECT archived_at FROM projection_threads WHERE thread_id = ?1",
-            rusqlite::params![thread_id],
-            |row| row.get(0),
-        )
-        .ok();
-    match current_archived {
-        Some(value) if value.as_deref() == Some(archived_at.as_str()) => Ok(()),
-        _ => Err(err("The task was restored during archive cleanup.")),
-    }
+    Ok(())
 }
 
 fn remove_worktree_error(cwd: &str, args: &[&str], inner_message: &str) -> WsErr {
@@ -4555,6 +4608,37 @@ mod create_detached_worktree_tests {
             .arg(worktree)
             .output();
         let _ = std::fs::remove_dir_all(worktree);
+    }
+
+    #[test]
+    fn worktree_base_refresh_only_advances_a_behind_checkout() {
+        let origin = init_repo("base");
+        let parent = temp_path("base-local");
+        git(&parent, &["clone", "-q", origin.to_str().unwrap(), "copy"]);
+        let repo = parent.join("copy");
+        let local = git(&repo, &["rev-parse", "HEAD"]);
+        git(&origin, &["commit", "--allow-empty", "-m", "updated base"]);
+        let remote = git(&origin, &["rev-parse", "HEAD"]);
+        let create = |fetch: bool, copy: bool| {
+            let path = parent.join("checkout");
+            let mut payload = json!({"cwd":repo, "ref":"HEAD", "path":path, "startFromUpstream":fetch});
+            if copy {
+                payload["copyChangesFrom"] = json!(repo);
+            }
+            handle("git.createDetachedWorktree", &payload).unwrap();
+            let head = git(&path, &["rev-parse", "HEAD"]);
+            remove_worktree(&repo, &path);
+            head
+        };
+        assert_eq!(create(false, false), local);
+        assert_eq!(create(true, false), remote);
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), local);
+        std::fs::write(repo.join("a.txt"), "changed").unwrap();
+        assert_eq!(create(true, true), local);
+        git(&repo, &["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-am", "diverged"]);
+        assert_eq!(create(true, false), git(&repo, &["rev-parse", "HEAD"]));
+        let _ = std::fs::remove_dir_all(parent);
+        let _ = std::fs::remove_dir_all(origin);
     }
 
     #[test]

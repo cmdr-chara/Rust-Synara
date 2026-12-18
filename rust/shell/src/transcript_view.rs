@@ -671,8 +671,16 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
         }
         if m.role == "user" {
             if let Some((blk, _)) = work_block.take() { list = list.child(blk); }
+            if let Some(editor) = crate::commands::message_actions::revisions::editor(s, i, k) {
+                list = list.child(col().key(format!("msg-{i}")).w_full().items_end().child(editor));
+                continue;
+            }
+            let timestamp = m.created_at.clone();
             let bubble = col()
                 .key(format!("msg-{i}-bubble"))
+                .role("button")
+                .label(format!("Message actions: {}", m.body.chars().take(60).collect::<String>()))
+                .on_press(move |s: &mut ShellState| s.hover_user_msg = Some(timestamp.clone()))
                 .w_fit()
                 .max_w(448.0)
                 .min_w(0.0)
@@ -736,23 +744,8 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                         .on_press_tx(move |_s: &mut ShellState, tx: &mut rune::Tx| {
                             tx.copy(ucopy.clone());
                         }),
-                )
-                .child(
-                    el().key(format!("uedit-{i}"))
-                        .role("button")
-                        .label("Edit message")
-                        .size(16.0, 16.0)
-                        .center()
-                        .child(rune::icon(&crate::central_icons::CI_PENCIL, 11.0).color(k.c.text_faint)),
-                )
-                .child(
-                    el().key(format!("urevert-{i}"))
-                        .role("button")
-                        .label("Revert to message")
-                        .size(16.0, 16.0)
-                        .center()
-                        .child(rune::icon(&crate::central_icons::CI_UNDO, 11.0).color(k.c.text_faint)),
                 );
+            let ufooter = crate::commands::message_actions::revisions::buttons(ufooter, s, i, k);
             let ukey = m.created_at.clone();
             let ukey2 = ukey.clone();
             let ufoot = if s.hover_user_msg.as_deref() == Some(ukey.as_str()) {
@@ -815,6 +808,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 );
             }
         }
+        list = list.children(crate::hubs::cards(s, &m.id, k));
     }
     if let Some((blk, _)) = work_block.take() { list = list.child(blk); }
     if tool_idx < s.tools.len() {

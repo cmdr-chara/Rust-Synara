@@ -29,7 +29,7 @@ pub(super) fn needs_alto(s: &ShellState) -> bool {
 
 #[derive(Default)]
 pub(crate) struct State {
-    launch: Option<(PathBuf, AppHandle<ShellState>)>,
+    pub(crate) launch: Option<(PathBuf, AppHandle<ShellState>)>,
     generation: u64,
     pipe: Option<SyncSender<Value>>,
     ready: bool,

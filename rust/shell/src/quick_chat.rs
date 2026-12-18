@@ -256,26 +256,6 @@ fn latest_project(s: &ShellState) -> Option<String> {
         .map(|p| p.id.clone())
 }
 
-fn default_model(s: &ShellState) -> Option<StickyModelSelection> {
-    crate::accounts::sticky_model_for_independent_draft(s)
-        .filter(|m| {
-            crate::picker::model_available_for_instance(s, &m.provider, &m.slug, &m.instance_id)
-        })
-        .or_else(|| {
-            let preferred = crate::accounts::resolve_new_chat_default_instance_id(s);
-            crate::accounts::account_models(s)
-                .into_iter()
-                .min_by_key(|(_, m)| {
-                    (
-                        Some(&m.instance_id) != preferred.as_ref(),
-                        m.provider != s.default_provider,
-                        m.slug != s.model_slug,
-                    )
-                })
-                .map(|(_, m)| m)
-        })
-}
-
 fn pick_model(s: &mut ShellState, tx: &mut Tx) {
     if s.quick_chat.pending || s.quick_chat.thread.is_some() {
         return;
@@ -351,7 +331,7 @@ fn show(s: &mut ShellState, thread: Option<String>, tx: &mut Tx) {
         )
     } else {
         let saved = s.quick_chat.quick_options.take();
-        saved.unwrap_or_else(|| (latest_project(s), default_model(s), s.runtime_mode.clone()))
+        saved.unwrap_or_else(|| (latest_project(s), crate::accounts::independent_draft_model(s), s.runtime_mode.clone()))
     };
     let chat = &mut s.quick_chat;
     chat.thread = thread;

@@ -244,6 +244,23 @@ fn cleanup_is_refused_after_the_thread_was_restored() {
 }
 
 #[test]
+fn thread_delete_keeps_shared_checkouts_and_rejects_restored_chats() {
+    let state = TestState::new("shared-delete");
+    let repo = init_repo(&state.home);
+    let worktree = add_worktree(&state.home, &repo, "shared");
+    let conn = state.conn();
+    insert_project(&conn, "p", &repo);
+    insert_thread(&conn, "t1", "p", None, Some(&worktree), Some("stopped"));
+    insert_thread(&conn, "t2", "p", Some(&worktree), None, Some("stopped"));
+    let mut request = command("thread.delete", "t1", "delete");
+    request.insert("archivedWorktree".into(), json!(worktree));
+    assert!(thread_delete(&request).is_err());
+    request.remove("archivedWorktree");
+    thread_delete(&request).unwrap();
+    assert!(worktree.exists());
+}
+
+#[test]
 fn cleanup_is_refused_while_another_thread_owns_the_worktree() {
     let state = TestState::new("owners");
     let repo = init_repo(&state.home);

@@ -4,6 +4,9 @@
 //! JSON `{version:1, connectors, stdio, proposals, unreadable}`), and report
 //! the OAuth callback URL this server answers at `/oauth/mcp/callback`.
 
+mod http;
+mod paired;
+pub(crate) use paired::handle as handle_ws;
 use serde_json::{Value, json};
 
 use crate::todo::{WsErr, state_dir};
@@ -17,26 +20,26 @@ pub fn handles(tag: &str) -> bool {
         tag,
         "server.listMcpConnectors"
             | "server.listMcpConnectorProposals"
+            | "server.getMcpConnectorProposal"
             | "server.getMcpConnectorSetup"
-    ) || (true
-        && matches!(
-            tag,
-            "server.disconnectMcpConnector"
-                | "server.resolveMcpConnectorProposal"
-                | "server.connectMcpConnector"
-        ))
+            | "server.disconnectMcpConnector"
+            | "server.resolveMcpConnectorProposal"
+            | "server.connectMcpConnector"
+            | "server.completeMcpConnectorAuthorization"
+    )
 }
 
 pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
     match tag {
-        "server.listMcpConnectors" => Ok(Value::Array(list_connectors())),
-        "server.listMcpConnectorProposals" => Ok(Value::Array(list_proposals())),
+        "server.listMcpConnectors" => Ok(Value::Array(list_connectors()?)),
+        "server.listMcpConnectorProposals" => Ok(Value::Array(list_proposals()?)),
         "server.getMcpConnectorSetup" => Ok(json!({
             "redirectUrl": format!("http://127.0.0.1:{}/oauth/mcp/callback", server_port()),
         })),
         "server.connectMcpConnector" => connect(payload),
-        "server.disconnectMcpConnector" => disconnect(payload),
-        "server.resolveMcpConnectorProposal" => resolve_proposal(payload),
+        "server.completeMcpConnectorAuthorization" => relay_authorization(payload),
+        "server.disconnectMcpConnector" => disconnect(payload, true),
+        "server.resolveMcpConnectorProposal" => resolve_proposal(payload, true),
         _ => Err(err("unhandled mcp connector tag")),
     }
 }
@@ -48,69 +51,101 @@ pub fn server_port() -> u16 {
         .unwrap_or(8080)
 }
 
-fn document() -> Option<Value> {
-    let path = std::path::PathBuf::from(state_dir())
-        .join("secrets")
-        .join("mcp-connectors.bin");
-    let text = std::fs::read_to_string(path).ok()?;
-    let doc: Value = serde_json::from_str(&text).ok()?;
-    if doc.get("version")?.as_i64()? != 1 {
-        return None;
-    }
-    Some(doc)
-}
+// Serialize read/modify/write across WebSocket workers, OAuth callbacks and
+// gateway proposals. Readers see either complete version via atomic rename.
+static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// HTTP connectors: drop the `oauth` credentials block, map url→transport.
-/// Stdio connectors: drop the `env` secret values (the public `envKeys`
-/// field stays).
-fn list_connectors() -> Vec<Value> {
-    let mut out = Vec::new();
-    let Some(doc) = document() else {
-        return out;
+fn document() -> Result<Value, WsErr> {
+    let mut doc: Value = match std::fs::read(doc_path()) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|_| err("Cannot read saved connectors."))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"version":1}),
+        Err(e) => return Err(err(e.to_string())),
     };
-    if let Some(entries) = doc.get("connectors").and_then(|c| c.as_array()) {
-        for entry in entries {
-            let mut c = entry.clone();
-            c.as_object_mut().map(|o| o.remove("oauth"));
-            let transport = c
-                .get("url")
-                .and_then(|u| u.as_str())
-                .map(|u| {
-                    if u.starts_with("http://") {
-                        "local-http"
-                    } else {
-                        "remote-http"
-                    }
-                })
-                .unwrap_or("remote-http");
-            c["transport"] = json!(transport);
-            c["usesOwnOAuthApp"] = json!(
-                entry
-                    .pointer("/oauth/userClient")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            );
-            out.push(c);
+    if doc["version"] != 1 {
+        return Err(err("Unsupported connector document."));
+    }
+    for key in ["connectors", "stdio", "proposals"] {
+        if doc.get(key).is_none() {
+            doc[key] = json!([]);
+        }
+        if !doc[key].is_array() {
+            return Err(err("Malformed connector document."));
         }
     }
-    if let Some(entries) = doc.get("stdio").and_then(|c| c.as_array()) {
-        for entry in entries {
-            let mut c = entry.clone();
-            c.as_object_mut().map(|o| o.remove("env"));
-            out.push(c);
-        }
-    }
-    out
+    Ok(doc)
 }
 
-fn list_proposals() -> Vec<Value> {
-    document()
-        .and_then(|d| d.get("proposals").cloned())
-        .and_then(|p| p.as_array().cloned())
-        .unwrap_or_default()
+fn public_connector(entry: &Value) -> Value {
+    let mut row = json!({});
+    for field in [
+        "connectorId",
+        "serverName",
+        "presetId",
+        "name",
+        "status",
+        "createdAt",
+        "updatedAt",
+        "authKind",
+        "url",
+        "command",
+        "args",
+        "cwd",
+        "envKeys",
+        "transport",
+    ] {
+        if let Some(value) = entry.get(field) {
+            row[field] = value.clone();
+        }
+    }
+    if entry["command"].is_string() {
+        row["transport"] = json!("stdio");
+        if let Some(env) = entry["env"].as_object() {
+            row["envKeys"] = json!(env.keys().collect::<Vec<_>>());
+        }
+    } else if let Some(url) = entry["url"].as_str() {
+        row["transport"] = json!(if url.starts_with("http://") {
+            "local-http"
+        } else {
+            "remote-http"
+        });
+        row["usesOwnOAuthApp"] = json!(entry["oauth"]["userClient"] == true);
+    }
+    row
+}
+
+fn public_proposal(entry: &Value) -> Value {
+    let mut proposal = entry["proposal"].clone();
+    if proposal["threadId"].is_null() {
+        proposal["threadId"] = proposal["sourceThreadId"].clone();
+    }
+    let target = if proposal["action"] == "add" {
+        &entry["input"]
+    } else {
+        &proposal["connector"]
+    };
+    proposal["connector"] = public_connector(target);
+    proposal
+}
+
+fn list_connectors() -> Result<Vec<Value>, WsErr> {
+    let doc = document()?;
+    Ok(["connectors", "stdio"]
         .into_iter()
-        .filter_map(|p| p.get("proposal").cloned())
-        .collect()
+        .flat_map(|key| doc[key].as_array().into_iter().flatten())
+        .map(public_connector)
+        .collect())
+}
+
+fn list_proposals() -> Result<Vec<Value>, WsErr> {
+    Ok(document()?["proposals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["proposal"].is_object())
+        .map(public_proposal)
+        .collect())
 }
 
 fn doc_path() -> std::path::PathBuf {
@@ -125,7 +160,29 @@ fn write_document(doc: &Value) -> Result<(), WsErr> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| err(e.to_string()))?;
     }
-    std::fs::write(&path, text).map_err(|e| err(e.to_string()))
+    use std::io::Write;
+    let temp = path.with_extension(format!("{}.tmp", crate::orchestration_engine::uuid_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|e| err(e.to_string()))?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    written
+        .and_then(|_| std::fs::rename(&temp, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(temp);
+            err(e.to_string())
+        })
 }
 
 /// `server.disconnectMcpConnector` — runtime.ts `disconnect`: a stdio entry
@@ -133,7 +190,7 @@ fn write_document(doc: &Value) -> Result<(), WsErr> {
 /// otherwise the HTTP connector row is dropped when present. OAuth token
 /// revocation is a best-effort network call upstream does after saving;
 /// removal itself is the persisted truth. Missing id -> disconnected:false.
-fn disconnect(payload: &Value) -> Result<Value, WsErr> {
+fn disconnect(payload: &Value, owner: bool) -> Result<Value, WsErr> {
     let id = payload
         .get("connectorId")
         .and_then(|v| v.as_str())
@@ -142,11 +199,15 @@ fn disconnect(payload: &Value) -> Result<Value, WsErr> {
     if id.is_empty() {
         return Err(WsErr("connectorId is required".into(), Some("VALIDATION")));
     }
-    let mut doc = document().unwrap_or(json!({
-        "version": 1, "connectors": [], "stdio": [], "proposals": [], "unreadable": []
-    }));
+    let _guard = WRITER
+        .lock()
+        .map_err(|_| err("Connector store unavailable."))?;
+    let mut doc = document()?;
     let mut removed = false;
     if let Some(list) = doc.get_mut("stdio").and_then(|v| v.as_array_mut()) {
+        if !owner && list.iter().any(|r| r["connectorId"] == id) {
+            return Err(paired::owner_required());
+        }
         let before = list.len();
         list.retain(|e| e.get("connectorId").and_then(|v| v.as_str()) != Some(id.as_str()));
         removed = list.len() < before;
@@ -164,16 +225,15 @@ fn disconnect(payload: &Value) -> Result<Value, WsErr> {
     Ok(json!({"disconnected": removed}))
 }
 
-/// `server.resolveMcpConnectorProposal`: mark a pending proposal accepted or
-/// dismissed. Accepting a "remove" disconnects the connector; accepting an
 /// Gateway proposal creation (`synara_add_mcp_connector` /
 /// `synara_remove_mcp_connector`): upstream semantics never connect or remove
 /// directly — the agent writes a pending proposal and only the user's
 /// approval card (resolveMcpConnectorProposal) mutates the document.
 pub(crate) fn propose_add(input: &Value, source_thread: Option<&str>) -> Result<Value, WsErr> {
-    let mut doc = document().unwrap_or(json!({
-        "version": 1, "connectors": [], "stdio": [], "proposals": [], "unreadable": []
-    }));
+    let _guard = WRITER
+        .lock()
+        .map_err(|_| err("Connector store unavailable."))?;
+    let mut doc = document()?;
     let proposal_id = crate::orchestration_engine::uuid_v4();
     let proposal = json!({
         "proposalId": proposal_id,
@@ -196,7 +256,10 @@ pub(crate) fn propose_remove(
     connector_id: &str,
     source_thread: Option<&str>,
 ) -> Result<Value, WsErr> {
-    let mut doc = document().ok_or_else(|| err("no connectors document"))?;
+    let _guard = WRITER
+        .lock()
+        .map_err(|_| err("Connector store unavailable."))?;
+    let mut doc = document()?;
     let connector = doc
         .get("stdio")
         .and_then(|v| v.as_array())
@@ -211,7 +274,7 @@ pub(crate) fn propose_remove(
         "proposalId": proposal_id,
         "state": "pending",
         "action": "remove",
-        "connector": connector,
+        "connector": public_connector(&connector),
         "createdAt": crate::todo::iso_now_ms(),
         "sourceThreadId": source_thread,
     });
@@ -225,9 +288,9 @@ pub(crate) fn propose_remove(
     Ok(json!({"proposal": proposal}))
 }
 
-/// "add" applies its stored stdio input (HTTP adds need the OAuth sign-in
-/// flow, which requires the connector runtime).
-fn resolve_proposal(payload: &Value) -> Result<Value, WsErr> {
+/// The approved target comes from the stored proposal. The caller supplies
+/// only the decision and optional OAuth client information.
+fn resolve_proposal(payload: &Value, owner: bool) -> Result<Value, WsErr> {
     let id = payload
         .get("proposalId")
         .and_then(|v| v.as_str())
@@ -244,9 +307,10 @@ fn resolve_proposal(payload: &Value) -> Result<Value, WsErr> {
             Some("VALIDATION"),
         ));
     }
-    let Some(mut doc) = document() else {
-        return Err(err("no connectors document"));
-    };
+    let _guard = WRITER
+        .lock()
+        .map_err(|_| err("Connector store unavailable."))?;
+    let mut doc = document()?;
     let proposals = doc
         .get_mut("proposals")
         .and_then(|v| v.as_array_mut())
@@ -258,10 +322,7 @@ fn resolve_proposal(payload: &Value) -> Result<Value, WsErr> {
         })
         .ok_or_else(|| err("Proposal not found."))?;
     let entry = proposals[idx].clone();
-    let mut proposal = entry
-        .get("proposal")
-        .cloned()
-        .ok_or_else(|| err("malformed proposal"))?;
+    let mut proposal = public_proposal(&entry);
     if proposal.get("state").and_then(|v| v.as_str()) != Some("pending") {
         return Ok(json!({"proposal": proposal, "authorizationUrl": Value::Null}));
     }
@@ -284,96 +345,29 @@ fn resolve_proposal(payload: &Value) -> Result<Value, WsErr> {
                 }
             }
         } else if action == "add" {
-            let input = entry.get("input").cloned();
-            match input {
-                Some(i) if i.get("command").is_some() => {
-                    // connectStdio: dedupe on (command, cwd, args); keep an
-                    // existing connectorId/serverName. Status stays
-                    // "unreachable" — no stdio probe runtime here.
-                    let command = i.get("command").cloned().unwrap_or(Value::Null);
-                    let cwd = i.get("cwd").cloned().unwrap_or(Value::Null);
-                    let args = i.get("args").cloned().unwrap_or(json!([]));
-                    let name = i
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Connector");
-                    let env = i.get("env").cloned().unwrap_or(json!({}));
-                    let mut env_keys: Vec<String> = env
-                        .as_object()
-                        .map(|o| o.keys().cloned().collect())
-                        .unwrap_or_default();
-                    env_keys.sort();
-                    let list_len = doc
-                        .get("stdio")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0)
-                        + doc
-                            .get("connectors")
-                            .and_then(|v| v.as_array())
-                            .map(|a| a.len())
-                            .unwrap_or(0);
-                    let existing_idx = doc.get("stdio").and_then(|v| v.as_array()).and_then(|a| {
-                        a.iter().position(|e| {
-                            e.get("command") == Some(&command)
-                                && e.get("cwd").cloned().unwrap_or(Value::Null) == cwd
-                                && e.get("args").cloned().unwrap_or(json!([])) == args
-                        })
-                    });
-                    if existing_idx.is_none() && list_len >= 30 {
-                        return Err(err("Too many connectors."));
-                    }
-                    let (existing_id, existing_name, existing_created) = existing_idx
-                        .and_then(|ix| doc.pointer(&format!("/stdio/{ix}")).cloned())
-                        .map(|e| {
-                            (
-                                e.get("connectorId")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from),
-                                e.get("serverName")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from),
-                                e.get("createdAt")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from),
-                            )
-                        })
-                        .unwrap_or((None, None, None));
-                    let server_name = existing_name
-                        .unwrap_or_else(|| unique_server_name(&doc, &mcp_connector_slug(name)));
-                    let now = chrono_iso_now();
-                    let saved = json!({
-                        "name": name,
-                        "command": command,
-                        "args": args,
-                        "cwd": cwd,
-                        "env": env,
-                        "transport": "stdio",
-                        "connectorId": existing_id
-                            .unwrap_or_else(|| format!("mcp_conn_{}", crate::orchestration_engine::uuid_v4())),
-                        "presetId": Value::Null,
-                        "serverName": server_name,
-                        "authKind": "none",
-                        "status": "unreachable",
-                        "envKeys": env_keys,
-                        "createdAt": existing_created.unwrap_or_else(|| now.clone()),
-                        "updatedAt": now,
-                    });
-                    let list = doc
-                        .get_mut("stdio")
-                        .and_then(|v| v.as_array_mut())
-                        .ok_or_else(|| err("malformed connectors document"))?;
-                    match existing_idx {
-                        Some(ix) => list[ix] = saved,
-                        None => list.push(saved),
+            let input = &entry["input"];
+            if input["command"].is_string() {
+                if !owner {
+                    return Err(paired::owner_required());
+                }
+                connect_stdio(&mut doc, input)?;
+            } else if input["url"].is_string() {
+                // Keep the proposal pending until a successful OAuth callback.
+                let mut target = json!({"name":input["name"],"url":input["url"],"proposalId":id});
+                for field in ["clientId", "clientSecret"] {
+                    if let Some(value) = payload.get(field) {
+                        target[field] = value.clone();
                     }
                 }
-                Some(_) => {
-                    return Err(err(
-                        "accepting an HTTP connector proposal requires the OAuth sign-in flow",
-                    ));
+                drop(_guard);
+                let mut result = connect_http(target)?;
+                if result["authorizationUrl"].is_null() {
+                    proposal["state"] = json!("accepted");
                 }
-                None => return Err(err("This proposal cannot be applied.")),
+                result["proposal"] = proposal;
+                return Ok(result);
+            } else {
+                return Err(err("This proposal cannot be applied."));
             }
         }
     }
@@ -481,12 +475,16 @@ fn civil(z: i64) -> (i64, u32, u32) {
 }
 
 /// Probe a stdio MCP server like upstream's StdioConnectorSessions probe:
-/// spawn it, send the MCP initialize handshake, connected when any response
-/// line comes back before the deadline.
-fn probe_stdio(command: &str, args: &[Value], cwd: Option<&str>) -> bool {
+/// wait for the matching initialize response before the deadline.
+fn probe_stdio(command: &str, args: &[Value], cwd: Option<&str>, env: &Value) -> bool {
     use std::io::{BufRead, Write};
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(command);
+    if let Some(vars) = env.as_object() {
+        for (key, value) in vars {
+            cmd.env(key, value.as_str().unwrap_or_default());
+        }
+    }
     for arg in args {
         if let Some(a) = arg.as_str() {
             cmd.arg(a);
@@ -523,38 +521,97 @@ fn probe_stdio(command: &str, args: &[Value], cwd: Option<&str>) -> bool {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut reader = std::io::BufReader::new(stdout);
-            let mut line = String::new();
-            let got = reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false);
+            use std::io::Read;
+            let reader = std::io::BufReader::new(stdout.take(1024 * 1024));
+            let got = reader.lines().map_while(Result::ok).any(|line| {
+                serde_json::from_str::<Value>(&line).is_ok_and(|reply| {
+                    reply["jsonrpc"] == "2.0"
+                        && reply["id"] == 1
+                        && reply.get("error").is_none()
+                        && reply["result"]["capabilities"].is_object()
+                        && reply["result"]["protocolVersion"].is_string()
+                })
+            });
             let _ = tx.send(got);
         });
         rx.recv_timeout(std::time::Duration::from_secs(8))
             .unwrap_or(false)
     })();
+    crate::process_command::terminate_process_tree_id(child.id());
     let _ = child.kill();
     let _ = child.wait();
     answered
 }
 
-/// `server.connectMcpConnector` — upstream runtime.connect. Stdio inputs are
-/// fully supported: probe, dedupe on (command, cwd, args), unique server name,
-/// 30-connector cap. HTTP inputs need the OAuth discovery dance, which is not
-/// ported; they get an explicit error instead of a half-connect.
-fn connect(payload: &Value) -> Result<Value, WsErr> {
-    let Some(command_v) = payload.get("command").cloned() else {
-        // HTTP connector inputs carry `url` instead of `command`: begin the
-        // OAuth sign-in dance (upstream runtime.connect). The connector row
-        // is only written when the callback completes with tokens.
-        if payload.get("url").and_then(Value::as_str).is_some() {
-            let redirect = format!("http://127.0.0.1:{}/oauth/mcp/callback", server_port());
-            let authorize_url = crate::mcp_oauth::begin_sign_in(payload, &redirect)?;
-            return Ok(json!({ "authorizationUrl": authorize_url, "connector": Value::Null }));
-        }
-        return Err(err(
-            "Connector input must carry either a stdio command or an HTTP url",
-        ));
+fn connect_http(mut input: Value) -> Result<Value, WsErr> {
+    let url = input["url"]
+        .as_str()
+        .ok_or_else(|| err("Missing connector URL."))?
+        .to_owned();
+    let name = input["name"].as_str().unwrap_or("Connector").to_owned();
+    let saved = document()?;
+    let previous = saved["connectors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["url"] == url);
+    if previous.is_none() && at_limit(&saved) {
+        return Err(err("Too many connectors."));
+    }
+    input["previousId"] = previous.map_or(Value::Null, |row| row["connectorId"].clone());
+    input["previousUpdate"] = previous.map_or(Value::Null, |row| row["updatedAt"].clone());
+    let existing_oauth = previous.is_some_and(|r| r["oauth"].is_object());
+    let status = match http::probe(&url)? {
+        http::Probe::Unavailable if url.starts_with("http://") => Some("unreachable"),
+        http::Probe::Unavailable => return Err(err("Could not initialize the MCP server.")),
+        http::Probe::Open if !existing_oauth => Some("connected"),
+        _ => None,
     };
-    let command = command_v.clone();
+    if let Some(status) = status {
+        let connector = save_http(&url, &name, &input, None, status)?;
+        return Ok(json!({"authorizationUrl":null,"connector":connector}));
+    }
+    if let Some(previous) = previous {
+        if input["clientId"].is_null() && previous["oauth"]["userClient"] == true {
+            input["clientId"] = previous["oauth"]["clientId"].clone();
+            input["clientSecret"] = previous["oauth"]["clientSecret"].clone();
+        }
+    }
+    let redirect = format!("http://127.0.0.1:{}/oauth/mcp/callback", server_port());
+    let url = crate::mcp_oauth::begin_sign_in(&input, &redirect)?;
+    Ok(json!({"authorizationUrl":url,"connector":null}))
+}
+
+fn connect(payload: &Value) -> Result<Value, WsErr> {
+    if payload.get("command").is_none() {
+        let mut input = payload.clone();
+        if let Some(obj) = input.as_object_mut() {
+            obj.remove("proposalId");
+        }
+        return connect_http(input);
+    }
+    let _guard = WRITER
+        .lock()
+        .map_err(|_| err("Connector store unavailable."))?;
+    let mut doc = document()?;
+    let connector = connect_stdio(&mut doc, payload)?;
+    write_document(&doc)?;
+    Ok(json!({"authorizationUrl":null,"connector":connector}))
+}
+
+fn at_limit(doc: &Value) -> bool {
+    ["stdio", "connectors"]
+        .iter()
+        .map(|key| doc[*key].as_array().map_or(0, Vec::len))
+        .sum::<usize>()
+        >= 30
+}
+
+fn connect_stdio(doc: &mut Value, payload: &Value) -> Result<Value, WsErr> {
+    let command = payload["command"]
+        .as_str()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| err("Enter the command."))?;
     let cwd = payload.get("cwd").cloned().unwrap_or(Value::Null);
     let args = payload.get("args").cloned().unwrap_or(json!([]));
     let name = payload
@@ -569,47 +626,31 @@ fn connect(payload: &Value) -> Result<Value, WsErr> {
         .unwrap_or_default();
     env_keys.sort();
 
-    let args_vec: Vec<Value> = args.as_array().cloned().unwrap_or_default();
-    let status = if probe_stdio(
-        command.as_str().unwrap_or_default(),
-        &args_vec,
-        cwd.as_str(),
-    ) {
-        "connected"
-    } else {
-        "unreachable"
-    };
-
-    let mut doc = document().unwrap_or_else(|| {
-        json!({"version": 1, "connectors": [], "stdio": [], "proposals": [], "unreadable": false})
-    });
-    if doc.get("stdio").is_none() {
-        doc["stdio"] = json!([]);
+    let args_vec = args
+        .as_array()
+        .filter(|a| a.iter().all(Value::is_string))
+        .ok_or_else(|| err("Arguments must be an array of strings."))?;
+    if !env.as_object().is_some_and(|vars| {
+        vars.iter()
+            .all(|(key, v)| !key.is_empty() && !key.contains(['=', '\0']) && v.is_string())
+    }) {
+        return Err(err("Environment must map names to strings."));
     }
-    if doc.get("connectors").is_none() {
-        doc["connectors"] = json!([]);
-    }
-
-    let list_len = doc
-        .get("stdio")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0)
-        + doc
-            .get("connectors")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
     let existing_idx = doc.get("stdio").and_then(|v| v.as_array()).and_then(|a| {
         a.iter().position(|e| {
-            e.get("command") == Some(&command)
+            e["command"] == command
                 && e.get("cwd").cloned().unwrap_or(Value::Null) == cwd
                 && e.get("args").cloned().unwrap_or(json!([])) == args
         })
     });
-    if existing_idx.is_none() && list_len >= 30 {
+    if existing_idx.is_none() && at_limit(doc) {
         return Err(err("Too many connectors."));
     }
+    let status = if probe_stdio(command, args_vec, cwd.as_str(), &env) {
+        "connected"
+    } else {
+        "unreachable"
+    };
     let (existing_id, existing_name, existing_created) = existing_idx
         .and_then(|ix| doc.pointer(&format!("/stdio/{ix}")).cloned())
         .map(|e| {
@@ -627,7 +668,7 @@ fn connect(payload: &Value) -> Result<Value, WsErr> {
         })
         .unwrap_or((None, None, None));
     let server_name =
-        existing_name.unwrap_or_else(|| unique_server_name(&doc, &mcp_connector_slug(name)));
+        existing_name.unwrap_or_else(|| unique_server_name(doc, &mcp_connector_slug(name)));
     let now = chrono_iso_now();
     let saved = json!({
         "name": name,
@@ -654,89 +695,107 @@ fn connect(payload: &Value) -> Result<Value, WsErr> {
         Some(ix) => list[ix] = saved.clone(),
         None => list.push(saved.clone()),
     }
-    write_document(&doc)?;
-
-    let mut public = saved;
-    public.as_object_mut().map(|o| o.remove("env"));
-    Ok(json!({"authorizationUrl": Value::Null, "connector": public}))
+    Ok(public_connector(&saved))
 }
 
-/// Insert an OAuth-completed HTTP connector row into the connectors document.
-/// Tokens ride in the row's `oauth` block — the document already lives under
-/// the 0600 secrets file, and `list_connectors` strips the block before it
-/// reaches clients. Dedupe on url mirrors the stdio (command, cwd, args) key.
-pub fn insert_http_connector(
+/// Both callback transports consume the same single-use authorization.
+pub(crate) fn complete_authorization(query: &str) -> Result<Value, WsErr> {
+    let (input, tokens) = crate::mcp_oauth::complete_sign_in(query)?;
+    let url = input["url"]
+        .as_str()
+        .ok_or_else(|| err("Missing connector URL."))?;
+    let name = input["name"].as_str().unwrap_or("Connector");
+    let saved = save_http(url, name, &input, Some(&tokens), "connected")?;
+    Ok(json!({"ok":true,"name":saved["name"]}))
+}
+
+fn relay_authorization(input: &Value) -> Result<Value, WsErr> {
+    let mut callback = reqwest::Url::parse("http://localhost/").unwrap();
+    for (key, limit) in [("state", 512), ("code", 4096), ("error", 256)] {
+        let Some(value) = input.get(key) else {
+            continue;
+        };
+        let value = value
+            .as_str()
+            .filter(|s| s.len() <= limit)
+            .ok_or_else(|| err("Invalid OAuth callback."))?;
+        callback.query_pairs_mut().append_pair(key, value);
+    }
+    Ok(complete_authorization(callback.query().unwrap_or_default())
+        .unwrap_or_else(|error| json!({"ok":false,"title":"Sign-in failed","message":error.0})))
+}
+
+fn save_http(
     url: &str,
     name: &str,
     input: &Value,
-    tokens: &Value,
+    tokens: Option<&Value>,
+    status: &str,
 ) -> Result<Value, WsErr> {
-    let mut doc =
-        document().unwrap_or_else(|| json!({"version": 1, "connectors": [], "stdio": []}));
-    let entries = doc
-        .get("connectors")
-        .and_then(|c| c.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if let Some(existing) = entries
-        .iter()
-        .find(|e| e.get("url").and_then(Value::as_str) == Some(url))
-    {
-        // Re-sign-in of a known connector refreshes its tokens in place.
-        let id = existing
-            .get("connectorId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if let Some(arr) = doc.get_mut("connectors").and_then(|c| c.as_array_mut()) {
-            for e in arr.iter_mut() {
-                if e.get("connectorId").and_then(Value::as_str) == Some(id.as_str()) {
-                    e["oauth"] = json!({
-                        "accessToken": tokens.get("access_token").cloned().unwrap_or(Value::Null),
-                        "refreshToken": tokens.get("refresh_token").cloned().unwrap_or(Value::Null),
-                        "expiresIn": tokens.get("expires_in").cloned().unwrap_or(Value::Null),
-                        "userClient": false,
-                    });
-                }
-            }
-        }
-        write_document(&doc)?;
-        return Ok(json!({ "connectorId": id }));
+    let _guard = WRITER
+        .lock()
+        .map_err(|_| err("Connector store unavailable."))?;
+    let mut doc = document()?;
+    if let Some(id) = input["proposalId"].as_str() {
+        let pending = doc["proposals"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|p| {
+                p["proposal"]["proposalId"] == id
+                    && p["proposal"]["action"] == "add"
+                    && p["proposal"]["state"] == "pending"
+                    && p["input"]["url"] == url
+            })
+            .ok_or_else(|| err("The connector proposal is no longer pending."))?;
+        pending["proposal"]["state"] = json!("accepted");
     }
-    let stdio_len = doc
-        .get("stdio")
-        .and_then(|c| c.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-    if entries.len() + stdio_len >= 30 {
+    let existing = doc["connectors"]
+        .as_array()
+        .and_then(|rows| rows.iter().position(|r| r["url"] == url));
+    // A delayed callback must not undo a disconnect or a later reconnect.
+    let current = existing
+        .map(|i| &doc["connectors"][i])
+        .unwrap_or(&Value::Null);
+    if current["connectorId"] != input["previousId"]
+        || current["updatedAt"] != input["previousUpdate"]
+    {
+        return Err(err("The connector changed during sign-in. Start again."));
+    }
+    if existing.is_none() && at_limit(&doc) {
         return Err(err("Too many connectors."));
     }
-    let id = format!(
-        "mcpc_{}",
-        crate::orchestration_engine::uuid_v4().replace('-', "")
-    );
-    let now = crate::projects_fileops::iso8601(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-    );
-    let entry = json!({
-        "connectorId": id,
-        "serverName": name,
-        "url": url,
-        "headers": input.get("headers").cloned().unwrap_or(json!({})),
-        "oauth": {
-            "accessToken": tokens.get("access_token").cloned().unwrap_or(Value::Null),
-            "refreshToken": tokens.get("refresh_token").cloned().unwrap_or(Value::Null),
-            "expiresIn": tokens.get("expires_in").cloned().unwrap_or(Value::Null),
-            "userClient": false,
-        },
-        "createdAt": now,
+    let now = crate::todo::iso_now_ms();
+    let index = if let Some(index) = existing {
+        index
+    } else {
+        let server = unique_server_name(&doc, &mcp_connector_slug(name));
+        let list = doc["connectors"]
+            .as_array_mut()
+            .ok_or_else(|| err("Malformed connector list."))?;
+        list.push(json!({
+            "connectorId":format!("mcpc_{}",crate::orchestration_engine::uuid_v4().replace('-', "")),
+            "serverName":server,"name":name,"url":url,"presetId":input["presetId"],
+            "headers":input.get("headers").cloned().unwrap_or(json!({})), "createdAt":now,
+        }));
+        list.len() - 1
+    };
+    let entry = &mut doc["connectors"][index];
+    if let Some(tokens) = tokens {
+        entry["oauth"] = json!({
+            "accessToken":tokens["access_token"],"refreshToken":tokens["refresh_token"],
+            "expiresIn":tokens["expires_in"],"userClient":input["clientId"].is_string(),
+            "clientId":input["clientId"],"clientSecret":input["clientSecret"]
+        });
+    }
+    entry["authKind"] = json!(if entry["oauth"].is_object() {
+        "oauth"
+    } else {
+        "none"
     });
-    doc.get_mut("connectors")
-        .and_then(|c| c.as_array_mut())
-        .map(|a| a.push(entry.clone()));
+    entry["status"] = json!(status);
+    entry["updatedAt"] = json!(now);
+    let public = public_connector(entry);
     write_document(&doc)?;
-    Ok(json!({ "connectorId": id }))
+    Ok(public)
 }

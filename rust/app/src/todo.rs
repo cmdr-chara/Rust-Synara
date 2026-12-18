@@ -115,7 +115,8 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 fn is_calendar_day(s: &str) -> bool {
     let b = s.as_bytes();
-    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-'
+        || !b.iter().enumerate().all(|(i, c)| matches!(i, 4 | 7) || c.is_ascii_digit()) {
         return false;
     }
     let Ok(y) = s[0..4].parse::<i64>() else {
@@ -347,8 +348,11 @@ impl TodoStore {
             return Err(err("Invalid task update payload."));
         };
         let id = opt_str(obj.get("id")).ok_or_else(|| err("Task id is required."))?;
-        let conn = self.conn.lock().map_err(|_| err("store poisoned"))?;
+        let mut store = self.conn.lock().map_err(|_| err("store poisoned"))?;
         for _ in 0..3 {
+            // Serialize the ownership check and the write across desktop processes.
+            let conn = store.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| err(format!("Failed to start task update. {e}")))?;
             let Some(current) = Self::get_by_id(&conn, &id)
                 .map_err(|e| err(format!("Failed to update the task. {e}")))?
             else {
@@ -378,13 +382,12 @@ impl TodoStore {
             let mut next = current.clone();
             let m = next.as_object_mut().unwrap();
             let has = |k: &str| obj.get(k).is_some();
+            if has("threadId") && !obj["threadId"].is_null() && !current["completedAt"].is_null() {
+                return Err(err("Reopen this task before delegating it."));
+            }
             if has("title") {
-                if let Some(t) = opt_str(obj.get("title"))
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty())
-                {
-                    m.insert("title".into(), Value::String(t));
-                }
+                let title = obj["title"].as_str().unwrap_or_default().trim();
+                m.insert("title".into(), json!(title));
             }
             for k in [
                 "notes",
@@ -397,6 +400,9 @@ impl TodoStore {
                 if has(k) {
                     m.insert(k.into(), obj[k].clone());
                 }
+            }
+            if ["title", "notes", "priority", "dueDate"].iter().any(|k| has(k)) {
+                validate_create(m).map_err(err)?;
             }
             let old_thread = current.get("threadId").cloned().unwrap_or(Value::Null);
             let new_thread = m.get("threadId").cloned().unwrap_or(Value::Null);
@@ -476,6 +482,7 @@ impl TodoStore {
                     let todo = Self::get_by_id(&conn, &id)
                         .map_err(|e| err(format!("Failed to update the task. {e}")))?
                         .unwrap_or(Value::Null);
+                    conn.commit().map_err(|e| err(format!("Failed to save task. {e}")))?;
                     self.publish(json!({"type": "todo-upserted", "todo": todo}));
                     return Ok(todo);
                 }
@@ -520,4 +527,49 @@ pub fn state_dir() -> String {
         home
     };
     format!("{home}/userdata")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn competing_delegations_have_one_owner_and_stale_updates_do_not_overwrite_it() {
+        let dir = std::env::temp_dir().join(crate::os_random::uuid_v4());
+        let open = || TodoStore::open(dir.to_str().unwrap());
+        let store = open();
+        let other = open();
+        for id in ["one", "two"] {
+            store.create(json!({"id": id, "title": id})).unwrap();
+        }
+        let barrier = std::sync::Barrier::new(2);
+        let claim = |db: &TodoStore, id: &str| {
+            barrier.wait();
+            db.update(json!({"id": id, "expectedThreadId":null,
+                "expectedProjectId": null, "threadId":"chat","projectId":"p"}))
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| claim(&store, "one"));
+            let second = claim(&other, "two");
+            (first.join().unwrap(), second)
+        });
+        assert_ne!(a.is_ok(), b.is_ok());
+        let winner = a.or(b).unwrap();
+        let id = &winner["id"];
+        for patch in [
+            json!({"id":id,"expectedThreadId":null,"threadId":"other"}),
+            json!({"id":id,"expectedProjectId":null,"projectId":"other"}),
+            json!({"id":id,"dueDate":"2026-02-30"}),
+            json!({"id":id,"title":"  "}),
+        ] {
+            assert!(store.update(patch).is_err());
+        }
+        let tasks = other.list().unwrap();
+        let owners: Vec<_> = tasks["todos"].as_array().unwrap().iter()
+            .filter(|row| row["threadId"] == "chat").collect();
+        assert_eq!(owners, [&winner]);
+        drop(other);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

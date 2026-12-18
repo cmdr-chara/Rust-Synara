@@ -1091,6 +1091,7 @@ async fn intercept_todo(
         && !text.contains("server.listMcp")
         && !text.contains("server.getMcp")
         && !text.contains("server.connectMcp")
+        && !text.contains("server.completeMcp")
         && !text.contains("server.disconnectMcp")
         && !text.contains("server.resolveMcp")
         && !text.contains("server.transcribeVoice")
@@ -1313,11 +1314,13 @@ async fn intercept_todo(
         tag,
         "provider.listCommands" | "provider.listModels" | "provider.listAgents"
     ) && payload.get("provider").and_then(|v| v.as_str()) == Some("claudeAgent");
-    let generation = matches!(tag, "server.generateThreadTitle" | "server.generateBranchName"
+    let generation = matches!(tag, "server.generateThreadTitle" | "server.generateBranchName" | "server.generateAutomationIntent"
         | "server.generateComposerPrediction" | "orchestration.regenerateThreadTitle" | "git.summarizeDiff");
     let mate_request = crate::bots::handles(tag) && tag != "bots.subscribe";
+    let owner = session_role == "owner";
     if concurrent_claude_discovery || tag == "orchestration.importThread" || generation
-        || mate_request || matches!(tag, "account.status" | "account.billingStatus" | "provider.listSkillsCatalog")
+        || mate_request || crate::voice_transcription::handles(tag) || crate::mcp_connectors::handles(tag)
+        || matches!(tag, "account.status" | "account.billingStatus" | "provider.listSkillsCatalog" | "stats.getUsageAnalytics")
     {
         // Provider discovery and session loads can block on a CLI. OpenCode
         // imports also use a blocking HTTP client outside the Tokio runtime.
@@ -1340,12 +1343,19 @@ async fn intercept_todo(
                     };
                     crate::projects_provision::end_stream_cancellation(&cancellation_key);
                     result
+                } else if crate::mcp_connectors::handles(&tag_owned) {
+                    let local = loopback_host(crate::native_ws::config().host());
+                    crate::mcp_connectors::handle_ws(&tag_owned, &payload, owner, local)
                 } else if mate_request {
                     crate::bots::handle(&tag_owned, &payload)
                 } else if matches!(tag_owned.as_str(), "account.status" | "account.billingStatus") {
                     crate::account::handle(&tag_owned, &payload)
                 } else if tag_owned == "provider.listSkillsCatalog" {
                     crate::skills_catalog::handle(&tag_owned, &payload)
+                } else if tag_owned == "stats.getUsageAnalytics" {
+                    crate::stats::handle(&tag_owned, &payload)
+                } else if crate::voice_transcription::handles(&tag_owned) {
+                    crate::voice_transcription::handle(&tag_owned, &payload)
                 } else if concurrent_claude_discovery {
                     crate::provider_cache::handle(&tag_owned, &payload)
                 } else {
@@ -2828,10 +2838,6 @@ async fn intercept_todo(
             .map_err(error_json)
     } else if crate::projects_provision::handles(tag) {
         crate::projects_provision::handle(tag, &payload)
-            .map(Some)
-            .map_err(error_json)
-    } else if crate::mcp_connectors::handles(tag) {
-        crate::mcp_connectors::handle(tag, &payload)
             .map(Some)
             .map_err(error_json)
     } else if crate::editor_debug::handles(tag) {

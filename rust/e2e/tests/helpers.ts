@@ -15,7 +15,7 @@ export function killOrphanBackends() {
   }
 }
 
-export async function waitRail(screen: any, timeout = 45000) {
+export async function waitRail(screen: import('e2e').Screen, timeout = 45000) {
   const { expect } = await import('e2e');
   await expect(screen.getByRole('button', 'Toggle sidebar')).toBeVisible({ timeout });
 }

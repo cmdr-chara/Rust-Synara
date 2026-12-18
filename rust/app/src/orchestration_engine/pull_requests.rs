@@ -55,7 +55,7 @@ fn pr_link_key(url: &str) -> String {
         .to_lowercase()
 }
 
-fn pr_is_visible(link: &Value) -> bool {
+pub(crate) fn pr_is_visible(link: &Value) -> bool {
     link.get("dismissedAt").is_none() || link.get("dismissedAt").map_or(true, Value::is_null)
 }
 
@@ -83,7 +83,7 @@ fn pr_linked_at(link: &Value) -> &str {
     link.get("linkedAt").and_then(Value::as_str).unwrap_or("")
 }
 
-fn resolve_current_pr_link(links: &[Value]) -> Option<Value> {
+pub(crate) fn resolve_current_pr_link(links: &[Value]) -> Option<Value> {
     let mut current: Option<&Value> = None;
     for link in links {
         if !pr_is_visible(link) {

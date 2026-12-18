@@ -86,6 +86,7 @@ pub(crate) fn apply_server_provider_settings(
     let disabled = disabled_providers_from_settings(settings);
     let disabled_skills = crate::settings::skills::disabled_names(settings);
     let account_options = crate::derive_provider_account_options(settings, &disabled);
+    let runtime = crate::settings::account_editor::snapshot(settings, &account_options);
     let custom_models = custom_models_by_provider(settings);
     let codex_selected_account_id = crate::resolve_selected_codex_account_id(settings);
     let claude_confirm_cold_cache_resume = settings
@@ -136,6 +137,7 @@ pub(crate) fn apply_server_provider_settings(
         s.general.title_words = title_words;
         s.disabled_providers = disabled;
         s.provider_account_options = account_options;
+        s.account_editor.sync(runtime);
         s.custom_models_by_provider = custom_models;
         s.codex_selected_account_id = codex_selected_account_id;
         s.claude_confirm_cold_cache_resume = claude_confirm_cold_cache_resume;
@@ -1518,6 +1520,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                     s.home_dir = home_dir;
                     s.preferred_editor = editor_label;
                     s.groups_workspace_root = groups_root;
+                    s.studio_workspace_root = config["studioWorkspaceRoot"].as_str().unwrap_or_default().to_owned();
                     s.chat_workspace_root = chat_workspace_root;
                 });
             }
@@ -1758,6 +1761,27 @@ pub fn start(handle: AppHandle<ShellState>) {
                     let _ = tx.send(());
                 });
             });
+            {
+                let todos = client.clone();
+                let ui = handle.clone();
+                std::thread::spawn(move || {
+                    todos.call_stream("todo.subscribe", json!({}), move |events| {
+                        ui.update(move |s, _| crate::tasks::apply_events(s, events));
+                    });
+                });
+            }
+            {
+                // Let the command worker serialize list refreshes with local writes.
+                // A late event after reconnect only invalidates the current list.
+                let automations = client.clone();
+                std::thread::spawn(move || {
+                    automations.call_stream("automation.subscribe", json!({}), move |events| {
+                        if !events.is_empty() {
+                            crate::commands::send(crate::commands::ShellCommand::FetchAutomations);
+                        }
+                    });
+                });
+            }
             {
                 // Terminal output events stream the live scrollback into the dock pane.
                 let term_streamer = client.clone();
@@ -2020,7 +2044,12 @@ pub fn start(handle: AppHandle<ShellState>) {
                 #[cfg(target_os = "macos")]
                 crate::island::disconnect(s);
                 crate::mates::disconnect(s);
+                crate::hubs::disconnect(s);
                 s.rail_usage.disconnect();
+                s.voice = None;
+                s.analytics.disconnect();
+                s.task_revision = s.task_revision.wrapping_add(1);
+                s.task_load = crate::tasks::Load::Failed;
                 s.status = "connection dropped — reconnecting…".into();
             });
             std::thread::sleep(Duration::from_secs(1));

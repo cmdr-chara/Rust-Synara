@@ -60,6 +60,8 @@ use projects::{
 pub(crate) use projects::{normalize_root_pub, project_create};
 
 mod pull_requests;
+#[cfg(unix)]
+pub(crate) use pull_requests::{pr_is_visible, resolve_current_pr_link};
 use pull_requests::pull_request_command;
 
 mod spaces;
@@ -96,12 +98,13 @@ use messages::{
 
 mod quit_resume;
 use quit_resume::prepare_quit_resume;
-pub use quit_resume::{consume_quit_resume_record, resume_orphaned_turns};
+pub use quit_resume::{claim_resume_record, consume_quit_resume_record};
 
 mod retention;
 pub use retention::{archive_inactive_threads, fire_due_thread_snoozes, purge_deleted_threads};
 
 mod rollback;
+mod rollback_context;
 #[cfg(test)]
 use rollback::collect_retained_managed_attachment_ids;
 use rollback::{
@@ -1443,6 +1446,21 @@ fn thread_delete(command: &Map<String, Value>) -> Result<Value, WsErr> {
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
     let row = require_thread(&conn, &thread_id)?;
+    // Worktrees settings explicitly removes the checkout once all archived
+    // chats have been deleted. Reject a chat restored since confirmation.
+    let archived_worktree = s(command, "archivedWorktree");
+    if let Some(path) = &archived_worktree {
+        let linked: bool = conn.query_row(
+            "SELECT archived_at IS NOT NULL AND deleted_at IS NULL AND
+             (?2 = trim(worktree_path) OR ?2 = trim(associated_worktree_path))
+             FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id, path],
+            |row| row.get(0),
+        ).unwrap_or(false);
+        if !linked {
+            return Err(err("The linked conversation changed. Review the worktree again."));
+        }
+    }
     let occurred_at = iso_now_ms();
     let mut events: Vec<OutEvent> = Vec::new();
     if row.claude_cache_review.is_some() {
@@ -1493,7 +1511,13 @@ fn thread_delete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &occurred_at,
     )
     .map_err(|e| err(format!("mark managed attachment cleanup: {e}")))?;
-    if let Some((worktree_path, repo_root)) = worktree_info {
+    if let Some((worktree_path, repo_root)) = worktree_info.filter(|(path, _)| {
+        archived_worktree.is_none()
+            && crate::git_domain::is_managed_worktree_path_canonical(
+                &crate::git_domain::worktrees_dir(), path,
+            )
+            && crate::git_domain::verify_worktree_owner(&conn, &thread_id, path).is_ok()
+    }) {
         prune_managed_worktree_if_clean(&repo_root, &worktree_path);
     }
     Ok(json!({ "sequence": seq }))
@@ -2739,26 +2763,42 @@ fn project_thread_created(conn: &Connection, p: &Map<String, Value>) -> Result<(
 /// while the thread's latest turn is exactly the recorded one. Checked inside
 /// the serialized dispatch so concurrent writers cannot slip past it.
 fn resume_precondition_violation(
-    conn: &rusqlite::Connection,
+    conn: &Connection,
     thread_id: &str,
     precondition: &Value,
-) -> Option<&'static str> {
-    let recorded_turn = precondition.get("recordedTurnId").and_then(Value::as_str);
-    let latest: Option<String> = conn
-        .query_row(
-            "SELECT turn_id FROM projection_turns WHERE thread_id = ?1              ORDER BY requested_at DESC, rowid DESC LIMIT 1",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .ok();
-    match (recorded_turn, latest.as_deref()) {
-        (Some(recorded), Some(latest)) if recorded == latest => None,
-        (None, _) => None,
-        (Some(_), None) => Some("resume precondition violated: recorded turn is missing"),
-        (Some(_), Some(_)) => {
-            Some("resume precondition violated: the thread moved on since the record")
-        }
-    }
+) -> Result<Option<&'static str>, WsErr> {
+    let recorded = precondition["recordedTurnId"].as_str();
+    let at = precondition["recordedAt"].as_str().unwrap_or_default();
+    let violation = conn.query_row(
+        "SELECT CASE
+           WHEN t.archived_at IS NOT NULL OR t.deleted_at IS NOT NULL OR
+                p.project_id IS NULL OR p.deleted_at IS NOT NULL THEN 'unavailable'
+           WHEN t.usage_limit_recovery_cancelled_turn_id =
+                   COALESCE(?2, CASE WHEN v.requested_at >= ?3 THEN v.turn_id END)
+             OR (t.usage_limit_recovery_cancelled_at >= ?3 AND
+                 (t.usage_limit_recovery_cancelled_turn_id IS NULL OR
+                  (?2 IS NULL AND t.usage_limit_recovery_cancelled_turn_id = v.turn_id))) THEN 'stopped'
+           WHEN v.state = 'completed' AND
+                (v.turn_id = ?2 OR v.completed_at IS NULL OR v.completed_at >= ?3) THEN 'completed'
+           WHEN v.state <> 'completed' AND v.turn_id IS NOT ?2 AND
+                (v.requested_at >= ?3 OR (?2 IS NOT NULL AND v.started_at >= ?3)) THEN 'replaced'
+         END
+         FROM projection_threads t
+         LEFT JOIN projection_projects p ON p.project_id=t.project_id
+         LEFT JOIN projection_turns v ON v.rowid=(
+             SELECT rowid FROM projection_turns WHERE thread_id=t.thread_id
+             AND turn_id IS NOT NULL AND turn_id<>'' ORDER BY requested_at DESC, turn_id DESC LIMIT 1)
+         WHERE t.thread_id=?1",
+        params![thread_id, recorded, at],
+        |row| row.get::<_, Option<String>>(0),
+    ).optional().map_err(|e| err(e.to_string()))?;
+    Ok(match violation.as_ref().map(|reason| reason.as_deref()) {
+        None | Some(Some("unavailable")) => Some("The conversation is no longer available."),
+        Some(Some("stopped")) => Some("The turn was stopped."),
+        Some(Some("completed")) => Some("The turn completed before it could be resumed."),
+        Some(Some(_)) => Some("The thread moved on since the record."),
+        Some(None) => None,
+    })
 }
 
 fn current_epoch_ms() -> i64 {
@@ -2892,6 +2932,10 @@ fn gateway_completion_precondition_violation(
 }
 
 fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
+    start_turn(command, None)
+}
+
+fn start_turn(command: &Map<String, Value>, mut edit: Option<sessions::Edit<'_>>) -> Result<Value, WsErr> {
     require_command_id(command)?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
     // sourceProposedPlan: validate exactly like upstream — the plan must
@@ -2999,7 +3043,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     // thread's current modes rather than the planner's stale snapshot.
     let has_precondition = command.get("resumePrecondition").is_some();
     if let Some(precondition) = command.get("resumePrecondition") {
-        if let Some(detail) = resume_precondition_violation(&conn, &thread_id, precondition) {
+        if let Some(detail) = resume_precondition_violation(&conn, &thread_id, precondition)? {
             return Err(err(detail));
         }
     }
@@ -3124,6 +3168,9 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         );
     let should_queue = row.parent_thread_id.is_none()
         && (row.claude_cache_review.is_some() || (provider_turn_live && !native_steer));
+    if edit.is_some() && (should_queue || provider_turn_live || claude_cache_hold_assessment.is_some()) {
+        return Err(err("Finish the current turn or cache review before editing."));
+    }
     let starts_new_turn = !native_steer;
     let direct_turn_start = dispatch_mode != "steer"
         && !should_queue
@@ -3134,7 +3181,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         (false, 0)
     };
 
-    let mut events: Vec<OutEvent> = Vec::new();
+    let mut events = edit.as_mut().map(|e| std::mem::take(&mut e.events)).unwrap_or_default();
     if direct_turn_start && !usage_recovery_enabled {
         let has_source = conn
             .query_row(
@@ -3236,6 +3283,13 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     } else {
         active_provider.clone()
     };
+    let selection = command.get("modelSelection").filter(|value| value.is_object()).cloned()
+        .or_else(|| row.model_selection_json.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok()));
+    let start_instance = selection.as_ref()
+        .filter(|model| model["provider"].as_str() == start_provider.as_deref())
+        .and_then(|model| model["instanceId"].as_str())
+        .filter(|id| !id.is_empty())
+        .or(start_provider.as_deref());
     let starting_ev = if should_queue {
         None
     } else {
@@ -3249,6 +3303,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
                     "threadId": thread_id,
                     "status": "starting",
                     "providerName": start_provider.as_deref(),
+                    "providerInstanceId": start_instance,
                     "runtimeMode": runtime_mode.clone(),
                     "activeTurnId": null,
                     "lastError": null,
@@ -3334,30 +3389,43 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         events.push(interrupt_ev);
     }
 
-    // An ordinary direct start establishes the same authoritative Claude launch
-    // binding a process restart will later compare its native cursor against.
-    if start_provider.as_deref() == Some("claudeAgent") {
-        let selection = command
-            .get("modelSelection")
-            .filter(|value| value.is_object())
-            .cloned()
-            .or_else(|| {
-                row.model_selection_json
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                    .filter(|value| value.is_object())
-            });
-        synchronize_claude_launch_binding(
-            &conn,
-            &thread_id,
-            selection.as_ref(),
-            &iso_now_ms(),
-        )?;
+    // Keep the receipt, rollback, and replacement message in one SQLite transaction.
+    let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| err(e.to_string()))?;
+    let receipt = edit.as_ref().map_or(command, |e| e.command);
+    if let Some(replay) = command_receipt_verdict_on(&tx, receipt)? {
+        return Ok(replay);
     }
-
-    let seq = commit_events(&conn, &events, command)?;
+    if thread_has_revert_in_progress(&tx, &thread_id)? {
+        return Err(err("A checkpoint revert is in progress."));
+    }
+    if let Some(edit) = &edit {
+        if thread_has_in_flight(&tx, &thread_id)? || sessions::revision(&tx, &thread_id)? != edit.revision {
+            return Err(err("This conversation changed. Review the latest message before editing."));
+        }
+    } else if let Err(error) = claim_attachments_for_accepted_command(&tx, command) {
+        drop(tx);
+        return Err(reject_attachment_invariant_with_receipt(&conn, command, error));
+    }
+    let patch = match &edit {
+        Some(edit) => rollback::edit_workspace(&tx, &thread_id, &edit.removed)?,
+        None => None,
+    };
+    if start_provider.as_deref() == Some("claudeAgent") {
+        synchronize_claude_launch_binding(&tx, &thread_id, selection.as_ref(), &iso_now_ms())?;
+    }
+    let seq = append_events(&tx, &events, receipt)?;
+    if let Some(edit) = &edit {
+        let rollback_seq = seq - events.len() as i64 + 2;
+        rollback::prune_tail(&tx, &thread_id, &message_id, &edit.removed, rollback_seq, &created_at, true)?;
+    }
     let turn_event_sequence =
         seq - (events.len() as i64 - 1 - turn_event_index as i64);
+    let prior_context = if !should_queue && !native_steer && claude_cache_hold_assessment.is_none() {
+        rollback_context::for_next_turn(&tx, &thread_id, &message_id, &text, turn_event_sequence)?
+    } else {
+        None
+    };
     if let (Some(resp), Some(index)) = (
         async_response.as_ref().and_then(Value::as_object),
         async_answer_index,
@@ -3427,7 +3495,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         }
     }
     // Fresh thread (no turn, no session): adopt the requested model selection.
-    if row.latest_turn_id.is_none()
+    if (row.latest_turn_id.is_none() || edit.is_some())
         && let Some(ms) = command.get("modelSelection").filter(|v| v.is_object())
     {
         sets.push(("model_selection_json", json!(ms.to_string())));
@@ -3438,6 +3506,70 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     }
     update_projection(&conn, &thread_id, &sets)?;
 
+    let reserve_turn = || -> Result<(), WsErr> {
+        conn.execute(
+            "DELETE FROM projection_turns \
+             WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
+               AND checkpoint_turn_count IS NULL",
+            params![thread_id],
+        )
+        .map_err(|e| err(format!("clear pending turn: {e}")))?;
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, \
+              source_proposed_plan_id, assistant_message_id, state, requested_at, started_at, \
+              completed_at, started_without_git_workspace, checkpoint_turn_count, checkpoint_ref, \
+              checkpoint_status, checkpoint_files_json) \
+             VALUES (?1, NULL, ?2, ?3, ?4, NULL, 'pending', ?5, NULL, NULL, 0, NULL, NULL, NULL, '[]')",
+            params![
+                thread_id,
+                message_id,
+                command
+                    .get("sourceProposedPlan")
+                    .and_then(|v| v.get("threadId"))
+                    .and_then(Value::as_str),
+                command
+                    .get("sourceProposedPlan")
+                    .and_then(|v| v.get("planId"))
+                    .and_then(Value::as_str),
+                created_at,
+            ],
+        )
+        .map_err(|e| err(format!("insert pending turn: {e}")))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO projection_thread_sessions \
+             (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
+              active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
+             VALUES (?1, 'starting', ?2, NULL, NULL, NULL, NULL, ?3, ?4, ?5)",
+            params![
+                thread_id,
+                start_provider,
+                created_at,
+                runtime_mode.as_str().unwrap_or(&row.runtime_mode),
+                start_instance,
+            ],
+        )
+        .map_err(|e| err(e.to_string()))?;
+        Ok(())
+    };
+    if edit.is_some() {
+        reserve_turn()?;
+    }
+    if let Some(patch) = &patch {
+        patch.apply(false)?;
+    }
+    if let Err(failure) = tx.commit() {
+        if let Some(patch) = &patch {
+            patch.apply(true).map_err(|recovery| err(format!(
+                "Edit failed ({failure}). Failed to put back the original changes: {}", recovery.0
+            )))?;
+        }
+        return Err(err(failure.to_string()));
+    }
+    if edit.is_some() {
+        drop_parked_provider_resources(&thread_id);
+    }
+    crate::orchestration_reads::notify_domain_event();
     let mut cache_review_created = false;
     if let Some(assessment) = claude_cache_hold_assessment {
         let review_created_at = crate::todo::iso_now_ms();
@@ -3557,48 +3689,9 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
 
     // Drive a real provider turn unless the message queued or rode the live turn.
     if !should_queue && !native_steer && !cache_review_created {
-        conn.execute(
-            "DELETE FROM projection_turns \
-             WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
-               AND checkpoint_turn_count IS NULL",
-            params![thread_id],
-        )
-        .map_err(|e| err(format!("clear pending turn: {e}")))?;
-        conn.execute(
-            "INSERT INTO projection_turns \
-             (thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, \
-              source_proposed_plan_id, assistant_message_id, state, requested_at, started_at, \
-              completed_at, started_without_git_workspace, checkpoint_turn_count, checkpoint_ref, \
-              checkpoint_status, checkpoint_files_json) \
-             VALUES (?1, NULL, ?2, ?3, ?4, NULL, 'pending', ?5, NULL, NULL, 0, NULL, NULL, NULL, '[]')",
-            params![
-                thread_id,
-                message_id,
-                command
-                    .get("sourceProposedPlan")
-                    .and_then(|v| v.get("threadId"))
-                    .and_then(Value::as_str),
-                command
-                    .get("sourceProposedPlan")
-                    .and_then(|v| v.get("planId"))
-                    .and_then(Value::as_str),
-                created_at,
-            ],
-        )
-        .map_err(|e| err(format!("insert pending turn: {e}")))?;
-        conn.execute(
-            "INSERT OR REPLACE INTO projection_thread_sessions \
-             (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
-              active_turn_id, last_error, updated_at, runtime_mode) \
-             VALUES (?1, 'starting', ?2, NULL, NULL, NULL, NULL, ?3, ?4)",
-            params![
-                thread_id,
-                start_provider,
-                created_at,
-                s(command, "runtimeMode").unwrap_or_else(|| "full-access".into())
-            ],
-        )
-        .map_err(|e| err(e.to_string()))?;
+        if edit.is_none() {
+            reserve_turn()?;
+        }
         let provider = start_provider;
         if provider_turn_dispatch_available() {
             let (start_text, claimed) = append_completion_context(
@@ -3611,16 +3704,12 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 &dispatch_mode,
                 command.get("reviewTarget"),
             );
+            let start_text = match prior_context {
+                Some(context) => rollback_context::wrap(&context, &start_text),
+                None => start_text,
+            };
             let accepted = if provider.as_deref().is_some_and(provider_supports_runner) {
-                let cwd: Option<String> = conn
-                    .query_row(
-                        "SELECT p.workspace_root FROM projection_projects p \
-                         JOIN projection_threads t ON t.project_id = p.project_id \
-                         WHERE t.thread_id = ?1",
-                        params![thread_id],
-                        |r| r.get(0),
-                    )
-                    .ok();
+                let cwd = crate::checkpointing::workspace(&conn, &thread_id);
                 match (provider.as_deref(), cwd) {
                     (Some(pname), Some(cwd)) => start_provider_turn(
                         pname,
@@ -3737,7 +3826,7 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
     }
     // Precondition: the thread must not have moved on since the record.
     if let Some(precondition) = command.get("resumePrecondition") {
-        if let Some(detail) = resume_precondition_violation(&conn, &thread_id, precondition) {
+        if let Some(detail) = resume_precondition_violation(&conn, &thread_id, precondition)? {
             return Err(err(detail));
         }
     }
@@ -4229,13 +4318,7 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
         });
-    let cwd: Option<String> = conn
-        .query_row(
-            "SELECT p.workspace_root FROM projection_projects p              JOIN projection_threads t ON t.project_id = p.project_id              WHERE t.thread_id = ?1",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .ok();
+    let cwd = crate::checkpointing::workspace(&conn, &thread_id);
     let (Some(provider), Some(cwd)) = (provider, cwd) else {
         return;
     };
@@ -4420,7 +4503,7 @@ fn thread_simple(command: &Map<String, Value>, event_type: &'static str) -> Resu
     let mut events: Vec<OutEvent> = Vec::new();
     let requested_turn_id = s(command, "turnId");
     let now = iso_now_ms();
-    let stop_fence = if event_type == "thread.turn-interrupt-requested" {
+    let mut stop_fence = if event_type == "thread.turn-interrupt-requested" {
         plan_usage_limit_stop_fence(
             &conn,
             &thread_id,
@@ -4432,6 +4515,12 @@ fn thread_simple(command: &Map<String, Value>, event_type: &'static str) -> Resu
     } else {
         None
     };
+    // A resumable quit interrupts the provider but must not mark this turn
+    // as stopped by the user. Keep any earlier explicit cancellation intact.
+    if let Some(fence) = &mut stop_fence {
+        fence.preserve_cancellation = command_id.starts_with("quit-resume-interrupt:")
+            && command.get("requestedBy").and_then(Value::as_str) != Some("user");
+    }
     let mut separate_cancel = None;
     if event_type == "thread.turn-interrupt-requested"
         && let Some(pause_at) = turn_interrupt_goal_pause_at(
@@ -4999,15 +5088,7 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
             )
             .ok()
         };
-        let cwd: Option<String> = conn
-            .query_row(
-                "SELECT p.workspace_root FROM projection_projects p \
-                 JOIN projection_threads t ON t.project_id = p.project_id \
-                 WHERE t.thread_id = ?1",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .ok();
+        let cwd = crate::checkpointing::workspace(&conn, &thread_id);
         if let Some((message_id, text)) = message {
             let dispatch_origin = command
                 .get("dispatchOrigin")
@@ -5057,6 +5138,10 @@ pub fn upsert_proposed_plan_projection(thread_id: &str, plan: &Value) -> Result<
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
+    write_proposed_plan_projection(&conn, thread_id, plan)
+}
+
+fn write_proposed_plan_projection(conn: &Connection, thread_id: &str, plan: &Value) -> Result<(), WsErr> {
     let plan_id = plan.get("id").and_then(Value::as_str).unwrap_or("");
     let markdown = plan
         .get("planMarkdown")
@@ -5209,14 +5294,27 @@ fn revert_complete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &created_at,
         &reverted.event_id,
     );
-    let events = vec![reverted, succ];
-    let seq = commit_events(&conn, &events, command)?;
-    let activity = events[1]
-        .payload
-        .get("activity")
-        .cloned()
-        .unwrap_or(Value::Null);
-    append_activity_projection(&conn, &thread_id, &activity, seq)?;
+    let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| err(e.to_string()))?;
+    let mut events = vec![reverted];
+    let tail = if s(command, "scope").as_deref() == Some("thread") {
+        let (target, removed) = rollback::revert_tail(&tx, &thread_id, turn_count)?;
+        events.push(rollback::rollback_event(&thread_id, &target, &removed, &created_at, false));
+        Some((target, removed))
+    } else {
+        None
+    };
+    events.push(succ);
+    let seq = append_events(&tx, &events, command)?;
+    if let Some((message, removed)) = &tail {
+        rollback::prune_tail(&tx, &thread_id, &message, &removed, seq - 1, &created_at, false)?;
+    }
+    append_activity_projection(&tx, &thread_id, &events.last().unwrap().payload["activity"], seq)?;
+    tx.commit().map_err(|e| err(e.to_string()))?;
+    if tail.is_some() {
+        drop_parked_provider_resources(&thread_id);
+    }
+    crate::orchestration_reads::notify_domain_event();
     Ok(json!({ "sequence": seq }))
 }
 

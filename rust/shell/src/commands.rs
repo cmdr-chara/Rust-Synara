@@ -24,6 +24,7 @@ pub enum ShellCommand {
     SetChatMode(String, ChatMode),
     WatchThreads(Vec<String>),
     WatchMates(Option<u64>),
+    WatchHub(Option<String>, u64),
     MateAction(crate::mates::Action),
     #[cfg(target_os = "macos")]
     QuickChat(crate::quick_chat::Request),
@@ -32,6 +33,7 @@ pub enum ShellCommand {
     #[cfg(target_os = "macos")]
     LoadQuickChat(String),
     CreateHub(crate::hubs::HubRequest),
+    Hubs(crate::hubs::Request),
     OpenProviderSignIn(String, String, String),
     OpenExternalUrl(String),
     CopyText(String),
@@ -60,12 +62,12 @@ pub enum ShellCommand {
     WorkspaceSelectTerminal(String),
     TerminalClose(bool),
     TerminalCloseTarget(bool, String, String),
-    CaptureWindow,
     TerminalWriteTarget(String, String, String),
     TerminalResize(String, u16, u16, u64),
     TerminalAckOutput(String, String, u64),
     UpdateProvider(String),
     UpdateGeneral(Value),
+    UpdateAccount(crate::settings::account_editor::Update),
     SetProviderEnabled(String, bool),
     SetClaudeConfirmColdCacheResume(bool),
     SetClaudeEnableArtifacts(bool),
@@ -85,14 +87,14 @@ pub enum ShellCommand {
     PinReview(String, String, i64, bool),
     SetAutomationEnabled(String, bool),
     RunAutomationNow(String),
-    CreateAutomation(String, String, String, String, String, String, String, String, String, i32, i64, String, String),
+    SaveAutomation(Value, Option<DraftAutomation>),
+    ResolveProposal(String, &'static str),
     DeleteAutomation(String),
     UpdateAutomationFields(String, String, String),
     MarkAutomationRunRead(String, bool),
     CancelAutomationRun(String),
     ArchiveAutomationRun(String),
-    CreateTodo(String),
-    ToggleTodo(String, bool),
+    Task(crate::tasks::Request),
     StopTurn(String),
     ResumeTurn,
     CompactThread(String),
@@ -184,7 +186,12 @@ pub enum ShellCommand {
     BrowserInputKey(&'static str),
     FetchProviderUsage(u64),
     FetchProfile,
+    UsageAnalytics(crate::settings::analytics::Request),
+    RepairState,
+    Worktrees(crate::settings::worktrees::Request),
     FetchSkillCatalog,
+    Connectors(crate::settings::connectors::Request),
+    Integrations(crate::settings::integrations::Request),
     SetSkillEnabled(String, bool),
     FetchPluginLibrary,
     FetchProviderAgents(String, String, Option<String>),
@@ -533,37 +540,27 @@ fn uuid() -> String {
 }
 
 
-/// stats.getRecap wiring for the inbox "Your day so far" card: today's window
-/// and yesterday's window in local time, real prompt/token totals.
-fn parse_todos(v: serde_json::Value) -> Vec<(String, String, bool, Option<String>)> {
-    let arr = if let Some(a) = v.as_array() {
-        a.clone()
-    } else if let Some(a) = v.get("todos").and_then(|t| t.as_array()) {
-        a.clone()
-    } else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|t| {
-            let id = t.get("id")?.as_str()?.to_string();
-            let title = t.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let done = t.get("completedAt").map(|x| !x.is_null()).unwrap_or(false);
-            let project_id = t
-                .get("projectId")
-                .and_then(|x| x.as_str())
-                .map(str::to_string);
-            Some((id, title, done, project_id))
-        })
-        .collect()
+fn parse_todos(v: Value) -> Vec<crate::tasks::Todo> {
+    let todos = v.as_array().or_else(|| v["todos"].as_array());
+    todos.into_iter().flatten().filter_map(crate::tasks::Todo::parse).collect()
 }
 
 fn fetch_todos(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
-    if let Ok(Some(v)) = client.call_result("todo.list", Value::Null) {
-        let rows = parse_todos(v);
-        handle.update(|s, _tx| {
-            s.todos = rows;
-        });
-    }
+    let (tx, rx) = channel();
+    handle.update(move |s, _| { let _ = tx.send(s.task_revision); });
+    let Ok(revision) = rx.recv_timeout(Duration::from_secs(2)) else { return };
+    let result = client.call_result("todo.list", Value::Null);
+    handle.update(move |s, _| {
+        if revision != s.task_revision {
+            return;
+        }
+        if let Ok(Some(value)) = result {
+            s.todos = parse_todos(value);
+            s.task_load = crate::tasks::Load::Ready;
+        } else {
+            s.task_load = crate::tasks::Load::Failed;
+        }
+    });
 }
 
 fn fetch_dev_servers(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
@@ -843,6 +840,7 @@ fn parse_automations(v: serde_json::Value) -> Vec<crate::state::AutomationRow> {
             .map(str::to_string);
         let automation_id_owned = id.clone();
         Some(crate::state::AutomationRow {
+            definition: d.clone(),
             id,
             name: d.get("name").and_then(|x| x.as_str()).unwrap_or("Automation").to_string(),
             enabled,
@@ -886,134 +884,80 @@ fn parse_automations(v: serde_json::Value) -> Vec<crate::state::AutomationRow> {
     }).collect()
 }
 
-fn set_automation_enabled(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &str, enabled: bool) {
-    if client.call_result("automation.update", serde_json::json!({"id": id, "enabled": enabled})).ok().flatten().is_some() {
-        fetch_automations(client, handle);
+fn automation_action(client: &Arc<Client>, handle: &AppHandle<ShellState>, method: &str, payload: Value) {
+    if let Err(error) = client.call_result(method, payload) {
+        handle.update(move |s, _| push_error_toast(s, "Automation request failed", &error));
     }
-}
-
-fn run_automation_now(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &str) {
-    if client.call_result("automation.runNow", serde_json::json!({"automationId": id})).ok().flatten().is_some() {
-        fetch_automations(client, handle);
-    }
-}
-
-fn archive_automation_run(client: &Arc<Client>, handle: &AppHandle<ShellState>, run_id: &str) {
-    if client.call_result("automation.archiveRun", serde_json::json!({"runId": run_id, "archived": true})).ok().flatten().is_some() {
-        fetch_automations(client, handle);
-    }
-}
-
-fn cancel_automation_run(client: &Arc<Client>, handle: &AppHandle<ShellState>, run_id: &str) {
-    if client.call_result("automation.cancelRun", serde_json::json!({"runId": run_id})).ok().flatten().is_some() {
-        fetch_automations(client, handle);
-    }
-}
-
-fn mark_automation_run_read(client: &Arc<Client>, handle: &AppHandle<ShellState>, run_id: &str, unread: bool) {
-    if client.call_result("automation.markRunRead", serde_json::json!({"runId": run_id, "unread": unread})).ok().flatten().is_some() {
-        fetch_automations(client, handle);
-    }
+    fetch_automations(client, handle);
 }
 
 fn update_automation_fields(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &str, name: &str, prompt: &str) {
-    let mut payload = serde_json::json!({"id": id});
-    if !name.trim().is_empty() {
-        payload["name"] = serde_json::json!(name.trim());
+    if let Err(error) = crate::automations::Form::validate_text(name, prompt) {
+        handle.update(move |s, _| push_error_toast(s, "Automation not saved", error));
+        return;
     }
-    payload["prompt"] = serde_json::json!(prompt);
-    if client.call_result("automation.update", payload).ok().flatten().is_some() {
-        fetch_automations(client, handle);
+    automation_action(client, handle, "automation.update", serde_json::json!({
+        "id":id, "name":name.trim(), "prompt":prompt.trim()
+    }));
+}
+
+pub(crate) struct DraftWorktree {
+    root: String,
+    fetch: bool,
+}
+
+impl DraftWorktree {
+    pub(crate) fn new(s: &ShellState, root: &str) -> Self {
+        Self { root: root.to_owned(), fetch: s.settings_toggles.get("wt-fetch") != Some(&false) }
     }
 }
 
-fn delete_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &str) {
-    if client.call_result("automation.delete", serde_json::json!({"id": id})).ok().flatten().is_some() {
-        let id_owned = id.to_string();
-        handle.update(move |s, _tx| {
-            if s.automation_selected.as_deref() == Some(id_owned.as_str()) {
-                s.automation_selected = None;
-            }
-        });
-        fetch_automations(client, handle);
-    }
+pub(crate) struct DraftAutomation {
+    pub options: ThreadOptions,
+    pub worktree: Option<DraftWorktree>,
 }
 
-fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str, name: &str, prompt: &str, schedule_kind: &str, worktree_mode: &str, mode: &str, runtime: &str, iterations: &str, model: &str, day_of_week: i32, interval_seconds: i64, cron_expression: &str, once_at: &str) {
-    // schedule shapes mirror packages/contracts/src/automation.ts upstream.
-    let mut schedule = match schedule_kind {
-        "manual" => serde_json::json!({"type": "manual"}),
-        "once" => serde_json::json!({"type": "once", "runAt": "in 15 minutes"}),
-        "daily" => serde_json::json!({"type": "daily", "timeOfDay": "09:00"}),
-        "weekdays" => serde_json::json!({"type": "weekdays", "timeOfDay": "09:00"}),
-        "weekly" => serde_json::json!({"type": "weekly", "dayOfWeek": day_of_week, "timeOfDay": "09:00"}),
-        "custom" => serde_json::json!({"type": "interval", "everySeconds": interval_seconds}),
-        "cron" => serde_json::json!({"type": "cron", "expression": cron_expression, "timezone": "UTC"}),
-        _ => serde_json::json!({"type": "interval", "everySeconds": 3600}),
-    };
-    if schedule_kind == "once" {
-        // upstream default: 15 minutes from now, ISO.
-        let run_at = {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) + 900;
-            let secs = now % 60; let mins = (now / 60) % 60; let hours = (now / 3600) % 24;
-            let days = now / 86400;
-            // civil-from-days (Howard Hinnant).
-            let z = days + 719468;
-            let era = if z >= 0 { z } else { z - 146096 } / 146097;
-            let doe = z - era * 146097;
-            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-            let y = yoe + era * 400;
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-            let mp = (5 * doy + 2) / 153;
-            let d = doy - (153 * mp + 2) / 5 + 1;
-            let m = if mp < 10 { mp + 3 } else { mp - 9 };
-            let yy = if m <= 2 { y + 1 } else { y };
-            format!("{yy:04}-{m:02}-{d:02}T{hours:02}:{mins:02}:{secs:02}Z")
-        };
-        // user-typed "YYYY-MM-DD HH:MM" (treated as UTC) wins over the +15min default
-        let typed = once_at.trim();
-        let parsed = if typed.len() >= 16 {
-            let date_ok = typed.chars().nth(4) == Some('-') && typed.chars().nth(7) == Some('-');
-            if date_ok {
-                let (dpart, tpart) = typed.split_at(10);
-                let tp = tpart.trim_start();
-                format!("{dpart}T{tp}:00Z")
-            } else {
-                run_at.clone()
+fn save_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, mut payload: Value, draft:Option<DraftAutomation>) {
+    if let Some(draft) = draft {
+        let project = payload["projectId"].as_str().unwrap_or_default();
+        let title = payload["name"].as_str().unwrap_or_default();
+        match dispatch_thread_create(client,project,title,draft.worktree.as_ref(),&draft.options) {
+            Ok(thread) => {
+                payload["sourceThreadId"] = json!(thread);
+                payload["targetThreadId"] = json!(thread);
+                handle.update(move |s,_|s.automation_form.promoted(thread));
+                refresh_shell_snapshot(client,handle);
             }
-        } else {
-            run_at.clone()
-        };
-        schedule = serde_json::json!({"type": "once", "runAt": parsed});
-    }
-    let payload = serde_json::json!({
-        "projectId": project_id,
-        "name": name.trim(),
-        "prompt": prompt,
-        "schedule": schedule,
-        "enabled": true,
-        "modelSelection": {"provider": "commandcode", "model": model},
-        "runtimeMode": runtime,
-        "interactionMode": interaction_mode(handle),
-        "worktreeMode": worktree_mode,
-        "mode": mode,
-        "stopAfterConsecutiveFailures": 3,
-        "acknowledgedRisks": [],
-    });
-    let mut payload = payload;
-    if let Ok(n) = iterations.parse::<i64>() {
-        if n > 0 {
-            payload["maxIterations"] = serde_json::json!(n);
+            Err(error) => {
+                handle.update(move |s,_|crate::automations::Form::finish(s,Err(error)));
+                return;
+            }
         }
     }
-    if client.call_result("automation.create", payload).ok().flatten().is_some() {
-        handle.update(|s, _tx| {
-            s.automation_dialog_open = false;
-            s.automation_name_input = rune::TextEdit::new("");
-            s.automation_prompt_input = rune::TextEdit::new("");
+    let source = payload["sourceThreadId"].as_str().map(str::to_owned);
+    let rpc = if payload["id"].is_string() { "automation.update" } else { "automation.create" };
+    let result = client.call_result(rpc, payload)
+        .and_then(|v| v.ok_or_else(|| "Save unconfirmed. Check Automations before retrying.".to_string()));
+    if let (Ok(definition),Some(thread)) = (&result,source) {
+        let now = now_iso();
+        let name = definition["name"].as_str().unwrap_or_default();
+        let cadence = cadence_label(&definition["schedule"]);
+        let note = json!({
+            "type":"thread.activity.append","threadId":thread,"commandId":uuid(),"createdAt":now,
+            "activity":{"id":uuid(),"tone":"info","kind":"automation.created",
+                "summary":format!("Created automation: {name} - {cadence}"),"createdAt":now,"turnId":null,
+                "payload":{"source":"chat-composer","automationId":definition["id"],"automationName":name,
+                    "mode":definition["mode"],"cadenceLabel":cadence,"schedule":definition["schedule"]}}
         });
-        fetch_automations(client, handle);
+        let note_result = client.call_result("orchestration.dispatchCommand", note);
+        if !matches!(note_result, Ok(Some(_))) {
+            let detail = note_result.err().unwrap_or_else(|| "No confirmation received.".into());
+            handle.update(move |s, _| push_error_toast(s, "Thread note not confirmed",
+                &format!("The automation was created. {detail}")));
+        }
     }
+    handle.update(move |s, _| crate::automations::Form::finish(s, result));
+    fetch_automations(client, handle);
 }
 
 fn parse_iso_seconds(iso: &str) -> Option<i64> {
@@ -1170,38 +1114,15 @@ fn fetch_automations(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     if let Ok(Some(v)) = client.call_result("automation.list", serde_json::json!({})) {
         let rows = parse_automations(v);
         handle.update(|s, _tx| {
+            if s.automation_selected.as_ref().is_some_and(|id| !rows.iter().any(|r| &r.id == id)) {
+                s.automation_selected = None;
+            }
             s.automations = rows;
         });
     }
 }
 
-fn toggle_todo(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &str, currently_done: bool) {
-    let payload = serde_json::json!({
-        "id": id,
-        "completed": !currently_done,
-    });
-    if client.call_result("todo.update", payload).ok().flatten().is_some() {
-        fetch_todos(client, handle);
-    }
-}
-
-fn create_todo(client: &Arc<Client>, handle: &AppHandle<ShellState>, title: &str) {
-    let title = title.trim();
-    if title.is_empty() {
-        return;
-    }
-    let id = uuid::Uuid::new_v4().to_string();
-    let payload = serde_json::json!({
-        "id": id,
-        "title": title,
-    });
-    if client.call_result("todo.create", payload).ok().flatten().is_some() {
-        handle.update(|s, _tx| {
-            s.task_input = rune::TextEdit::new("");
-        });
-        fetch_todos(client, handle);
-    }
-}
+mod task_actions;
 
 fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let now = chrono::Local::now();
@@ -1595,9 +1516,19 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
     std::thread::spawn(move || {
         let mut streams = thread_streams::Subscriptions::default();
         let mut mates: Option<(Arc<Client>, String)> = None;
+        let mut hub: Option<(Arc<Client>, String)> = None;
         for cmd in rx {
             if let ShellCommand::SubmitFeedback(submission) = cmd {
                 submit_feedback(&handle, submission);
+                continue;
+            }
+            if let ShellCommand::WatchHub(project, epoch) = cmd {
+                if let Some((client, request)) = hub.take() {
+                    client.interrupt_stream(&request);
+                }
+                if let Some(project) = project {
+                    hub = crate::hubs::watch(shared_client(), &handle, project, epoch);
+                }
                 continue;
             }
             if let ShellCommand::WatchMates(epoch) = cmd {
@@ -1613,6 +1544,18 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 crate::mates::execute(shared_client(), &handle, action);
                 continue;
             }
+            if let ShellCommand::Integrations(request) = cmd {
+                let handle = handle.clone();
+                let client = shared_client();
+                std::thread::spawn(move || request.execute(client, &handle));
+                continue;
+            }
+            if let ShellCommand::Connectors(request) = cmd {
+                let handle = handle.clone();
+                let client = shared_client();
+                std::thread::spawn(move || crate::settings::connectors::execute(client, &handle, request));
+                continue;
+            }
             if let ShellCommand::FetchSkillCatalog = cmd {
                 let handle = handle.clone();
                 let client = shared_client();
@@ -1623,7 +1566,50 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 crate::settings::skills::save(shared_client(), &handle, name, enabled);
                 continue;
             }
+            if let ShellCommand::Hubs(request) = cmd {
+                crate::hubs::execute(shared_client(), &handle, request);
+                continue;
+            }
             let Some(client) = shared_client() else {
+                if let ShellCommand::Worktrees(_) = cmd {
+                    handle.update(|s, _| crate::settings::worktrees::failed(s, "Server disconnected."));
+                    continue;
+                }
+                if let ShellCommand::CreateHub(request) = cmd {
+                    handle.update(move |s, _| {
+                        s.hub_form.saving = false;
+                        s.hub_form.attempt = Some(request);
+                        s.space_creator_error = "Server disconnected.".into();
+                    });
+                    continue;
+                }
+                if let ShellCommand::SaveAutomation(..) = cmd {
+                    handle.update(|s, _| crate::automations::Form::finish(s, Err("Server disconnected.".into())));
+                    continue;
+                }
+                if let ShellCommand::ResolveProposal(..) = cmd {
+                    handle.update(|s, _| {
+                        s.resolving_proposal = None;
+                        push_error_toast(s, "Proposal not updated", "Server disconnected.");
+                    });
+                    continue;
+                }
+                if let ShellCommand::RepairState = cmd {
+                    handle.update(|s, _| crate::settings::recovery::finish(s, Err("Server disconnected.".into())));
+                    continue;
+                }
+                if let ShellCommand::UsageAnalytics(request) = cmd {
+                    handle.update(move |s, _| s.analytics.finish(request, None));
+                    continue;
+                }
+                if let ShellCommand::FetchTodos = cmd {
+                    handle.update(|s, _| s.task_load = crate::tasks::Load::Failed);
+                    continue;
+                }
+                if let ShellCommand::Task(request) = cmd {
+                    handle.update(move |s, tx| request.finish(s, tx, Err("Server disconnected.".into())));
+                    continue;
+                }
                 #[cfg(target_os = "macos")]
                 if let ShellCommand::IslandReply(..) = cmd {
                     handle.update(|s, _| push_error_toast(s, "Message not sent", "Server disconnected."));
@@ -1636,8 +1622,11 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 }
                 if let ShellCommand::SendMessage(request) = cmd {
                     restore_failed_send(&handle, request, "Server disconnected.".into());
-                } else if let ShellCommand::MessageAction(_) = cmd {
-                    handle.update(|s, _| push_error_toast(s, "Message action failed", "Server disconnected."));
+                } else if let ShellCommand::MessageAction(command) = cmd {
+                    handle.update(move |s, _| {
+                        s.revisions.finish(command["commandId"].as_str().unwrap_or_default(), false);
+                        push_error_toast(s, "Message action failed", "Server disconnected.");
+                    });
                 } else if let ShellCommand::SetChatMode(id, mode) = cmd {
                     handle.update(move |s, _| {
                         finish_chat_mode(s, &id);
@@ -1723,8 +1712,10 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 }
                 ShellCommand::WatchMates(_) | ShellCommand::MateAction(_) => unreachable!(),
                 ShellCommand::FetchSkillCatalog | ShellCommand::SetSkillEnabled(..) => unreachable!(),
+                ShellCommand::Connectors(_) | ShellCommand::Integrations(_) => unreachable!(),
                 ShellCommand::WatchThreads(ids) => streams.reconcile(&client, &handle, ids),
                 ShellCommand::CreateHub(request) => create_hub(&client, &handle, request),
+                ShellCommand::Hubs(_) | ShellCommand::WatchHub(..) => unreachable!(),
                 ShellCommand::RefreshKeybindings => refresh_keybindings(&client, &handle),
                 ShellCommand::EditKeybindings(edits) => edit_keybindings(&client, &handle, edits),
                 ShellCommand::NewThread => {
@@ -2184,7 +2175,6 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     workspace,
                     Some((thread_id, terminal_id)),
                 ),
-                ShellCommand::CaptureWindow => capture_window(&handle),
                 ShellCommand::TerminalWriteTarget(thread_id, terminal_id, data) => {
                     client.call(
                         "terminal.write",
@@ -2249,6 +2239,27 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     fetch_recap(&client, &handle);
                     handle.update(|s,_| crate::workspace_sidebar::usage::refresh(s));
                 }
+                ShellCommand::Worktrees(request) => {
+                    let handle = handle.clone();
+                    std::thread::spawn(move || request.execute(&client, &handle));
+                }
+                ShellCommand::RepairState => {
+                    let client = client.clone();
+                    let handle = handle.clone();
+                    std::thread::spawn(move || {
+                        let result = crate::settings::recovery::repair(&client);
+                        handle.update(move |s, _| crate::settings::recovery::finish(s, result));
+                    });
+                }
+                ShellCommand::UsageAnalytics(request) => {
+                    let client = client.clone();
+                    let handle = handle.clone();
+                    std::thread::spawn(move || {
+                        let data = client.call("stats.getUsageAnalytics", request.payload());
+                        let view = data.as_ref().map(|v| request.summarize(v));
+                        handle.update(move |s, _| s.analytics.finish(request, view));
+                    });
+                }
                 ShellCommand::FetchProfile => {
                     let client = client.clone();
                     let handle = handle.clone();
@@ -2309,16 +2320,27 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         fetch_code_review(&client, &handle);
                     }
                 },
-                ShellCommand::SetAutomationEnabled(id, enabled) => set_automation_enabled(&client, &handle, &id, enabled),
-                ShellCommand::RunAutomationNow(id) => run_automation_now(&client, &handle, &id),
-                ShellCommand::CreateAutomation(project, name, prompt, kind, worktree, mode, runtime, iterations, model, day, interval, cron, once_at) => create_automation(&client, &handle, &project, &name, &prompt, &kind, &worktree, &mode, &runtime, &iterations, &model, day, interval, &cron, &once_at),
-                ShellCommand::DeleteAutomation(id) => delete_automation(&client, &handle, &id),
+                ShellCommand::SetAutomationEnabled(id, enabled) => automation_action(&client, &handle, "automation.update", serde_json::json!({"id": id, "enabled": enabled})),
+                ShellCommand::RunAutomationNow(id) => automation_action(&client, &handle, "automation.runNow", serde_json::json!({"automationId": id})),
+                ShellCommand::SaveAutomation(payload, draft) => save_automation(&client, &handle, payload, draft),
+                ShellCommand::ResolveProposal(id, resolution) => {
+                    automation_action(&client, &handle, "automation.resolveProposal", serde_json::json!({
+                        "automationId":id, "resolution":resolution
+                    }));
+                    handle.update(|s, _| s.resolving_proposal = None);
+                }
+                ShellCommand::DeleteAutomation(id) => automation_action(&client, &handle, "automation.delete", serde_json::json!({"id": id})),
                 ShellCommand::UpdateAutomationFields(id, name, prompt) => update_automation_fields(&client, &handle, &id, &name, &prompt),
-                ShellCommand::MarkAutomationRunRead(run_id, unread) => mark_automation_run_read(&client, &handle, &run_id, unread),
-                ShellCommand::CancelAutomationRun(run_id) => cancel_automation_run(&client, &handle, &run_id),
-                ShellCommand::ArchiveAutomationRun(run_id) => archive_automation_run(&client, &handle, &run_id),
-                ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),
-                ShellCommand::ToggleTodo(id, done) => toggle_todo(&client, &handle, &id, done),
+                ShellCommand::MarkAutomationRunRead(run_id, unread) => automation_action(&client, &handle, "automation.markRunRead", serde_json::json!({"runId": run_id, "unread": unread})),
+                ShellCommand::CancelAutomationRun(run_id) => automation_action(&client, &handle, "automation.cancelRun", serde_json::json!({"runId": run_id})),
+                ShellCommand::ArchiveAutomationRun(run_id) => automation_action(&client, &handle, "automation.archiveRun", serde_json::json!({"runId": run_id, "archived": true})),
+                ShellCommand::Task(request) => task_actions::run(&client, &handle, request),
+                ShellCommand::UpdateAccount(update) => {
+                    if let Err(error) = update.save(&client) {
+                        handle.update(move |s, _| push_error_toast(s, "Account update failed", &error));
+                    }
+                    crate::bridge::sync_server_provider_settings(&client, &handle);
+                }
                 ShellCommand::UpdateGeneral(patch) => {
                     // Settings and keep-awake streams publish the authoritative state.
                     if let Err(error) = client.call_result("server.updateSettings", patch) {
@@ -2558,6 +2580,7 @@ fn open_canvas_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid:
 
 fn activate_thread(s: &mut ShellState, tid: String, tx: &mut rune::Tx) {
     s.surface = "chat".into();
+    crate::hubs::route(s, &tid);
     crate::thread_tabs::record(s, &tid, tx);
     select_thread(s, tid);
 }
@@ -2567,6 +2590,7 @@ fn select_thread(s: &mut ShellState, tid: String) {
     s.thread_find = None;
     s.expanded_turns.clear();
     s.message_pins = Default::default();
+    s.revisions = Default::default();
     s.predictions.sync(&Value::Null);
     s.sent_anchor = None;
     crate::diff::reset_thread(s);
@@ -3514,7 +3538,7 @@ fn model_selection_for_thread(handle: &AppHandle<ShellState>, thread_id: Option<
     rx.recv().unwrap_or_else(|_| json!({"provider": "commandcode"}))
 }
 
-fn composer_selection(s: &mut ShellState, thread_id: Option<&str>) -> Value {
+pub(crate) fn composer_selection(s: &mut ShellState, thread_id: Option<&str>) -> Value {
     let locked = match thread_id {
         Some(thread_id) => locked_disabled_thread_model_selection_for(s, thread_id),
         None => locked_disabled_thread_model_selection(s),
@@ -3683,7 +3707,7 @@ fn decode_plugin_logo_bytes(bytes: &[u8]) -> Option<rune::Pixels> {
     Some(rune::Pixels::from_rgba(width, height, img.into_raw()))
 }
 
-fn fetch_plugin_logo_pixels(url: &str) -> Option<rune::Pixels> {
+pub(crate) fn fetch_plugin_logo_pixels(url: &str) -> Option<rune::Pixels> {
     use base64::Engine as _;
     use std::io::Read as _;
 
@@ -4686,7 +4710,7 @@ fn archive_cleanup_target_from_state(
     )
 }
 
-fn format_worktree_path_for_display(worktree_path: &str) -> String {
+pub(crate) fn format_worktree_path_for_display(worktree_path: &str) -> String {
     let trimmed = worktree_path.trim();
     if trimmed.is_empty() {
         return worktree_path.to_string();
@@ -4849,37 +4873,43 @@ fn release_archived_worktree(
 }
 
 fn delete_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
-    match dispatch_thread_command(client, "thread.delete", &tid) {
-        Ok(Some(_)) => {
-            refresh_shell_snapshot(client, handle);
-            handle.update(move |s, _tx| {
-                if s.selected_thread.as_deref() == Some(tid.as_str()) {
-                    crate::split_chat::switch_thread(s, None);
-                    s.reset_draft_workspace();
-                    s.selected_thread = None;
-                    sync_thread_streams(s);
-                    s.messages.clear();
-                    s.composer_resume_target_available = false;
-                }
-                s.thread_menu_delete_confirm = None;
-                s.split_chat.drafts.remove(&Some(tid.clone()));
-                s.split_chat.history.remove(&tid);
-                s.archive_delete_confirm = None;
-                s.terminal_workspaces.remove(&tid);
-                let terminal_prefix = format!("{tid}:");
-                s.terminal_outputs.retain(|key, _| !key.starts_with(&terminal_prefix));
-                s.terminal_running.retain(|key| !key.starts_with(&terminal_prefix));
-                s.terminal_activity_running.retain(|key| !key.starts_with(&terminal_prefix));
-                crate::persist_terminal_workspaces(s);
-            });
-        }
-        Ok(None) => {
-            handle.update(|s, _tx| push_error_toast(s, "Thread not deleted", "The backend returned an empty reply."));
-        }
-        Err(error) => {
-            handle.update(move |s, _tx| push_error_toast(s, "Thread not deleted", &error));
-        }
+    if let Err(error) = try_delete_thread(client, handle, tid, None) {
+        handle.update(move |s, _tx| push_error_toast(s, "Thread not deleted", &error));
     }
+}
+
+pub(crate) fn try_delete_thread(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    tid: String,
+    archived_worktree: Option<&str>,
+) -> Result<(), String> {
+    client.call_result("orchestration.dispatchCommand", json!({
+        "type": "thread.delete", "commandId": uuid(), "threadId": tid,
+        "createdAt": now_iso(), "archivedWorktree": archived_worktree
+    }))?.ok_or("The backend returned an empty reply.")?;
+    refresh_shell_snapshot(client, handle);
+    handle.update(move |s, _tx| {
+        if s.selected_thread.as_deref() == Some(tid.as_str()) {
+            crate::split_chat::switch_thread(s, None);
+            s.reset_draft_workspace();
+            s.selected_thread = None;
+            sync_thread_streams(s);
+            s.messages.clear();
+            s.composer_resume_target_available = false;
+        }
+        s.thread_menu_delete_confirm = None;
+        s.split_chat.drafts.remove(&Some(tid.clone()));
+        s.split_chat.history.remove(&tid);
+        s.archive_delete_confirm = None;
+        s.terminal_workspaces.remove(&tid);
+        let terminal_prefix = format!("{tid}:");
+        s.terminal_outputs.retain(|key, _| !key.starts_with(&terminal_prefix));
+        s.terminal_running.retain(|key| !key.starts_with(&terminal_prefix));
+        s.terminal_activity_running.retain(|key| !key.starts_with(&terminal_prefix));
+        crate::persist_terminal_workspaces(s);
+    });
+    Ok(())
 }
 
 fn keybinding_rows(value: &Value) -> Vec<Value> {
@@ -4992,6 +5022,7 @@ fn refresh_keybindings(client: &Client, handle: &AppHandle<ShellState>) {
             s.home_dir = home_dir;
             s.preferred_editor = editor_label;
             s.groups_workspace_root = groups_root;
+            s.studio_workspace_root = config["studioWorkspaceRoot"].as_str().unwrap_or_default().to_owned();
             s.chat_workspace_root = chat_workspace_root;
         });
     }
@@ -5300,15 +5331,22 @@ fn upload_pasted_images(thread_id: &str, names: &[String]) -> Result<Vec<Value>,
         let path = crate::desktop_identity::configured_home_dir()
             .join("paste-cache")
             .join(name);
-        if !path.is_file() {
+        if !path.symlink_metadata().is_ok_and(|metadata| metadata.is_file()) {
+            if name.starts_with("appsnap-") {
+                return Err(format!("Capture {name} is no longer available."));
+            }
             continue;
         }
         let bytes = std::fs::read(&path)
             .map_err(|e| format!("could not read attachment {name}: {e}"))?;
+        #[cfg(target_os = "macos")]
+        let (upload_name, mime, bytes) = crate::appsnap::drafts::upload(name, bytes)?;
+        #[cfg(not(target_os = "macos"))]
+        let (upload_name, mime) = (name, "image/png");
         let url = format!(
-            "{base}/api/attachments/upload?threadId={}&type=image&name={}&mimeType=image/png",
+            "{base}/api/attachments/upload?threadId={}&type=image&name={}&mimeType={mime}",
             urlencoding::encode(thread_id),
-            urlencoding::encode(name),
+            urlencoding::encode(&upload_name),
         );
         let mut request = agent
             .post(&url)
@@ -5408,7 +5446,7 @@ fn send_quick_chat(client: &Arc<Client>, handle: &AppHandle<ShellState>, mut req
 pub struct OutgoingMessage {
     thread: Option<String>,
     start: Arc<OnceLock<String>>,
-    project: Option<(String, Option<String>)>,
+    project: Option<(String, Option<DraftWorktree>)>,
     text: String,
     attachments: Vec<String>,
     options: ThreadOptions,
@@ -5421,7 +5459,7 @@ pub struct OutgoingMessage {
 pub(crate) fn submit_message(s: &mut ShellState, text: String, attachments: Vec<String>, opposite: bool) {
     let project = s.draft_project().map(|p| {
         let worktree = s.draft_mode() == "worktree" && p.kind == "project";
-        (p.id.clone(), worktree.then(|| p.root.clone()))
+        (p.id.clone(), worktree.then(|| DraftWorktree::new(s, &p.root)))
     });
     let options = ThreadOptions {
         selection: composer_selection(s, None),
@@ -5525,6 +5563,10 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, mut reques
     });
     let error = match client.call_result("orchestration.dispatchCommand", cmd) {
         Ok(Some(_)) => {
+            #[cfg(target_os = "macos")]
+            for name in &request.attachments {
+                crate::appsnap::drafts::forget(name);
+            }
             handle.update(|s, _| s.status = "sent".into());
             if let (Some(title), Some(id)) = (initial_title, request.thread) {
                 generate_title(client, handle, id, Some(title));
@@ -5939,12 +5981,12 @@ fn handle_thread_target(handle: &AppHandle<ShellState>) -> Option<String> {
     rx.recv().ok().flatten()
 }
 
-fn prepare_draft_worktree(client: &Client, root: &str) -> Result<Value, String> {
+fn prepare_draft_worktree(client: &Client, draft: &DraftWorktree) -> Result<Value, String> {
     // The relay sends the checkout in the completed event, before an empty Exit.
     let mut checkout = None;
     client.call_result_with_chunks(
         "git.createDetachedWorktree",
-        json!({"cwd": root, "ref": "HEAD"}),
+        json!({"cwd": draft.root, "ref": "HEAD", "startFromUpstream": draft.fetch}),
         |event| {
             if event["kind"] == "completed" {
                 checkout = event.pointer("/result/worktree").cloned();
@@ -5959,7 +6001,7 @@ fn dispatch_thread_create(
     client: &Arc<Client>,
     project_id: &str,
     title: &str,
-    worktree_root: Option<&str>,
+    worktree: Option<&DraftWorktree>,
     options: &ThreadOptions,
 ) -> Result<String, String> {
     let tid = uuid();
@@ -5978,8 +6020,8 @@ fn dispatch_thread_create(
     for key in ["branch", "worktreePath", "associatedWorktreePath", "associatedWorktreeBranch", "associatedWorktreeRef"] {
         create[key] = Value::Null;
     }
-    if let Some(root) = worktree_root {
-        let checkout = prepare_draft_worktree(client, root)?;
+    if let Some(draft) = worktree {
+        let checkout = prepare_draft_worktree(client, draft)?;
         create["envMode"] = json!("worktree");
         create["worktreePath"] = checkout["path"].clone();
         create["associatedWorktreePath"] = checkout["path"].clone();
@@ -5993,13 +6035,13 @@ fn dispatch_thread_create(
     };
     let rejected = matches!(failure, RpcFailure::Rejected(_));
     let err = failure.message();
-    if let Some(root) = worktree_root {
+    if let Some(draft) = worktree {
         // A timeout can race the commit. A missing snapshot alone never proves rejection.
         match client.call_result("orchestration.getThreadDetailSnapshot", json!({"threadId": tid})) {
             Ok(Some(detail)) if detail["thread"]["worktreePath"] == path => return Ok(tid),
             Ok(Some(Value::Null)) if rejected => {
                 if let Err(cleanup) = client.call_result("git.removeWorktree", json!({
-                    "cwd": root, "path": path, "force": false,
+                    "cwd": draft.root, "path": path, "force": false,
                 })) {
                     return Err(format!("Thread creation failed: {err}. Worktree {path}: {cleanup}"));
                 }
@@ -6104,7 +6146,7 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, request: 
     let Some((pid, root)) = &request.project else {
         return Err("Add a project before sending.".to_string());
     };
-    let tid = dispatch_thread_create(client, pid, title, root.as_deref(), &request.options)?;
+    let tid = dispatch_thread_create(client, pid, title, root.as_ref(), &request.options)?;
     let _ = request.start.set(tid.clone());
     let pending = Arc::downgrade(&request.start);
     let id = tid.clone();
@@ -6850,27 +6892,6 @@ fn terminal_close(
     }
 }
 
-fn capture_window(handle: &AppHandle<ShellState>) {
-    // interactive macOS window picker: the user clicks a window and the shot lands
-    // as a composer attachment, matching upstream AppSnap capture behavior.
-    let path = "/tmp/synara-appsnap.png".to_string();
-    let p = path.clone();
-    let handle = handle.clone();
-    std::thread::spawn(move || {
-        let _ = std::process::Command::new("screencapture")
-            .args(["-w", "-o", &p])
-            .status();
-        if std::path::Path::new(&p).exists() {
-            handle.update(move |s, _tx| {
-                let name = "appsnap.png".to_string();
-                if !s.attachments.contains(&name) {
-                    s.attachments.push(name);
-                }
-            });
-        }
-    });
-}
-
 pub(crate) fn parse_billing_status(v: &Value) -> (bool, String, bool, bool, bool, String, Vec<crate::state::BillingPlan>) {
     let available = v.get("available").and_then(Value::as_bool).unwrap_or(false);
     let access = v.get("access").and_then(Value::as_str).unwrap_or("none").to_string();
@@ -7027,12 +7048,14 @@ fn create_hub(client: &Arc<Client>, handle: &AppHandle<ShellState>, mut request:
     if request.created {
         refresh_shell_snapshot(client, handle);
     }
-    handle.update(move |s, _tx| {
+    handle.update(move |s, tx| {
         s.hub_form.saving = false;
         match result {
             Ok(thread) => {
                 crate::project_menu::close_space_creator(s);
-                send(ShellCommand::OpenThread(thread));
+                open_thread(s, thread, tx);
+                s.sidebar_mode = "hubs".into();
+                crate::hubs::refresh(s, false);
             }
             Err(error) => {
                 s.space_creator_error = error;
@@ -9165,9 +9188,9 @@ mod project_pin_command_tests {
             ]
         }));
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].3.as_deref(), Some("project-1"));
-        assert_eq!(rows[1].3, None);
-        assert!(rows[1].2);
-        assert_eq!(rows[2].3, None);
+        assert_eq!(rows[0].project_id.as_deref(), Some("project-1"));
+        assert_eq!(rows[1].project_id, None);
+        assert!(rows[1].done());
+        assert_eq!(rows[2].project_id, None);
     }
 }
