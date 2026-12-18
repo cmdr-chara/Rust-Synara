@@ -19,28 +19,23 @@ pub fn selection_chip(s: &ShellState, t: &crate::theme::Synara) -> Option<El> {
         return None;
     }
     let cs = &s.canvas;
-    let frame = cs
-        .active_page()?
-        .frames
-        .iter()
-        .find(|f| Some(&f.id) == cs.selected_frame_id.as_ref())?;
+    let selected = cs.chat_selection()?;
+    let frame = cs.active_page()?.frames.iter().find(|f| f.id == selected)?;
+    let frame = cs.display_frame(frame);
     let layer = cs
         .selected_layer_id
         .as_ref()
         .and_then(|id| frame.layers.nodes.iter().find(|node| node.id() == id));
-    let (name, kind, icon) = match layer {
+    let (name, subtitle) = match layer {
         Some(DesignLayer::Element { id, tag, .. }) => (
             frame.layer_name(id, tag),
-            "Selected on canvas",
-            if tag == "p" {
-                &icons::TEXT
-            } else {
-                &icons::RECTANGLE
-            },
+            format!("Selected on canvas · {}", frame.title),
         ),
-        _ => (frame.title.clone(), "Canvas frame", &icons::FRAME),
+        _ => (
+            frame.title.clone(),
+            format!("Canvas frame · {}", cs.active_work_title),
+        ),
     };
-    let subtitle = format!("{kind} · {}", cs.active_work_title);
     Some(
         row()
             .key("canvas-selection-wrap")
@@ -51,21 +46,16 @@ pub fn selection_chip(s: &ShellState, t: &crate::theme::Synara) -> Option<El> {
                 row()
                     .key("canvas-selection")
                     .items_center()
-                    .gap(8.0)
+                    .gap(10.0)
                     .w_full()
-                    .max_w(234.0)
-                    .h(52.0)
-                    .px(8.0)
+                    .max_w(240.0)
+                    .h(56.0)
+                    .pl(8.0)
+                    .pr(32.0)
                     .radius(12.0)
                     .fill(t.card)
                     .border(1.0, t.border)
-                    .child(
-                        el().size(36.0, 32.0)
-                            .radius(6.0)
-                            .center()
-                            .border(1.0, t.border)
-                            .child(rune::icon(icon, 16.0).color(t.muted_foreground)),
-                    )
+                    .child(preview::tile(cs, frame, t))
                     .child(
                         col()
                             .grow(1.0)
@@ -73,33 +63,45 @@ pub fn selection_chip(s: &ShellState, t: &crate::theme::Synara) -> Option<El> {
                             .gap(2.0)
                             .child(
                                 text(name)
-                                    .font(type_::label_medium())
+                                    .font(type_::ui_lg())
                                     .color(t.foreground)
                                     .truncate(),
                             )
                             .child(
-                                text(subtitle)
-                                    .font(type_::ui_sm())
-                                    .color(t.muted_foreground)
-                                    .truncate(),
+                                row()
+                                    .items_center()
+                                    .min_w(0.0)
+                                    .gap(4.0)
+                                    .child(
+                                        rune::icon(&crate::central_icons::CI_COLOR_PALETTE, 12.0)
+                                            .color(t.muted_foreground),
+                                    )
+                                    .child(
+                                        text(subtitle)
+                                            .font(type_::ui_sm())
+                                            .color(t.muted_foreground)
+                                            .shrink()
+                                            .truncate(),
+                                    ),
                             ),
                     )
                     .child(
                         el().key("dc-clear-selection")
                             .role("button")
-                            .label("Remove selection")
+                            .label("Don't send this selection")
+                            .pin(None, Some(4.0), Some(4.0), None)
                             .focusable(true)
                             .press_on_return()
                             .size(20.0, 20.0)
                             .radius(10.0)
                             .center()
-                            .fill(t.foreground)
+                            .fill(t.foreground.alpha(0.8))
+                            .hover_fill(t.foreground)
                             .child(
                                 rune::icon(&rune_theme_opencode::icons::CLOSE, 12.0).color(t.card),
                             )
                             .on_press(|s: &mut ShellState| {
-                                s.canvas.selected_frame_id = None;
-                                s.canvas.selected_layer_id = None;
+                                s.canvas.dismiss_selection();
                             }),
                     ),
             ),

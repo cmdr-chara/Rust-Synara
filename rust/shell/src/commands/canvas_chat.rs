@@ -81,8 +81,8 @@ pub fn submit(s: &mut ShellState) {
         return;
     }
     let items = cs
-        .selected_frame_id
-        .iter()
+        .chat_selection()
+        .into_iter()
         .map(|id| {
             json!({
                 "frameId": id, "layerId":cs.selected_layer_id

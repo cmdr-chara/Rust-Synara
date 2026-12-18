@@ -5,6 +5,7 @@ use serde_json::json;
 pub(super) struct Editor {
     target: Option<(String, Option<String>, &'static str)>,
     input: rune::TextEdit,
+    pub(super) resize: Option<DesignFrame>,
 }
 
 impl DesignFrame {
@@ -68,7 +69,7 @@ impl DesignFrame {
         })
     }
 
-    fn geometry(&self, layer: Option<&str>) -> [f64; 4] {
+    pub(super) fn geometry(&self, layer: Option<&str>) -> [f64; 4] {
         if let Some(id) = layer {
             if let Some(DesignLayer::Element { style, .. }) =
                 self.layers.nodes.iter().find(|n| n.id() == id)
@@ -124,6 +125,7 @@ impl CanvasEditorState {
         self.inspector = Editor {
             target: Some((id, self.selected_layer_id.clone(), key)),
             input,
+            resize: None,
         };
         tx.focus_when_shown("dc-edit", true);
     }
@@ -175,34 +177,97 @@ impl CanvasEditorState {
             self.persist_frame(&id);
             return;
         }
-        let Some((property, css)) = style_value(field, &value, numeric) else {
+        let style = frame.styles(layer.as_deref());
+        let Some((property, css)) = style_value(field, &value, numeric, style) else {
+            return;
+        };
+        self.apply_styles(&id, layer, json!({(property):css}));
+    }
+
+    pub(super) fn apply_styles(&mut self, id: &str, layer: Option<String>, styles: Value) {
+        if self.read_only {
+            return;
+        }
+        let persistent = self.can_persist();
+        let Some(frame) = self
+            .active_page_mut()
+            .and_then(|p| p.frames.iter_mut().find(|f| f.id == id && !f.locked))
+        else {
             return;
         };
         if persistent {
-            let styles = json!({(property):css});
             let operation = match layer {
                 Some(node) => json!({"type":"set_styles","nodeId":node,"styles":styles}),
                 None => json!({"type":"set_frame_styles","styles":styles}),
             };
-            self.edit_layer(&id, operation);
+            self.edit_layer(id, operation);
         } else {
-            let style = match layer {
-                Some(node) => {
-                    let Some(DesignLayer::Element { style, .. }) =
-                        frame.layers.nodes.iter_mut().find(|n| n.id() == node)
-                    else {
-                        return;
-                    };
-                    style
-                }
-                None => &mut frame.style,
-            };
-            style.push_str(&format!(";{property}:{css}"));
+            frame.patch_styles(layer.as_deref(), &styles);
         }
+    }
+
+    pub(super) fn display_frame<'a>(&'a self, frame: &'a DesignFrame) -> &'a DesignFrame {
+        self.inspector
+            .resize
+            .as_ref()
+            .filter(|f| f.id == frame.id)
+            .unwrap_or(frame)
     }
 }
 
-fn style_value(field: &str, value: &str, number: Option<f64>) -> Option<(&'static str, String)> {
+impl DesignFrame {
+    fn patch_styles(&mut self, layer: Option<&str>, styles: &Value) {
+        let style = match layer {
+            Some(node) => {
+                let Some(DesignLayer::Element { style, .. }) =
+                    self.layers.nodes.iter_mut().find(|n| n.id() == node)
+                else {
+                    return;
+                };
+                style
+            }
+            None => &mut self.style,
+        };
+        let Some(patch) = styles.as_object() else {
+            return;
+        };
+        let mut declarations: Vec<_> = style
+            .split(';')
+            .filter(|entry| {
+                entry
+                    .split_once(':')
+                    .is_some_and(|(key, _)| !patch.contains_key(&key.trim().to_ascii_lowercase()))
+            })
+            .map(str::to_owned)
+            .collect();
+        declarations.extend(
+            patch
+                .iter()
+                .filter_map(|(key, value)| Some(format!("{key}:{}", value.as_str()?))),
+        );
+        *style = declarations.join(";");
+    }
+
+    fn styles(&self, layer: Option<&str>) -> &str {
+        layer
+            .and_then(|id| {
+                self.layers.nodes.iter().find_map(|n| match n {
+                    DesignLayer::Element {
+                        id: node, style, ..
+                    } if node == id => Some(style.as_str()),
+                    _ => None,
+                })
+            })
+            .unwrap_or(&self.style)
+    }
+}
+
+fn style_value(
+    field: &str,
+    value: &str,
+    number: Option<f64>,
+    style: &str,
+) -> Option<(&'static str, String)> {
     let pixels = |v: f64| format!("{}px", v.round());
     Some(match field {
         "X" => ("left", pixels(number?)),
@@ -216,17 +281,7 @@ fn style_value(field: &str, value: &str, number: Option<f64>) -> Option<(&'stati
             "border",
             format!("{} solid #000000", pixels(number?.clamp(0.0, 128.0))),
         ),
-        "Shadow" => {
-            let blur = number?.round().clamp(0.0, 256.0);
-            (
-                "box-shadow",
-                if blur == 0.0 {
-                    "none".into()
-                } else {
-                    format!("0px 4px {blur}px #00000040")
-                },
-            )
-        }
+        "Shadow" | "Inner shadow" | "Blur" | "Brightness" => effects::edit(field, number?, style),
         "Opacity" => ("opacity", (number?.clamp(0.0, 100.0) / 100.0).to_string()),
         "Size" => ("font-size", pixels(number?.clamp(1.0, 512.0))),
         "Fill" | "Color" => {
@@ -325,7 +380,7 @@ fn field(
 
 pub(super) fn fields(cs: &CanvasEditorState, frame: &DesignFrame, k: &Kit) -> El {
     let layer = cs.selected_layer_id.as_deref();
-    let [x, y, w, h] = frame.geometry(layer).map(|v| format!("{v:.0}"));
+    let [x, y, w, h] = cs.selection_geometry(frame).map(|v| format!("{v:.0}"));
     let mut result = col().key("dc-fields").gap(8.0).w_full();
     for (a, b) in [(("X", x), ("Y", y)), (("W", w), ("H", h))] {
         result = result.child(
@@ -337,16 +392,7 @@ pub(super) fn fields(cs: &CanvasEditorState, frame: &DesignFrame, k: &Kit) -> El
                 .child(el().grow(1.0).w(0.0).child(field(cs, frame, b.0, b.1, k))),
         );
     }
-    let style = layer
-        .and_then(|id| {
-            frame.layers.nodes.iter().find_map(|n| match n {
-                DesignLayer::Element {
-                    id: node, style, ..
-                } if node == id => Some(style),
-                _ => None,
-            })
-        })
-        .unwrap_or(&frame.style);
+    let style = frame.styles(layer);
     let css = parse_inline_style(style);
     let hex_value = |keys: &[&str], fallback: &str| {
         style
@@ -367,6 +413,7 @@ pub(super) fn fields(cs: &CanvasEditorState, frame: &DesignFrame, k: &Kit) -> El
             .child(text(title).font(type_::body()).color(k.c.text_muted))
     };
     result = result
+        .child(flex::controls(cs, frame, &css, k))
         .child(
             row()
                 .key("dc-spacing")
@@ -444,9 +491,123 @@ pub(super) fn fields(cs: &CanvasEditorState, frame: &DesignFrame, k: &Kit) -> El
             cs,
             frame,
             "Shadow",
-            css.shadow.map_or(0.0, |(_, blur, _)| blur).to_string(),
+            css.shadows
+                .iter()
+                .find(|s| !s.inset)
+                .map_or(0.0, |s| s.blur)
+                .to_string(),
             k,
         ))
+        .child(section("Inner shadow"))
+        .child(field(
+            cs,
+            frame,
+            "Inner shadow",
+            css.shadows
+                .iter()
+                .find(|s| s.inset)
+                .map_or(0.0, |s| s.blur)
+                .to_string(),
+            k,
+        ))
+        .child(section("Filters"))
+        .child(
+            row()
+                .key("dc-filters")
+                .gap(8.0)
+                .w_full()
+                .child(el().grow(1.0).w(0.0).child(field(
+                    cs,
+                    frame,
+                    "Blur",
+                    css.blur.to_string(),
+                    k,
+                )))
+                .child(el().grow(1.0).w(0.0).child(field(
+                    cs,
+                    frame,
+                    "Brightness",
+                    format!("{:.0}", css.brightness.unwrap_or(1.0) * 100.0),
+                    k,
+                ))),
+        )
+}
+
+// The drag edits a temporary frame. Commit a single change on release, so
+// Escape and lost pointer capture leave the saved document intact.
+impl CanvasEditorState {
+    fn resize_corner(&mut self, drag: &mut rune::Drag, west: bool, north: bool) {
+        if drag.cancelled() || self.read_only {
+            self.inspector.resize = None;
+            return;
+        }
+        let Some(page) = self.active_page() else {
+            return;
+        };
+        let zoom = page.viewport.zoom.max(DESIGN_CANVAS_MIN_ZOOM) as f32;
+        let layer = self.selected_layer_id.clone();
+        if drag.phase == rune::Phase::Down {
+            let Some(frame) = page
+                .frames
+                .iter()
+                .find(|f| Some(&f.id) == self.selected_frame_id.as_ref() && !f.locked)
+            else {
+                return;
+            };
+            drag.set_data_rect(self.selection_geometry(frame).map(|n| n as f32));
+            self.inspector.resize = Some(frame.clone());
+            return;
+        }
+        let Some(mut frame) = self.inspector.resize.take() else {
+            return;
+        };
+        if Some(&frame.id) != self.selected_frame_id.as_ref() {
+            return;
+        }
+        let [x, y, w, h] = drag.data_rect();
+        let dx = (drag.dx / zoom).round();
+        let dy = (drag.dy / zoom).round();
+        let min = if layer.is_some() { 1.0 } else { 16.0 };
+        let width = (w + if west { -dx } else { dx }).clamp(min, 4096.0);
+        let height = (h + if north { -dy } else { dy }).clamp(min, 16384.0);
+        let left = if west { x + w - width } else { x };
+        let top = if north { y + h - height } else { y };
+        let release = drag.phase == rune::Phase::Up;
+        if release && width == w && height == h {
+            return;
+        }
+        if let Some(node) = layer {
+            let mut patch = json!({"width":format!("{width}px"),"height":format!("{height}px")});
+            if parse_inline_style(frame.styles(Some(&node))).absolute {
+                if west {
+                    patch["left"] = json!(format!("{left}px"));
+                }
+                if north {
+                    patch["top"] = json!(format!("{top}px"));
+                }
+            }
+            if release {
+                self.apply_styles(&frame.id, Some(node), patch);
+                return;
+            }
+            frame.patch_styles(Some(&node), &patch);
+        } else {
+            [frame.x, frame.y, frame.width, frame.height] =
+                [left, top, width, height].map(f64::from);
+            if release {
+                let id = frame.id.clone();
+                if let Some(saved) = self
+                    .active_page_mut()
+                    .and_then(|p| p.frames.iter_mut().find(|f| f.id == id && !f.locked))
+                {
+                    *saved = frame;
+                    self.persist_frame(&id);
+                }
+                return;
+            }
+        }
+        self.inspector.resize = Some(frame);
+    }
 }
 
 pub(super) fn selection(
@@ -461,7 +622,7 @@ pub(super) fn selection(
     }
     let [mut x, mut y, mut w, mut h] = rect;
     let layer = cs.selected_layer_id.as_deref();
-    let [left, top, width, height] = f.geometry(layer);
+    let [left, top, width, height] = cs.selection_geometry(f);
     if layer.is_some() {
         x += left as f32 * zoom;
         y += top as f32 * zoom;
@@ -473,17 +634,30 @@ pub(super) fn selection(
         .pin(Some(x), Some(y), None, None)
         .size(w, h)
         .border(1.0, accent);
-    if layer.is_none() {
+    if !f.locked {
         for (index, (dx, dy)) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)]
             .into_iter()
             .enumerate()
         {
             outline = outline.child(
                 el().key(format!("dc-corner-{index}"))
-                    .pin(Some(dx - 4.0), Some(dy - 4.0), None, None)
-                    .size(7.0, 7.0)
-                    .border(1.0, accent)
-                    .fill(crate::theme::c("#ffffff")),
+                    .pin(Some(dx - 6.0), Some(dy - 6.0), None, None)
+                    .size(12.0, 12.0)
+                    .center()
+                    .cursor(if index == 0 || index == 3 {
+                        rune::Cursor::ResizeNwse
+                    } else {
+                        rune::Cursor::ResizeNesw
+                    })
+                    .child(
+                        el().size(7.0, 7.0)
+                            .border(1.0, accent)
+                            .fill(crate::theme::c("#ffffff")),
+                    )
+                    .on_drag(move |s: &mut ShellState, drag, _| {
+                        s.canvas
+                            .resize_corner(drag, index == 0 || index == 2, index < 2);
+                    }),
             );
         }
         outline = outline.child(

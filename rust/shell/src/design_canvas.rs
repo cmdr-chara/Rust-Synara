@@ -11,6 +11,9 @@ mod drawing;
 pub mod chrome;
 mod icons;
 mod inspector;
+mod preview;
+mod effects;
+mod flex;
 use crate::state::ShellState;
 use crate::type_scale::type_;
 use rune::{Color, El, col, el, row, text};
@@ -115,6 +118,9 @@ pub struct CanvasEditorState {
     pub project_id: Option<String>,
     pub chat_id: Option<String>,
     pub chat_ids: Vec<String>,
+    dismissed: std::collections::HashMap<Option<String>, preview::Selection>,
+    measured_layer: Option<(String, String, [f32; 4])>,
+    stage_origin: [f32; 2],
     pub prompt: rune::TextEdit,
     pub attachments: Vec<String>,
     pub sending: bool,
@@ -275,6 +281,9 @@ impl CanvasEditorState {
             project_id: None,
             chat_id: None,
             chat_ids: Vec::new(),
+            dismissed: Default::default(),
+            measured_layer: None,
+            stage_origin: [0.0; 2],
             prompt: Default::default(),
             attachments: Vec::new(),
             sending: false,
@@ -313,10 +322,13 @@ impl CanvasEditorState {
             return false;
         }
         let same_work = self.active_work_id == id;
+        self.inspector.resize = None;
         if !same_work {
             self.left_tab = "chat".into();
             self.menu = None;
             self.chat_id = None;
+            self.dismissed.clear();
+            self.measured_layer = None;
             self.prompt = Default::default();
             self.attachments.clear();
             self.sending = false;
@@ -619,7 +631,9 @@ fn parse_layer_tree(v: Option<&Value>) -> DesignLayerTree {
 struct InlineStyle {
     border_width: Option<f32>,
     border_color: Option<Color>,
-    shadow: Option<(f32, f32, Color)>,
+    shadows: Vec<rune::Shadow>,
+    blur: f32,
+    brightness: Option<f32>,
     opacity: Option<f32>,
     absolute: bool,
     left: Option<f32>,
@@ -633,6 +647,10 @@ struct InlineStyle {
     py: Option<f32>,
     gap: Option<f32>,
     row_dir: bool,
+    flex: bool,
+    wrap: bool,
+    justify: String,
+    align: String,
     font_size: Option<f32>,
     font_weight: Option<f32>,
 }
@@ -646,15 +664,25 @@ impl InlineStyle {
         if let Some(width) = self.border_width {
             element = element.border(width.max(0.0) * zoom, self.border_color.unwrap_or(crate::theme::c("#000000")));
         }
-        if let Some((y, blur, color)) = self.shadow {
-            element = element.shadow(y * zoom, blur.max(0.0) * zoom, color);
+        for shadow in &self.shadows {
+            element = element.box_shadow(rune::Shadow {
+                x: shadow.x * zoom,
+                y: shadow.y * zoom,
+                blur: shadow.blur * zoom,
+                spread: shadow.spread * zoom,
+                ..*shadow
+            });
         }
-        element
+        if let Some(factor) = self.brightness {
+            element = element.brightness(factor);
+        }
+        element.blur(self.blur * zoom)
     }
 }
 
 fn parse_inline_style(css: &str) -> InlineStyle {
     let mut out = InlineStyle::default();
+    let mut direction = None;
     for decl in css.split(';') {
         let Some((k, v)) = decl.split_once(':') else { continue };
         let key = k.trim().to_ascii_lowercase();
@@ -667,17 +695,8 @@ fn parse_inline_style(css: &str) -> InlineStyle {
                 out.border_width = parts.next().and_then(parse_px);
                 out.border_color = parts.find(|p| p.starts_with('#')).map(crate::theme::c);
             }
-            "box-shadow" => {
-                let mut parts = val.split_whitespace();
-                let x = parts.next().and_then(parse_px);
-                let y = parts.next().and_then(parse_px);
-                let blur = parts.next().and_then(parse_px);
-                let color = parts.find(|p| p.starts_with('#'));
-                out.shadow = match (x, y, blur, color) {
-                    (Some(0.0), Some(y), Some(blur), Some(hex)) => Some((y, blur, crate::theme::c(hex))),
-                    _ => None,
-                };
-            }
+            "box-shadow" => out.shadows = effects::shadows(val),
+            "filter" => effects::filters(val, &mut out),
             "opacity" => out.opacity = parse_px(val).map(|v| v.clamp(0.0, 1.0)),
             "position" => out.absolute = val == "absolute",
             "left" => out.left = parse_px(val),
@@ -696,9 +715,11 @@ fn parse_inline_style(css: &str) -> InlineStyle {
             "gap" => {
                 out.gap = parse_px(val);
             }
-            "flex-direction" => {
-                out.row_dir = val.eq_ignore_ascii_case("row");
-            }
+            "display" => out.flex = matches!(val, "flex" | "inline-flex"),
+            "flex-direction" => direction = Some(val.eq_ignore_ascii_case("row")),
+            "flex-wrap" => out.wrap = val == "wrap",
+            "justify-content" => out.justify = val.into(),
+            "align-items" => out.align = val.into(),
             "font-size" => {
                 out.font_size = parse_px(val);
             }
@@ -722,22 +743,24 @@ fn parse_inline_style(css: &str) -> InlineStyle {
             _ => {}
         }
     }
+    out.row_dir = direction.unwrap_or(out.flex);
     out
 }
 
 fn render_layer_node(
-    tree: &DesignLayerTree,
+    frame: &DesignFrame,
     id: &str,
     zoom: f32,
     inherited_fg: Color,
     inherited_size: f32,
     inherited_weight: f32,
     depth: usize,
+    measure: Option<&str>,
 ) -> Option<El> {
     if depth > 24 {
         return None;
     }
-    let node = tree.nodes.iter().find(|n| n.id() == id)?;
+    let node = frame.layers.nodes.iter().find(|n| n.id() == id)?;
     match node {
         DesignLayer::Text { id, text: body } => Some(
             el().key(format!("dl-txt-{id}"))
@@ -752,11 +775,10 @@ fn render_layer_node(
             let fg = st.fg.unwrap_or(inherited_fg);
             let fsize = st.font_size.unwrap_or(inherited_size);
             let fweight = st.font_weight.unwrap_or(inherited_weight);
-            let mut box_el = if st.row_dir {
-                row().key(format!("dl-el-{id}")).items_center()
-            } else {
-                col().key(format!("dl-el-{id}"))
-            };
+            let mut box_el = st.container().key(format!("dl-el-{id}"));
+            if st.row_dir && !st.flex {
+                box_el = box_el.items_center();
+            }
             if let Some(opacity) = st.opacity {
                 box_el = box_el.opacity(opacity);
             }
@@ -785,9 +807,16 @@ fn render_layer_node(
                 box_el = box_el.gap(gap * zoom);
             }
             for cid in children {
-                if let Some(ch) = render_layer_node(tree, cid, zoom, fg, fsize, fweight, depth + 1) {
+                if let Some(ch) = render_layer_node(frame, cid, zoom, fg, fsize, fweight, depth + 1, measure) {
                     box_el = box_el.child(ch);
                 }
+            }
+            if measure == Some(id.as_str()) {
+                let frame_id = frame.id.clone();
+                let layer_id = id.clone();
+                box_el = box_el.on_layout(move |s: &mut ShellState, rect| {
+                    s.canvas.measured_layer = Some((frame_id.clone(), layer_id.clone(), rect));
+                });
             }
             Some(st.effects(box_el.into(), zoom))
         }
@@ -795,14 +824,13 @@ fn render_layer_node(
 }
 
 pub fn frame_content(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, k: &Kit) -> El {
-    render_frame(f, sw, sh, zoom_f, k.c.layer_01, k.c.text_base)
+    render_frame(f, sw, sh, zoom_f, k.c.layer_01, k.c.text_base, None)
 }
 
-fn render_frame(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, background: Color, foreground: Color) -> El {
+fn render_frame(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, background: Color, foreground: Color, measure: Option<&str>) -> El {
     let fst = parse_inline_style(&f.style);
     let radius = fst.radius.unwrap_or(0.0) * zoom_f;
-    let flow = if fst.row_dir { row() } else { col() };
-    let mut content = flow.key(format!("dc-frame-content-{}", f.id))
+    let mut content = fst.container().key(format!("dc-frame-content-{}", f.id))
         .w(sw)
         .h(sh)
         .px(fst.px.unwrap_or(0.0) * zoom_f)
@@ -811,7 +839,7 @@ fn render_frame(f: &DesignFrame, sw: f32, sh: f32, zoom_f: f32, background: Colo
         .clip_rounded(radius);
 
     for rid in &f.layers.roots {
-        if let Some(child_el) = render_layer_node(&f.layers, rid, zoom_f, foreground, 13.0, 400.0, 0) {
+        if let Some(child_el) = render_layer_node(f, rid, zoom_f, foreground, 13.0, 400.0, 0, measure) {
             content = content.child(child_el);
         }
     }
@@ -846,7 +874,7 @@ fn frame_effects_and_spacing_reach_the_rendered_pixels() {
         |frame: &DesignFrame, _: &mut rune::Cx<_>| {
             let white = crate::theme::c("#ffffff");
             el().key("shadow-test").w_full().h_full().fill(white)
-                .child(render_frame(frame, 100.0, 100.0, 1.0, white, white)
+                .child(render_frame(frame, 100.0, 100.0, 1.0, white, white, None)
                     .pin(Some(32.0), Some(32.0), None, None))
         },
         (164.0, 164.0),
@@ -1060,7 +1088,7 @@ pub fn export_page_png(
                 if f.hidden {
                     continue;
                 }
-                let fbox = render_frame(f, f.width as f32, f.height as f32, 1.0, layer, fg)
+                let fbox = render_frame(f, f.width as f32, f.height as f32, 1.0, layer, fg, None)
                     .pin(Some((f.x - ox) as f32), Some((f.y - oy) as f32), None, None);
                 root = root.child(fbox);
             }
@@ -1421,6 +1449,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
         .clip_rounded(0.0)
         .fill(canvas_bg)
         .on_layout(|s: &mut ShellState, rect| {
+            s.canvas.stage_origin = [rect[0], rect[1]];
             s.canvas.stage_size = [rect[2] as f64, rect[3] as f64];
             s.canvas.place_camera();
         })
@@ -1447,6 +1476,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
         if f.hidden {
             continue;
         }
+        let f = cs.display_frame(f);
         let sx = (vp.x + f.x * vp.zoom) as f32;
         let sy = (vp.y + f.y * vp.zoom) as f32;
         let sw = (f.width * vp.zoom).max(1.0) as f32;
@@ -1454,7 +1484,8 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
         let selected = cs.selected_frame_id.as_deref() == Some(f.id.as_str()) && cs.selected_layer_id.is_none();
         let fid_sel = f.id.clone();
 
-        let frame_box = frame_content(f, sw, sh, zoom_f, k);
+        let measure = cs.selected_layer_id.as_deref().filter(|_| cs.selected_frame_id.as_ref() == Some(&f.id));
+        let frame_box = render_frame(f, sw, sh, zoom_f, k.c.layer_01, k.c.text_base, measure);
 
         let fid_drag = f.id.clone();
         let frame_wrap = col().key(format!("dc-frame-{}", f.id))
@@ -1465,6 +1496,11 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
             .child(text(f.title.clone()).font(type_::ui_sm())
                 .color(if selected { accent } else { k.c.text_muted })
                 .pin(Some(0.0), Some(-21.0), None, None))
+            .children((sw >= 120.0).then(|| {
+                text(format!("{:.0} × {:.0}", f.width, f.height))
+                    .font(type_::ui_sm()).color(k.c.text_muted)
+                    .pin(None, Some(-21.0), Some(0.0), None)
+            }))
             .child(frame_box)
             .on_drag(move |s: &mut ShellState, drag: &mut rune::Drag, _tx: &mut rune::Tx| {
                 apply_frame_drag(&mut s.canvas, &fid_drag, drag.phase, drag.dx, drag.dy);
@@ -1503,7 +1539,8 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit, width: f32, win_h: f32, sc
     let selected_frame = cs
         .selected_frame_id
         .as_deref()
-        .and_then(|id| page.frames.iter().find(|f| f.id == id));
+        .and_then(|id| page.frames.iter().find(|f| f.id == id))
+        .map(|frame| cs.display_frame(frame));
 
     let mut inspector = col().key("dc-inspector")
         .scroll(rune::ScrollSpec::default())

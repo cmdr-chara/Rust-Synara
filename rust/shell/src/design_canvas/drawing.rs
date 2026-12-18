@@ -47,6 +47,7 @@ impl Drawing {
 
 impl CanvasEditorState {
     pub(super) fn set_tool(&mut self, tool: &str) {
+        self.inspector.resize = None;
         self.drawing = None;
         self.tool = tool.into();
     }
