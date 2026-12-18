@@ -4898,6 +4898,38 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn idle_only_write_protects_a_live_foreground_command() {
+        let thread_id = unique_thread_id("terminal-busy-write");
+        open_test_session(&thread_id, "default");
+        let mut payload = json!({"threadId":thread_id,"terminalId":"default","data":"sleep 15\r"});
+        handle("terminal.write", &payload).expect("start foreground command");
+        let session = find_session(&payload).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // Login shells can launch short-lived children before reading our input.
+        loop {
+            let children = capture_process_children_map(&mut System::new());
+            if children.get(&session.pid).is_some_and(|processes| {
+                processes.iter().any(|child| process_executable_name(&child.command) == "sleep")
+            }) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                handle("terminal.close", &json!({"threadId":thread_id})).expect("close shell");
+                panic!("foreground sleep did not start");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Ensure it is the child process, not the recent keystroke, blocking navigation.
+        session.last_input_ms.store(0, Ordering::Relaxed);
+        payload["data"] = json!("cd '/'\r");
+        payload["onlyIfIdle"] = json!(true);
+        let result = handle("terminal.write", &payload);
+        handle("terminal.close", &json!({"threadId":thread_id})).expect("close busy shell");
+        assert_eq!(result.expect_err("navigation must not reach stdin").1, Some("TERMINAL_BUSY"));
+    }
+
+    #[test]
     fn close_without_terminal_id_closes_every_thread_session() {
         let thread_id = unique_thread_id("terminal-close-all");
         open_test_session(&thread_id, "one");

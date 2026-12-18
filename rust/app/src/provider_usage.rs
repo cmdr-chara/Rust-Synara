@@ -45,15 +45,27 @@ fn usage_dir() -> PathBuf {
     home.join("provider-usage")
 }
 
+// Keep legacy filenames for default instances. Instance identifiers can be
+// imported, so never interpolate them into a path.
+fn record_key(provider: &str, instance: &str) -> String {
+    if instance == provider {
+        return provider.to_owned();
+    }
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(instance.as_bytes());
+    format!("{provider}-{digest:x}")
+}
+
 /// Persist one raw usage payload observed from a provider CLI. Best-effort:
 /// usage capture must never break a turn.
-pub fn persist(provider: &str, payload: &Value) {
+pub fn persist(provider: &str, instance_id: Option<&str>, payload: &Value) {
+    let instance = instance_id.filter(|id| !id.is_empty()).unwrap_or(provider);
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     let record = json!({
         "provider": provider,
+        "instanceId": instance,
         "capturedAt": crate::todo::iso_from_ms(now_ms),
         "payload": payload,
     });
@@ -61,12 +73,16 @@ pub fn persist(provider: &str, payload: &Value) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let path = dir.join(format!("{provider}.json"));
-    let tmp = dir.join(format!("{provider}.json.tmp"));
+    let key = record_key(provider, instance);
+    let path = dir.join(format!("{key}.json"));
+    let tmp = dir.join(format!("{key}-{}.tmp", crate::orchestration_engine::uuid_v4()));
     if let Ok(text) = serde_json::to_string(&record) {
         if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+            if std::fs::rename(&tmp, &path).is_ok() {
+                return;
+            }
         }
+        let _ = std::fs::remove_file(tmp);
     }
 }
 
@@ -159,6 +175,7 @@ fn snapshot_from(provider: &str, record: &Value) -> Value {
 
     let mut snapshot = json!({
         "provider": provider,
+        "instanceId": record["instanceId"].as_str().unwrap_or(provider),
         "updatedAt": captured,
         "limits": limits,
         "usageLines": usage_lines,
@@ -222,12 +239,17 @@ fn all_snapshots() -> Vec<Value> {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let Some(provider) = path.file_stem().and_then(|s| s.to_str()) else {
+            let Some(key) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
             if let Some(record) = load_record(&path) {
+                let provider = record["provider"].as_str().unwrap_or(key);
+                let instance = record["instanceId"].as_str().unwrap_or(provider);
+                if record_key(provider, instance) != key {
+                    continue;
+                }
                 let mut snap = snapshot_from(provider, &record);
-                if provider == "codex" {
+                if provider == "codex" && instance == provider {
                     snap = with_live_codex(snap);
                 }
                 out.push(snap);
@@ -236,18 +258,18 @@ fn all_snapshots() -> Vec<Value> {
     }
     if !out
         .iter()
-        .any(|snap| snap.get("provider").and_then(Value::as_str) == Some("codex"))
+        .any(|snap| snap["provider"] == "codex" && snap["instanceId"] == "codex")
     {
         out.push(with_live_codex(json!({
             "provider": "codex",
+            "instanceId": "codex",
             "limits": [],
             "usageLines": [],
         })));
     }
     out.sort_by(|a, b| {
-        a.get("provider")
-            .and_then(Value::as_str)
-            .cmp(&b.get("provider").and_then(Value::as_str))
+        a["provider"].as_str().cmp(&b["provider"].as_str())
+            .then_with(|| a["instanceId"].as_str().cmp(&b["instanceId"].as_str()))
     });
     out
 }
@@ -280,14 +302,23 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .get("provider")
                 .and_then(Value::as_str)
                 .ok_or_else(|| err("server.getProviderUsageSnapshot requires a provider"))?;
-            let path = usage_dir().join(format!("{provider}.json"));
-            let base = load_record(&path).map(|record| snapshot_from(provider, &record));
-            if provider == "codex" {
+            if provider.is_empty() || !provider.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                return Err(err("Invalid usage provider"));
+            }
+            let instance = payload["instanceId"].as_str().unwrap_or(provider);
+            let key = record_key(provider, instance);
+            let path = usage_dir().join(format!("{key}.json"));
+            let base = load_record(&path)
+                .filter(|r| r["provider"].as_str().unwrap_or(provider) == provider
+                    && r["instanceId"].as_str().unwrap_or(provider) == instance)
+                .map(|record| snapshot_from(provider, &record));
+            if provider == "codex" && instance == provider {
                 // Live-first like upstream: passive evidence is the fallback,
                 // not a precondition.
                 let base = base.unwrap_or_else(|| {
                     json!({
                         "provider": "codex",
+                        "instanceId": "codex",
                         "limits": [],
                         "usageLines": [],
                     })
@@ -620,6 +651,21 @@ fn consume_codex_reset_credit(payload: &Value) -> Result<&'static str, WsErr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_snapshot_keeps_secondary_instances_separate_from_default_and_legacy() {
+        let record = json!({
+            "instanceId":"codex_work",
+            "payload":{"rateLimits":{"primary":{"usedPercent":27}}}
+        });
+        let snapshot = snapshot_from("codex", &record);
+        assert_eq!(snapshot["instanceId"], "codex_work");
+        assert_eq!(snapshot["limits"][0]["usedPercent"], 27.0);
+        assert_eq!(snapshot_from("codex", &json!({}))["instanceId"], "codex");
+        assert_eq!(record_key("codex","codex"), "codex");
+        assert_ne!(record_key("codex","codex_work"), record_key("codex","codex_home"));
+        assert!(!record_key("codex","../work").contains('/'));
+    }
 
     #[test]
     fn codex_probe_environment_keeps_credentials_and_strips_control_plane() {

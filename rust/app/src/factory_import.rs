@@ -38,7 +38,7 @@ fn find_session_path(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
             continue;
         }
         let candidate = entry.path().join(format!("{session_id}.jsonl"));
-        if candidate.is_file() {
+        if candidate.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
             return Some(candidate);
         }
     }

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 fn valid_flavor(value: &str) -> Option<&'static str> {
     match value.trim().to_ascii_lowercase().as_str() {
         "production" => Some("production"),
+        "development" => Some("development"),
         "canary" => Some("canary"),
         "cua" => Some("cua"),
         "beta" => Some("beta"),
@@ -19,6 +20,7 @@ fn valid_flavor(value: &str) -> Option<&'static str> {
 fn flavor_for_bundle_id(bundle_id: &str) -> Option<&'static str> {
     match bundle_id.trim() {
         "com.emanueledipietro.synara" => Some("production"),
+        "com.emanueledipietro.synara.dev" => Some("development"),
         "com.emanueledipietro.synara.canary" => Some("canary"),
         "com.emanueledipietro.synara.cua" => Some("cua"),
         "com.emanueledipietro.synara.beta" => Some("beta"),
@@ -134,6 +136,7 @@ pub(crate) fn runtime_flavor() -> &'static str {
 pub(crate) fn default_home_directory_name(flavor: &str) -> &'static str {
     match flavor {
         "canary" => ".synara-canary",
+        "development" => ".synara-dev",
         "cua" => ".synara-cua",
         "beta" => ".synara-beta",
         "remote" => ".synara-remote",

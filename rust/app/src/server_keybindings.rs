@@ -47,6 +47,9 @@ const STATIC_COMMANDS: &[&str] = &[
     "terminal.workspace.chat",
     "browser.toggle",
     "device.toggle",
+    "rightDock.toggle",
+    "rightDock.terminal",
+    "quickChat.toggle",
     "diff.toggle",
     "diff.change.next",
     "diff.change.previous",
@@ -416,7 +419,35 @@ fn migrate_outdated_default_rules(rules: &[Value]) -> (Vec<Value>, usize) {
         numbered.push(rule);
     }
 
+    migrated_count += migrate_save_chord(&mut numbered);
     (dedupe_migrated_rules_keep_later(&numbered), migrated_count)
+}
+
+fn overlaps_save(rule: &Value) -> bool {
+    let Ok(shortcut) = kb::parse_keybinding_shortcut(rule["key"].clone()) else {
+        return false;
+    };
+    let ctrl = shortcut["ctrlKey"] == true;
+    let meta = shortcut["metaKey"] == true;
+    shortcut["key"] == "s" && shortcut["altKey"] != true && shortcut["shiftKey"] != true
+        && !(ctrl && meta) && (ctrl || meta || shortcut["modKey"] == true)
+}
+
+fn migrate_save_chord(rules: &mut Vec<Value>) -> usize {
+    let mut saves = rules.iter().enumerate().filter(|(_, r)| r["command"] == "editor.file.save");
+    let Some((index, save)) = saves.next() else { return 0 };
+    if saves.next().is_some() || save["key"] != "mod+s" || save["when"] != "!terminalFocus" {
+        return 0;
+    }
+    let mut sidebar = rules.iter().filter(|r| r["command"] == "sidebar.toggle");
+    let add_sidebar = sidebar.next().is_some_and(|r| r["key"] == "mod+b" && r["when"] == "!terminalFocus")
+        && sidebar.next().is_none() && rules.len() < MAX_KEYBINDINGS_COUNT
+        && !rules.iter().enumerate().any(|(i, r)| i != index && overlaps_save(r));
+    rules[index]["when"] = json!("editorFocus");
+    if add_sidebar {
+        rules.insert(index, json!({"key":"mod+s","command":"sidebar.toggle","when":"!editorFocus && (!terminalFocus || isMac)"}));
+    }
+    1 + usize::from(add_sidebar)
 }
 
 fn load_custom_config() -> CustomKeybindingsConfig {
@@ -913,6 +944,10 @@ mod tests {
         });
         apply_remove(&mut rules, &rule).expect("remove shipped rule");
         assert!(!rules.iter().any(|r| r.get("key").and_then(Value::as_str) == Some("mod+b")));
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["key"], "mod+s");
+        let remaining = rules[0].clone();
+        apply_remove(&mut rules, &remaining).expect("remove second shipped rule");
         assert!(rules.iter().any(|r| {
             r.get("command").and_then(Value::as_str) == Some("sidebar.toggle")
                 && r.get("key").and_then(Value::as_str) == Some("unassigned")
@@ -983,6 +1018,22 @@ mod tests {
         assert!(exceeds_keybinding_limit(256, 257));
         assert!(!exceeds_keybinding_limit(260, 257));
         assert!(!exceeds_keybinding_limit(255, 256));
+    }
+
+    #[test]
+    fn legacy_save_migration_preserves_custom_chords_and_runs_once() {
+        let original = vec![
+            json!({"key":"mod+b","command":"sidebar.toggle","when":"!terminalFocus"}),
+            json!({"key":"mod+s","command":"editor.file.save","when":"!terminalFocus"}),
+        ];
+        let (upgraded, count) = migrate_outdated_default_rules(&original);
+        assert_eq!(count, 2);
+        assert_eq!(upgraded[1]["command"], "sidebar.toggle");
+        assert_eq!(upgraded[2]["when"], "editorFocus");
+        assert_eq!(migrate_outdated_default_rules(&upgraded).1, 0);
+        let mut custom = original;
+        custom.push(json!({"key":"ctrl+s","command":"search.files"}));
+        assert_eq!(migrate_outdated_default_rules(&custom).1, 1);
     }
 
     #[test]

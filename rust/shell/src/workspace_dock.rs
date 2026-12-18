@@ -141,6 +141,7 @@ fn dock_chooser(s: &ShellState, k: &Kit, width: f32) -> El {
         ("terminal", &rune_theme_opencode::icons::TERMINAL),
         ("browser", &CI_GLOBE),
         ("explorer", &rune_theme_opencode::icons::FOLDER),
+        ("diff", &CI_BRANCH_SIMPLE),
         ("sidechat", &CI_CHAT_BUBBLES),
         ("device", &CI_COMPUTER_USE),
         ("canvas", &CI_COLOR_PALETTE),
@@ -182,6 +183,7 @@ fn dock_pane_label(kind: &str) -> &'static str {
         "terminal" => "Terminal",
         "browser" => "Browser",
         "mods" => "Mods",
+        "diff" => "Changes",
         "explorer" => "Files",
         "sidechat" => "Side chats",
         "device" => "iOS Simulator",
@@ -235,6 +237,29 @@ pub(super) fn toggle_dock_pane(s: &mut ShellState, pane: &str) {
     }
     if pane == "sidechat" {
         open_latest_sidechat_for_thread(s);
+    }
+}
+
+pub(super) fn compact_message(s: &ShellState, k: &Kit, m: &crate::state::MessageRow, key: String) -> El {
+    if m.role == "user" {
+            col().key(key.clone())
+                .w_full()
+                .items_end()
+                .child(
+                    el().key(format!("{key}-bubble"))
+                        .max_w(330.0)
+                        .min_w(0.0)
+                        .fill(user_bubble_fill(s.ui_dark_theme()))
+                        .radius(if m.body.contains('\n') || m.body.chars().count() > 48 { 16.0 } else { 20.0 })
+                        .px(12.0)
+                        .py(8.0)
+                        .child(text(m.body.clone()).font(type_::body()).color(k.c.text_base).wrap().max_w(310.0)),
+                )
+    } else {
+            col().key(key.clone())
+                .w_full()
+                .min_w(0.0)
+                .child(crate::visuals::render_assistant_content(&m.body, &s.visuals, &key, s, k))
     }
 }
 
@@ -292,6 +317,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
                 .child(text("‹".to_string()).font(type_::title()).color(k.c.text_muted))
                 .on_press(|s: &mut ShellState| {
                     s.sidechat_thread_id.clear();
+                    crate::commands::sync_thread_streams(s);
                     s.sidechat_messages.clear();
                     s.sidechat_loading = false;
                 })
@@ -415,30 +441,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
         );
     }
     for (i, m) in s.sidechat_messages.iter().enumerate() {
-        if m.role == "user" {
-            messages = messages.child(
-                col().key(format!("sidechat-msg-{i}"))
-                    .w_full()
-                    .items_end()
-                    .child(
-                        el().key(format!("sidechat-msg-{i}-bubble"))
-                            .max_w(330.0)
-                            .min_w(0.0)
-                            .fill(user_bubble_fill(s.ui_dark_theme()))
-                            .radius(if m.body.contains('\n') || m.body.chars().count() > 48 { 16.0 } else { 20.0 })
-                            .px(12.0)
-                            .py(8.0)
-                            .child(text(m.body.clone()).font(type_::body()).color(k.c.text_base).wrap().max_w(310.0)),
-                    ),
-            );
-        } else {
-            messages = messages.child(
-                col().key(format!("sidechat-msg-{i}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .child(crate::visuals::render_assistant_content(&m.body, &s.visuals, &format!("sidechat-msg-{i}"), s, k)),
-            );
-        }
+        messages = messages.child(compact_message(s, k, m, format!("sidechat-msg-{i}")));
     }
     if active.as_ref().is_some_and(|a| a.running) {
         messages = messages.child(
@@ -599,6 +602,7 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellStat
             }
         }
         "browser" => dock_browser(s, k),
+        "diff" => crate::diff::panel(s,k),
         "explorer" => dock_explorer(s, k),
         "sidechat" => dock_sidechat(s, k),
         "device" => dock_device(s, k),
@@ -1033,27 +1037,16 @@ fn explorer_rows(dir: &std::path::Path, depth: usize, expanded: &[String], k: &K
     }
 }
 
-fn explorer_root(s: &ShellState) -> Option<String> {
-    let selected_project = s
-        .selected_thread
-        .as_deref()
-        .and_then(|tid| s.threads.iter().find(|t| t.id == tid))
-        .map(|t| t.project_id.clone());
-    if let Some(project_id) = selected_project {
-        if let Some(root) = s
-            .projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .map(|p| p.root.clone())
-            .filter(|r| !r.is_empty())
-        {
-            return Some(root);
-        }
+pub(super) fn explorer_root(s: &ShellState) -> Option<String> {
+    let selected = s.threads.iter().find(|t| Some(&t.id) == s.selected_thread.as_ref());
+    if let Some(thread) = selected.filter(|t| !t.worktree_path.is_empty()) {
+        return Some(thread.worktree_path.clone());
     }
-    s.projects
-        .first()
-        .map(|p| p.root.clone())
-        .filter(|r| !r.is_empty())
+    let project = match selected {
+        Some(t) => s.projects.iter().find(|p| p.id == t.project_id),
+        None => s.draft_project(),
+    };
+    project.filter(|p| !p.root.is_empty()).map(|p| p.root.clone())
 }
 
 fn dock_explorer_file(s: &ShellState, k: &Kit) -> El {
@@ -1066,7 +1059,7 @@ fn dock_explorer_file(s: &ShellState, k: &Kit) -> El {
     let save_enabled = dirty && !s.explorer_file_saving && !s.explorer_file_truncated;
     let mut save = el().key("explorer-file-save")
         .role("button")
-        .label("Save file")
+        .label("Save file").disabled(!save_enabled)
         .px(8.0)
         .py(4.0)
         .radius(6.0)
@@ -1113,6 +1106,12 @@ fn dock_explorer_file(s: &ShellState, k: &Kit) -> El {
                 text(name).font(type_::body()).color(k.c.text_base).truncate(),
             ),
         )
+        .child(el().key("explorer-commands").role("button").label("Editor commands")
+            .px(6.).py(4.).radius(6.).hover_fill(k.c.layer_02)
+            .child(text("…").font(type_::body()).color(k.c.text_muted))
+            .on_press_tx(|s: &mut ShellState, tx| {
+                crate::palette::workspace::command(s,"editor.commands",tx);
+            }))
         .child(save);
 
     let body: El = if s.explorer_file_loading {
@@ -1168,6 +1167,7 @@ fn dock_explorer_file(s: &ShellState, k: &Kit) -> El {
         .w_full()
         .h_full()
         .child(header)
+        .children(crate::editor_debug::panel(s,k))
         .child(body)
         .into()
 }

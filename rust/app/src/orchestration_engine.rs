@@ -122,9 +122,10 @@ use sessions::{
 
 mod thread_import;
 use thread_import::import_thread;
+pub(crate) use thread_import::copy_project_history;
 
 mod titles;
-use titles::regenerate_thread_title;
+pub(crate) use titles::regenerate_thread_title;
 
 mod usage_limits;
 use usage_limits::{
@@ -813,7 +814,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         return prepare_quit_resume(payload);
     }
     if tag == "orchestration.regenerateThreadTitle" {
-        return regenerate_thread_title(payload);
+        return regenerate_thread_title(payload, None);
     }
     if tag == "orchestration.importThread" {
         return import_thread(payload);
@@ -1193,8 +1194,6 @@ fn commit_events(
     events: &[OutEvent],
     command: &Map<String, Value>,
 ) -> Result<i64, WsErr> {
-    let command_id = s(command, "commandId").unwrap_or_default();
-    let (fingerprint_version, command_fingerprint) = fingerprint_orchestration_command(command);
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| err(e.to_string()))?;
@@ -1206,6 +1205,19 @@ fn commit_events(
         }
         return Err(error);
     }
+    let sequence = append_events(&tx, events, command)?;
+    tx.commit().map_err(|e| err(e.to_string()))?;
+    crate::orchestration_reads::notify_domain_event();
+    Ok(sequence)
+}
+
+fn append_events(
+    tx: &rusqlite::Transaction<'_>,
+    events: &[OutEvent],
+    command: &Map<String, Value>,
+) -> Result<i64, WsErr> {
+    let command_id = s(command, "commandId").unwrap_or_default();
+    let (fingerprint_version, command_fingerprint) = fingerprint_orchestration_command(command);
     let mut sequence = 0i64;
     for ev in events {
         let stream_version: i64 = tx
@@ -1269,8 +1281,6 @@ fn commit_events(
         ],
     )
     .map_err(|e| err(format!("write command receipt: {e}")))?;
-    tx.commit().map_err(|e| err(e.to_string()))?;
-    crate::orchestration_reads::notify_domain_event();
     Ok(sequence)
 }
 
@@ -2273,6 +2283,14 @@ mod selected_provider_validation_tests {
 }
 
 pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr> {
+    thread_create_with(command, |_, _| Ok(()))
+}
+
+// Imported history and its origin must commit with the new thread.
+fn thread_create_with(
+    command: &Map<String, Value>,
+    after_create: impl FnOnce(&rusqlite::Transaction<'_>, &str) -> Result<(), WsErr>,
+) -> Result<Value, WsErr> {
     let command_id =
         s(command, "commandId").ok_or_else(|| err("thread.create missing commandId"))?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("thread.create missing threadId"))?;
@@ -2282,7 +2300,7 @@ pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr
     let created_at =
         s(command, "createdAt").ok_or_else(|| err("thread.create missing createdAt"))?;
 
-    let conn = open_state_rw()?;
+    let mut conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
 
@@ -2417,8 +2435,10 @@ pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr
     put(&mut ep, "createdAt", json!(created_at));
     put(&mut ep, "updatedAt", json!(created_at));
 
+    // Reserve the writer before reading stream_version. A deferred transaction
+    // cannot upgrade a stale WAL snapshot when a parent turn writes concurrently.
     let tx = conn
-        .unchecked_transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| err(e.to_string()))?;
 
     let stream_version: i64 = tx
@@ -2467,6 +2487,7 @@ pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr
     .map_err(|e| err(format!("write command receipt: {e}")))?;
 
     project_thread_created(&tx, &ep)?;
+    after_create(&tx, &thread_id)?;
 
     tx.commit().map_err(|e| err(e.to_string()))?;
     crate::orchestration_reads::notify_domain_event();
@@ -4607,8 +4628,10 @@ fn pinned_message(command: &Map<String, Value>, op: &str) -> Result<Value, WsErr
     require_command_id(command)?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
     let message_id = s(command, "messageId").ok_or_else(|| err("missing messageId"))?;
-    let conn = open_state_rw()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+    let mut db = open_state_rw()?;
+    db.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| err(e.to_string()))?;
     require_thread(&conn, &thread_id)?;
     let pins_json: Option<String> = conn
@@ -4617,10 +4640,12 @@ fn pinned_message(command: &Map<String, Value>, op: &str) -> Result<Value, WsErr
             params![thread_id],
             |r| r.get(0),
         )
-        .unwrap_or(None);
+        .map_err(|e| err(e.to_string()))?;
     let mut pins: Vec<Value> = pins_json
         .as_deref()
-        .and_then(|j| serde_json::from_str(j).ok())
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| err(e.to_string()))?
         .unwrap_or_default();
     let occurred_at = iso_now_ms();
     let existing = pins
@@ -4679,7 +4704,7 @@ fn pinned_message(command: &Map<String, Value>, op: &str) -> Result<Value, WsErr
         _ => unreachable!(),
     };
     let events = vec![out_event(event_type, &thread_id, &occurred_at, payload)];
-    let seq = commit_events(&conn, &events, command)?;
+    let seq = append_events(&conn, &events, command)?;
     update_projection(
         &conn,
         &thread_id,
@@ -4691,6 +4716,8 @@ fn pinned_message(command: &Map<String, Value>, op: &str) -> Result<Value, WsErr
             ("updated_at", json!(occurred_at)),
         ],
     )?;
+    conn.commit().map_err(|e| err(e.to_string()))?;
+    crate::orchestration_reads::notify_domain_event();
     Ok(json!({ "sequence": seq }))
 }
 

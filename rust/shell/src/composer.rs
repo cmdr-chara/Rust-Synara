@@ -407,10 +407,10 @@ pub(crate) fn composer_footer_inputs_key(s: &ShellState) -> String {
 
 
 fn composer_runtime_mode_label(s: &ShellState) -> &'static str {
-    if s.runtime_mode == "approval-required" {
-        "Approval required"
-    } else {
-        "Full access"
+    match s.runtime_mode.as_str() {
+        "full-access" => "Full access",
+        "auto" => "Auto",
+        _ => "Approval required",
     }
 }
 
@@ -1324,6 +1324,7 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ("Sidechat", "Open a guarded Side from this thread", "/side"),
     ("Export", "Download this thread as a ZIP archive (thread.json + transcript.md)", "/export"),
     ("Goal", "Set, edit, pause, resume, or clear this thread's persistent goal", "/goal"),
+    ("Rename", "Regenerate this thread title, or set an exact title", "/rename"),
     ("Debug Mode", "Switch this thread into evidence-first debug mode", "/debug"),
     ("Default Mode", "Switch this thread back to normal chat mode", "/default"),
     ("Feedback Synara", "Send feedback to the Synara team", "/feedback"),
@@ -1923,7 +1924,21 @@ pub(crate) fn sync_composer_menu_highlight(s: &mut ShellState) {
     }
 }
 
+fn send_draft(s: &mut ShellState, opposite: bool) {
+    // Keep the draft intact until the server has acknowledged the access change.
+    if s.selected_thread.as_ref().is_some_and(|id| s.split_chat.pending_modes.contains_key(id)) {
+        return;
+    }
+    let text = std::mem::take(&mut s.prompt.text);
+    s.prompt = rune::TextEdit::default();
+    let attachments = std::mem::take(&mut s.attachments);
+    crate::commands::submit_message(s, text, attachments, opposite);
+}
+
 pub(crate) fn handle_composer_input_key(s: &mut ShellState, ev: &rune::KeyEvent) -> bool {
+    if crate::predictions::accept(s, ev) {
+        return true;
+    }
     let bare_slash = matches!(&ev.key, rune::Key::Text(text) if text == "/")
         && !ev.mods.cmd
         && !ev.mods.ctrl
@@ -1938,6 +1953,12 @@ pub(crate) fn handle_composer_input_key(s: &mut ShellState, ev: &rune::KeyEvent)
         return false;
     }
     let Some(menu) = active_composer_menu(s) else {
+        if ev.key == rune::Key::Enter && (ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && !ev.mods.alt && !ev.mods.shift && composer_has_sendable_content(s)
+        {
+            send_draft(s, true);
+            return true;
+        }
         return false;
     };
     match ev.key {
@@ -2614,6 +2635,25 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         })
 }
 
+pub(super) fn stop_button(t: &Synara, target: Option<String>) -> El {
+    el().key("send-button")
+        .role("button")
+        .label("Stop turn")
+        .size(28.0, 28.0)
+        .radius(9999.0)
+        .center()
+        .fill(t.foreground)
+        .press_scale(0.94)
+        .press_motion(crate::motion::press_in(), crate::motion::press_out())
+        .child(el().size(9.0, 9.0).radius(1.5).fill(t.background))
+        .on_press(move |_: &mut ShellState| {
+            if let Some(id) = &target {
+                crate::commands::send(crate::commands::ShellCommand::StopTurn(id.clone()));
+            }
+        })
+        .into()
+}
+
 fn send_button(s: &ShellState, t: &Synara) -> El {
     let canvas = crate::design_canvas::chrome::chat_active(s);
     let has_content = if canvas {
@@ -2625,21 +2665,7 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
     if s.working && (!canvas || (s.canvas.chat_id.is_some() && s.canvas.chat_id == s.selected_thread)) {
         // upstream: while a turn runs the send circle becomes a stop control —
         // prominent fill with a small filled square glyph inside
-        return el().key("send-button")
-            .role("button")
-            .label("Stop turn")
-            .size(28.0, 28.0)
-            .radius(9999.0)
-            .center()
-            .fill(t.foreground)
-            .press_scale(0.94)
-            .press_motion(crate::motion::press_in(), crate::motion::press_out())
-            .child(
-                el().size(9.0, 9.0).radius(1.5).fill(t.background),
-            )
-            .on_press(|_s: &mut ShellState| {
-                crate::commands::send(crate::commands::ShellCommand::StopTurn);
-            })
+        return stop_button(t, s.selected_thread.clone())
             .chain_on_layout_tx(|s: &mut ShellState, rect, tx| {
                 if !composer_footer_uses_status_row(s) {
                     note_composer_footer_content_right(s, rect);
@@ -2726,11 +2752,7 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
             if !composer_has_sendable_content(s) {
                 return;
             }
-            let text = s.prompt.text.clone();
-            let attachments = s.attachments.clone();
-            s.prompt = rune::TextEdit::new("");
-            s.attachments.clear();
-            crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
+            send_draft(s, false);
         })
         .chain_on_layout_tx(|s: &mut ShellState, rect, tx| {
             if !composer_footer_uses_status_row(s) {
@@ -3274,11 +3296,14 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
             .on_submit(|s: &mut ShellState, _| crate::commands::canvas_chat::submit(s));
         return rune::auto_grow(field, min_lines, max_lines).grow(1.0);
     }
+    let suggestion = crate::predictions::visible(s);
     let field = text_input(&s.prompt, type_::body())
         .key("prompt")
         .label("Message composer")
+        .focusable(true)
+        .focus_on_press()
         .w_full()
-        .placeholder(placeholder, placeholder_color)
+        .placeholder(suggestion.unwrap_or(placeholder), placeholder_color)
         .on_edit(|s: &mut ShellState| &mut s.prompt)
         .on_input_change(|s: &mut ShellState, _tx: &mut rune::Tx| {
             crate::composer::sync_composer_menu_highlight(s);
@@ -3287,19 +3312,18 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
             crate::composer::handle_composer_input_key(s, ev)
         })
         .on_submit(|s: &mut ShellState, _tx| match composer_submit_intent(s) {
-            ComposerSubmitIntent::Send => {
-                let text = s.prompt.text.clone();
-                let attachments = s.attachments.clone();
-                s.prompt = rune::TextEdit::new("");
-                s.attachments.clear();
-                crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
-            }
+            ComposerSubmitIntent::Send => send_draft(s, false),
             ComposerSubmitIntent::Resume => {
                 crate::commands::send(crate::commands::ShellCommand::ResumeTurn);
             }
             ComposerSubmitIntent::None => {}
         });
-    rune::auto_grow(field, min_lines, max_lines).grow(1.0)
+    let editor = rune::auto_grow(field, min_lines, max_lines).grow(1.0);
+    if let Some(suggestion) = suggestion {
+        editor.max_w(measure_text_width(suggestion, type_::body()).ceil() + 1.)
+    } else {
+        editor
+    }
 }
 
 fn started_runtime_mode_chip(s: &ShellState, t: &Synara) -> El {
@@ -3413,7 +3437,7 @@ fn composer_attachments_row(s: &ShellState, t: &Synara, horizontal_padding: f32)
 fn pill_composer(s: &ShellState, t: &Synara) -> El {
     // upstream in-thread composer: ONE card contains both the input pill row and
     // the strip below (runtime mode accent left, model chip right).
-    let pill = row().key("composer-pill")
+    let mut pill = row().key("composer-pill")
         .w_full()
         .min_h(40.0)
         .pl(8.0)
@@ -3425,8 +3449,23 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         .radius(20.0)
         .border(1.0, t.border)
         .child(plus_button(t))
-        .child(input_editor(s, t, if s.working { "Ask for follow-up changes" } else { "Do anything in Synara" }, 1, 6))
-        .child(send_button(s, t));
+        .child(input_editor(s, t, if s.working { "Ask for follow-up changes" } else { "Do anything in Synara" }, 1, 6));
+    // The editor must keep its parent and focus across prediction changes.
+    if let Some(suggestion) = crate::predictions::visible(s) {
+        pill = pill.child(
+            el().key("prediction-tab")
+                .role("button")
+                .label(format!("Accept suggestion: {suggestion}"))
+                .px(5.).py(2.).radius(4.).fill(t.chip_fill)
+                .child(text("Tab").font(type_::body()).color(t.muted_foreground))
+                .on_press_tx(|s: &mut ShellState, tx| {
+                    if crate::predictions::insert(s) {
+                        tx.focus("prompt", false);
+                    }
+                }),
+        ).child(el().grow(1.0).on_press_tx(|_: &mut ShellState, tx| tx.focus("prompt", false)));
+    }
+    let pill = pill.child(send_button(s, t));
     let strip: El = if s.composer_footer_status_wrap {
         col().key("composer-strip")
             .w_full()

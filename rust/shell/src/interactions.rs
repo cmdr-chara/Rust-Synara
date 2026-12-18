@@ -53,6 +53,8 @@ impl Answer {
 
 #[derive(Default)]
 struct Draft {
+    #[cfg(target_os = "macos")]
+    approval_token: Option<String>,
     page: usize,
     answers: Vec<Answer>,
     sending: bool,
@@ -147,6 +149,8 @@ impl Interactions {
             draft.answers.resize_with(prompts.len(), Answer::default);
             draft.page = draft.page.min(prompts.len().saturating_sub(1));
             if draft.attempt != row["responseCommandId"] {
+                #[cfg(target_os = "macos")]
+                { draft.approval_token = None; }
                 draft.sending = false;
                 draft.attempt = row["responseCommandId"].clone();
             }
@@ -174,6 +178,36 @@ impl Interactions {
                 draft.sending = false;
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn island_card(&mut self) -> Option<Value> {
+        let key = self.request.as_ref().filter(|key| key.approval)?;
+        let draft = self.drafts.get_mut(key)?;
+        if draft.sending {
+            return None;
+        }
+        let token = draft.approval_token.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        let summary = self.payload["toolName"].as_str().unwrap_or("Pending approval");
+        let detail = ["detail", "toolParamsDisplay", "permissionProfile"].iter()
+            .filter_map(|key| self.payload.get(*key).filter(|v| !v.is_null()))
+            .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
+            .collect::<Vec<_>>().join("\n");
+        Some(json!({"requestId": token, "summary": crate::island::label(summary, 200),
+            "detail": crate::island::chat_text(&detail, 1200)}))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn island_response(&mut self, event: &Value) -> Option<Value> {
+        let key = self.request.as_ref()?;
+        let token = self.drafts.get(key)?.approval_token.as_ref()?;
+        let action = event["decision"].as_str()?;
+        if !key.approval || event["threadId"] != key.thread || event["requestId"] != *token
+            || !matches!(action, "accept" | "decline")
+        {
+            return None;
+        }
+        self.response(action)
     }
 
     fn response(&mut self, action: &str) -> Option<Value> {
@@ -224,7 +258,9 @@ pub(crate) fn extra_height(s: &ShellState) -> f32 {
     }
 }
 
-fn action(key: &Request, id: &'static str, label: &'static str, t: &Synara) -> El {
+type PanelState = fn(&mut ShellState) -> (bool, &mut Interactions);
+
+fn action(key: &Request, id: &'static str, label: &'static str, t: &Synara, get: PanelState) -> El {
     let request = key.clone();
     crate::motion::interactive_button(
         el().key(format!("question-{id}"))
@@ -241,14 +277,15 @@ fn action(key: &Request, id: &'static str, label: &'static str, t: &Synara) -> E
         t.button_secondary_hover,
     )
     .on_press(move |s: &mut ShellState| {
-        if s.interactions.request.as_ref() != Some(&request) || !s.interactions.visible(s) {
+        let (visible, state) = get(s);
+        if !visible || state.request.as_ref() != Some(&request) {
             return;
         }
         if id == "back" {
-            if let Some(draft) = s.interactions.drafts.get_mut(&request) {
+            if let Some(draft) = state.drafts.get_mut(&request) {
                 draft.page = draft.page.saturating_sub(1);
             }
-        } else if let Some(command) = s.interactions.response(id) {
+        } else if let Some(command) = state.response(id) {
             send(ShellCommand::RespondInteraction(command));
         }
     })
@@ -259,7 +296,14 @@ pub(crate) fn panel(s: &ShellState, t: &Synara) -> Option<El> {
     if !state.visible(s) {
         return None;
     }
+    panel_for(state, t, |s| {
+        (s.interactions.visible(s), &mut s.interactions)
+    })
+}
+
+pub(crate) fn panel_for(state: &Interactions, t: &Synara, get: PanelState) -> Option<El> {
     let key = state.request.as_ref()?;
+    let button = |id, label| action(key, id, label, t, get);
     let draft = state.drafts.get(key)?;
     let payload = &state.payload;
     let mut body = col()
@@ -311,12 +355,12 @@ pub(crate) fn panel(s: &ShellState, t: &Synara) -> Option<El> {
             );
         }
         if payload["sessionApprovalAvailable"] != false && payload["approvalScope"].is_null() {
-            body = body.child(action(key, "acceptForSession", "Allow for session", t));
+            body = body.child(button("acceptForSession", "Allow for session"));
         }
         buttons = buttons
-            .child(action(key, "cancel", "Cancel turn", t))
-            .child(action(key, "decline", "Decline", t))
-            .child(action(key, "accept", "Allow once", t));
+            .child(button("cancel", "Cancel turn"))
+            .child(button("decline", "Decline"))
+            .child(button("accept", "Allow once"));
     } else {
         let prompts = questions(payload);
         let index = draft.page;
@@ -384,7 +428,7 @@ pub(crate) fn panel(s: &ShellState, t: &Synara) -> Option<El> {
             body = body.child(
                 crate::motion::interactive_row(line.into(), t.button_secondary_hover).on_press(
                     move |s: &mut ShellState| {
-                        if let Some(draft) = s.interactions.drafts.get_mut(&request) {
+                        if let Some(draft) = get(s).1.drafts.get_mut(&request) {
                             if !draft.sending && draft.page == index {
                                 draft.answers[index].toggle(&choice, multi);
                             }
@@ -405,12 +449,12 @@ pub(crate) fn panel(s: &ShellState, t: &Synara) -> Option<El> {
                 .fill(t.chip_fill)
                 .color(t.foreground)
                 .on_edit(move |s: &mut ShellState| {
-                    &mut s.interactions.drafts.get_mut(&request).unwrap().answers[index].custom
+                    &mut get(s).1.drafts.get_mut(&request).unwrap().answers[index].custom
                 }),
         );
-        buttons = buttons.child(action(key, "cancel", "Cancel", t));
+        buttons = buttons.child(button("cancel", "Cancel"));
         if index > 0 {
-            buttons = buttons.child(action(key, "back", "Back", t));
+            buttons = buttons.child(button("back", "Back"));
         }
         let label = if index + 1 == prompts.len() {
             "Submit"
@@ -419,9 +463,9 @@ pub(crate) fn panel(s: &ShellState, t: &Synara) -> Option<El> {
         };
         return Some(
             panel
-                .child(buttons.child(
-                    action(key, "advance", label, t).disabled(answer.value(multi).is_none()),
-                ))
+                .child(
+                    buttons.child(button("advance", label).disabled(answer.value(multi).is_none())),
+                )
                 .into(),
         );
     }

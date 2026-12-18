@@ -126,6 +126,23 @@ do {
         withExtendedLifetime((monitor, commandListener, parentProcessMonitor)) {
             RunLoop.main.run()
         }
+    case .island:
+        guard #available(macOS 13.0, *) else {
+            throw AppSnapFailure(code: "unsupported_os", message: "The notch island needs macOS 13 or later.")
+        }
+        _ = NSApplication.shared.setActivationPolicy(.accessory)
+        let host = MainActor.assumeIsolated {
+            let controller = NotchIslandController(emitter: emitter)
+            controller.start()
+            let listener = NotchIslandCommandListener(emitter: emitter, controller: controller)
+            let parent = ParentProcessMonitor()
+            parent.start()
+            listener.start()
+            return (controller, listener, parent)
+        }
+        withExtendedLifetime(host) {
+            NSApplication.shared.run()
+        }
     case .listAudioInputs:
         emitter.emit(["type": "audio-inputs", "devices": listAudioInputDevices()])
     case let .audioLevel(sources, inputDeviceUID):

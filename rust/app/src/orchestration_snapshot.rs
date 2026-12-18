@@ -581,7 +581,7 @@ fn load_message_segments(
     by_message
 }
 
-fn load_thread_messages(
+pub(crate) fn load_thread_messages(
     conn: &Connection,
     thread_id: &str,
     link_turn_requests: bool,

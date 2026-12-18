@@ -73,7 +73,18 @@ pub(crate) fn apply_server_provider_settings(
     handle: &AppHandle<ShellState>,
 ) -> bool {
     let default_mode = if settings["defaultThreadEnvMode"] == "worktree" { "worktree" } else { "local" };
+    let git_model = crate::general::git_model(&settings["textGenerationModelSelection"]);
+    let attribution = settings["gitAttributionEnabled"].as_bool().unwrap_or(true);
+    let style = crate::general::Menu::WritingStyle.read_key(settings["sourceControlWritingStyle"].as_str());
+    let instructions = settings["sourceControlCustomInstructions"].as_str().unwrap_or_default().to_owned();
+    let title_limit = &settings["threadTitleMaxWords"];
+    let numeric_limit = title_limit.as_u64().map(|words| words.to_string());
+    let title_words = crate::general::Menu::TitleWords.read_key(title_limit.as_str().or(numeric_limit.as_deref()));
+    let sidechat_expiry = crate::general::SIDECHAT_EXPIRY.iter()
+        .position(|&value| settings["sidechatExpiry"] == value)
+        .unwrap_or_default();
     let disabled = disabled_providers_from_settings(settings);
+    let disabled_skills = crate::settings::skills::disabled_names(settings);
     let account_options = crate::derive_provider_account_options(settings, &disabled);
     let custom_models = custom_models_by_provider(settings);
     let codex_selected_account_id = crate::resolve_selected_codex_account_id(settings);
@@ -111,7 +122,18 @@ pub(crate) fn apply_server_provider_settings(
     let changed = crate::load_disabled_providers() != disabled;
     crate::save_disabled_providers(&disabled);
     handle.update(move |s, _tx| {
+        s.general.git_model = git_model;
+        crate::settings::skills::sync_disabled(s, disabled_skills);
+        s.settings_toggles.insert("models-attribution".into(), attribution);
+        s.general.writing_style = style;
+        if s.general.instructions_due.is_none() && !s.general.instructions.focused
+            && s.general.instructions.text != instructions
+        {
+            s.general.instructions = rune::TextEdit::new(instructions);
+        }
         s.general.default_mode = default_mode;
+        s.general.sidechat_expiry = sidechat_expiry;
+        s.general.title_words = title_words;
         s.disabled_providers = disabled;
         s.provider_account_options = account_options;
         s.custom_models_by_provider = custom_models;
@@ -1173,7 +1195,7 @@ pub(crate) fn provider_skills_discovery_enabled(
 
 const PROVIDER_SKILL_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn provider_skill_key(
+pub(crate) fn provider_skill_key(
     s: &ShellState,
     provider: &str,
     instance_id: &str,
@@ -1485,6 +1507,8 @@ pub fn start(handle: AppHandle<ShellState>) {
                     .unwrap_or_default()
                     .trim()
                     .to_string();
+                #[cfg(target_os = "macos")]
+                crate::quick_chat::sync(&handle, &keybindings);
                 handle.update(move |s, _tx| {
                     s.keybindings = keybindings;
                     s.default_keybindings = default_keybindings;
@@ -1628,7 +1652,12 @@ pub fn start(handle: AppHandle<ShellState>) {
                     .and_then(serde_json::Value::as_i64)
                     .unwrap_or(0);
                 handle.update(move |s, _tx| {
+                    #[cfg(target_os = "macos")]
+                    { s.island.online = true; }
+                    s.mates.online = true;
+                    s.rail_usage.online = true;
                     state::apply_snapshot(s, &snap);
+                    crate::commands::sync_thread_streams(s);
                 });
                 // upstream boots to the empty-thread home; no thread is auto-selected.
                 let _ = first_thread;
@@ -1716,9 +1745,10 @@ pub fn start(handle: AppHandle<ShellState>) {
                 });
             }
             if let Ok(test_msg) = std::env::var("SYNARA_TEST_SEND") {
+                let test_handle = handle.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(3));
-                    crate::commands::send(crate::commands::ShellCommand::SendMessage(test_msg, Vec::new()));
+                    test_handle.update(move |s, _| crate::commands::submit_message(s, test_msg, Vec::new(), false));
                 });
             }
             let (tx, rx) = channel::<()>();
@@ -1983,7 +2013,14 @@ pub fn start(handle: AppHandle<ShellState>) {
                     state::apply_snapshot(s, &snap);
                 });
             }
+            if let Ok(mut guard) = crate::commands::client_cell().lock() {
+                *guard = None;
+            }
             handle.update(|s, _tx| {
+                #[cfg(target_os = "macos")]
+                crate::island::disconnect(s);
+                crate::mates::disconnect(s);
+                s.rail_usage.disconnect();
                 s.status = "connection dropped — reconnecting…".into();
             });
             std::thread::sleep(Duration::from_secs(1));

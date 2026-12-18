@@ -30,15 +30,53 @@ use crate::acp_runner::{
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
 
-struct RunningTurn {
+#[derive(Clone)]
+struct TurnTarget {
     stdin: Arc<Mutex<std::process::ChildStdin>>,
     thread_ref: String,
     turn_ref: String,
+}
+
+struct RunningTurn {
+    target: Option<TurnTarget>,
     cancelled: Arc<AtomicBool>,
 }
 
 static RUNNING: LazyLock<Mutex<HashMap<String, RunningTurn>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// Stop can arrive while Codex is launching, before turn/start returns its id.
+// Keep the cancellation flag registered across that entire interval.
+struct TurnRegistration {
+    thread_id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl TurnRegistration {
+    fn reserve(thread_id: String) -> Result<Self, WsErr> {
+        let mut map = RUNNING.lock().map_err(|_| err("running map"))?;
+        if map.contains_key(&thread_id) {
+            return Err(err("Codex is already running a turn for this thread."));
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        map.insert(
+            thread_id.clone(),
+            RunningTurn {
+                target: None,
+                cancelled: cancelled.clone(),
+            },
+        );
+        Ok(Self { thread_id, cancelled })
+    }
+}
+
+impl Drop for TurnRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut map) = RUNNING.lock() {
+            map.remove(&self.thread_id);
+        }
+    }
+}
 
 /// A live Codex app-server parked after a clean turn. Keeping the process
 /// preserves authentication, thread state and MCP server startup cost; it is
@@ -655,7 +693,7 @@ pub fn drop_all_resources() {
 
 pub fn steer_turn(thread_id: &str, text: &str) -> bool {
     let (stdin, thread_ref, turn_ref) = match RUNNING.lock() {
-        Ok(m) => match m.get(thread_id) {
+        Ok(m) => match m.get(thread_id).and_then(|turn| turn.target.as_ref()) {
             Some(rt) if !rt.turn_ref.is_empty() => {
                 (rt.stdin.clone(), rt.thread_ref.clone(), rt.turn_ref.clone())
             }
@@ -686,19 +724,14 @@ pub fn steer_turn(thread_id: &str, text: &str) -> bool {
 /// Interrupt the live turn through the app-server's own `turn/interrupt`
 /// request; the process itself stays owned by the runner thread.
 pub fn cancel_turn(thread_id: &str) {
-    let (stdin, thread_ref, turn_ref, flag) = match RUNNING.lock() {
-        Ok(m) => match m.get(thread_id) {
-            Some(rt) => (
-                rt.stdin.clone(),
-                rt.thread_ref.clone(),
-                rt.turn_ref.clone(),
-                rt.cancelled.clone(),
-            ),
-            None => return,
-        },
-        Err(_) => return,
+    let target = RUNNING.lock().ok().and_then(|map| {
+        let turn = map.get(thread_id)?;
+        turn.cancelled.store(true, Ordering::SeqCst);
+        turn.target.clone()
+    });
+    let Some(TurnTarget { stdin, thread_ref, turn_ref }) = target else {
+        return;
     };
-    flag.store(true, Ordering::SeqCst);
     if turn_ref.is_empty() {
         return;
     }
@@ -742,7 +775,7 @@ fn codex_process_home_dir() -> String {
     String::new()
 }
 
-fn codex_process_command(
+pub(crate) fn codex_process_command(
     instance_id: Option<&str>,
     cwd: Option<&std::path::Path>,
 ) -> Result<Command, WsErr> {
@@ -3618,15 +3651,29 @@ pub fn supports_provider(provider: &str) -> bool {
 }
 
 pub fn start_turn(thread_id: String, message_id: String, text: String, cwd: String) {
+    let registration = match TurnRegistration::reserve(thread_id.clone()) {
+        Ok(registration) => registration,
+        Err(error) => {
+            eprintln!("codex_runner: could not start turn: {}", error.0);
+            return;
+        }
+    };
     let text = crate::bots::provider_prompt_text(&thread_id, &message_id, &text);
     std::thread::spawn(move || {
-        if let Err(e) = run_turn(&thread_id, &message_id, &text, &cwd) {
+        if let Err(e) = run_turn(&thread_id, &message_id, &text, &cwd, registration) {
             eprintln!("codex_runner: turn failed for {thread_id}: {}", e.0);
         }
     });
 }
 
-fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<(), WsErr> {
+fn run_turn(
+    thread_id: &str,
+    message_id: &str,
+    text: &str,
+    cwd: &str,
+    registration: TurnRegistration,
+) -> Result<(), WsErr> {
+    let cancelled = registration.cancelled.clone();
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
@@ -3762,7 +3809,6 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         &cwd,
         model_selection.get("instanceId").and_then(Value::as_str),
     );
-    let cancelled = Arc::new(AtomicBool::new(false));
     let approval_ctx = CodexApprovalCtx {
         thread_id: thread_id.to_string(),
         turn_id: turn_id.clone(),
@@ -3857,6 +3903,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let mut final_usage: Option<Value> = None;
     let mut usage_limit_error = false;
     let result = (|| -> Result<String, WsErr> {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok("cancelled".into());
+        }
         let provider_thread_id = if let Some(reused) = reused_thread.clone() {
             reused
         } else {
@@ -3979,6 +4028,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 "developer_instructions": codex_collaboration_instructions(plan_mode),
             },
         });
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok("cancelled".into());
+        }
         let turn_res = rpc.call("turn/start", turn_params)?;
         plan_source.started(&conn, thread_id);
         let provider_turn_id = turn_res
@@ -3987,17 +4039,19 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             .unwrap_or("")
             .to_string();
 
-        {
+        let stopped_during_start = {
             let mut map = RUNNING.lock().map_err(|_| err("running map"))?;
-            map.insert(
-                thread_id.to_string(),
-                RunningTurn {
-                    stdin: stdin.clone(),
-                    thread_ref: provider_thread_id.clone(),
-                    turn_ref: provider_turn_id.clone(),
-                    cancelled: cancelled.clone(),
-                },
-            );
+            let turn = map.get_mut(thread_id).ok_or_else(|| err("Missing Codex turn"))?;
+            turn.target = Some(TurnTarget {
+                stdin: stdin.clone(),
+                thread_ref: provider_thread_id.clone(),
+                turn_ref: provider_turn_id.clone(),
+            });
+            cancelled.load(Ordering::SeqCst)
+        };
+        if stopped_during_start {
+            cancel_turn(thread_id);
+            return Ok("cancelled".into());
         }
         let _active_assistant_guard =
             crate::acp_runner::register_active_assistant_tracker(thread_id, assistant_text.clone());
@@ -4103,7 +4157,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                crate::provider_usage::persist("codex", params);
+                crate::provider_usage::persist("codex", model_selection["instanceId"].as_str(), params);
                 if let Some(next) =
                     crate::usage_limit::codex_usage_limit_windows(&usage_windows, params, now_ms)
                 {
@@ -4364,9 +4418,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         Ok(terminal.to_string())
     })();
 
-    if let Ok(mut map) = RUNNING.lock() {
-        map.remove(thread_id);
-    }
+    drop(registration);
     let cancelled_flag = cancelled.load(Ordering::SeqCst);
     let parkable = matches!(result, Ok(ref reason) if reason == "completed")
         && !cancelled_flag
@@ -4549,6 +4601,19 @@ fn event_thread_id(v: &Value) -> Option<String> {
 mod tests {
     use rusqlite::params;
     use serde_json::{Value, json};
+
+    #[test]
+    fn interrupt_during_startup_belongs_only_to_the_reserved_turn() {
+        let id = super::uuid_v4();
+        let turn = super::TurnRegistration::reserve(id.clone()).unwrap();
+        assert!(super::TurnRegistration::reserve(id.clone()).is_err());
+        super::cancel_turn(&id);
+        assert!(turn.cancelled.load(super::Ordering::SeqCst));
+        drop(turn);
+        assert!(!super::has_running_turn(&id));
+        let next = super::TurnRegistration::reserve(id).unwrap();
+        assert!(!next.cancelled.load(super::Ordering::SeqCst));
+    }
 
     #[test]
     fn parses_plugin_list_response_metadata() {
@@ -5343,6 +5408,10 @@ exec python3 '{}' \"$@\"
                 env_mode TEXT,
                 worktree_path TEXT,
                 working_directory TEXT
+            );
+            CREATE TABLE message_text_segments (
+                thread_id TEXT, message_id TEXT, sequence INTEGER, started_at TEXT,
+                ended_at TEXT, text TEXT, PRIMARY KEY(thread_id, message_id, sequence)
             );
             CREATE TABLE projection_thread_messages (
                 message_id TEXT NOT NULL,

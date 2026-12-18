@@ -15,18 +15,49 @@ const MAX_BRIEF: usize = 8_000;
 const MAX_PER_TURN: i64 = 4;
 const MAX_DEPTH: i64 = 3;
 
+fn grants_alto(status: &Value) -> bool {
+    status["available"] == true && status["access"] == "granted" &&
+        status.get("validUntil").is_some_and(|until| until.is_null() ||
+            until.as_str().and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .is_some_and(|date| date > chrono::Utc::now()))
+}
+
 fn require_enabled() -> Result<(), WsErr> {
-    let flavor = crate::server_env::desktop_flavor();
-    if matches!(flavor, "beta" | "canary" | "development")
-        || std::env::var("SYNARA_SYNBOT").ok().as_deref() == Some("1")
+    if matches!(crate::server_env::desktop_flavor(), "canary" | "development")
     {
-        Ok(())
-    } else {
-        Err(WsErr(
-            "SynBot requires an active Synara Alto (Pro) subscription.".into(),
-            Some("subscription_required"),
-        ))
+        return Ok(());
     }
+    // Bind the short-lived grant to this signed-in session. A sign-out or
+    // account switch must invalidate even a subscription already in progress.
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+    static GRANT: std::sync::Mutex<Option<([u8; 32], Instant, Value)>> = std::sync::Mutex::new(None);
+    let session_key = || -> Result<[u8; 32], WsErr> {
+        let session = crate::account::read_session_file()
+            .ok_or_else(|| WsErr("Sign in to use Mates.".into(), Some("sign_in_required")))?;
+        Ok(Sha256::digest(session.to_string()).into())
+    };
+    let key = session_key()?;
+    let mut grant = GRANT.lock().map_err(|_| err("Unable to check Mates access."))?;
+    if grant.as_ref().is_some_and(|(owner, checked, status)| {
+        owner == &key && checked.elapsed() < Duration::from_secs(30) && grants_alto(status)
+    }) {
+        return Ok(());
+    }
+    *grant = None;
+    let status = crate::account::handle("account.billingStatus", &Value::Null)
+        .map_err(|_| WsErr("Unable to verify Mates access.".into(), Some("billing_unavailable")))?;
+    if key != session_key()? || status["available"] != true {
+        return Err(WsErr("Unable to verify Mates access.".into(), Some("billing_unavailable")));
+    }
+    if !grants_alto(&status) {
+        return Err(WsErr(
+            "Mates require an active Synara Alto (Pro) subscription.".into(),
+            Some("subscription_required"),
+        ));
+    }
+    *grant = Some((key, Instant::now(), status));
+    Ok(())
 }
 
 fn conn() -> Result<Connection, WsErr> {
@@ -118,20 +149,27 @@ fn work_active(conn: &Connection, project_id: &str) -> bool {
 
 fn bot_from_row(conn: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let project_id = strv(row, 0);
-    let thread_id: String = conn
+    // Read name, model and revision from the same configuration snapshot.
+    let (thread_id, paused, config_revision, coordinator_name, model) = conn
         .query_row(
-            "SELECT coordinator_thread_id FROM project_agent_configs WHERE project_id=?1",
+            "SELECT * FROM project_agent_configs WHERE project_id=?1",
             [&project_id],
-            |r| r.get(0),
+            |config| {
+                let paused = config.get::<_, String>("paused_at").is_ok_and(|s| !s.is_empty())
+                    || config.get::<_, bool>("enabled") == Ok(false);
+                let model = config.get::<_, String>("coordinator_model_selection_json").ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .unwrap_or_default();
+                Ok((
+                    config.get::<_, String>("coordinator_thread_id").unwrap_or_default(),
+                    paused,
+                    config.get::<_, i64>("revision").unwrap_or_default(),
+                    config.get::<_, String>("coordinator_name").ok(),
+                    model,
+                ))
+            },
         )
         .unwrap_or_default();
-    let paused: bool = conn
-        .query_row(
-            "SELECT COALESCE(paused_at,'')<>'' OR enabled=0 FROM project_agent_configs WHERE project_id=?1",
-            [&project_id],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(false);
     let (running, waiting) = thread_state(conn, &thread_id);
     let awaiting_start: i64 = conn.query_row(
         "SELECT COUNT(*) FROM bot_delegations WHERE to_project_id=?1 AND state='awaiting-start'",
@@ -146,26 +184,14 @@ fn bot_from_row(conn: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<
     } else {
         "idle"
     };
-    let model = conn
-        .query_row(
-            "SELECT coordinator_model_selection_json FROM project_agent_configs WHERE project_id=?1",
-            [&project_id],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or(Value::Null);
-    let config_revision: i64 = conn
-        .query_row(
-            "SELECT revision FROM project_agent_configs WHERE project_id=?1",
-            [&project_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let name = coordinator_name.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| {
+        conn.query_row("SELECT title FROM projection_projects WHERE project_id=?1",
+            [&project_id], |r| r.get::<_, String>(0)).unwrap_or_else(|_| project_id.clone())
+    });
     Ok(json!({
         "id": project_id,
         "kind": strv(row, 1),
-        "name": conn.query_row("SELECT title FROM projection_projects WHERE project_id=?1", [strv(row, 0)], |r| r.get::<_, String>(0)).unwrap_or_else(|_| strv(row, 0)),
+        "name": name,
         "role": strv(row, 2),
         "mascot": {"shape": strv(row, 3), "color": strv(row, 4)},
         "instructions": conn.query_row(
@@ -325,12 +351,22 @@ fn validate_model_binary(model: &Value) -> Result<(), WsErr> {
         other => other,
     };
     let settings = crate::server_settings::current();
-    let pcfg = &settings["providers"][provider];
-    if pcfg.is_object() && pcfg["enabled"].as_bool() == Some(false) {
+    let instance = crate::provider_instances::resolve_instance(
+        &settings, model["instanceId"].as_str(), Some(provider),
+    ).filter(|instance| instance.driver == provider)
+        .ok_or_else(|| err(format!("Unknown {display} account.")))?;
+    if !instance.enabled {
         return Err(err(format!("{display} is disabled in Settings > Providers.")));
     }
-    let fallback_binary = if provider == "claudeAgent" { "claude" } else { provider };
-    let binary = pcfg["binaryPath"].as_str().unwrap_or(fallback_binary).to_string();
+    let fallback_binary = match provider {
+        "claudeAgent" => "claude",
+        "cursor" => "cursor-agent",
+        "commandcode" if cfg!(windows) => "cmdc",
+        "commandcode" => "cmd",
+        _ => provider,
+    };
+    let binary = crate::acp_runner::provider_instance_binary_path(provider, Some(&instance.instance_id))
+        .unwrap_or_else(|| fallback_binary.to_string());
     let on_path = crate::process_command::executable_on_path(&binary);
     if !on_path {
         return Err(err(format!("{display} is not installed or not on PATH.")));
@@ -848,6 +884,9 @@ fn create_bot_record(payload: &Value, kind: &str) -> Result<Value, WsErr> {
 }
 
 fn ensure_main(payload: &Value) -> Result<Value, WsErr> {
+    // Multiple windows can receive the first empty snapshot together.
+    static CREATE_MAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CREATE_MAIN.lock().map_err(|_| err("Mate setup failed."))?;
     let conn = conn()?;
     if let Ok(row) = conn.query_row(
         &format!("SELECT {BOT_COLUMNS} FROM bot_profiles WHERE kind='main' LIMIT 1"),
@@ -858,7 +897,7 @@ fn ensure_main(payload: &Value) -> Result<Value, WsErr> {
     }
     drop(conn);
     let mut input = json!({
-        "name": "SynBot",
+        "name": "SynMate",
         "role": "Routes work to the right bot",
         "mascot": {"shape":"synara","color":"#1a80fa"},
         "instructions": "",
@@ -927,6 +966,15 @@ fn update_bot(payload: &Value) -> Result<Value, WsErr> {
     validate_mascot(&mascot)?;
     validate_pinned_skills(&skills)?;
     validate_scope_project_ids(&conn, &scope)?;
+    if let Some(model) = payload.get("modelSelection") {
+        validate_model_binary(model)?;
+    }
+    if name.trim().is_empty() || name.chars().count() > 80 || role.chars().count() > 120
+        || instructions.as_ref().is_some_and(|value| value.chars().count() > 16_000)
+        || !matches!(autonomy, "auto" | "ask")
+    {
+        return Err(err("Invalid mate profile."));
+    }
     let engine_changed = payload
         .get("name")
         .and_then(Value::as_str)
@@ -1804,7 +1852,12 @@ fn stop_all(payload: &Value) -> Result<Value, WsErr> {
     Ok(json!({"interruptedThreadIds":interrupted,"cancelledTaskIds":cancelled_tasks,"cancelledDelegationIds":cancelled_delegations}))
 }
 
-pub(crate) fn snapshot() -> Result<Value, WsErr> {
+pub(crate) fn checked_snapshot() -> Result<Value, WsErr> {
+    require_enabled()?;
+    snapshot()
+}
+
+fn snapshot() -> Result<Value, WsErr> {
     let conn = conn()?;
     let bots = list_bots()?;
     let delegations = list_delegations(None)?;
@@ -3992,6 +4045,11 @@ fn remove_bot(payload: &Value) -> Result<Value, WsErr> {
     let Some((name, project_title)) = load_removal_target(&conn, id)? else {
         return Ok(json!({"removed":false,"id":id}));
     };
+    if let Some(revision) = payload.get("expectedRevision").and_then(Value::as_i64) {
+        if load_bot(&conn, id)?["revision"] != revision {
+            return Err(WsErr("The mate changed. Reload and retry.".into(), Some("conflict")));
+        }
+    }
     let mut interrupted = Vec::new();
     settle_removed_bot_delegations(&conn, id, &name, &mut interrupted)?;
     if let Some(title) = project_title {
@@ -4092,7 +4150,9 @@ pub(crate) fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         "bots.update" => update_bot(payload),
         "bots.remove" => remove_bot(payload),
         "bots.updateSettings" => {
-            let conn = conn()?;
+            let mut db = conn()?;
+            let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|error| err(error.to_string()))?;
             let mut current = settings(&conn);
             for key in ["recapMode","controlWithoutAsking","mergeProofEnabled","maxParallelTasks"] {
                 if let Some(value) = payload.get(key) {
@@ -4105,6 +4165,7 @@ pub(crate) fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 }
             }
             save_settings(&conn, &current)?;
+            conn.commit().map_err(|error| err(error.to_string()))?;
             let mut public = current.clone();
             public.as_object_mut().map(|o| o.remove("proposalCards"));
             Ok(public)
@@ -4558,6 +4619,22 @@ mod tests {
         assert!(scope_path_matches("src/allowed/file.ts", "src/allowed"));
         assert!(scope_path_matches("src/allowed/file.ts", "src/*/file.ts"));
         assert!(!scope_path_matches("src/other/file.ts", "src/allowed"));
+    }
+
+    #[test]
+    fn mates_requires_an_available_valid_grant() {
+        let mut status = json!({"available":true, "access":"granted", "validUntil":null});
+        assert!(super::grants_alto(&status));
+        for until in ["invalid", "2020-01-01T00:00:00Z"] {
+            status["validUntil"] = json!(until);
+            assert!(!super::grants_alto(&status));
+        }
+        status["validUntil"] = Value::Null;
+        status["available"] = json!(false);
+        assert!(!super::grants_alto(&status));
+        status["available"] = json!(true);
+        status["access"] = json!("none");
+        assert!(!super::grants_alto(&status));
     }
 
     #[test]

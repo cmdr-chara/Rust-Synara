@@ -582,7 +582,29 @@ fn append_assistant_streaming_delta(
     segment_sequence: Option<i64>,
     created_at: &str,
 ) -> Result<(), WsErr> {
-    conn.execute(
+    let tx = conn.unchecked_transaction().map_err(|e| err(e.to_string()))?;
+    // Native runners materialize the message body directly. Keep its timeline
+    // segments in the same transaction so snapshots and replay agree.
+    if let Some(sequence) = segment_sequence {
+        tx.execute(
+            "INSERT INTO message_text_segments
+             (thread_id, message_id, sequence, started_at, ended_at, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(thread_id, message_id, sequence) DO UPDATE SET
+             text = message_text_segments.text || excluded.text, ended_at = excluded.ended_at",
+            params![thread_id, message_id, sequence, segment_started_at.unwrap_or(created_at), created_at, delta],
+        )
+    } else {
+        tx.execute(
+            "UPDATE message_text_segments SET text = text || ?3, ended_at = ?4
+             WHERE thread_id = ?1 AND message_id = ?2 AND sequence = (
+               SELECT MAX(sequence) FROM message_text_segments WHERE thread_id = ?1 AND message_id = ?2
+             )",
+            params![thread_id, message_id, delta, created_at],
+        )
+    }
+    .map_err(|e| err(format!("assistant segment: {e}")))?;
+    tx.execute(
         "INSERT INTO projection_thread_messages \
          (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
           attachments_json, source, starts_new_turn) \
@@ -611,7 +633,8 @@ fn append_assistant_streaming_delta(
     if let Some(sequence) = segment_sequence {
         payload["segmentSequence"] = json!(sequence);
     }
-    append_event(conn, thread_id, "thread.message-sent", created_at, payload)?;
+    append_event(&tx, thread_id, "thread.message-sent", created_at, payload)?;
+    tx.commit().map_err(|e| err(e.to_string()))?;
     Ok(())
 }
 
@@ -1523,6 +1546,8 @@ pub(crate) fn apply_assistant_delivery_mode_for_steer(
     let attachments_dir = crate::provider_attachments::attachments_dir();
     let buffered = mode == "buffered";
     for tracker in trackers {
+        // A steer inserts a user row within the same assistant turn.
+        tracker.flush_as_row_boundary_with_conn(conn);
         tracker.switch_delivery_mode_with_conn(conn, &attachments_dir, buffered)?;
     }
     Ok(())
@@ -4780,28 +4805,51 @@ fn discover_acp_config_models_for_instance(
 }
 
 fn spawn_devin_cloud_acp() -> Result<(Child, Rpc), WsErr> {
-    let mut launch = acp_launch_profile("devinCloud", "full-access", None)
-        .ok_or_else(|| err("Devin Cloud does not support ACP stdio"))?;
-    apply_provider_instance_binary_path(&mut launch, "devinCloud", None);
-    ensure_devin_cloud_cli_ready("devinCloud", &launch, None)?;
-    let mut command = provider_process_command_for_provider_instance(
-        "devinCloud",
-        &launch.process_binary,
-        None,
-        None,
-    )?;
+    let mut child = spawn_session_reader("devinCloud", None, None)?;
+    match initialize_session_reader(&mut child, false) {
+        Ok(rpc) => Ok((child, rpc)),
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error)
+        }
+    }
+}
 
+fn spawn_session_reader(
+    provider: &str,
+    instance_id: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> Result<Child, WsErr> {
+    let mode = if matches!(provider, "cursor" | "droid") { "approval-required" } else { "full-access" };
+    let mut launch = acp_launch_profile(provider, mode, None)
+        .ok_or_else(|| err(format!("{provider} does not support ACP stdio")))?;
+    apply_provider_instance_binary_path(&mut launch, provider, instance_id);
+    ensure_devin_cloud_cli_ready(provider, &launch, instance_id)?;
+    let mut command = provider_process_command_for_provider_instance(
+        provider,
+        &launch.process_binary,
+        instance_id,
+        cwd,
+    )?;
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    command.envs(launch.env.iter().copied());
     command
         .args(&launch.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = command.spawn().map_err(|e| {
+    command.spawn().map_err(|e| {
         err(format!(
-            "could not launch `{}` for Devin Cloud ACP: {e}",
+            "could not launch `{}` for {provider} ACP: {e}",
             launch.process_binary
         ))
-    })?;
+    })
+}
+
+fn initialize_session_reader(child: &mut Child, isolated: bool) -> Result<Rpc, WsErr> {
     let child_stdin = child.stdin.take().ok_or_else(|| err("acp stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| err("acp stdout"))?;
     let stdin = Arc::new(Mutex::new(child_stdin));
@@ -4812,20 +4860,69 @@ fn spawn_devin_cloud_acp() -> Result<(Child, Rpc), WsErr> {
         pending: Vec::new(),
         approval_ctx: None,
     };
-    if let Err(error) = rpc.call(
-        "initialize",
-        json!({
-            "protocolVersion": 1,
-            "clientCapabilities": {"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},
-            "clientInfo": {"name":"synara","version":"1.0.0"},
-        }),
-    ) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
+    let params = json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},
+        "clientInfo": {"name":"synara","version":"1.0.0"},
+    });
+    if isolated {
+        text_generation::call(&mut rpc, "initialize", params)?;
+    } else {
+        rpc.call("initialize", params)?;
     }
-    Ok((child, rpc))
+    Ok(rpc)
 }
+
+pub(crate) fn validate_cursor_import(cwd: &str, session_id: &str, instance_id: &str) -> Result<(), WsErr> {
+    let dir = std::path::Path::new(cwd);
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err(err("Choose an existing workspace for Cursor."));
+    }
+    let child = spawn_session_reader("cursor", Some(instance_id), Some(dir))?;
+    let params = json!({"sessionId":session_id,"cwd":cwd,"mcpServers":[]});
+    with_session_reader(child, std::time::Duration::from_secs(20), None, move |mut rpc| {
+        text_generation::call(&mut rpc, "session/load", params).map(|_| ())
+    })
+}
+
+fn with_session_reader<T: Send + 'static>(
+    mut child: Child,
+    timeout: std::time::Duration,
+    cancel: Option<crate::process_command::CliCancellationToken>,
+    operation: impl FnOnce(Rpc) -> Result<T, WsErr> + Send + 'static,
+) -> Result<T, WsErr> {
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Keep the child owned and unreaped until the supervisor has stopped
+    // signalling its PID. A timeout must also interrupt the initialize call.
+    let worker = std::thread::spawn(move || {
+        let result = initialize_session_reader(&mut child, true).and_then(operation);
+        let _ = tx.send(result);
+        child
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let result = loop {
+        if cancel.as_ref().is_some_and(|token| token.load(Ordering::Acquire)) {
+            break Err(err("ACP session cancelled."));
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break Err(err("ACP session timed out."));
+        }
+        match rx.recv_timeout(remaining.min(std::time::Duration::from_millis(50))) {
+            Ok(result) => break result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break Err(err("ACP session was interrupted.")),
+        }
+    };
+    crate::process_command::terminate_process_tree_id(pid);
+    let mut child = worker.join().map_err(|_| err("ACP worker stopped unexpectedly."))?;
+    child.wait().map_err(|e| err(format!("Waiting for ACP: {e}")))?;
+    result
+}
+
+mod text_generation;
+pub(crate) use text_generation::generate_text;
 
 /// List recent Devin Cloud sessions through the authenticated cloud ACP
 /// transport. This is metadata-only and does not start cloud compute.
@@ -5492,13 +5589,20 @@ fn apply_droid_interaction_mode(
 }
 
 fn apply_cursor_session_configuration(rpc: &mut Rpc, session_id: &str, model_selection: &Value) {
+    for params in cursor_session_configuration(session_id, model_selection) {
+        let _ = rpc.call("session/set_config_option", params);
+    }
+}
+
+fn cursor_session_configuration(session_id: &str, model_selection: &Value) -> Vec<Value> {
+    let mut updates = Vec::new();
     let Some(raw_model) = model_selection
         .get("model")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
     else {
-        return;
+        return Vec::new();
     };
     let base_model = raw_model.split('[').next().unwrap_or(raw_model).trim();
     let acp_model = if base_model.is_empty() || base_model == "auto" {
@@ -5506,10 +5610,7 @@ fn apply_cursor_session_configuration(rpc: &mut Rpc, session_id: &str, model_sel
     } else {
         base_model
     };
-    let _ = rpc.call(
-        "session/set_config_option",
-        json!({"sessionId": session_id, "configId": "model", "value": acp_model}),
-    );
+    updates.push(json!({"sessionId": session_id, "configId": "model", "value": acp_model}));
     if let Some(effort) = model_selection
         .pointer("/options/reasoningEffort")
         .and_then(Value::as_str)
@@ -5526,20 +5627,14 @@ fn apply_cursor_session_configuration(rpc: &mut Rpc, session_id: &str, model_sel
         } else {
             effort
         };
-        let _ = rpc.call(
-            "session/set_config_option",
-            json!({"sessionId": session_id, "configId": key, "value": value}),
-        );
+        updates.push(json!({"sessionId": session_id, "configId": key, "value": value}));
     }
     for (option_key, config_id) in [("thinking", "thinking"), ("fastMode", "fast")] {
         if let Some(value) = model_selection
             .pointer(&format!("/options/{option_key}"))
             .and_then(Value::as_bool)
         {
-            let _ = rpc.call(
-                "session/set_config_option",
-                json!({"sessionId": session_id, "configId": config_id, "type": "boolean", "value": value}),
-            );
+            updates.push(json!({"sessionId": session_id, "configId": config_id, "type": "boolean", "value": value}));
         }
     }
     if let Some(context) = model_selection
@@ -5548,11 +5643,9 @@ fn apply_cursor_session_configuration(rpc: &mut Rpc, session_id: &str, model_sel
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        let _ = rpc.call(
-            "session/set_config_option",
-            json!({"sessionId": session_id, "configId": "context", "value": context}),
-        );
+        updates.push(json!({"sessionId": session_id, "configId": "context", "value": context}));
     }
+    updates
 }
 
 fn apply_antigravity_session_configuration(
@@ -10739,6 +10832,10 @@ mod tests {
                 env_mode TEXT,
                 worktree_path TEXT,
                 working_directory TEXT
+            );
+            CREATE TABLE message_text_segments (
+                thread_id TEXT, message_id TEXT, sequence INTEGER, started_at TEXT,
+                ended_at TEXT, text TEXT, PRIMARY KEY(thread_id, message_id, sequence)
             );
             CREATE TABLE projection_thread_messages (
                 message_id TEXT NOT NULL,

@@ -6,6 +6,9 @@ use crate::palette::open_sidebar_palette;
 use crate::plugin_library::plugin_library_preferred_provider;
 use crate::settings::open_settings_surface;
 
+pub(crate) mod order;
+pub(crate) mod usage;
+
 // upstream sidebar thread card: star + bold title, then a muted subtitle line
 // (message preview and project name); compact 2-row card, radius 8.
 pub(super) fn thread_sidebar_visible(t: &state::ThreadRow) -> bool {
@@ -62,15 +65,16 @@ fn terminal_activity_color(agent_state: Option<&str>) -> Color {
     }
 }
 
-fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize, density: usize, terminal_entry: bool, terminal_activity: (bool, Option<String>, Option<String>)) -> El {
+fn thread_card(s: &ShellState, t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize, density: usize, terminal_entry: bool, terminal_activity: (bool, Option<String>, Option<String>)) -> El {
     // upstream renderThreadRow: a 28px row — provider avatar (size-3) in the
     // leading glyph gutter, truncate-fade title, then the trailing cluster:
     // status slot (w-[15px]) with a 7px accent dot for a completed unread
     // turn and a spinner-ish dot while running.
     let density_scale = crate::type_scale::ui_density_scale(density);
     let running = matches!(t.turn_status.as_str(), "running" | "in-progress" | "inProgress" | "streaming" | "started");
-    let unread_done = t.turn_status == "completed" && !selected;
+    let unread_done = crate::thread_actions::unread(s, t) && !selected;
     let tid2 = tid.clone();
+    let menu_id = tid.clone();
     motion::interactive_row(
         row().key(format!("thread-{}", t.id))
             .role("button")
@@ -152,84 +156,144 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
                                         .color(crate::theme::c("#0ea5e9")),
                                 ),
                         )
+                    } else if t.snoozed_until.is_some() {
+                        rune::icon(&crate::central_icons::CI_CLOCK, 12.).color(k.c.text_muted).into()
                     } else if unread_done {
-                        el().key(format!("tdot-{}", t.id))
+                        el().key(format!("tdot-{}", t.id)).role("image").label(format!("Unread {}",t.title))
                             .size(7.0, 7.0)
                             .radius(3.5)
                             .fill(crate::theme::c("#f2612d"))
                             .into()
                     } else {
-                        el().key(format!("tnone-{}", t.id)).w(0.0).into()
+                        el().key(format!("thread-actions-{}", t.id))
+                            .role("button").label(format!("Actions for {}", t.title))
+                            .size(15., 20.).center().radius(4.).hover_fill(k.c.layer_02)
+                            .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_DOTS, 12.).color(k.c.text_muted))
+                            .on_press_tx(move |s: &mut ShellState, tx| {
+                                let (x, y) = tx.press_point().map_or((180., 100.), |p| (p.window_x, p.window_y));
+                                s.thread_menu = Some((menu_id.clone(), x, y));
+                                s.thread_menu_delete_confirm = None;
+                                s.project_menu = None;
+                            }).into()
                     },
                 ),
             ),
         k.c.layer_02,
     )
-    .on_press(move |_s: &mut ShellState| {
-        crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
+    .on_press_tx(move |s: &mut ShellState, tx| {
+        crate::commands::open_thread(s, tid.clone(), tx);
     })
     .pointer_buttons([rune::PointerButton::Secondary])
     .on_secondary_press(move |s: &mut ShellState, press, _tx| {
         s.thread_menu = Some((tid2.clone(), press.x, press.y));
+        s.thread_menu_delete_confirm = None;
         s.project_menu = None;
     })
     .into()
 }
 
-fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
-    // upstream rail spaces panel: every project grouped under its space (level 1),
-    // drilling into a project lists its threads (level 2). all projects live in
-    // the void space until spaces land in the backend model.
-    let mut list = col().key("sidebar-spaces-list").gap(1.0).px(8.0).py(4.0);
-    list = list.child(
-        row().key("spaces-void-header")
-            .w_full()
-            .px(8.0)
-            .py(5.0)
-            .gap(6.0)
-            .items_center()
-            .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 11.0).color(k.c.text_muted))
-            .child(
-                text("Void".to_string()).font(type_::body()).color(k.c.text_base),
-            ),
-    );
-    for p in &s.projects {
-        let pid = p.id.clone();
-        let pname = p.name.clone();
-        let mut sub = col().key(format!("space-proj-{}", p.id)).gap(1.0);
-        sub = sub.child(
-            row().key(format!("space-proj-row-{}", p.id))
-                .w_full()
-                .px(8.0)
-                .py(4.0)
-                .gap(6.0)
-                .items_center()
-                .child(
-                    el().key(format!("space-proj-ind-{}", p.id)).w(12.0).child(
-                        text("›".to_string()).font(type_::body()).color(k.c.text_faint),
-                    ),
-                )
-                .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 11.0).color(k.c.text_faint))
-                .child(
-                    text(pname).font(type_::body()).color(k.c.text_muted),
-                ),
-        );
-        // drill-in: threads straight under the project row
-        for t in s.threads.iter().filter(|t| t.project_id == p.id && thread_sidebar_visible(t)) {
-            let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
-            let tid = t.id.clone();
-            let proj = p.name.clone();
-            sub = sub.child(
-                el().key(format!("space-thread-pad-{tid}"))
-                    .pl(14.0)
-                    .child(thread_card(t, proj, selected, tid.clone(), k, 10, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", {
-            let activity = thread_terminal_activity(s, &t.id);
-            (activity.0, activity.1, thread_terminal_cli_kind(s, &t.id).map(str::to_string))
-        })),
-            );
-            let _ = pid.clone();
+fn open_project_draft(s: &mut ShellState, id: String) {
+    crate::open_new_chat_landing(s);
+    let key = s.active_space_id.clone().unwrap_or_default();
+    s.space_threads.remove(&key);
+    s.space_projects.insert(key, id.clone());
+    s.draft_project_id = Some(id);
+    crate::preferences::save_navigation(s);
+}
+
+fn select_space(s: &mut ShellState, space: Option<String>, tx: &mut rune::Tx) {
+    s.sidebar_mode = "home".into();
+    s.more_menu_open = false;
+    s.sidebar_hidden = false;
+    s.sidebar_surface_menu_open = false;
+    if s.active_space_id == space {
+        return;
+    }
+    let key = space.clone().unwrap_or_default();
+    s.active_space_id = space;
+    s.sidebar_search_input = TextEdit::default();
+    let project_in_space = |id: &str| s.projects.iter()
+        .any(|p| p.id == id && p.kind == "project" && s.project_in_space(p));
+    let project = s.space_projects.get(&key).filter(|id| project_in_space(id)).cloned();
+    let available = s.threads.iter().filter(|t| {
+        thread_sidebar_visible(t) && t.snoozed_until.is_none() && project_in_space(&t.project_id)
+    });
+    let remembered = available.clone().find(|t| Some(&t.id) == s.space_threads.get(&key));
+    let target = remembered.or_else(|| {
+        if project.is_some() { None } else { available.max_by_key(|t| &t.updated_at) }
+    }).map(|t| t.id.clone());
+    crate::open_new_chat_landing(s);
+    s.draft_project_id = project;
+    if let Some(id) = target {
+        crate::commands::open_thread(s, id, tx);
+    }
+    crate::preferences::save_navigation(s);
+}
+
+pub(super) fn space_command(s: &mut ShellState, command: &str, tx: &mut rune::Tx) -> bool {
+    if matches!(s.surface.as_str(), "settings" | "hubs") {
+        return false;
+    }
+    let count = s.spaces.len() + 1;
+    let current = s.spaces.iter().position(|(id, _)| Some(id) == s.active_space_id.as_ref())
+        .map_or(0, |i| i + 1);
+    let target = match command {
+        "space.previous" => (current + count - 1) % count,
+        "space.next" => (current + 1) % count,
+        _ => {
+            let Some(n) = command.strip_prefix("space.jump.").and_then(|n| n.parse::<usize>().ok())
+                .filter(|n| (1..=count.min(9)).contains(n)) else { return false };
+            n - 1
         }
-        list = list.child(sub);
+    };
+    let space = target.checked_sub(1).map(|i| s.spaces[i].0.clone());
+    select_space(s, space, tx);
+    true
+}
+
+fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
+    let mut list = col().key("sidebar-spaces-list").gap(1.0).px(8.0).py(4.0)
+        .grow(1.0).min_h(0.).scroll(rune::ScrollSpec::default());
+    let spaces = std::iter::once((None, "Void"))
+        .chain(s.spaces.iter().map(|(id, name)| (Some(id), name.as_str())));
+    for (space, name) in spaces {
+        let target = space.cloned();
+        let key = space.map_or("void", String::as_str);
+        list = list.child(
+            row().key(format!("spaces-{key}-header"))
+                .role("button")
+                .label(format!("Switch to {name}"))
+                .w_full().px(8.).h(28.).gap(6.).radius(8.).items_center()
+                .fill(if s.active_space_id == target { k.c.layer_02 } else { Color::TRANSPARENT })
+                .hover_fill(k.c.layer_01)
+                .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 11.).color(k.c.text_muted))
+                .child(text(name.to_owned()).font(type_::body()).color(k.c.text_base).truncate())
+                .on_press_tx(move |s: &mut ShellState, tx| select_space(s, target.clone(), tx)),
+        );
+        for project in s.projects.iter().filter(|p| p.kind == "project" && p.space_id.as_ref() == space) {
+            let pid = project.id.clone();
+            let target = space.cloned();
+            list = list.child(
+                row().key(format!("space-proj-row-{pid}")).role("button")
+                    .label(project.name.clone()).w_full().pl(24.).h(28.).items_center()
+                    .child(text(project.name.clone()).font(type_::body()).color(k.c.text_muted).truncate())
+                    .on_press(move |s: &mut ShellState| {
+                        s.active_space_id = target.clone();
+                        s.sidebar_mode = "home".into();
+                        s.sidebar_search_input = TextEdit::default();
+                        open_project_draft(s, pid.clone());
+                        s.collapsed_projects.retain(|id| id != &pid);
+                    }),
+            );
+            for thread in s.threads.iter().filter(|t| t.project_id == project.id && thread_sidebar_visible(t)) {
+                let activity = thread_terminal_activity(s, &thread.id);
+                let terminal = s.terminal_workspace_for(&thread.id).entry_point == "terminal";
+                list = list.child(el().key(format!("space-thread-pad-{}", thread.id)).pl(28.)
+                    .child(thread_card(s, thread, project.name.clone(), s.selected_thread.as_ref() == Some(&thread.id),
+                        thread.id.clone(), k, 10, s.appearance_density, terminal,
+                        (activity.0, activity.1, thread_terminal_cli_kind(s, &thread.id).map(str::to_string)))));
+            }
+        }
     }
     let mut panel = col().key("sidebar")
         .w_full()
@@ -267,6 +331,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
         return spaces_sidebar(s, k);
     }
     let mut list = col().key("sidebar-list")
+        .on_hover_change(order::hover)
         .grow(1.0)
         .min_h(0.0)
         .scroll(rune::ScrollSpec::default())
@@ -277,25 +342,9 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
     // upstream: "Projects" caption row with sort+add icons, then project rows or
     // the centered muted empty line; then the collapsible "Chats ›" section with
     // a flat thread list.
-    let mut sidebar_projects: Vec<_> = s.projects.iter().filter(|p| p.kind == "project").collect();
-    if s.projects_sort_alpha {
-        sidebar_projects.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-    } else {
-        let latest_thread_update = |project_id: &str| {
-            s.threads
-                .iter()
-                .filter(|t| t.project_id == project_id && thread_sidebar_visible(t))
-                .map(|t| t.updated_at.as_str())
-                .max()
-                .unwrap_or("")
-                .to_string()
-        };
-        sidebar_projects.sort_by(|a, b| {
-            latest_thread_update(&b.id)
-                .cmp(&latest_thread_update(&a.id))
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-        });
-    }
+    let threads = order::threads(s);
+    let sidebar_projects = order::projects(s, &threads);
+    let sorting = s.general.menu == Some(crate::general::Menu::SidebarOrder);
     let all_collapsed = !sidebar_projects.is_empty()
         && sidebar_projects.iter().all(|p| s.collapsed_projects.contains(&p.id));
     let all_proj_ids: Vec<String> = sidebar_projects.iter().map(|p| p.id.clone()).collect();
@@ -339,14 +388,14 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                     .px(4.0)
                     .py(3.0)
                     .radius(5.0)
-                    .fill(if s.projects_sort_alpha { k.c.layer_02 } else { Color::TRANSPARENT })
+                    .fill(if sorting { k.c.layer_02 } else { Color::TRANSPARENT })
                     .hover_fill(k.c.layer_02)
                     .child(
                         rune::icon(&rune_theme_opencode::icons::OUTLINE_SLIDERS, 11.0)
-                            .color(if s.projects_sort_alpha { k.c.text_base } else { k.c.text_faint }),
+                            .color(if sorting { k.c.text_base } else { k.c.text_faint }),
                     )
                     .on_press(|s: &mut ShellState| {
-                        s.projects_sort_alpha = !s.projects_sort_alpha;
+                        s.general.menu = Some(crate::general::Menu::SidebarOrder);
                     }),
             )
             .child(
@@ -387,6 +436,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
             let pid_cr = p.id.clone();
             let pid_term = p.id.clone();
             let pid_new = p.id.clone();
+            let drop_target = p.id.clone();
             let is_collapsed = s.collapsed_projects.contains(&p.id);
             let pin_key = format!("project:{}", p.id);
             let is_pinned_rail = s.rail_pins.contains(&pin_key);
@@ -408,6 +458,14 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                     })
                     .child(
                         row().key(format!("proj-toggle-{}", p.id))
+                            .on_drag_payload({
+                                let source = p.id.clone();
+                                move |s: &ShellState| (s.general.project_order == "manual")
+                                    .then(|| rune::DragPayload::new(order::DragProject(source.clone())))
+                            })
+                            .on_payload_drop_as(move |s: &mut ShellState, from: &order::DragProject, _, _| {
+                                order::move_project(s, &from.0, &drop_target)
+                            })
                             .role("button")
                             .label(format!("Toggle {}", p.name))
                             .grow(1.0)
@@ -450,6 +508,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                                 } else {
                                     s.rail_pins.push(pk);
                                 }
+                                crate::preferences::save_navigation(s);
                             }),
                     )
                     .child(
@@ -503,8 +562,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                                     .color(k.c.text_faint),
                             )
                             .on_press(move |s: &mut ShellState| {
-                                crate::open_new_chat_landing(s);
-                                s.draft_project_id = Some(pid_new.clone());
+                                open_project_draft(s, pid_new.clone());
                             }),
                     ),
             );
@@ -514,9 +572,8 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                 continue;
             }
             let q = s.sidebar_search_input.text.trim().to_ascii_lowercase();
-            for t in s.threads.iter().filter(|t| {
+            for t in threads.iter().copied().filter(|t| {
                 t.project_id == p.id
-                    && thread_sidebar_visible(t)
                     && !t.pinned
                     && (q.is_empty()
                         || t.title.to_ascii_lowercase().contains(&q)
@@ -528,7 +585,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                     row().key(format!("pnest-{}", t.id))
                         .w_full()
                         .pl(18.0)
-                        .child(thread_card(t, p.name.clone(), selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", {
+                        .child(thread_card(s, t, p.name.clone(), selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", {
             let activity = thread_terminal_activity(s, &t.id);
             (activity.0, activity.1, thread_terminal_cli_kind(s, &t.id).map(str::to_string))
         })),
@@ -538,9 +595,9 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
     }
     // upstream: pinned threads surface in their own "Pinned" section above Chats.
     let q_pin = s.sidebar_search_input.text.trim().to_ascii_lowercase();
-    let pinned: Vec<&state::ThreadRow> = s.threads.iter().filter(|t| {
+    let pinned: Vec<&state::ThreadRow> = threads.iter().copied().filter(|t| {
         t.pinned
-            && thread_sidebar_visible(t)
+            && s.thread_in_space(t)
             && (q_pin.is_empty()
                 || t.title.to_ascii_lowercase().contains(&q_pin)
                 || t.preview.to_ascii_lowercase().contains(&q_pin))
@@ -566,14 +623,15 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .find(|p| p.id == t.project_id)
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
-            list = list.child(thread_card(t, proj, selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", {
+            list = list.child(thread_card(s, t, proj, selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", {
             let activity = thread_terminal_activity(s, &t.id);
             (activity.0, activity.1, thread_terminal_cli_kind(s, &t.id).map(str::to_string))
         }));
         }
     }
-    let chats_open = s.sidebar_chats_open;
-    list = list.child(
+    let show_chats = s.settings_toggles.get("layout-sect-chats") != Some(&false);
+    let chats_open = show_chats && s.sidebar_chats_open;
+    list = list.children(show_chats.then(||
         row().key("chats-header")
             .role("button")
             .label(if chats_open { "Collapse chats" } else { "Expand chats" })
@@ -602,8 +660,8 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
             )
             .on_press(|s: &mut ShellState| {
                 s.sidebar_chats_open = !s.sidebar_chats_open;
-            }),
-    );
+            })
+    ));
     let mut kbd_index = 0usize;
     if chats_open {
         if s.threads.is_empty() {
@@ -620,7 +678,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                     ),
             );
         }
-        for t in s.threads.iter().filter(|t| !t.pinned && thread_sidebar_visible(t) && (t.project_id.is_empty() || !s.projects.iter().any(|p| p.id == t.project_id))) {
+        for t in threads.iter().copied().filter(|t| !t.pinned && (t.project_id.is_empty() || !s.projects.iter().any(|p| p.id == t.project_id && p.kind != "chat"))) {
             let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
             let tid = t.id.clone();
             let proj = s
@@ -630,14 +688,32 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
             kbd_index += 1;
-            list = list.child(thread_card(t, proj, selected, tid, k, kbd_index, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", {
+            list = list.child(thread_card(s, t, proj, selected, tid, k, kbd_index, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", {
             let activity = thread_terminal_activity(s, &t.id);
             (activity.0, activity.1, thread_terminal_cli_kind(s, &t.id).map(str::to_string))
         }));
         }
     }
+    let mut snoozed: Vec<_> = s.threads.iter().filter(|t| {
+        t.snoozed_until.is_some() && thread_sidebar_visible(t) && s.thread_in_space(t)
+            && (q_pin.is_empty() || t.title.to_ascii_lowercase().contains(&q_pin))
+    }).collect();
+    snoozed.sort_by_key(|t| t.snoozed_until);
+    if !snoozed.is_empty() {
+        list = list.child(text("Snoozed").font(type_::ui_sm()).color(k.c.text_muted));
+        for t in snoozed {
+            let activity = thread_terminal_activity(s, &t.id);
+            list = list.child(row().key(format!("snoozed-{}", t.id)).w_full().items_center()
+                .child(thread_card(s, t, String::new(), s.selected_thread.as_ref() == Some(&t.id),
+                    t.id.clone(), k, 0, s.appearance_density, false, (activity.0, activity.1, None)))
+                .child(text(t.snoozed_until.unwrap().format("%a %H:%M").to_string())
+                    .font(type_::ui_sm()).color(k.c.text_muted)));
+        }
+    }
     let theme = crate::theme::of(s.ui_dark_theme());
     let sidebar_icon_muted = theme.faint;
+    let space_label = s.spaces.iter().find(|(id, _)| Some(id) == s.active_space_id.as_ref())
+        .map_or("Synara", |(_, name)| name.as_str());
     let mut panel = col().key("sidebar")
         .w(crate::SIDEBAR_WIDTH)
         .h_full()
@@ -665,7 +741,7 @@ pub(super) fn sidebar(s: &ShellState, k: &Kit) -> El {
                         .radius(10.0)
                         .items_center()
                         .hover_fill(k.c.layer_01)
-                        .child(text("Synara").font(display_font(17.0).lh(25.5)).color(k.c.text_base))
+                        .child(text(space_label.to_owned()).truncate().font(display_font(17.0).lh(25.5)).color(k.c.text_base))
                         .child(
                             rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0)
                                 .color(sidebar_icon_muted),
@@ -811,12 +887,7 @@ pub(super) fn open_rail_item(s: &mut ShellState, surface: &str) {
             send(ShellCommand::FetchCodeReview);
             send(ShellCommand::FetchAutomations);
         }
-        "synbot" => {
-            send(ShellCommand::FetchRecap);
-            if !crate::mates_intro_seen() && !s.account_state.is_empty() && s.account_state != "signed-out" {
-                s.mates_intro_open = true;
-            }
-        }
+        "synbot" => send(ShellCommand::FetchRecap),
         "automations" => send(ShellCommand::FetchAutomations),
         "codereview" => send(ShellCommand::FetchCodeReview),
         _ => {}
@@ -885,35 +956,42 @@ pub(super) fn rail(s: &ShellState, k: &Kit) -> El {
     }
     // upstream: items pinned in the "…" menu join the rail (spaces lens or project entries).
     for pin in s.rail_pins.clone() {
-        if let Some(pid) = pin.strip_prefix("project:") {
-            let pname = s.projects.iter().find(|p| p.id == pid).map(|p| p.name.clone()).unwrap_or_else(|| pid.to_string());
-            let initial = pname.chars().next().unwrap_or('?').to_uppercase().to_string();
-            shortcuts = shortcuts.child(
-                el().key(format!("rail-pin-{pid}"))
-                    .role("button")
-                    .label(pname.clone())
-                    .size(36.0, 36.0)
-                    .center()
-                    .radius(8.0)
-                    .child(
-                        el().key(format!("rail-pin-badge-{pid}"))
-                            .size(18.0, 18.0)
-                            .center()
-                            .radius(5.0)
-                            .fill(k.c.layer_02)
-                            .child(text(initial).font(type_::mono_caption()).color(k.c.text_muted)),
-                    )
-                    .on_press(move |s: &mut ShellState| {
-                        s.surface = "chat".into();
+        let (name, space, project) = if let Some(pid) = pin.strip_prefix("project:") {
+            let Some(p) = s.projects.iter().find(|p| p.id == pid) else { continue };
+            (&p.name, p.space_id.clone(), Some(p.id.clone()))
+        } else if let Some(sid) = pin.strip_prefix("space:") {
+            let Some((id, name)) = s.spaces.iter().find(|(id, _)| id == sid) else { continue };
+            (name, Some(id.clone()), None)
+        } else {
+            continue;
+        };
+        let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
+        shortcuts = shortcuts.child(
+            el().key(format!("rail-pin-{pin}")).role("button").label(name.clone())
+                .size(36., 36.).center().radius(8.).hover_fill(k.c.layer_01)
+                .child(el().key(format!("rail-pin-badge-{pin}")).size(18., 18.).center()
+                    .radius(5.).fill(k.c.layer_02)
+                    .child(text(initial).font(type_::mono_caption()).color(k.c.text_muted)))
+                .on_press_tx(move |s: &mut ShellState, tx| {
+                    s.surface = "chat".into();
+                    if let Some(id) = &project {
+                        s.active_space_id = space.clone();
                         s.sidebar_mode = "home".into();
-                        s.more_menu_open = false;
-                    }),
-            );
-        } else if pin == "spaces" {
-            // spaces pin keeps the lens entry visible even if the fixed order changes; no-op here.
-        }
+                        s.sidebar_hidden = false;
+                        s.collapsed_projects.retain(|p| p != id);
+                        open_project_draft(s, id.clone());
+                    } else {
+                        select_space(s, space.clone(), tx);
+                    }
+                }),
+        );
     }
     strip = strip.child(shortcuts);
+    for account in usage::selected(s) {
+        if let Some(ring) = usage::button(s, account, k) {
+            strip = strip.child(ring);
+        }
+    }
     for (id, label, icon) in [
         ("report", "Report a bug", &crate::central_icons::CI_BUG),
         ("help", "Help", &crate::central_icons::CI_QUESTION),
@@ -1242,6 +1320,7 @@ pub(super) fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                         } else {
                             s.rail_pins.push(key.clone());
                         }
+                        crate::preferences::save_navigation(s);
                     })
                     .into()
             }).collect::<Vec<El>>()
@@ -1277,6 +1356,7 @@ pub(super) fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     } else {
                         s.rail_pins.push(key.clone());
                     }
+                    crate::preferences::save_navigation(s);
                 }),
         );
     }
@@ -1442,14 +1522,16 @@ pub(super) fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
     panel = panel.child(
         menu_hint_row("plan", &rune_theme_opencode::icons::FILE_DOCUMENT, "Plan mode", if plan_on { "Turn plan mode off" } else { "Turn plan mode on" }, k)
             .on_press(|s: &mut ShellState| {
-                s.interaction_mode = if s.interaction_mode == "plan" { "default".into() } else { "plan".into() };
+                let mode = if s.interaction_mode == "plan" { "default" } else { "plan" };
+                crate::commands::set_chat_mode(s, crate::commands::ChatMode::Interaction(mode));
                 s.extras_menu_open = false;
             }),
     );
     panel = panel.child(
         menu_hint_row("debug", &rune_theme_opencode::icons::OUTLINE_DOTS, "Debug mode", if debug_on { "Turn debug mode off" } else { "Turn debug mode on" }, k)
             .on_press(|s: &mut ShellState| {
-                s.interaction_mode = if s.interaction_mode == "debug" { "default".into() } else { "debug".into() };
+                let mode = if s.interaction_mode == "debug" { "default" } else { "debug" };
+                crate::commands::set_chat_mode(s, crate::commands::ChatMode::Interaction(mode));
                 s.extras_menu_open = false;
             }),
     );
@@ -1464,9 +1546,26 @@ pub(super) fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
 
 pub(super) fn rename_overlay(s: &ShellState, k: &Kit) -> El {
     // upstream rename dialog: centered card with the title input and Save/Cancel.
-    let Some(tid) = s.rename_thread.clone() else {
-        return el().key("rename-none").w(0.0).h(0.0).into();
-    };
+    let snooze = s.snooze_thread.is_some();
+    let action = if snooze { "Snooze" } else { "Save" };
+    let input_label = if snooze { "Date and time (YYYY-MM-DD HH:MM)" } else { "Thread title" };
+    let invalid = snooze && crate::thread_actions::deadline(&s.rename_input.text, chrono::Local::now()).is_none();
+    let mut presets = row().key("snooze-presets").gap(4.);
+    if snooze {
+        for (minutes, label) in [(30, "30 min"), (60, "1 hour"), (120, "2 hours"), (0, "Tomorrow 9am")] {
+            presets = presets.child(el().key(format!("snooze-{minutes}")).role("button")
+                .label(label).px(6.).py(4.).radius(6.).hover_fill(k.c.layer_02)
+                .child(text(label).font(type_::ui_sm()).color(k.c.text_base))
+                .on_press(move |s: &mut ShellState| {
+                    let now = chrono::Local::now();
+                    let until = if minutes == 0 {
+                        now.date_naive().succ_opt().and_then(|d| d.and_hms_opt(9,0,0))
+                            .and_then(|d| d.and_local_timezone(chrono::Local).earliest())
+                    } else { Some(now + chrono::Duration::minutes(minutes)) };
+                    if let Some(until) = until { crate::thread_actions::set_deadline(s, until); }
+                }));
+        }
+    }
     let card = motion::dialog_pop_motion(
         col().key("rename-card")
             .w(400.0)
@@ -1478,8 +1577,10 @@ pub(super) fn rename_overlay(s: &ShellState, k: &Kit) -> El {
             .gap(12.0),
     )
         .child(
-            text("Rename thread".to_string()).font(type_::title()).color(k.c.text_base),
+            text(if snooze { "Snooze until" } else { "Rename thread" }).font(type_::title()).color(k.c.text_base),
         )
+        .children(snooze.then_some(presets))
+        .children(snooze.then(|| text(input_label).font(type_::ui_sm()).color(k.c.text_muted).into()))
         .child(
             row().key("rename-input-row")
                 .w_full()
@@ -1488,27 +1589,15 @@ pub(super) fn rename_overlay(s: &ShellState, k: &Kit) -> El {
                 .radius(7.0)
                 .border(1.0, k.c.border_base)
                 .child(
-                    rune::text_input(&s.rename_input, rune::TextStyle::new(13.0, 400.0))
+                    rune::text_input(&s.rename_input, type_::body())
                         .key("rename-input")
                         .grow(1.0)
                         .color(k.c.text_base)
                         .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
-                        .placeholder("Thread title", k.c.text_muted)
+                        .label(input_label).placeholder(input_label, k.c.text_muted)
                         .autofocus()
                         .on_edit(|s: &mut ShellState| &mut s.rename_input)
-                        .on_submit({
-                            let tid = tid.clone();
-                            move |s: &mut ShellState, _tx| {
-                                let title = s.rename_input.text.clone();
-                                if !title.trim().is_empty() {
-                                    crate::commands::send(crate::commands::ShellCommand::RenameThread(tid.clone(), title.clone()));
-                                    if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
-                                        t.title = title;
-                                    }
-                                }
-                                s.rename_thread = None;
-                            }
-                        }),
+                        .on_submit(|s: &mut ShellState, _| crate::thread_actions::submit_dialog(s)),
                 ),
         )
         .child(
@@ -1526,28 +1615,16 @@ pub(super) fn rename_overlay(s: &ShellState, k: &Kit) -> El {
                         .border(1.0, k.c.border_base)
                         .child(text("Cancel".to_string()).font(type_::body()).color(k.c.text_base))
                         .on_press(|s: &mut ShellState| {
+                            s.snooze_thread = None;
                             s.rename_thread = None;
                         }),
                 )
                 .child(
                     el().key("rename-save")
-                        .role("button")
-                        .label("Save")
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(7.0)
-                        .fill(k.c.text_accent)
-                        .child(text("Save".to_string()).font(type_::body()).color(crate::theme::c("#ffffff")))
-                        .on_press(move |s: &mut ShellState| {
-                            let title = s.rename_input.text.clone();
-                            if !title.trim().is_empty() {
-                                crate::commands::send(crate::commands::ShellCommand::RenameThread(tid.clone(), title.clone()));
-                                if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
-                                    t.title = title;
-                                }
-                            }
-                            s.rename_thread = None;
-                        }),
+                        .role("button").label(action).disabled(invalid)
+                        .px(12.0).py(6.0).radius(7.0).fill(k.c.text_accent)
+                        .child(text(action).font(type_::body()).color(crate::theme::c("#ffffff")))
+                        .on_press(crate::thread_actions::submit_dialog),
                 ),
         );
     el().key("rename-layer")
@@ -1558,6 +1635,7 @@ pub(super) fn rename_overlay(s: &ShellState, k: &Kit) -> El {
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .fill(crate::theme::c("#000000").alpha(0.4))
                 .on_press(|s: &mut ShellState| {
+                    s.snooze_thread = None;
                     s.rename_thread = None;
                 }),
         )
@@ -1565,22 +1643,23 @@ pub(super) fn rename_overlay(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
-pub(super) fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
-    // upstream thread-row context menu: pin, copy id, archive. Positioned at the
-    // secondary-press point; a backdrop press dismisses.
+pub(super) fn thread_menu_overlay(s: &ShellState, k: &Kit, width: f32, height: f32) -> El {
+    // Anchor at the secondary press or the accessible action button.
     let Some((tid, x, y)) = s.thread_menu.clone() else {
         return el().key("thread-menu-none");
     };
-    let pinned = s.threads.iter().find(|t| t.id == tid).map(|t| t.pinned).unwrap_or(false);
+    let thread = s.threads.iter().find(|t| t.id == tid);
+    let pinned = thread.is_some_and(|t| t.pinned);
     let mut panel = col().key("thread-menu")
-        .w(200.0)
+        .w(232.0)
         .py(4.0)
         .px(4.0)
         .gap(1.0)
         .radius(10.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
-        .pin(Some(x), Some(y), None, None);
+        .max_h((height - 16.).max(32.)).scroll(rune::ScrollSpec::default())
+        .pin(Some(x.min(width - 240.).max(8.)), Some(y.min(height - 430.).max(8.)), None, None);
     // upstream row: leading 12px icon + label; destructive rows red.
     fn tmenu_row2(key: &str, icon: &'static rune::Icon, label: &str, destructive: bool, k: &Kit) -> El {
         row().key(format!("tm-{key}"))
@@ -1623,39 +1702,84 @@ pub(super) fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
     panel = panel.child(
         tmenu_row2("mark-unread", &rune_theme_opencode::icons::EYE, "Mark unread", false, k)
             .on_press(move |s: &mut ShellState| {
-                if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid_unread) {
-                    t.turn_status = "completed".into();
-                }
+                crate::thread_actions::mark_unread(s, &tid_unread);
                 s.thread_menu = None;
             }),
     );
+    if let Some(t) = s.threads.iter().find(|t| t.id == tid && crate::thread_actions::can_snooze(s, t)) {
+        let id = tid.clone();
+        panel = panel.child(tmenu_row2("snooze", &crate::central_icons::CI_CLOCK, "Snooze", false, k)
+            .on_press_tx(move |s: &mut ShellState, tx| crate::thread_actions::open_snooze(s, id.clone(), tx)));
+        if t.snoozed_until.is_some() {
+            let id = tid.clone();
+            panel = panel.child(tmenu_row2("return", &crate::central_icons::CI_CLOCK, "Return now", false, k)
+                .on_press(move |s: &mut ShellState| {
+                    crate::commands::send(crate::commands::ShellCommand::SnoozeThread(id.clone(), None));
+                    s.thread_menu = None;
+                }));
+        }
+    }
     panel = panel.child(tmenu_sep("copy", k));
     let tid_copy = tid.clone();
-    panel = panel.child(
-        tmenu_row2("copy-id", &rune_theme_opencode::icons::COPY, "Copy thread ID", false, k)
-            .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
+    if let Some(path) = crate::commands::thread_workspace_cwd(s, &tid) {
+        panel = panel.child(tmenu_row2("copy", &rune_theme_opencode::icons::COPY, "Copy", false, k)
+            .on_press_tx(move |_: &mut ShellState, tx| {
+                let path = path.clone();
+                let id = tid_copy.clone();
+                let menu = rune::PopupMenu::new().items([
+                    rune::PopupItem::new("path", "Path"),
+                    rune::PopupItem::new("thread", "Thread ID"),
+                ]);
+                tx.popup_menu(menu, "tm-copy", move |s: &mut ShellState, choice, tx| {
+                    match choice.as_deref() {
+                        Some("path") => tx.copy(path.clone()),
+                        Some("thread") => tx.copy(id.clone()),
+                        _ => return,
+                    }
+                    s.thread_menu = None;
+                });
+            }));
+        let target = tid.clone();
+        panel = panel.child(tmenu_row2("terminal", &rune_theme_opencode::icons::TERMINAL, "Open Path in Terminal", false, k)
+            .on_press_tx(move |s: &mut ShellState, tx| {
+                s.thread_menu = None;
+                crate::commands::open_thread_path(s, target.clone(), tx);
+            }));
+    } else {
+        panel = panel.child(tmenu_row2("copy-id", &rune_theme_opencode::icons::COPY, "Copy Thread ID", false, k)
+            .on_press_tx(move |s: &mut ShellState, tx| {
                 tx.copy(tid_copy.clone());
                 s.thread_menu = None;
-            }),
-    );
+            }));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let target = tid.clone();
+        panel = panel.child(
+            tmenu_row2("pop-out", &crate::central_icons::CI_EXTERNAL, "Pop Out in New Window", false, k)
+                .on_press_tx(move |s: &mut ShellState, tx| {
+                    s.thread_menu = None;
+                    crate::quick_chat::pop_out(s, target.clone(), tx);
+                }),
+        );
+    }
     panel = panel.child(tmenu_sep("act", k));
-    let tid_arch = tid.clone();
-    panel = panel.child(
-        tmenu_row2("archive", &crate::central_icons::CI_ARCHIVE, "Archive", false, k)
+    if thread.is_some_and(|t| t.parent_thread_id.is_empty()) {
+        let tid_arch = tid.clone();
+        panel = panel.child(tmenu_row2("archive", &crate::central_icons::CI_ARCHIVE, "Archive", false, k)
             .on_press(move |s: &mut ShellState| {
-                crate::commands::send(crate::commands::ShellCommand::ArchiveThread(tid_arch.clone()));
-                s.threads.retain(|t| t.id != tid_arch);
+                crate::project_menu::request_archive(s, tid_arch.clone());
                 s.thread_menu = None;
-            }),
-    );
+            }));
+    }
     let tid_del = tid.clone();
     let confirming = s.thread_menu_delete_confirm.as_deref() == Some(tid.as_str());
     panel = panel.child(
         tmenu_row2("delete", &crate::central_icons::CI_TRASH_CAN_SIMPLE, if confirming { "Confirm delete" } else { "Delete" }, true, k)
             .on_press(move |s: &mut ShellState| {
-                if s.thread_menu_delete_confirm.as_deref() == Some(tid_del.as_str()) {
+                if s.settings_toggles.get("chats-confirm-delete") == Some(&false)
+                    || s.thread_menu_delete_confirm.as_deref() == Some(tid_del.as_str()) {
                     crate::commands::send(crate::commands::ShellCommand::DeleteThread(tid_del.clone()));
-                    s.threads.retain(|t| t.id != tid_del);
                     s.thread_menu_delete_confirm = None;
                     s.thread_menu = None;
                 } else {
@@ -1663,6 +1787,24 @@ pub(super) fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 }
             }),
     );
+    if let Some(index) = s.thread_tabs.iter().position(|id| id == &tid) {
+        use crate::thread_tabs::Close;
+        for (key, title, scope, show) in [
+            ("close-tab", "Close tab", Close::Single, true),
+            ("close-left", "Close tabs to the left", Close::Left, index > 0),
+            ("close-right", "Close tabs to the right", Close::Right, index + 1 < s.thread_tabs.len()),
+            ("close-others", "Close other tabs", Close::Others, s.thread_tabs.len() > 1),
+        ] {
+            if show {
+                let id = tid.clone();
+                panel = panel.child(tmenu_row2(key, &rune_theme_opencode::icons::CLOSE, title, false, k)
+                    .on_press_tx(move |s: &mut ShellState, tx| {
+                        crate::thread_tabs::close(s, &id, scope, tx);
+                        s.thread_menu = None;
+                    }));
+            }
+        }
+    }
     el().key("thread-menu-layer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .on_press(|s: &mut ShellState| {

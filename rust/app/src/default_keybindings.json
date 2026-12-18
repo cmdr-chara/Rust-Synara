@@ -132,6 +132,16 @@
     "when": "!terminalFocus || isMac"
   },
   {
+    "key": "mod+alt+j",
+    "command": "rightDock.terminal",
+    "when": "!terminalFocus || isMac"
+  },
+  {
+    "key": "mod+shift+space",
+    "command": "quickChat.toggle",
+    "when": "isMac"
+  },
+  {
     "key": "mod+d",
     "command": "diff.toggle",
     "when": "!terminalFocus"
@@ -360,8 +370,13 @@
   },
   {
     "key": "mod+s",
+    "command": "sidebar.toggle",
+    "when": "!editorFocus && (!terminalFocus || isMac)"
+  },
+  {
+    "key": "mod+s",
     "command": "editor.file.save",
-    "when": "!terminalFocus"
+    "when": "editorFocus"
   },
   {
     "key": "f1",

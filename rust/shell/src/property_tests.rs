@@ -1207,6 +1207,57 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
 }
 
 #[test]
+fn sent_message_reserve_survives_settle_and_releases_to_normal_follow() {
+    use crate::state::{MessageId, MessageRow, ShellState};
+    let mut s = ShellState::default();
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("conversation".into());
+    for n in 0..15 {
+        s.messages.push(MessageRow {
+            id: MessageId::Saved(n.to_string()), role: "user".into(),
+            body: format!("Previous {n}"), created_at: n.to_string(),
+        });
+    }
+    let mut rt = rune::Runtime::new(s, crate::view, (1200., 800.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    rt.update(|s, tx| {
+        s.messages.push(MessageRow {
+            id: MessageId::Pending("new".into()), role: "user".into(),
+            body: "New question".into(), created_at: "t".into(),
+        });
+        crate::transcript_view::sent(s, "new".into(), tx);
+    });
+    rt.frame(0.1);
+    let top = rt.presented("transcript").unwrap().0[1];
+    let anchor = rt.presented("msg-15").unwrap().0[1];
+    assert!((anchor - top - 16.).abs() < 1., "anchor {anchor}, top {top}");
+    rt.update(|s, _| {
+        s.messages[15].id = MessageId::Saved("new".into());
+        s.messages.push(MessageRow {
+            id: MessageId::Saved("reply".into()), role: "assistant".into(),
+            body: "Reply".into(), created_at: "u".into(),
+        });
+    });
+    rt.frame(0.2);
+    assert_eq!(rt.presented("msg-15").unwrap().0[1], anchor);
+    rt.update(|s, _| s.messages[16].body = "Long response. ".repeat(900));
+    rt.frame(0.3);
+    assert_eq!(rt.scroll_at_bottom("transcript"), Some(true));
+    rt.update(|_, tx| {
+        tx.release_stick_bottom("transcript");
+        tx.scroll_key_to("msg-10", 16.);
+    });
+    rt.frame(0.4);
+    let reading = rt.presented("msg-10").unwrap().0[1];
+    rt.update(|s, _| s.messages[16].body.push_str(&"More. ".repeat(1000)));
+    rt.frame(0.5);
+    assert_eq!(rt.presented("msg-10").unwrap().0[1], reading);
+    assert_eq!(rt.scroll_pinned("transcript"), Some(false));
+}
+
+#[test]
 fn transcript_tail_window_bounds_2000_messages() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
@@ -1216,6 +1267,7 @@ fn transcript_tail_window_bounds_2000_messages() {
     s.selected_thread = Some("long-2k".into());
     for i in 0..2000 {
         s.messages.push(crate::state::MessageRow {
+            id: Default::default(),
             role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
             body: format!("Message #{i}: Reviewing Rust diff.\nfn step_{i}(x: usize) -> usize {{ x + {i} }}"),
             created_at: "2026-12-08T00:00:00Z".into(),
@@ -2330,6 +2382,7 @@ fn new_chat_landing_seeds_sticky_model_selection() {
     s.sticky_active_instance_id = "codex_work".into();
     s.selected_thread = Some("thread".into());
     s.messages.push(crate::state::MessageRow {
+        id: Default::default(),
         role: "user".into(),
         body: "existing".into(),
         created_at: String::new(),
@@ -6810,6 +6863,7 @@ fn context_compaction_renders_as_standalone_transcript_row() {
     s.surface = "chat".into();
     s.selected_thread = Some("thread-compact".into());
     s.messages.push(crate::state::MessageRow {
+        id: Default::default(),
         role: "user".into(),
         body: "/compact".into(),
         created_at: "2026-12-14T00:00:00.000Z".into(),
@@ -6834,6 +6888,43 @@ fn context_compaction_renders_as_standalone_transcript_row() {
 }
 
 #[test]
+fn finished_turn_folds_all_intermediate_messages_and_search_reveals_them() {
+    let mut s = crate::state::ShellState::default();
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("thread".into());
+    crate::state::apply_thread_detail(&mut s, &json!({"thread": {
+        "id":"thread", "messages":[
+            {"role":"user","text":"question","createdAt":"1"},
+            {"role":"assistant","text":"looking","createdAt":"2"},
+            {"role":"assistant","text":"checking","createdAt":"3"},
+            {"role":"assistant","text":"answer","createdAt":"4"}
+        ]
+    }}));
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.,800.), rune::Env::new(true,1.));
+    rt.frame(0.);
+    assert!(rt.presented("msg-1-inter").is_none());
+    assert!(rt.presented("msg-3").is_some());
+    rt.update(|s, tx| crate::thread_find::reveal(s, 2, tx));
+    rt.frame(0.);
+    assert!(rt.presented("msg-1-inter").is_some());
+    assert!(rt.presented("msg-2-inter").is_some());
+    rt.update(|s, _| {
+        s.expanded_turns.clear();
+        s.settings_toggles.insert("chats-fold".into(), false);
+    });
+    rt.frame(0.);
+    assert!(rt.presented("msg-2-inter").is_some());
+    rt.update(|s, _| {
+        s.settings_toggles.insert("chats-fold".into(), true);
+        s.working = true;
+    });
+    rt.frame(0.);
+    assert!(rt.presented("msg-2-inter").is_some());
+}
+
+#[test]
 fn context_compaction_interleaves_with_tool_rows_in_timestamp_order() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
@@ -6842,11 +6933,13 @@ fn context_compaction_interleaves_with_tool_rows_in_timestamp_order() {
     s.surface = "chat".into();
     s.selected_thread = Some("thread-compact".into());
     s.messages.push(crate::state::MessageRow {
+        id: Default::default(),
         role: "user".into(),
         body: "inspect".into(),
         created_at: "2026-12-14T00:00:00.000Z".into(),
     });
     s.messages.push(crate::state::MessageRow {
+        id: Default::default(),
         role: "assistant".into(),
         body: "done".into(),
         created_at: "2026-12-14T00:00:04.000Z".into(),
@@ -7370,7 +7463,7 @@ fn composer_menu_highlight_resolution_and_arrow_nudging_match_upstream() {
     };
 
     let items = slash_menu_items("/");
-    assert_eq!(items.len(), 8);
+    assert_eq!(items.len(), 9);
     assert_eq!(items[0].id, "slash:fork");
     assert_eq!(resolve_composer_highlight_index(None, &items), Some(0));
     assert_eq!(
@@ -7397,7 +7490,7 @@ fn composer_menu_highlight_resolution_and_arrow_nudging_match_upstream() {
     assert_eq!(
         nudge_composer_menu_highlight(Some("slash:goal"), &items, ComposerMenuNudge::Down)
             .as_deref(),
-        Some("slash:debug")
+        Some("slash:rename")
     );
     assert_eq!(
         nudge_composer_menu_highlight(Some("slash:goal"), &items, ComposerMenuNudge::Up)
@@ -7725,7 +7818,6 @@ fn composer_provider_native_slash_rows_match_collision_filters_and_aliases() {
             "provider-command:claudeAgent:compact",
             "provider-command:claudeAgent:clear",
             "provider-command:claudeAgent:config",
-            "provider-command:claudeAgent:rename",
             "provider-command:claudeAgent:review",
         ],
         "app-owned and non-colliding commands follow upstream hide rules"
@@ -7735,8 +7827,7 @@ fn composer_provider_native_slash_rows_match_collision_filters_and_aliases() {
     assert_eq!(items[0].insert, "/compact");
     assert_eq!(items[1].label, "Clear");
     assert_eq!(items[2].label, "Config");
-    assert_eq!(items[3].label, "Rename");
-    assert_eq!(items[4].label, "Code Review");
+    assert_eq!(items[3].label, "Code Review");
 
     let reset = provider_slash_menu_items("claudeAgent", &commands, "reset");
     assert_eq!(reset.len(), 1);
@@ -7776,9 +7867,9 @@ fn composer_provider_native_slash_rows_match_collision_filters_and_aliases() {
     state.prompt = rune::TextEdit::new("/");
     let menu = active_composer_menu(&state).expect("slash menu");
     assert_eq!(menu.kind, ComposerMenuKind::Slash);
-    assert_eq!(menu.items.len(), 9, "eight built-ins plus one visible native row");
-    assert_eq!(menu.items[8].id, "provider-command:claudeAgent:compact");
-    assert_eq!(menu.items[8].label, "Compact Context");
+    assert_eq!(menu.items.len(), 10, "nine built-ins plus one visible native row");
+    assert_eq!(menu.items[9].id, "provider-command:claudeAgent:compact");
+    assert_eq!(menu.items[9].label, "Compact Context");
 }
 
 #[test]
@@ -7806,7 +7897,7 @@ fn composer_provider_native_slash_selection_preserves_keyboard_and_attachments()
     rt.frame(0.0);
     rt.update(|_s, tx| tx.focus("prompt", true));
     rt.frame(0.0);
-    for _ in 0..8 {
+    for _ in 0..9 {
         rt.key(rune::KeyEvent { key: rune::Key::Down, mods: rune::Mods::default() });
         rt.frame(0.0);
     }
@@ -7830,7 +7921,7 @@ fn composer_slash_overlay_renders_and_selects_provider_native_rows() {
     assert!(rt.presented("slash-popover").is_some());
     assert!(rt.presented("slash-provider-hdr").is_some());
     let provider_row = rt
-        .presented("slash-cmd-8")
+        .presented("slash-cmd-9")
         .expect("provider native command row")
         .0;
     let x = provider_row[0] + provider_row[2] * 0.5;
@@ -7988,16 +8079,16 @@ fn composer_provider_skill_slash_sections_keyboard_select_and_prefix() {
     state.prompt = rune::TextEdit::new("/");
     state.attachments.push("pasted.png".into());
     let menu = active_composer_menu(&state).expect("slash menu");
-    assert_eq!(menu.items.len(), 10, "built-ins, one provider command, one skill");
-    assert_eq!(menu.items[9].id, "skill:/skills/check-code/SKILL.md");
-    assert_eq!(menu.items[9].kind, ComposerMenuItemKind::Skill);
-    assert_eq!(menu.items[9].label, "Check Code");
+    assert_eq!(menu.items.len(), 11, "built-ins, one provider command, one skill");
+    assert_eq!(menu.items[10].id, "skill:/skills/check-code/SKILL.md");
+    assert_eq!(menu.items[10].kind, ComposerMenuItemKind::Skill);
+    assert_eq!(menu.items[10].label, "Check Code");
 
     let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
     rt.frame(0.0);
     rt.update(|_s, tx| tx.focus("prompt", true));
     rt.frame(0.0);
-    for _ in 0..9 {
+    for _ in 0..10 {
         rt.key(rune::KeyEvent { key: rune::Key::Down, mods: rune::Mods::default() });
         rt.frame(0.0);
     }
@@ -8025,9 +8116,9 @@ fn composer_provider_skill_slash_sections_keyboard_select_and_prefix() {
     );
     pi_state.prompt = rune::TextEdit::new("/");
     let pi_menu = active_composer_menu(&pi_state).expect("pi slash menu");
-    assert_eq!(pi_menu.items[8].insert, "/skill:planner");
-    assert_eq!(pi_menu.items[8].trailing, "Personal");
-    select_composer_menu_item(&mut pi_state, &pi_menu, &pi_menu.items[8]);
+    assert_eq!(pi_menu.items[9].insert, "/skill:planner");
+    assert_eq!(pi_menu.items[9].trailing, "Personal");
+    select_composer_menu_item(&mut pi_state, &pi_menu, &pi_menu.items[9]);
     assert_eq!(pi_state.prompt.text, "/skill:planner ");
 }
 
@@ -8052,7 +8143,7 @@ fn composer_slash_overlay_renders_and_selects_provider_skill_rows() {
     assert!(rt.presented("slash-skills-hdr").is_some());
     assert!(rt.presented("slash-skills-sep").is_some());
     let skill_row = rt
-        .presented("slash-cmd-8")
+        .presented("slash-cmd-9")
         .expect("provider skill row")
         .0;
     let x = skill_row[0] + skill_row[2] * 0.5;

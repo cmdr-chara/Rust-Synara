@@ -21,6 +21,16 @@ fn secrets_dir() -> PathBuf {
     PathBuf::from(crate::todo::state_dir()).join("secrets")
 }
 
+pub(crate) fn opencode_server_password(instance: &str, url: &str) -> Option<String> {
+    let settings = current();
+    let default = &settings["providers"]["opencode"];
+    if instance != "opencode" || default["serverUrl"].as_str()?.trim() != url
+        || default["serverPasswordConfigured"] != true {
+        return None;
+    }
+    std::fs::read_to_string(secrets_dir().join("opencode-server-password")).ok()
+}
+
 fn default_settings() -> Value {
     json!({
         "autoEngine": "native",

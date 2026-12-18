@@ -25,7 +25,11 @@ fn show_form(s: &mut ShellState) {
 }
 
 fn selection(s: &ShellState) -> Option<Value> {
-    if let Some(row) = &s.hub_form.model {
+    coordinator_model(s, s.hub_form.model.as_ref())
+}
+
+pub(super) fn coordinator_model(s: &ShellState, selected: Option<&crate::picker::PickerModelRow>) -> Option<Value> {
+    if let Some(row) = selected {
         if !crate::picker::account_tabs(s)
             .iter()
             .any(|tab| tab.instance_id == row.instance_id)
@@ -124,11 +128,10 @@ pub(super) fn submit(s: &mut ShellState) {
     commands::send(ShellCommand::CreateHub(request));
 }
 
-pub(super) fn fields(s: &ShellState, k: &Kit) -> El {
-    let field = |label: &'static str,
+pub(super) fn field(label: &'static str,
                  height: f32,
                  edit: fn(&mut ShellState) -> &mut TextEdit,
-                 input: &TextEdit| {
+                 input: &TextEdit, saving: bool, k:&Kit) -> El {
         col()
             .key(format!("hub-{label}"))
             .w_full()
@@ -144,14 +147,17 @@ pub(super) fn fields(s: &ShellState, k: &Kit) -> El {
                         rune::text_input(input, type_::body())
                             .key(format!("hub-input-{label}"))
                             .label(label)
-                            .disabled(s.hub_form.saving)
+                            .disabled(saving)
                             .w_full()
                             .h(height)
                             .color(k.c.text_base)
                             .on_edit(edit),
                     ),
             )
-    };
+    .into()
+}
+
+pub(super) fn fields(s: &ShellState, k: &Kit) -> El {
     let model = selection(s);
     let name = model
         .as_ref()
@@ -164,13 +170,13 @@ pub(super) fn fields(s: &ShellState, k: &Kit) -> El {
             "Goal (optional)",
             42.0,
             |s| &mut s.hub_form.goal,
-            &s.hub_form.goal,
+            &s.hub_form.goal, s.hub_form.saving, k,
         ))
         .child(field(
             "Instructions (optional)",
             64.0,
             |s| &mut s.hub_form.instructions,
-            &s.hub_form.instructions,
+            &s.hub_form.instructions, s.hub_form.saving, k,
         ))
         .child(
             row()

@@ -33,11 +33,23 @@ fn begin_project_bulk_archive(s: &mut ShellState, project_id: &str) {
     });
 }
 
+pub(super) fn request_archive(s: &mut ShellState, id: String) {
+    if s.settings_toggles.get("chats-confirm-archive") == Some(&true) {
+        s.archive_thread_confirm = Some(id);
+    } else {
+        crate::commands::send(crate::commands::ShellCommand::ArchiveThread(id));
+    }
+}
+
 pub(super) fn cancel_project_bulk_archive(s: &mut ShellState) {
     s.archive_project_confirm = None;
+    s.archive_thread_confirm = None;
 }
 
 pub(super) fn take_project_bulk_archive_command(s: &mut ShellState) -> Option<crate::commands::ShellCommand> {
+    if let Some(id) = s.archive_thread_confirm.take() {
+        return Some(crate::commands::ShellCommand::ArchiveThread(id));
+    }
     let confirm = s.archive_project_confirm.take()?;
     Some(crate::commands::ShellCommand::ArchiveThreads(confirm.thread_ids))
 }
@@ -1135,13 +1147,14 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
 }
 
 pub(super) fn archive_project_confirm_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
-    let Some(confirm) = s.archive_project_confirm.as_ref() else {
+    let (title, description) = if let Some(id) = &s.archive_thread_confirm {
+        let name = s.threads.iter().find(|t| &t.id == id).map_or("this thread", |t| t.title.as_str());
+        ("Archive thread?".to_string(), format!("Archive {name}? You can restore it from the archive."))
+    } else if let Some(confirm) = &s.archive_project_confirm {
+        crate::commands::bulk_archive_confirmation_lines(&confirm.project_name, confirm.thread_ids.len())
+    } else {
         return el().key("archive-project-confirm-none").w(0.0).h(0.0).into();
     };
-    let (title, description) = crate::commands::bulk_archive_confirmation_lines(
-        &confirm.project_name,
-        confirm.thread_ids.len(),
-    );
     let dark = s.ui_dark_theme();
     let card = motion::dialog_pop_motion(
         col().key("archive-project-confirm")

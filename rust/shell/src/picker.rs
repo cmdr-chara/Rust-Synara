@@ -391,6 +391,10 @@ pub fn select_row(s: &mut ShellState, row: &PickerModelRow) {
     if !row.selectable {
         return;
     }
+    if s.surface == "synbot" && crate::mates::pick(s, row) {
+        close_picker(s);
+        return;
+    }
     if s.hub_form.open {
         s.hub_form.model = Some(row.clone());
         close_picker(s);
@@ -720,7 +724,9 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
         let idx = row_index + 1;
         let slug = picker_row.slug.clone();
         let name = picker_row.display.clone();
-        let selected = if let Some(model) = &s.hub_form.model {
+        let selected = if s.surface == "synbot" {
+            s.mates.picker_matches(&picker_row)
+        } else if let Some(model) = &s.hub_form.model {
             model.instance_id == picker_row.instance_id && model.slug == picker_row.slug
         } else if picker_row.preset_index.is_some() {
             s.model_slug == picker_row.slug
@@ -1110,7 +1116,7 @@ fn trait_rows(s: &ShellState, t: &Synara) -> El {
 }
 
 pub(crate) fn has_trait_footer(s: &ShellState) -> bool {
-    if s.hub_form.open {
+    if s.hub_form.open || s.surface == "synbot" {
         return false;
     }
     !current_effort_levels(s).is_empty()
@@ -2171,7 +2177,7 @@ pub fn picker_overlay(s: &ShellState, t: &Synara, k: &Kit) -> El {
     rune_kit::popover::anchored(
         k,
         picker_panel(s, t, k),
-        "model-chip",
+        if s.surface == "synbot" { s.mates.picker_anchor() } else { "model-chip" },
         rune_kit::Placement::TopStart,
         4.0,
     )

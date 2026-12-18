@@ -16,6 +16,13 @@ fn shortcut_assessment(
     let Some(shortcut) = recorder.recorded.as_ref() else {
         return crate::keybindings::RecorderAssessment::default();
     };
+    #[cfg(target_os = "macos")]
+    if recorder.command == "quickChat.toggle" && crate::quick_chat::accelerator(shortcut).is_none() {
+        return crate::keybindings::RecorderAssessment {
+            problem: Some("Choose a shortcut with ⌘ or ⌃ that macOS does not reserve.".into()),
+            ..Default::default()
+        };
+    }
     // Once a save starts the dialog keeps judging against the bindings it
     // started from, exactly like the upstream frozen view: the edit itself
     // changes the live source underneath it.
@@ -528,6 +535,24 @@ pub(super) fn shortcut_catalog_rows() -> Vec<(&'static str, &'static str, &'stat
         ("space.jump.9", "Jump to space 9", "Switch straight to this tab of the space switcher.", ""),
         ("chat.newCursor", "New Cursor thread", "Start a fresh thread with Cursor selected.", ""),
         ("chat.split", "Split chat", "Open the current conversation in a second pane.", ""),
+        ("rightDock.toggle", "Toggle right dock", "Show or hide the right dock.", ""),
+        ("rightDock.terminal", "Toggle dock terminal", "Show or hide the terminal in the right dock.", ""),
+        #[cfg(target_os = "macos")]
+        ("quickChat.toggle", "Quick chat", "Open a new compact chat from any app.", ""),
+        ("editor.commands", "Editor commands", "Show the editor command palette.", ""),
+        ("editor.rename", "Rename symbol", "Rename the symbol at the cursor.", ""),
+        ("editor.findReferences", "Find all references", "Show references to the selected symbol.", ""),
+        ("editor.goToDefinition", "Go to definition", "Open the selected symbol's definition.", ""),
+        ("editor.goToSymbol", "Go to symbol", "Find a symbol in the current file.", ""),
+        ("editor.goToLine", "Go to line", "Jump to a line and column in the editor.", ""),
+        ("editor.problems", "Problems", "Show diagnostics for the current file.", ""),
+        ("editor.quickFix", "Quick fix", "Show available fixes at the cursor.", ""),
+        ("editor.debug.start", "Start debugging", "Start a debugger session.", ""),
+        ("editor.debug.stop", "Stop debugging", "Stop the active debugger session.", ""),
+        ("editor.debug.toggleBreakpoint", "Toggle breakpoint", "Add or remove a breakpoint at the current line.", ""),
+        ("editor.debug.stepOver", "Step over", "Run the next line without entering a function.", ""),
+        ("editor.debug.stepInto", "Step into", "Enter the next function call.", ""),
+        ("editor.debug.stepOut", "Step out", "Run to the end of the current function.", ""),
         ("view.recent.previous", "Previous recent view", "Cycle backward through recently opened primary views.", ""),
         ("view.recent.next", "Next recent view", "Cycle forward through recently opened primary views.", ""),
         ("model.effort.next", "Next model effort", "Cycle the model's available effort levels and briefly show the selected level.", ""),

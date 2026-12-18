@@ -68,10 +68,23 @@ pub struct ShellState {
     pub threads: Vec<ThreadRow>,
     pub projects: Vec<ProjectRow>,
     pub spaces: Vec<(String, String)>,
+    pub active_space_id: Option<String>,
+    pub thread_tabs: Vec<String>,
+    pub split_chat: crate::split_chat::State,
+    pub thread_visits: std::collections::HashMap<String, i64>,
+    pub space_threads: std::collections::HashMap<String, String>,
+    pub space_projects: std::collections::HashMap<String, String>,
+    pub snooze_thread: Option<String>,
     pub more_menu_open: bool,
     pub sidebar_surface_menu_open: bool,
     pub sidebar_search_open: bool,
     pub sidebar_search_input: rune::TextEdit,
+    pub debugger: crate::editor_debug::Debugger,
+    pub diff: crate::diff::Panel,
+    pub restore_navigation: bool,
+    pub recent_views: Vec<crate::palette::workspace::View>,
+    pub workspace_palette: crate::palette::workspace::WorkspacePalette,
+    pub editor_request: u64,
     pub sidebar_palette_open: bool,
     pub sidebar_palette_input: rune::TextEdit,
     pub sidebar_palette_selected: usize,
@@ -130,7 +143,7 @@ pub struct ShellState {
     pub browser_viewport_size: [f32; 2],
     pub window_viewport_size: [f32; 2],
     pub collapsed_projects: Vec<String>,
-    pub projects_sort_alpha: bool,
+    pub sidebar_order: crate::workspace_sidebar::order::State,
     pub general: crate::general::General,
     pub composer_thread_mode: Option<&'static str>,
     pub draft_project_id: Option<String>,
@@ -164,6 +177,7 @@ pub struct ShellState {
     pub mods: Vec<crate::mods_ui::ShellModItem>,
     pub mod_slots: Vec<crate::mods_ui::ShellSlotRender>,
     pub quota_title: String,
+    pub rail_usage: crate::workspace_sidebar::usage::RailUsage,
     pub quota_value: String,
     pub quota_detail: String,
     pub cr_sort_menu_open: bool,
@@ -199,6 +213,7 @@ pub struct ShellState {
     pub archive_search_input: TextEdit,
     pub archive_delete_confirm: Option<String>,
     pub window_focused: bool,
+    pub(super) backdrop: crate::Backdrop,
     pub extras_view: String,
     pub settings_toggles: std::collections::HashMap<String, bool>,
     pub chat_font_size_px: u8,
@@ -285,6 +300,11 @@ pub struct ShellState {
     pub recap_hour_tokens: Vec<i64>,
     pub recap_hour_prompts: Vec<i64>,
     pub account_state: String,
+    pub profile_loading: bool,
+    pub skill_catalog: crate::settings::skills::Catalog,
+    pub profile_stats: Value,
+    pub profile_tokens: Value,
+    pub mates: crate::mates::State,
     pub mates_intro_open: bool,
     pub recap_today_prompts: i64,
     pub recap_today_tokens: i64,
@@ -317,6 +337,7 @@ pub struct ShellState {
     pub sidechat_messages: Vec<MessageRow>,
     pub sidechat_loading: bool,
     pub sidechat_creating: bool,
+    pub thread_find: Option<crate::thread_find::Search>,
     pub messages: Vec<MessageRow>,
     pub tools: Vec<ToolRow>,
     pub fast_mode_notice: Option<FastModeNotice>,
@@ -328,6 +349,7 @@ pub struct ShellState {
     pub cumulative_cost_usd: Option<f64>,
     pub claude_compact_submitting_thread_id: String,
     pub expanded_turns: std::collections::HashSet<String>,
+    pub sent_anchor: Option<String>,
 pub visuals: Vec<VisualRow>,
     pub visual_tab_active: std::collections::HashMap<String, usize>,
     pub expanded_tool: Option<String>,
@@ -358,6 +380,7 @@ pub visuals: Vec<VisualRow>,
     pub space_creator_input: TextEdit,
     pub space_creator_error: String,
     pub archive_project_confirm: Option<ProjectBulkArchiveConfirm>,
+    pub archive_thread_confirm: Option<String>,
     pub rename_thread: Option<String>,
     pub rename_input: TextEdit,
     pub tools_overflow_open: bool,
@@ -482,6 +505,8 @@ pub hover_user_msg: Option<String>,
     pub composer_show_stop_prev: bool,
     pub working: bool,
     pub env_panel_open: bool,
+    pub message_pins: crate::commands::message_actions::Pins,
+    pub predictions: crate::predictions::Predictions,
     pub toasts: Vec<ToastRow>,
     pub seen_provider_toast_keys: std::collections::HashSet<String>,
     pub surface: String,
@@ -493,6 +518,10 @@ pub hover_user_msg: Option<String>,
     pub keybindings: Vec<serde_json::Value>,
     pub default_keybindings: Vec<serde_json::Value>,
     pub keybindings_loaded: bool,
+    #[cfg(target_os = "macos")]
+    pub quick_chat: crate::quick_chat::State,
+    #[cfg(target_os = "macos")]
+    pub island: crate::island::State,
     pub keybindings_config_path: String,
     pub keybindings_file_opening: bool,
     pub keybindings_file_error: String,
@@ -746,6 +775,10 @@ pub struct ThreadRow {
     pub preview: String,
     pub needs_you: bool,
     pub needs_reason: String,
+    pub completed_ms: Option<i64>,
+    pub reminder_ms: Option<i64>,
+    pub sort_times: crate::workspace_sidebar::order::Times,
+    pub snoozed_until: Option<chrono::DateTime<chrono::Local>>,
     pub turn_status: String,
     pub session_status: String,
     pub has_pending_approval: bool,
@@ -784,6 +817,7 @@ pub struct ThreadRow {
 
 #[derive(Clone, Default)]
 pub struct ProjectRow {
+    pub sort_times: crate::workspace_sidebar::order::Times,
     pub id: String,
     pub name: String,
     pub remote_name: String,
@@ -954,8 +988,30 @@ pub struct ReviewRow {
     pub updated_iso: String,
 }
 
+#[derive(Clone, Default)]
+pub enum MessageId {
+    #[default]
+    Transient,
+    Pending(String),
+    Saved(String),
+}
+
+impl MessageId {
+    pub fn saved(&self) -> Option<&str> {
+        match self {
+            Self::Saved(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn matches(&self, target: &str) -> bool {
+        matches!(self, Self::Saved(id) | Self::Pending(id) if id == target)
+    }
+}
+
 #[derive(Clone)]
 pub struct MessageRow {
+    pub id: MessageId,
     pub role: String,
     pub body: String,
     pub created_at: String,
@@ -992,10 +1048,23 @@ impl Default for ShellState {
             threads: Vec::new(),
             projects: Vec::new(),
             spaces: Vec::new(),
+            active_space_id: None,
+            thread_tabs: Vec::new(),
+            split_chat: Default::default(),
+            thread_visits: Default::default(),
+            space_threads: Default::default(),
+            space_projects: Default::default(),
+            snooze_thread: None,
             more_menu_open: false,
             sidebar_surface_menu_open: false,
             sidebar_search_open: false,
             sidebar_search_input: rune::TextEdit::default(),
+            debugger: Default::default(),
+            diff: Default::default(),
+            restore_navigation: false,
+            recent_views: Vec::new(),
+            workspace_palette: Default::default(),
+            editor_request: 0,
             sidebar_palette_open: false,
             sidebar_palette_input: rune::TextEdit::default(),
             sidebar_palette_selected: 0,
@@ -1054,7 +1123,7 @@ impl Default for ShellState {
             browser_viewport_size: [0.0, 0.0],
             window_viewport_size: [0.0, 0.0],
             collapsed_projects: Vec::new(),
-            projects_sort_alpha: false,
+            sidebar_order: Default::default(),
             general: Default::default(),
             composer_thread_mode: None,
             draft_project_id: None,
@@ -1084,6 +1153,7 @@ impl Default for ShellState {
             mods: crate::mods_ui::default_mods(),
             mod_slots: crate::mods_ui::default_slots(0),
             quota_title: String::new(),
+            rail_usage: Default::default(),
             quota_value: String::new(),
             quota_detail: String::new(),
             cr_sort_menu_open: false,
@@ -1119,6 +1189,7 @@ impl Default for ShellState {
             archive_search_input: TextEdit::new(""),
             archive_delete_confirm: None,
             window_focused: true,
+            backdrop: Default::default(),
         extras_view: "main".to_string(),
             settings_toggles: crate::default_layout_toggles(),
         chat_font_size_px: crate::type_scale::DEFAULT_SIZE,
@@ -1204,7 +1275,12 @@ impl Default for ShellState {
         recap_total_tokens: 0,
         recap_hour_tokens: Vec::new(),
         recap_hour_prompts: Vec::new(),
-        account_state: String::new(),
+            account_state: String::new(),
+            profile_loading: false,
+            skill_catalog: Default::default(),
+            profile_stats: Value::Null,
+            profile_tokens: Value::Null,
+        mates: Default::default(),
         mates_intro_open: false,
         recap_today_prompts: 0,
         recap_today_tokens: 0,
@@ -1234,6 +1310,7 @@ impl Default for ShellState {
             sidechat_messages: Vec::new(),
             sidechat_loading: false,
             sidechat_creating: false,
+            thread_find: None,
             messages: Vec::new(),
         tools: Vec::new(),
             fast_mode_notice: None,
@@ -1245,6 +1322,7 @@ impl Default for ShellState {
             cumulative_cost_usd: None,
             claude_compact_submitting_thread_id: String::new(),
         expanded_turns: std::collections::HashSet::new(),
+        sent_anchor: None,
         visuals: Vec::new(),
         visual_tab_active: std::collections::HashMap::new(),
         expanded_tool: None,
@@ -1275,6 +1353,7 @@ impl Default for ShellState {
         space_creator_input: TextEdit::default(),
         space_creator_error: String::new(),
         archive_project_confirm: None,
+        archive_thread_confirm: None,
         rename_thread: None,
         rename_input: TextEdit::default(),
         tools_overflow_open: false,
@@ -1347,6 +1426,8 @@ impl Default for ShellState {
             composer_show_stop_prev: false,
             working: false,
             env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
+            message_pins: Default::default(),
+            predictions: Default::default(),
             toasts: Vec::new(),
             seen_provider_toast_keys: std::collections::HashSet::new(),
             surface: "chat".into(),
@@ -1358,6 +1439,10 @@ impl Default for ShellState {
             keybindings: Vec::new(),
             default_keybindings: Vec::new(),
             keybindings_loaded: false,
+            #[cfg(target_os = "macos")]
+            quick_chat: Default::default(),
+            #[cfg(target_os = "macos")]
+            island: Default::default(),
             keybindings_config_path: String::new(),
             keybindings_file_opening: false,
             keybindings_file_error: String::new(),
@@ -1450,14 +1535,11 @@ pub(crate) fn fast_mode_notice_from_activities(activities: &[Value]) -> Option<F
 }
 
 pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
-    let Some(messages) = detail
-        .get("thread")
-        .and_then(|t| t.get("messages"))
-        .and_then(Value::as_array)
-    else {
+    crate::diff::checkpoints(s,detail);
+    if !detail["thread"]["messages"].is_array() {
         s.composer_resume_target_available = false;
         return;
-    };
+    }
     let detail_offers_resume = detail
         .get("thread")
         .is_some_and(crate::composer::thread_detail_offers_composer_resume);
@@ -1468,6 +1550,8 @@ pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
         .unwrap_or("")
         .to_string();
     if let Some(thread) = detail.get("thread") {
+        s.message_pins.sync(thread);
+        s.predictions.sync(thread);
         s.interactions.sync(thread);
         s.plans.sync(thread);
         crate::commands::forget_observed_claude_compaction(
@@ -1540,42 +1624,19 @@ pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
         .and_then(|t| t.get("activities"))
         .and_then(Value::as_array)
         .and_then(|activities| crate::context_window::cumulative_cost_usd(activities));
-    let mut rows: Vec<(String, MessageRow)> = messages
-        .iter()
-        .filter_map(|m| {
-            let role = m.get("role").and_then(Value::as_str).unwrap_or("assistant");
-            let body = m.get("text").and_then(Value::as_str).unwrap_or("");
-            if body.trim().is_empty() {
-                return None;
-            }
-            let created = m
-                .get("createdAt")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            Some((
-                created.clone(),
-                MessageRow {
-                    role: role.to_string(),
-                    body: body.to_string(),
-                    created_at: created,
-                },
-            ))
-        })
-        .collect();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut merged: Vec<MessageRow> = rows.into_iter().map(|(_, r)| r).collect();
+    let mut merged = crate::commands::detail_message_rows(detail);
     // keep optimistic USER bubbles the journal has not stored yet — the
     // canonical list replacing them wholesale is what wiped fresh bubbles.
     // assistant rows stream through the canonical list only, or every chunk
     // snapshot would survive as a duplicate.
     for local in &s.messages {
-        if local.role != "user" {
+        if local.role != "user" || local.id.saved().is_some() {
             continue;
         }
-        let present = merged
-            .iter()
-            .any(|m| m.role == local.role && m.body == local.body);
+        let present = match &local.id {
+            MessageId::Pending(id) => merged.iter().any(|m| m.id.matches(id)),
+            _ => merged.iter().any(|m| m.role == local.role && m.body == local.body),
+        };
         if !present {
             merged.push(local.clone());
         }
@@ -1605,6 +1666,16 @@ pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
             }
         }
     }
+    s.tools = detail_tools(detail);
+    apply_visuals(s, detail);
+    s.messages = merged;
+    if let Some(search) = &mut s.thread_find {
+        search.refresh(&s.messages);
+    }
+    s.working = thread_is_working(detail);
+}
+
+pub(crate) fn detail_tools(detail: &Value) -> Vec<ToolRow> {
     // tool-call activities merge inProgress/completed by toolCallId (upstream
     // transcript renders them as compact work rows interleaved in the timeline).
     let mut tools: Vec<ToolRow> = Vec::new();
@@ -1795,7 +1866,10 @@ pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
         }
         collapsed.push(row);
     }
-    s.tools = collapsed;
+    collapsed
+}
+
+fn apply_visuals(s: &mut ShellState, detail: &Value) {
     // visual.shown activities: keep any spec already fetched, merge by id.
     if let Some(acts) = detail
         .get("thread")
@@ -1825,7 +1899,9 @@ pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
         }
         s.visuals.sort_by(|x, y| x.created_at.cmp(&y.created_at));
     }
-    s.messages = merged;
+}
+
+pub(crate) fn thread_is_working(detail: &Value) -> bool {
     let streaming_message = detail
         .get("thread")
         .and_then(|t| t.get("messages"))
@@ -1844,15 +1920,24 @@ pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
         .and_then(Value::as_str)
         .map(|st| st == "running" || st == "queued" || st == "pending")
         .unwrap_or(false);
-    s.working = streaming_message || turn_running;
+    streaming_message || turn_running
 }
 
 impl ShellState {
+    pub fn project_in_space(&self, project: &ProjectRow) -> bool {
+        project.kind != "project" || self.active_space_id == project.space_id
+    }
+
+    pub fn thread_in_space(&self, thread: &ThreadRow) -> bool {
+        self.projects.iter().find(|p| p.id == thread.project_id)
+            .is_none_or(|p| self.project_in_space(p))
+    }
+
     pub fn draft_project(&self) -> Option<&ProjectRow> {
         match &self.draft_project_id {
             Some(id) => self.projects.iter().find(|p| &p.id == id),
-            None => self.projects.iter().find(|p| p.kind == "project")
-                .or_else(|| self.projects.first()),
+            None => self.projects.iter().find(|p| p.kind == "project" && self.project_in_space(p))
+                .or_else(|| self.projects.iter().find(|p| p.kind == "chat")),
         }
     }
 
@@ -2016,7 +2101,7 @@ impl ShellState {
     }
 }
 
-fn turn_active(status: &str) -> bool {
+pub(crate) fn turn_active(status: &str) -> bool {
     matches!(status, "running" | "in-progress" | "in_progress" | "inProgress" | "streaming" | "started" | "queued" | "pending")
 }
 
@@ -2714,6 +2799,7 @@ pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
             rows.iter()
                 .filter_map(|r| {
                     Some(ProjectRow {
+                        sort_times: crate::workspace_sidebar::order::Times::from_row(r),
                         id: r.get("id")?.as_str()?.to_string(),
                         name: r
                             .get("title")
@@ -2781,6 +2867,11 @@ pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
                 .collect()
         })
         .unwrap_or_default();
+    if snap["spaces"].is_array() && s.active_space_id.as_ref()
+        .is_some_and(|active| !s.spaces.iter().any(|(id, _)| id == active))
+    {
+        s.active_space_id = None;
+    }
     s.threads = snap
         .get("threads")
         .and_then(Value::as_array)
@@ -2816,6 +2907,12 @@ pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
                         } else {
                             String::new()
                         },
+                        completed_ms: crate::thread_actions::timestamp(&r["latestTurn"]["completedAt"]),
+                        reminder_ms: crate::thread_actions::timestamp(&r["snoozeReminderAt"]),
+                        sort_times: crate::workspace_sidebar::order::Times::from_row(r),
+                        snoozed_until: crate::thread_actions::timestamp(&r["snoozedUntil"])
+                            .and_then(chrono::DateTime::from_timestamp_millis)
+                            .map(|date| date.with_timezone(&chrono::Local)),
                         turn_status: r.get("latestTurn")
                             .and_then(|t| t.get("status").or_else(|| t.get("state")))
                             .and_then(Value::as_str)
@@ -2853,7 +2950,7 @@ pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
                         parent_thread_id: r.get("parentThreadId").and_then(Value::as_str).unwrap_or("").to_string(),
                         subagent_agent_id: r.get("subagentAgentId").and_then(Value::as_str).unwrap_or("").to_string(),
                         env_mode: r.get("envMode").and_then(Value::as_str).unwrap_or("local").to_string(),
-                        interaction_mode: r.get("interactionMode").and_then(Value::as_str).unwrap_or("").to_string(),
+                        interaction_mode: r.get("interactionMode").and_then(Value::as_str).unwrap_or("default").to_string(),
                         branch: r.get("branch").and_then(Value::as_str).unwrap_or("").to_string(),
                         worktree_path: r.get("worktreePath").and_then(Value::as_str).unwrap_or("").to_string(),
                         working_directory: r.get("workingDirectory").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -2861,7 +2958,7 @@ pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
                         associated_worktree_branch: r.get("associatedWorktreeBranch").and_then(Value::as_str).unwrap_or("").to_string(),
                         associated_worktree_ref: r.get("associatedWorktreeRef").and_then(Value::as_str).unwrap_or("").to_string(),
                         model_selection: r.get("modelSelection").cloned().unwrap_or(Value::Null),
-                        runtime_mode: r.get("runtimeMode").and_then(Value::as_str).unwrap_or("full-access").to_string(),
+                        runtime_mode: r.get("runtimeMode").and_then(Value::as_str).unwrap_or("approval-required").to_string(),
                         time_display: {
                             let iso = r.get("latestTurn")
                                 .and_then(|t| t.get("completedAt").or_else(|| t.get("startedAt")))
@@ -2874,7 +2971,27 @@ pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
                 .collect()
         })
         .unwrap_or_default();
+    if snap["threads"].is_array() {
+        let open: std::collections::HashSet<_> = s.threads.iter()
+            .filter(|t| crate::workspace_sidebar::thread_sidebar_visible(t))
+            .map(|t| t.id.as_str()).collect();
+        let count = s.thread_tabs.len();
+        s.thread_tabs.retain(|id| open.contains(id.as_str()));
+        let mut changed = count != s.thread_tabs.len();
+        if let Some(t) = s.threads.iter().find(|t| {
+            Some(&t.id) == s.selected_thread.as_ref() && s.surface == "chat" &&
+                prior_thread_alerts.get(&t.id).is_some_and(|(_, status)| turn_active(status))
+        }) {
+            if let Some(completed) = t.completed_ms {
+                s.thread_visits.insert(t.id.clone(), completed);
+                changed = true;
+            }
+        }
+        if changed { crate::preferences::save_navigation(s); }
+    }
     s.threads_hydrated = true;
+    #[cfg(target_os = "macos")]
+    { s.island.dirty = true; }
 
     let desktop_enabled = s
         .settings_toggles
@@ -2890,7 +3007,7 @@ pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
         let mut notified_roots = std::collections::HashSet::new();
         let mut sent = 0usize;
         for t in &s.threads {
-            if sent >= 3 || !t.archived_at.is_empty() || !t.deleted_at.is_empty() {
+            if sent >= 3 || t.snoozed_until.is_some() || !t.archived_at.is_empty() || !t.deleted_at.is_empty() {
                 continue;
             }
             let Some((prior_needs, prior_status)) = prior_thread_alerts.get(&t.id) else {

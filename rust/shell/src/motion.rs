@@ -169,3 +169,21 @@ pub fn sliding_indicator(el: El, id: impl Into<String>) -> El {
         .matched_in_place()
         .matched_motion(Curve::tween(0.18, COMPOSER_LABEL_EASE))
 }
+
+pub(crate) fn text_button(key: String, label: &str, title: &str, k: &crate::Kit) -> El {
+    use crate::{el, text, type_};
+    interactive_button(
+        el().key(key)
+            .role("button")
+            .label(label.to_owned())
+            .px(6.)
+            .py(4.)
+            .radius(6.)
+            .child(
+                text(title.to_owned())
+                    .font(type_::body())
+                    .color(k.c.text_base),
+            ),
+        k.c.layer_02,
+    )
+}

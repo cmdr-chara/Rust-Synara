@@ -1,4 +1,4 @@
-use crate::ShellState;
+use crate::{ShellState, state::StickyModelSelection};
 use crate::commands::{ShellCommand, send};
 use serde_json::{Value, json};
 
@@ -6,18 +6,42 @@ use serde_json::{Value, json};
 pub enum Menu {
     Threads,
     Time,
+    TitleWords,
+    ProjectOrder,
+    ThreadOrder,
+    SidebarOrder,
+    WritingStyle,
 }
 
 impl Menu {
     pub fn title(self) -> &'static str {
         match self {
+            Self::WritingStyle => "Source control writing style",
             Self::Threads => "New threads",
             Self::Time => "Time format",
+            Self::TitleWords => "Max title words",
+            Self::ProjectOrder | Self::SidebarOrder => "Project order",
+            Self::ThreadOrder => "Thread order",
         }
     }
 
     pub fn choices(self) -> &'static [(&'static str, &'static str)] {
         match self {
+            Self::WritingStyle => &[
+                ("repository", "Repository conventions"),
+                ("conventional", "Conventional Commits"),
+                ("custom", "Custom instructions"),
+            ],
+            Self::TitleWords => &[
+                ("3", "3 words"), ("4", "4 words"), ("5", "5 words"),
+                ("6", "6 words"), ("7", "7 words"), ("8", "8 words"),
+            ],
+            Self::ProjectOrder | Self::SidebarOrder => &[
+                ("updated_at", "Recently active"),
+                ("created_at", "Recently added"),
+                ("manual", "Manual order"),
+            ],
+            Self::ThreadOrder => &[("updated_at", "Recently active"), ("created_at", "Newest first")],
             Self::Threads => &[("local", "Local"), ("worktree", "New worktree")],
             Self::Time => &[
                 ("locale", "System default"),
@@ -27,10 +51,28 @@ impl Menu {
         }
     }
 
+    pub fn default_key(self) -> &'static str {
+        match self {
+            Self::TitleWords => "6",
+            Self::ProjectOrder | Self::SidebarOrder => "manual",
+            _ => self.choices()[0].0,
+        }
+    }
+
+    pub fn read_key(self, value: Option<&str>) -> &'static str {
+        self.choices().iter().map(|&(key, _)| key)
+            .find(|&key| value == Some(key))
+            .unwrap_or_else(|| self.default_key())
+    }
+
     pub fn current(self, s: &ShellState) -> (&'static str, &'static str) {
         let value = match self {
+            Self::WritingStyle => s.general.writing_style,
             Self::Threads => s.general.default_mode,
             Self::Time => s.general.timestamp_format,
+            Self::TitleWords => s.general.title_words,
+            Self::ProjectOrder | Self::SidebarOrder => s.general.project_order,
+            Self::ThreadOrder => s.general.thread_order,
         };
         self.choices()
             .iter()
@@ -42,6 +84,23 @@ impl Menu {
     pub fn select(self, s: &mut ShellState, value: &'static str) {
         s.general.menu = None;
         match self {
+            Self::WritingStyle => {
+                send(ShellCommand::UpdateGeneral(json!({"sourceControlWritingStyle":value})));
+            }
+            Self::TitleWords => {
+                if let Ok(words @ 3..=8) = value.parse::<u8>() {
+                    send(ShellCommand::UpdateGeneral(json!({"threadTitleMaxWords": words})));
+                }
+            }
+            Self::ProjectOrder | Self::SidebarOrder | Self::ThreadOrder => {
+                if self == Self::ThreadOrder {
+                    s.general.thread_order = value;
+                } else {
+                    s.general.project_order = value;
+                }
+                s.sidebar_order.held.clear();
+                crate::preferences::save_appearance_settings(s);
+            }
             Self::Threads => send(ShellCommand::UpdateGeneral(
                 json!({"defaultThreadEnvMode":value}),
             )),
@@ -61,8 +120,53 @@ pub fn set_power(index: usize) {
     ));
 }
 
+pub const SIDECHAT_EXPIRY: [&str; 3] = ["1h", "24h", "never"];
+
+pub fn follow_up_mode(behavior: &str, active: bool, opposite: bool) -> &str {
+    if !active {
+        return "queue";
+    }
+    if !opposite {
+        return behavior;
+    }
+    if behavior == "queue" { "steer" } else { "queue" }
+}
+
+pub fn git_model(value: &Value) -> StickyModelSelection {
+    let provider = value["provider"].as_str().unwrap_or("codex");
+    StickyModelSelection {
+        provider: provider.into(),
+        instance_id: value["instanceId"].as_str().unwrap_or(provider).into(),
+        slug: value["model"].as_str().unwrap_or("gpt-6-luna").into(),
+        options: None,
+    }
+}
+
+pub fn select_git_model(s: &mut ShellState, model: &StickyModelSelection) {
+    s.general.git_model_open = false;
+    send(ShellCommand::UpdateGeneral(json!({"textGenerationModelSelection":{
+        "provider": model.provider, "instanceId": model.instance_id,
+        "model": model.slug, "options": null
+    }})));
+}
+
+pub fn reset_git_model(s: &mut ShellState) {
+    select_git_model(s, &git_model(&Value::Null));
+}
+
 #[derive(Clone)]
 pub struct General {
+    pub git_model: StickyModelSelection,
+    pub git_model_open: bool,
+    pub writing_style: &'static str,
+    pub instructions: rune::TextEdit,
+    pub instructions_due: Option<f64>,
+    pub title_words: &'static str,
+    pub project_order: &'static str,
+    pub thread_order: &'static str,
+    pub follow_up: &'static str,
+    pub voice_enter: &'static str,
+    pub sidechat_expiry: usize,
     pub menu: Option<Menu>,
     pub default_mode: &'static str,
     pub timestamp_format: &'static str,
@@ -75,6 +179,17 @@ impl Default for General {
     fn default() -> Self {
         Self {
             menu: None,
+            git_model: git_model(&Value::Null),
+            git_model_open: false,
+            writing_style: "repository",
+            instructions: Default::default(),
+            instructions_due: None,
+            title_words: Menu::TitleWords.default_key(),
+            project_order: Menu::ProjectOrder.default_key(),
+            thread_order: Menu::ThreadOrder.default_key(),
+            follow_up: "queue",
+            voice_enter: "stop",
+            sidechat_expiry: 0,
             default_mode: "local",
             timestamp_format: "locale",
             power_available: cfg!(target_os = "macos"),
@@ -102,8 +217,46 @@ impl General {
             .unwrap_or_else(|| format!("{} · {activity}", POWER[self.power_index].1));
     }
 
+    pub fn git_model_changed(&self) -> bool {
+        self.git_model != git_model(&Value::Null)
+    }
+
+    pub fn writing_changed(&self) -> bool {
+        self.writing_style != "repository" || !self.instructions.text.is_empty()
+    }
+
+    pub fn reset_writing(&mut self) {
+        self.instructions = Default::default();
+        self.instructions_due = None;
+        send(ShellCommand::UpdateGeneral(json!({
+            "sourceControlWritingStyle": "repository",
+            "sourceControlCustomInstructions": ""
+        })));
+    }
+
+    pub fn poll_instructions(s: &mut ShellState, tx: &mut rune::Tx) {
+        let Some(due) = s.general.instructions_due else { return };
+        if s.surface == "settings" && s.settings_section == "models"
+            && s.general.writing_style == "custom" && tx.focused() == Some("git-instructions")
+            && due > tx.clock()
+        {
+            tx.wake_after(std::time::Duration::from_secs_f64(due - tx.clock()));
+            return;
+        }
+        s.general.instructions_due = None;
+        send(ShellCommand::UpdateGeneral(json!({
+            "sourceControlCustomInstructions": s.general.instructions.text
+        })));
+    }
+
     pub fn restore_server_defaults(&self) {
         let mut patch = json!({});
+        if self.title_words != "6" {
+            patch["threadTitleMaxWords"] = json!(6);
+        }
+        if self.sidechat_expiry != 0 {
+            patch["sidechatExpiry"] = json!("1h");
+        }
         if self.default_mode != "local" {
             patch["defaultThreadEnvMode"] = json!("local");
         }
@@ -204,6 +357,17 @@ impl General {
 mod tests {
     use super::*;
     use crate::state::ProjectRow;
+
+    #[test]
+    fn opposite_follow_up_only_overrides_an_active_turn() {
+        for behavior in ["queue", "steer"] {
+            assert_eq!(follow_up_mode(behavior, false, true), "queue");
+            assert_eq!(follow_up_mode(behavior, false, false), "queue");
+            assert_eq!(follow_up_mode(behavior, true, false), behavior);
+        }
+        assert_eq!(follow_up_mode("queue", true, true), "steer");
+        assert_eq!(follow_up_mode("steer", true, true), "queue");
+    }
 
     #[test]
     fn new_draft_uses_current_default_without_overriding_explicit_workspace() {

@@ -293,8 +293,8 @@ fn render_choices(block: &Value, key: &str, k: &Kit) -> El {
                     .radius(9999.0)
                     .border(1.0, k.c.border_base)
                     .child(text(label.to_string()).font(type_::body()).color(k.c.text_base))
-                    .on_press(move |_s: &mut ShellState| {
-                        crate::commands::send(crate::commands::ShellCommand::SendMessage(message.clone(), Vec::new()));
+                    .on_press(move |s: &mut ShellState| {
+                        crate::commands::submit_message(s, message.clone(), Vec::new(), false);
                     }),
             );
         }

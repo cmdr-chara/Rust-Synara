@@ -668,7 +668,7 @@ fn summarize_numstat_rows_z(outputs: &[Vec<u8>]) -> Vec<(String, u64, u64)> {
     rows
 }
 
-struct TempStatusIndexGuard {
+pub(super) struct TempStatusIndexGuard {
     temp_index_dir: std::path::PathBuf,
 }
 
@@ -678,36 +678,38 @@ impl Drop for TempStatusIndexGuard {
     }
 }
 
-fn read_move_aware_working_tree_rows(cwd: &str) -> Option<Vec<(String, u64, u64)>> {
-    let index_path_raw = stdout(cwd, &["rev-parse", "--git-path", "index"], "git")
-        .ok()?
-        .trim()
-        .to_string();
+impl TempStatusIndexGuard {
+    pub(super) fn path(&self) -> std::path::PathBuf {
+        self.temp_index_dir.join("index")
+    }
+}
+
+pub(super) fn copy_git_index(cwd: &str) -> Result<TempStatusIndexGuard, WsErr> {
+    let index_path_raw = stdout(cwd, &["rev-parse", "--git-path", "index"], "git")?;
+    let index_path_raw = index_path_raw.trim();
     if index_path_raw.is_empty() {
-        return None;
+        return Err(err("Git index path is unavailable."));
     }
     let temp_index_dir = std::env::temp_dir().join(format!(
-        "synara-git-status-index-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
+        "synara-git-index-{}", crate::os_random::uuid_v4()
     ));
-    std::fs::create_dir_all(&temp_index_dir).ok()?;
-    let _guard = TempStatusIndexGuard { temp_index_dir };
-    let temp_index_path = _guard.temp_index_dir.join("index");
-    let raw_path = std::path::Path::new(&index_path_raw);
-    let source_index = if raw_path.is_absolute() {
-        raw_path.to_path_buf()
-    } else {
-        std::path::Path::new(cwd).join(raw_path)
-    };
-    if let Err(error) = std::fs::copy(&source_index, &temp_index_path) {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&temp_index_dir).map_err(|e| err(format!("Git index: {e}")))?;
+    let guard = TempStatusIndexGuard { temp_index_dir };
+    let source_index = std::path::Path::new(cwd).join(index_path_raw);
+    if let Err(error) = std::fs::copy(source_index, guard.path()) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            return None;
+            return Err(err(format!("Git index: {error}")));
         }
     }
+    Ok(guard)
+}
+
+fn read_move_aware_working_tree_rows(cwd: &str) -> Option<Vec<(String, u64, u64)>> {
+    let guard = copy_git_index(cwd).ok()?;
+    let temp_index_path = guard.path();
     let index_value = temp_index_path.to_string_lossy().to_string();
     let env = [("GIT_INDEX_FILE", index_value.as_str())];
     let add = run_with_env(cwd, &["add", "-A", "--", ":/"], &env).ok()?;
@@ -938,7 +940,7 @@ fn is_windows_absolute_path(value: &str) -> bool {
             && (bytes[2] == b'/' || bytes[2] == 92))
 }
 
-fn workspace_relative_path_safe(value: &str) -> bool {
+pub(super) fn workspace_relative_path_safe(value: &str) -> bool {
     let trimmed = value.trim();
     !trimmed.is_empty()
         && !trimmed.starts_with('/')
@@ -3398,56 +3400,70 @@ fn remove_worktree(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
     Ok(None)
 }
 
+pub(crate) fn summarize_diff(
+    payload: &Value,
+    cancel: Option<crate::process_command::CliCancellationToken>,
+) -> Result<Value, WsErr> {
+    let cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("git.summarizeDiff requires cwd"))?;
+    let scope = payload
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("workingTree");
+    if scope == "ref" {
+        return Err(err(
+            "A branch or commit is required to compare the working tree against.",
+        ));
+    }
+    let diff_input = json!({"scope": scope});
+    let diff = read_working_tree_diff(cwd, &diff_input)?;
+    let patch = diff.get("patch").and_then(Value::as_str).unwrap_or("");
+    if patch.is_empty() {
+        return Err(err("Cannot summarize an empty diff."));
+    }
+    if diff.get("truncated").and_then(Value::as_bool) == Some(true) {
+        return Err(err(
+            "Cannot summarize a truncated diff. Narrow the changes and try again.",
+        ));
+    }
+    let prompt = crate::textgen::build_diff_summary_prompt(patch);
+    let schema = json!({
+        "type": "object",
+        "properties": {"summary": {"type": "string"}},
+        "required": ["summary"],
+        "additionalProperties": false,
+    });
+    let generation_payload = crate::git_pr::configured_git_textgen_payload(payload);
+    let structured = crate::textgen::generate_json(
+        &prompt,
+        &schema,
+        &generation_payload,
+        cancel,
+    )?;
+    let raw = structured
+        .get("summary")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("Diff summary generation returned invalid structured output."))?;
+    Ok(json!({"summary": crate::textgen::sanitize_diff_summary(raw)}))
+}
+
 /// `Ok(None)` = `Schema.Void` success (no `value` key on the wire exit).
 pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
     match tag {
         "git.status" => git_status(&cwd_of(payload)?).map(Some),
         "git.githubRepository" => github_repository(&cwd_of(payload)?).map(Some),
-        "git.summarizeDiff" => {
-            let cwd = payload
-                .get("cwd")
-                .and_then(Value::as_str)
-                .ok_or_else(|| err("git.summarizeDiff requires cwd"))?;
-            let scope = payload
-                .get("scope")
-                .and_then(Value::as_str)
-                .unwrap_or("workingTree");
-            if scope == "ref" {
-                return Err(err(
-                    "A branch or commit is required to compare the working tree against.",
-                ));
+        "git.summarizeDiff" => summarize_diff(payload, None).map(Some),
+        "git.readWorkingTreeDiff" => {
+            let cwd = cwd_of(payload)?;
+            let mut result = read_working_tree_diff(&cwd, payload)?;
+            if payload["includeBranch"] == true {
+                let branch = stdout(&cwd, &["branch", "--show-current"], "git branch")?;
+                result["branch"] = json!(branch.trim());
             }
-            let diff_input = json!({"scope": scope});
-            let diff = read_working_tree_diff(cwd, &diff_input)?;
-            let patch = diff.get("patch").and_then(Value::as_str).unwrap_or("");
-            if patch.is_empty() {
-                return Err(err("Cannot summarize an empty diff."));
-            }
-            if diff.get("truncated").and_then(Value::as_bool) == Some(true) {
-                return Err(err(
-                    "Cannot summarize a truncated diff. Narrow the changes and try again.",
-                ));
-            }
-            let prompt = crate::textgen::build_diff_summary_prompt(patch);
-            let schema = json!({
-                "type": "object",
-                "properties": {"summary": {"type": "string"}},
-                "required": ["summary"],
-                "additionalProperties": false,
-            });
-            let generation_payload = crate::git_pr::configured_git_textgen_payload(payload);
-            let structured = crate::textgen::claude_json_generate_with_payload(
-                &prompt,
-                &schema,
-                &generation_payload,
-            )?;
-            let raw = structured
-                .get("summary")
-                .and_then(Value::as_str)
-                .ok_or_else(|| err("Diff summary generation returned invalid structured output."))?;
-            Ok(Some(json!({"summary": crate::textgen::sanitize_diff_summary(raw)})))
+            Ok(Some(result))
         }
-        "git.readWorkingTreeDiff" => read_working_tree_diff(&cwd_of(payload)?, payload).map(Some),
         "git.blameLine" => blame_line(&cwd_of(payload)?, payload).map(Some),
         "git.readFileAtRev" => read_file_at_rev(&cwd_of(payload)?, payload).map(Some),
         "git.workingTreeDiffStats" => working_tree_diff_stats(&cwd_of(payload)?, payload).map(Some),

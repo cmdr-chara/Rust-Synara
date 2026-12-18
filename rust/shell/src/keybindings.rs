@@ -84,6 +84,7 @@ pub fn shortcut_key_from_physical_key(key: PhysicalKeyCode) -> Option<&'static s
         Space => Some(" "),
         BracketLeft => Some("["),
         BracketRight => Some("]"),
+        Backslash => Some("\\"),
         Digit0 => Some("0"),
         Digit1 => Some("1"),
         Digit2 => Some("2"),

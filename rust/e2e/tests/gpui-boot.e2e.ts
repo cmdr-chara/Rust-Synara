@@ -30,6 +30,9 @@ test('every rail surface can be opened in sequence', async ({ screen }) => {
   await waitRail(screen);
   for (const surface of ['Inbox', 'Synara Design', 'Mates', 'Home']) {
     await screen.getByRole('button', surface).tap();
+    if (surface === 'Mates') {
+      await expect(screen.getByText('Sign in to Synara on the computer running Mates.')).toBeVisible();
+    }
     await expect(screen.getByRole('button', surface)).toBeVisible();
   }
   for (const surface of ['Spaces', 'Tasks', 'Code review', 'Automations', 'Hubs']) {

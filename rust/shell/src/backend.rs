@@ -572,6 +572,7 @@ fn backend_bundle_id() -> &'static str {
         "remote" => "com.emanueledipietro.synara.remote",
         "rune" => "com.emanueledipietro.synara.rune",
         "canary" => "com.emanueledipietro.synara.canary",
+        "development" => "com.emanueledipietro.synara.dev",
         "cua" => "com.emanueledipietro.synara.cua",
         _ => "com.emanueledipietro.synara",
     }

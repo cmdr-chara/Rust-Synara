@@ -3,6 +3,7 @@
 //! against the shared client published by the bridge.
 
 use crate::state::ShellState;
+use crate::split_chat::ComposerTarget;
 use crate::ws_client::{Client, RpcFailure};
 use rune::AppHandle;
 use serde_json::{Map, Value, json};
@@ -12,25 +13,49 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) mod canvas_chat;
+pub(crate) mod message_actions;
+mod thread_streams;
+pub(crate) use thread_streams::sync as sync_thread_streams;
 
 pub enum ShellCommand {
     OpenThread(String),
+    LoadThread(String),
+    MessageAction(Value),
+    SetChatMode(String, ChatMode),
+    WatchThreads(Vec<String>),
+    WatchMates(Option<u64>),
+    MateAction(crate::mates::Action),
+    #[cfg(target_os = "macos")]
+    QuickChat(crate::quick_chat::Request),
+    #[cfg(target_os = "macos")]
+    IslandReply(String, String, Value),
+    #[cfg(target_os = "macos")]
+    LoadQuickChat(String),
     CreateHub(crate::hubs::HubRequest),
     OpenProviderSignIn(String, String, String),
     OpenExternalUrl(String),
     CopyText(String),
     CloseProviderSignIn,
     RetryProviderSignIn,
-    SendMessage(String, Vec<String>),
+    SendMessage(OutgoingMessage),
     CreateSidechat,
     OpenSidechat(String),
     SendSidechatMessage(String),
+    GitAction(Value),
+    CancelGitGeneration(Value),
+    PrStatus(u64, String),
+    SummarizeDiff(u64, Value, std::sync::mpsc::Receiver<()>),
+    Debug(&'static str, Value),
+    FetchDiff(u64, &'static str, Value),
     OpenExplorerFile(String),
+    OpenLocation(crate::palette::workspace::Location),
+    EditorRequest(u64, &'static str, Value),
     SaveExplorerFile,
     NewThread,
     NewTerminalThread(String),
     TerminalOpen(bool),
     TerminalOpenFor(bool, String),
+    OpenThreadPath(String, String, String),
     WorkspaceNewTerminal,
     WorkspaceSelectTerminal(String),
     TerminalClose(bool),
@@ -68,7 +93,7 @@ pub enum ShellCommand {
     ArchiveAutomationRun(String),
     CreateTodo(String),
     ToggleTodo(String, bool),
-    StopTurn,
+    StopTurn(String),
     ResumeTurn,
     CompactThread(String),
     RespondInteraction(Value),
@@ -86,6 +111,7 @@ pub enum ShellCommand {
     ArchiveUndoExpired(String, i64),
     ArchiveCleanupDismissed(String, i64),
     PinThread(String, bool),
+    SnoozeThread(String, Option<String>),
     DeleteThread(String),
     RenameThread(String, String),
     FetchBillingStatus,
@@ -95,9 +121,10 @@ pub enum ShellCommand {
     PairBegin,
     PairNewCode,
     ImportScan,
+    ImportChat(String, crate::palette::imports::Request),
     ImportRun(Vec<String>),
     OpenProjectDialog,
-    CreateProjectAtPath(String),
+    CreateProjectAtPath(String, Option<String>),
     PinProject(String, bool),
     MoveProjectToSpace(String, Option<String>, Option<String>),
     CreateSpaceForProject {
@@ -155,7 +182,10 @@ pub enum ShellCommand {
     BrowserInputWheel(f64, f64, f64, f64),
     BrowserInputText(String),
     BrowserInputKey(&'static str),
-    FetchProviderUsage,
+    FetchProviderUsage(u64),
+    FetchProfile,
+    FetchSkillCatalog,
+    SetSkillEnabled(String, bool),
     FetchPluginLibrary,
     FetchProviderAgents(String, String, Option<String>),
     FetchProviderSkills(
@@ -1213,17 +1243,6 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
         .flatten()
         .and_then(|v| v.get("state").and_then(|x| x.as_str()).map(|x| x.to_string()))
         .unwrap_or_default();
-    let _ = std::fs::write("/tmp/account-debug.json", serde_json::json!({
-        "ok": account_raw.as_ref().ok().cloned(),
-        "err": account_raw.as_ref().err().cloned(),
-    }).to_string());
-    let _ = std::fs::write("/tmp/recap-debug.json", serde_json::json!({
-        "today_arg": mk(&today_from, &tomorrow_from),
-        "today": today_r.as_ref().map(|o| o.clone()).unwrap_or(None),
-        "today_err": today_r.as_ref().err().cloned(),
-        "yesterday": yesterday_r.as_ref().map(|o| o.clone()).unwrap_or(None),
-        "yesterday_err": yesterday_r.as_ref().err().cloned(),
-    }).to_string());
     let today = today_r.ok().flatten();
     let yesterday = yesterday_r.ok().flatten();
 
@@ -1384,12 +1403,34 @@ fn start_sidebar_palette_search_watcher(handle: AppHandle<ShellState>) {
                     s.sidebar_palette_server_query.clone(),
                     s.sidebar_palette_browse_query.clone(),
                     cwd,
+                    crate::palette::workspace::search_request(s),
+                    s.workspace_palette.mode,
                 ));
                 false
             });
-            let Ok((open, query, server_query, browse_server_query, browse_cwd)) = rx.recv() else {
+            let Ok((open, query, server_query, browse_server_query, browse_cwd, search, mode)) = rx.recv() else {
                 continue;
             };
+            if let Some((mode, root)) = search {
+                let files = mode == crate::palette::workspace::Mode::Files;
+                if query.is_empty() || (!files && query.chars().count() < 2) {
+                    continue;
+                }
+                let mut payload = json!({"query":query,"cwd":root,"limit":100});
+                let tag = if files {
+                    payload["kind"] = json!("file");
+                    "projects.searchEntries"
+                } else {
+                    "projects.searchContent"
+                };
+                let result = shared_client().ok_or_else(|| "Disconnected".to_owned())
+                    .and_then(|client| client.call_result(tag, payload));
+                handle.update(move |s, _| crate::palette::workspace::search_results(s,mode,root,query,result));
+                continue;
+            }
+            if mode != crate::palette::workspace::Mode::General {
+                continue;
+            }
             let browsing = open
                 && !query.is_empty()
                 && crate::sidebar_palette_is_browse_query(&query);
@@ -1552,19 +1593,68 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
     let (tx, rx) = channel::<ShellCommand>();
     let _ = CMD_TX.set(tx);
     std::thread::spawn(move || {
+        let mut streams = thread_streams::Subscriptions::default();
+        let mut mates: Option<(Arc<Client>, String)> = None;
         for cmd in rx {
             if let ShellCommand::SubmitFeedback(submission) = cmd {
                 submit_feedback(&handle, submission);
                 continue;
             }
+            if let ShellCommand::WatchMates(epoch) = cmd {
+                if let Some((client, request)) = mates.take() {
+                    Client::interrupt_stream(&client, &request);
+                }
+                if let (Some(epoch), Some(client)) = (epoch, shared_client()) {
+                    mates = crate::mates::watch(client, &handle, epoch);
+                }
+                continue;
+            }
+            if let ShellCommand::MateAction(action) = cmd {
+                crate::mates::execute(shared_client(), &handle, action);
+                continue;
+            }
+            if let ShellCommand::FetchSkillCatalog = cmd {
+                let handle = handle.clone();
+                let client = shared_client();
+                std::thread::spawn(move || crate::settings::skills::fetch(client, &handle));
+                continue;
+            }
+            if let ShellCommand::SetSkillEnabled(name, enabled) = cmd {
+                crate::settings::skills::save(shared_client(), &handle, name, enabled);
+                continue;
+            }
             let Some(client) = shared_client() else {
-                if let ShellCommand::CanvasExportTarget(job) = cmd {
+                #[cfg(target_os = "macos")]
+                if let ShellCommand::IslandReply(..) = cmd {
+                    handle.update(|s, _| push_error_toast(s, "Message not sent", "Server disconnected."));
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                if let ShellCommand::QuickChat(request) = cmd {
+                    request.finish(&handle, Err("Server disconnected.".into()));
+                    continue;
+                }
+                if let ShellCommand::SendMessage(request) = cmd {
+                    restore_failed_send(&handle, request, "Server disconnected.".into());
+                } else if let ShellCommand::MessageAction(_) = cmd {
+                    handle.update(|s, _| push_error_toast(s, "Message action failed", "Server disconnected."));
+                } else if let ShellCommand::SetChatMode(id, mode) = cmd {
+                    handle.update(move |s, _| {
+                        finish_chat_mode(s, &id);
+                        push_error_toast(s, mode.error(), "Server disconnected.");
+                    });
+                } else if let ShellCommand::CanvasExportTarget(job) = cmd {
                     export_targets(handle.clone(), job);
                 } else if let ShellCommand::CanvasSend(request) = cmd {
                     request.failed(&handle, "Server disconnected.".into());
                 } else if let ShellCommand::RespondInteraction(command) = cmd {
                     handle.update(move |s, _| {
                         s.interactions.failed(&command);
+                        s.mates.interactions.failed(&command);
+                        #[cfg(target_os = "macos")]
+                        s.quick_chat.interactions.failed(&command);
+                        #[cfg(target_os = "macos")]
+                        s.island.interactions.failed(&command);
                         push_error_toast(s, "Could not send the response", "Server disconnected.");
                     });
                 } else if let ShellCommand::ImplementPlan(plan) = cmd {
@@ -1574,6 +1664,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         }
                         push_error_toast(s, "Could not start implementation", "Server disconnected.");
                     });
+                } else if let ShellCommand::ImportChat(id, _) = cmd {
+                    handle.update(move |s, tx| crate::palette::imports::receive(s, id, Err("Server disconnected.".into()), tx));
                 } else if matches!(cmd, ShellCommand::CanvasLibraryUpdate(_) | ShellCommand::CanvasDuplicate(_)) {
                     canvas_error(&handle, "canvas.update", "Server disconnected.".into());
                 } else if matches!(cmd, ShellCommand::CanvasCreate { .. }) {
@@ -1592,14 +1684,55 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 continue;
             };
             match cmd {
-                ShellCommand::OpenThread(tid) => open_thread(&client, &handle, tid, None),
+                ShellCommand::OpenThread(tid) => {
+                    let id = tid.clone();
+                    handle.update(move |s, tx| activate_thread(s, id, tx));
+                    load_thread(&client, &handle, tid);
+                }
+                ShellCommand::LoadThread(tid) => load_thread(&client, &handle, tid),
+                ShellCommand::MessageAction(command) => message_actions::dispatch(&client, &handle, command),
+                ShellCommand::SetChatMode(id, mode) => persist_chat_mode(&client, &handle, id, mode),
+                #[cfg(target_os = "macos")]
+                ShellCommand::QuickChat(request) => send_quick_chat(&client, &handle, request),
+                #[cfg(target_os = "macos")]
+                ShellCommand::IslandReply(id, text, thread) => {
+                    let options = ThreadOptions {
+                        selection: thread["modelSelection"].clone(),
+                        runtime: thread["runtimeMode"].as_str().unwrap_or("approval-required").into(),
+                        interaction: thread["interactionMode"].as_str().unwrap_or("default").into(),
+                    };
+                    let result = if model_selection_provider_enabled(&handle, &options.selection) {
+                        let command = turn_with_options(&id, &text, vec![], &options);
+                        client.call_result("orchestration.dispatchCommand", command)
+                    } else {
+                        Err("Provider is disabled in Synara settings.".into())
+                    };
+                    if !matches!(result, Ok(Some(_))) {
+                        handle.update(|s, _| push_error_toast(s, "Could not confirm the message", "Check the conversation before trying again."));
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                ShellCommand::LoadQuickChat(id) => {
+                    let detail = client.call("orchestration.getThreadDetailSnapshot", json!({"threadId":id}));
+                    handle.update(move |s, _| {
+                        if let Some(detail) = detail {
+                            s.quick_chat.update(&id, &detail);
+                            crate::island::update(s, &id, &detail);
+                        }
+                    });
+                }
+                ShellCommand::WatchMates(_) | ShellCommand::MateAction(_) => unreachable!(),
+                ShellCommand::FetchSkillCatalog | ShellCommand::SetSkillEnabled(..) => unreachable!(),
+                ShellCommand::WatchThreads(ids) => streams.reconcile(&client, &handle, ids),
                 ShellCommand::CreateHub(request) => create_hub(&client, &handle, request),
                 ShellCommand::RefreshKeybindings => refresh_keybindings(&client, &handle),
                 ShellCommand::EditKeybindings(edits) => edit_keybindings(&client, &handle, edits),
                 ShellCommand::NewThread => {
                     handle.update(|s, _tx| {
+                        crate::split_chat::switch_thread(s, None);
                         s.reset_draft_workspace();
                         s.selected_thread = None;
+                        sync_thread_streams(s);
                         s.messages.clear();
                         s.composer_resume_target_available = false;
                         s.transcript_visible_limit = 80;
@@ -1611,13 +1744,90 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::OpenProjectDialog => {
                     handle.update(|_s, tx| open_project_folder_dialog(tx));
                 }
-                ShellCommand::SendMessage(text, attachments) => send_message(&client, &handle, text, attachments),
+                ShellCommand::SendMessage(request) => send_message(&client, &handle, request),
                 ShellCommand::CreateSidechat => create_sidechat(&client, &handle),
                 ShellCommand::OpenSidechat(tid) => open_sidechat(&client, &handle, tid),
                 ShellCommand::SendSidechatMessage(text) => send_sidechat_message(&client, &handle, text),
-                ShellCommand::OpenExplorerFile(path) => open_explorer_file(&client, &handle, path),
+                ShellCommand::PrStatus(id, root) => {
+                    let client = client.clone();
+                    let handle = handle.clone();
+                    std::thread::spawn(move || {
+                        let read = |method| client.call_result(method,json!({"cwd":root}))?
+                            .ok_or_else(|| "Git status is unavailable.".to_owned());
+                        let result = read("git.status").and_then(|status|
+                            read("git.listBranches").map(|branches| (status,branches)));
+                        handle.update(move |s,_| crate::diff::pr_status(s, id, root, result));
+                    });
+                }
+                ShellCommand::SummarizeDiff(id, payload, cancel) => {
+                    let client = client.clone();
+                    let handle = handle.clone();
+                    std::thread::spawn(move || {
+                        let result = client.call_cancellable("git.summarizeDiff", payload, &cancel);
+                        handle.update(move |s,_| crate::diff::summarized(s,id,result));
+                    });
+                }
+                ShellCommand::CancelGitGeneration(payload) => {
+                    let client = client.clone();
+                    let handle = handle.clone();
+                    std::thread::spawn(move || {
+                        if let Err(message) = client.call_result("git.cancelGeneration", payload) {
+                            handle.update(move |s, _| push_error_toast(s, "Could not cancel generation", &message));
+                        }
+                    });
+                }
+                ShellCommand::GitAction(payload) => {
+                    let client=client.clone();
+                    let handle=handle.clone();
+                    std::thread::spawn(move || {
+                        let mut outcome = None;
+                        let result = client.call_result_with_chunks("git.runStackedAction", payload, |event| {
+                            if event["kind"] == "action_finished" {
+                                outcome = event.get("result").cloned();
+                            }
+                            if event["kind"] == "phase_started" {
+                                if let Some(label) = event["label"].as_str().map(str::to_owned) {
+                                    let generation = event["generationId"].as_str().map(str::to_owned);
+                                    handle.update(move |s, _| crate::diff::progress(s, label, generation));
+                                }
+                            }
+                        });
+                        handle.update(move |s,_| crate::diff::committed(s,result.map(|_| outcome)));
+                    });
+                }
+                ShellCommand::Debug(method,payload) => {
+                    let client=client.clone();
+                    let handle=handle.clone();
+                    std::thread::spawn(move || {
+                        let result=client.call_result(method,payload.clone());
+                        handle.update(move |s,tx| crate::editor_debug::receive(s,method,payload,result,tx));
+                    });
+                }
+                ShellCommand::FetchDiff(id,method,payload) => {
+                    let client=client.clone();
+                    let handle=handle.clone();
+                    std::thread::spawn(move || {
+                        let result=client.call_result(method,payload);
+                        handle.update(move |s,_| s.diff.receive(id,result));
+                    });
+                }
+                ShellCommand::OpenExplorerFile(path) => open_explorer_file(&client, &handle, path, None),
+                ShellCommand::OpenLocation(loc) => {
+                    let path = std::path::Path::new(&loc.root).join(&loc.path).to_string_lossy().into_owned();
+                    open_explorer_file(&client, &handle, path, Some(loc));
+                }
+                ShellCommand::EditorRequest(id, operation, payload) => {
+                    let client = client.clone();
+                    let handle = handle.clone();
+                    std::thread::spawn(move || {
+                        let result = client.call_result("editor.intelligence", payload.clone());
+                        handle.update(move |s, tx| {
+                            crate::palette::workspace::editor_result(s,id,operation,payload,result,tx);
+                        });
+                    });
+                }
                 ShellCommand::SaveExplorerFile => save_explorer_file(&client, &handle),
-                ShellCommand::StopTurn => stop_turn(&client, &handle),
+                ShellCommand::StopTurn(tid) => stop_turn(&client, &handle, tid),
                 ShellCommand::ResumeTurn => resume_turn(&client, &handle),
                 ShellCommand::CompactThread(tid) => compact_thread(&client, &handle, tid),
                 ShellCommand::RespondInteraction(command) => respond_interaction(&client, &handle, command),
@@ -1648,6 +1858,19 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     let _ = client.call_result("orchestration.dispatchCommand", cmd);
                 }
                 ShellCommand::DeleteThread(tid) => delete_thread(&client, &handle, tid),
+                ShellCommand::SnoozeThread(tid, until) => {
+                    let cmd = json!({
+                        "type": "thread.meta.update", "threadId": tid, "snoozedUntil": until,
+                        "commandId": uuid(), "createdAt": now_iso(),
+                    });
+                    match client.call_result("orchestration.dispatchCommand", cmd) {
+                        Ok(Some(_)) => refresh_shell_snapshot(&client, &handle),
+                        result => handle.update(move |s, _| {
+                            let error = result.err().unwrap_or_else(|| "Empty backend reply.".into());
+                            push_error_toast(s, "Unable to update snooze", &error);
+                        }),
+                    }
+                }
                 ShellCommand::PinThread(tid, pinned) => {
                     let cmd = json!({
                         "type": "thread.meta.update",
@@ -1674,8 +1897,19 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::PairBegin => pair_flow(&client, &handle, false),
                 ShellCommand::PairNewCode => pair_flow(&client, &handle, true),
                 ShellCommand::ImportScan => import_scan(&client, &handle),
+                ShellCommand::ImportChat(id, request) => {
+                    let client = client.clone();
+                    let handle = handle.clone();
+                    std::thread::spawn(move || {
+                        let result = crate::palette::imports::execute(&client, request);
+                        if result.as_ref().is_ok_and(|v| v["threadId"].is_string()) {
+                            refresh_shell_snapshot(&client, &handle);
+                        }
+                        handle.update(move |s, tx| crate::palette::imports::receive(s, id, result, tx));
+                    });
+                }
                 ShellCommand::ImportRun(keys) => import_run(&client, &handle, keys),
-                ShellCommand::CreateProjectAtPath(path) => create_project_at_path(&client, &handle, path),
+                ShellCommand::CreateProjectAtPath(path, space) => create_project_at_path(&client, &handle, path, space),
                 ShellCommand::PinProject(project_id, pinned) => {
                     let cmd = project_meta_update_pin_command(&project_id, pinned);
                     match client.call_result("orchestration.dispatchCommand", cmd) {
@@ -1863,7 +2097,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::CanvasSend(request) => request.run(&client, &handle),
                 ShellCommand::CanvasOpen(id) => canvas_get(&client, &handle, id, true, None),
                 ShellCommand::CanvasOpenChat { work, thread } => {
-                    open_thread(&client, &handle, thread, Some(work));
+                    open_canvas_thread(&client, &handle, thread, work);
                 }
                 ShellCommand::CanvasRefresh(id) => canvas_get(&client, &handle, id, false, None),
                 ShellCommand::CanvasCreate { resource, title, folder, project } => {
@@ -1931,6 +2165,9 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                             let _ = std::process::Command::new("open").arg(&url).spawn();
                         }
                     }
+                }
+                ShellCommand::OpenThreadPath(tid, term, cwd) => {
+                    open_terminal_session(&client, &handle, true, tid, term, cwd, true);
                 }
                 ShellCommand::TerminalOpen(workspace) => terminal_open(&client, &handle, workspace, None),
                 ShellCommand::TerminalOpenFor(workspace, thread_id) => {
@@ -2010,9 +2247,18 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 }
                 ShellCommand::FetchRecap => {
                     fetch_recap(&client, &handle);
-                    fetch_provider_usage(&client, &handle);
+                    handle.update(|s,_| crate::workspace_sidebar::usage::refresh(s));
                 }
-                ShellCommand::FetchProviderUsage => fetch_provider_usage(&client, &handle),
+                ShellCommand::FetchProfile => {
+                    let client = client.clone();
+                    let handle = handle.clone();
+                    std::thread::spawn(move || fetch_profile(&client, &handle));
+                }
+                ShellCommand::FetchProviderUsage(generation) => {
+                    let client = client.clone();
+                    let handle = handle.clone();
+                    std::thread::spawn(move || fetch_provider_usage(&client, &handle, generation));
+                }
                 ShellCommand::ModsRefresh => mods_refresh(&client, &handle),
                 ShellCommand::ModSetEnabled {
                     mod_id,
@@ -2294,57 +2540,81 @@ fn queue_workspace_terminal_open_if_needed(handle: &AppHandle<ShellState>, tid: 
     }
 }
 
-fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String, canvas: Option<String>) {
-    handle.update({
-        let tid = tid.clone();
-        move |s, _tx| {
-            if let Some(work_id) = canvas {
-                if s.canvas.active_work_id != work_id || !crate::design_canvas::chrome::chat_active(s) {
-                    return;
-                }
-                s.canvas.chat_id = Some(tid.clone());
-            } else {
-                s.surface = "chat".into();
-            }
-            s.selected_thread = Some(tid.clone());
-            if let Some(thread) = s.threads.iter().find(|thread| thread.id == tid) {
-                let model = thread
-                    .model_selection
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !model.is_empty() {
-                    s.model_slug = model.to_string();
-                    s.model_name = crate::composer::display_name(model);
-                    s.model_explicit = true;
-                }
-            }
-            s.sidechat_thread_id.clear();
-            s.sidechat_messages.clear();
-            s.sidechat_loading = false;
-            s.messages.clear();
-            s.composer_resume_target_available = false;
-            s.transcript_visible_limit = 80;
-            s.status = "loading thread…".into();
-            // upstream reveals the active thread in the sidebar list
-            s.sidebar_chats_open = true;
-            {
-                let workspace = s.terminal_workspace_mut(&tid);
-                if workspace.entry_point == "terminal" {
-                    crate::open_thread_terminal_page_state(workspace, None);
-                } else {
-                    crate::open_thread_chat_page_state(workspace);
-                }
-            }
-            crate::persist_terminal_workspaces(s);
+pub(super) fn open_thread(s: &mut ShellState, tid: String, tx: &mut rune::Tx) {
+    activate_thread(s, tid.clone(), tx);
+    send(ShellCommand::LoadThread(tid));
+}
+
+fn open_canvas_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String, work: String) {
+    let id = tid.clone();
+    handle.update(move |s, _| {
+        if s.canvas.active_work_id == work && crate::design_canvas::chrome::chat_active(s) {
+            s.canvas.chat_id = Some(id.clone());
+            select_thread(s, id);
         }
     });
+    load_thread(client, handle, tid);
+}
+
+fn activate_thread(s: &mut ShellState, tid: String, tx: &mut rune::Tx) {
+    s.surface = "chat".into();
+    crate::thread_tabs::record(s, &tid, tx);
+    select_thread(s, tid);
+}
+
+fn select_thread(s: &mut ShellState, tid: String) {
+    crate::split_chat::switch_thread(s, Some(&tid));
+    s.thread_find = None;
+    s.expanded_turns.clear();
+    s.message_pins = Default::default();
+    s.predictions.sync(&Value::Null);
+    s.sent_anchor = None;
+    crate::diff::reset_thread(s);
+    s.selected_thread = Some(tid.clone());
+    if let Some(thread) = s.threads.iter().find(|thread| thread.id == tid) {
+        s.runtime_mode.clone_from(&thread.runtime_mode);
+        s.interaction_mode.clone_from(&thread.interaction_mode);
+        s.working = crate::state::turn_active(&thread.turn_status);
+        let model = thread
+            .model_selection
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !model.is_empty() {
+            s.model_slug = model.to_string();
+            s.model_name = crate::composer::display_name(model);
+            s.model_explicit = true;
+        }
+    }
+    s.sidechat_thread_id.clear();
+    s.sidechat_messages.clear();
+    s.sidechat_loading = false;
+    sync_thread_streams(s);
+    s.messages.clear();
+    s.composer_resume_target_available = false;
+    s.transcript_visible_limit = 80;
+    s.status = "loading thread…".into();
+    // upstream reveals the active thread in the sidebar list
+    s.sidebar_chats_open = true;
+    {
+        let workspace = s.terminal_workspace_mut(&tid);
+        if workspace.entry_point == "terminal" {
+            crate::open_thread_terminal_page_state(workspace, None);
+        } else {
+            crate::open_thread_chat_page_state(workspace);
+        }
+    }
+    crate::persist_terminal_workspaces(s);
+}
+
+fn load_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
     queue_workspace_terminal_open_if_needed(handle, &tid);
     let payload = json!({"threadId": tid});
     if let Some(detail) = client.call("orchestration.getThreadDetailSnapshot", payload.clone()) {
-        dump_detail_once(&detail);
         let tid2 = tid.clone();
         handle.update(move |s, _tx| {
+            #[cfg(target_os = "macos")]
+            s.quick_chat.update(&tid2, &detail);
             if s.selected_thread.as_deref() == Some(tid2.as_str()) {
                 crate::state::apply_thread_detail(s, &detail);
                 s.status = "connected".into();
@@ -2379,7 +2649,6 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
                 if let Some(detail) =
                     client.call("orchestration.getThreadDetailSnapshot", payload.clone())
                 {
-                    dump_detail_once(&detail);
                     let tid4 = tid.to_string();
                     handle.update(move |s, _tx| {
                         if s.selected_thread.as_deref() == Some(tid4.as_str()) {
@@ -2389,98 +2658,59 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
                     fetch_missing_visual_specs(&client, &handle, tid);
                 }
                 if !still_selected.1 && iter >= 4 {
-                    // turn settled (after the startup grace window); stop polling.
-                    // Refresh thread state before title regeneration: that provider
-                    // call can lag or hang, while upstream lifecycle state becomes
-                    // visible immediately. Refresh once more afterward for the title.
-                    let tid_owned = payload
-                        .get("threadId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let regen_client = client.clone();
-                    let regen_handle = handle.clone();
-                    std::thread::spawn(move || {
-                        if let Some(snap) = regen_client.call("orchestration.getShellSnapshot", json!({})) {
-                            let status_handle = regen_handle.clone();
-                            status_handle.update(move |s, _tx| {
-                                crate::state::apply_snapshot(s, &snap);
-                            });
-                        }
-                        let _ = regen_client.call(
-                            "orchestration.regenerateThreadTitle",
-                            json!({"threadId": tid_owned}),
-                        );
-                        if let Some(snap) = regen_client.call("orchestration.getShellSnapshot", json!({})) {
-                            regen_handle.update(move |s, _tx| {
-                                crate::state::apply_snapshot(s, &snap);
-                            });
-                        }
-                    });
+                    refresh_shell_snapshot(&client, &handle);
                     break;
                 }
             }
         });
     }
-    // Live subscription: each chunk triggers a detail refetch.
-    let client = client.clone();
-    let handle = handle.clone();
-    std::thread::spawn(move || {
-        let stream_client = client.clone();
-        let fetch_client = client.clone();
-        let stream_payload = payload.clone();
-        stream_client.call_stream("orchestration.subscribeThread", stream_payload.clone(), move |_values| {
-            if let Some(detail) =
-                fetch_client.call("orchestration.getThreadDetailSnapshot", stream_payload.clone())
-            {
-                let tid3 = payload
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                handle.update(move |s, _tx| {
-                    if s.selected_thread.as_deref() == Some(tid3.as_str()) {
-                        crate::state::apply_thread_detail(s, &detail);
-                    }
-                });
-            }
-        });
-    });
 }
 
-fn detail_message_rows(detail: &Value) -> Vec<crate::state::MessageRow> {
-    let mut rows: Vec<(String, crate::state::MessageRow)> = detail
-        .get("thread")
-        .and_then(|t| t.get("messages"))
-        .and_then(Value::as_array)
-        .map(|messages| {
-            messages
-                .iter()
-                .filter_map(|m| {
-                    let role = m.get("role").and_then(Value::as_str).unwrap_or("assistant");
-                    let body = m.get("text").and_then(Value::as_str).unwrap_or("");
-                    if body.trim().is_empty() {
-                        return None;
-                    }
-                    let created = m
-                        .get("createdAt")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    Some((
-                        created.clone(),
-                        crate::state::MessageRow {
-                            role: role.to_string(),
-                            body: body.to_string(),
-                            created_at: created,
-                        },
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    rows.into_iter().map(|(_, row)| row).collect()
+pub(super) fn detail_message_rows(detail: &Value) -> Vec<crate::state::MessageRow> {
+    let thread = &detail["thread"];
+    use crate::state::{MessageId, MessageRow};
+    let mut rows = Vec::new();
+    for m in thread["messages"].as_array().into_iter().flatten() {
+        let Some(body) = m["text"].as_str().filter(|text| !text.trim().is_empty()) else {
+            continue;
+        };
+        let id = m["id"].as_str()
+            .filter(|id| !id.is_empty() && m["streaming"] != true)
+            .map(|id| MessageId::Saved(id.to_owned()))
+            .unwrap_or_default();
+        let role = m["role"].as_str().unwrap_or("assistant");
+        // A steer can split one assistant response around another user row.
+        // Use only complete segment projections, and expose actions once.
+        if let Some(parts) = m["textSegments"].as_array().filter(|parts| {
+            role == "assistant" && parts.len() > 1
+                && parts.iter().all(|part| part["startedAt"].is_string())
+                && parts.iter().filter_map(|part| part["text"].as_str()).collect::<String>() == body
+        }) {
+            for part in parts {
+                let Some(text) = part["text"].as_str().filter(|t| !t.trim().is_empty()) else {
+                    continue;
+                };
+                rows.push(MessageRow {
+                    id: MessageId::Transient,
+                    role: role.to_owned(),
+                    body: text.to_owned(),
+                    created_at: part["startedAt"].as_str().unwrap_or_default().to_owned(),
+                });
+            }
+            if let Some(last) = rows.last_mut() {
+                last.id = id;
+            }
+        } else {
+            rows.push(MessageRow {
+                id,
+                role: role.to_owned(),
+                body: body.to_owned(),
+                created_at: m["createdAt"].as_str().unwrap_or_default().to_owned(),
+            });
+        }
+    }
+    rows.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    rows
 }
 
 fn sidechat_active(handle: &AppHandle<ShellState>) -> String {
@@ -2496,6 +2726,7 @@ fn open_sidechat(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Stri
         let tid = tid.clone();
         move |s, _tx| {
             s.sidechat_thread_id = tid;
+            sync_thread_streams(s);
             s.sidechat_messages.clear();
             s.sidechat_loading = true;
         }
@@ -2537,28 +2768,6 @@ fn open_sidechat(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Stri
             }
         });
     }
-
-    let stream_client = client.clone();
-    let fetch_client = client.clone();
-    let stream_payload = payload.clone();
-    let handle = handle.clone();
-    std::thread::spawn(move || {
-        stream_client.call_stream("orchestration.subscribeThread", stream_payload.clone(), move |_values| {
-            if let Some(detail) = fetch_client.call("orchestration.getThreadDetailSnapshot", stream_payload.clone()) {
-                let tid = stream_payload
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                handle.update(move |s, _tx| {
-                    if s.sidechat_thread_id == tid {
-                        s.sidechat_messages = detail_message_rows(&detail);
-                        s.sidechat_loading = false;
-                    }
-                });
-            }
-        });
-    });
 }
 
 fn create_sidechat(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
@@ -2705,6 +2914,7 @@ fn send_sidechat_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, t
     let optimistic = prompt.to_string();
     handle.update(move |s, _tx| {
         s.sidechat_messages.push(crate::state::MessageRow {
+            id: Default::default(),
             role: "user".into(),
             body: optimistic,
             created_at: now_iso(),
@@ -2738,16 +2948,25 @@ fn send_sidechat_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, t
     }
 }
 
-fn open_explorer_file(client: &Arc<Client>, handle: &AppHandle<ShellState>, path: String) {
+fn open_explorer_file(client: &Arc<Client>, handle: &AppHandle<ShellState>, path: String, location: Option<crate::palette::workspace::Location>) {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
-        let roots: Vec<String> = s.projects.iter().map(|p| p.root.clone()).filter(|r| !r.is_empty()).collect();
+        if s.explorer_file_saving || s.explorer_file_input.text != s.explorer_file_original {
+            push_error_toast(s,"Unsaved changes","Save the open file before switching files.");
+            return;
+        }
+        let mut roots: Vec<String> = s.projects.iter().map(|p| p.root.clone()).filter(|r| !r.is_empty()).collect();
+        roots.extend(s.threads.iter().filter(|t| !t.worktree_path.is_empty()).map(|t| t.worktree_path.clone()));
+        roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
         let _ = tx.send(roots);
     });
-    let roots = rx.recv().unwrap_or_default();
+    let Ok(roots) = rx.recv() else { return; };
     let target = std::path::Path::new(&path);
     let Some((root, relative)) = roots.iter().find_map(|root| {
         let root_path = std::path::Path::new(root);
+        if location.as_ref().is_some_and(|loc| &loc.root != root) {
+            return None;
+        }
         target.strip_prefix(root_path).ok().map(|rel| {
             (
                 root.clone(),
@@ -2788,7 +3007,8 @@ fn open_explorer_file(client: &Arc<Client>, handle: &AppHandle<ShellState>, path
             "maxBytes": 1_000_000,
         }),
     );
-    handle.update(move |s, _tx| {
+    handle.update(move |s, tx| {
+        if s.explorer_file_path != relative || s.explorer_file_root != root { return; }
         s.explorer_file_loading = false;
         match result {
             Ok(Some(file)) => {
@@ -2799,6 +3019,9 @@ fn open_explorer_file(client: &Arc<Client>, handle: &AppHandle<ShellState>, path
                 s.explorer_file_encoding = file.get("encoding").and_then(Value::as_str).unwrap_or("utf8").to_string();
                 s.explorer_file_line_ending = file.get("lineEnding").and_then(Value::as_str).unwrap_or("lf").to_string();
                 s.explorer_file_truncated = file.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(location) = &location {
+                    crate::palette::workspace::reveal(s,location,tx);
+                }
                 if let Some(rel) = file.get("relativePath").and_then(Value::as_str) {
                     s.explorer_file_path = rel.replace('\\', "/");
                 }
@@ -2818,7 +3041,7 @@ fn open_explorer_file(client: &Arc<Client>, handle: &AppHandle<ShellState>, path
 fn save_explorer_file(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
-        if s.explorer_file_saving {
+        if s.explorer_file_saving || s.explorer_file_loading {
             let _ = tx.send(None);
             return;
         }
@@ -2864,6 +3087,7 @@ fn save_explorer_file(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     }
     let result = client.call_result("projects.writeFile", Value::Object(payload));
     handle.update(move |s, _tx| {
+        if s.explorer_file_path != relative || s.explorer_file_root != root { return; }
         s.explorer_file_saving = false;
         match result {
             Ok(Some(saved)) => {
@@ -2879,6 +3103,74 @@ fn save_explorer_file(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             Err(error) => {
                 push_error_toast(s, "File not saved", &error);
             }
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+pub enum ChatMode {
+    Runtime(&'static str),
+    Interaction(&'static str),
+}
+
+impl ChatMode {
+    fn error(self) -> &'static str {
+        match self {
+            Self::Runtime(_) => "Could not update access mode",
+            Self::Interaction(_) => "Could not update interaction mode",
+        }
+    }
+
+    fn apply(self, s: &mut ShellState) {
+        match self {
+            Self::Runtime(value) => s.runtime_mode = value.into(),
+            Self::Interaction(value) => s.interaction_mode = value.into(),
+        }
+    }
+}
+
+pub(crate) fn set_chat_mode(s: &mut ShellState, mode: ChatMode) {
+    if let Some(id) = &s.selected_thread {
+        *s.split_chat.pending_modes.entry(id.clone()).or_default() += 1;
+        send(ShellCommand::SetChatMode(id.clone(), mode));
+    } else {
+        mode.apply(s);
+    }
+}
+
+fn finish_chat_mode(s: &mut ShellState, id: &str) {
+    if let Some(count) = s.split_chat.pending_modes.get_mut(id) {
+        *count -= 1;
+        if *count == 0 {
+            s.split_chat.pending_modes.remove(id);
+        }
+    }
+}
+
+fn persist_chat_mode(client: &Client, handle: &AppHandle<ShellState>, id: String, mode: ChatMode) {
+    let (kind, key, value) = match mode {
+        ChatMode::Runtime(value) => ("thread.runtime-mode.set", "runtimeMode", value),
+        ChatMode::Interaction(value) => ("thread.interaction-mode.set", "interactionMode", value),
+    };
+    let result = client.call_result("orchestration.dispatchCommand", json!({
+        "type": kind, "commandId": uuid(), "threadId": id, "createdAt": now_iso(), (key): value,
+    }));
+    handle.update(move |s, _| {
+        finish_chat_mode(s, &id);
+        match result {
+            Ok(Some(_)) => {
+                if let Some(row) = s.threads.iter_mut().find(|row| row.id == id) {
+                    match mode {
+                        ChatMode::Runtime(_) => row.runtime_mode = value.into(),
+                        ChatMode::Interaction(_) => row.interaction_mode = value.into(),
+                    }
+                }
+                if s.selected_thread.as_ref() == Some(&id) {
+                    mode.apply(s);
+                }
+            }
+            Ok(None) => push_error_toast(s, mode.error(), "Empty server response."),
+            Err(error) => push_error_toast(s, mode.error(), &error),
         }
     });
 }
@@ -3217,67 +3509,69 @@ fn model_selection_provider_enabled(handle: &AppHandle<ShellState>, selection: &
 fn model_selection_for_thread(handle: &AppHandle<ShellState>, thread_id: Option<String>) -> Value {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
-        let locked = match thread_id.as_deref() {
-            Some(thread_id) => locked_disabled_thread_model_selection_for(s, thread_id),
-            None => locked_disabled_thread_model_selection(s),
-        };
-        if let Some(locked) = locked {
-            let _ = tx.send(locked);
-            return;
-        }
-        let found = choose_enabled_model_index(&s.models, &s.disabled_providers, &s.model_slug)
-            .and_then(|index| s.models.get(index));
-        let selected = found.map(|m| (m.provider.clone(), m.slug.clone(), m.name.clone()));
-        let v = match selected {
-            Some((provider, slug, name)) if !slug.is_empty() => {
-                if s.model_slug != slug {
-                    s.model_slug = slug.clone();
-                    s.model_name = name;
-                }
-                let instance_id = crate::model_selection_instance_id_for_model(s, &provider, &slug);
-                let mut selection =
-                    json!({"provider": provider.clone(), "instanceId": instance_id, "model": slug});
-                let runtime_descriptor = crate::model_traits::runtime_descriptor_for_model(
-                    &s.model_runtime_descriptors,
-                    &instance_id,
-                    &provider,
-                    &slug,
-                );
-                let stored_options = crate::model_options::effective_options_for_instance(
-                    s,
-                    &instance_id,
-                );
-                if let Some(options) = model_selection_options_from_draft(
-                    &provider,
-                    &slug,
-                    stored_options,
-                    runtime_descriptor,
-                ) {
-                    selection["options"] = options;
-                }
-                selection
-            }
-            _ if s.models.is_empty() => {
-                let mut selection = json!({"provider": "commandcode", "instanceId": "commandcode", "model": "deepseek/deepseek-v4.1-flash"});
-                let stored_options = crate::model_options::effective_options_for_instance(
-                    s,
-                    "commandcode",
-                );
-                if let Some(options) = model_selection_options_from_draft(
-                    "commandcode",
-                    "deepseek/deepseek-v4.1-flash",
-                    stored_options,
-                    None,
-                ) {
-                    selection["options"] = options;
-                }
-                selection
-            }
-            _ => json!({"provider": "", "model": ""}),
-        };
-        let _ = tx.send(v);
+        let _ = tx.send(composer_selection(s, thread_id.as_deref()));
     });
     rx.recv().unwrap_or_else(|_| json!({"provider": "commandcode"}))
+}
+
+fn composer_selection(s: &mut ShellState, thread_id: Option<&str>) -> Value {
+    let locked = match thread_id {
+        Some(thread_id) => locked_disabled_thread_model_selection_for(s, thread_id),
+        None => locked_disabled_thread_model_selection(s),
+    };
+    if let Some(locked) = locked {
+        return locked;
+    }
+    let found = choose_enabled_model_index(&s.models, &s.disabled_providers, &s.model_slug)
+        .and_then(|index| s.models.get(index));
+    let selected = found.map(|m| (m.provider.clone(), m.slug.clone(), m.name.clone()));
+    match selected {
+        Some((provider, slug, name)) if !slug.is_empty() => {
+            if s.model_slug != slug {
+                s.model_slug = slug.clone();
+                s.model_name = name;
+            }
+            let instance_id = crate::model_selection_instance_id_for_model(s, &provider, &slug);
+            let mut selection =
+                json!({"provider": provider.clone(), "instanceId": instance_id, "model": slug});
+            let runtime_descriptor = crate::model_traits::runtime_descriptor_for_model(
+                &s.model_runtime_descriptors,
+                &instance_id,
+                &provider,
+                &slug,
+            );
+            let stored_options = crate::model_options::effective_options_for_instance(
+                s,
+                &instance_id,
+            );
+            if let Some(options) = model_selection_options_from_draft(
+                &provider,
+                &slug,
+                stored_options,
+                runtime_descriptor,
+            ) {
+                selection["options"] = options;
+            }
+            selection
+        }
+        _ if s.models.is_empty() => {
+            let mut selection = json!({"provider": "commandcode", "instanceId": "commandcode", "model": "deepseek/deepseek-v4.1-flash"});
+            let stored_options = crate::model_options::effective_options_for_instance(
+                s,
+                "commandcode",
+            );
+            if let Some(options) = model_selection_options_from_draft(
+                "commandcode",
+                "deepseek/deepseek-v4.1-flash",
+                stored_options,
+                None,
+            ) {
+                selection["options"] = options;
+            }
+            selection
+        }
+        _ => json!({"provider": "", "model": ""}),
+    }
 }
 
 fn model_selection(handle: &AppHandle<ShellState>) -> Value {
@@ -3968,12 +4262,21 @@ fn respond_interaction(client: &Client, handle: &AppHandle<ShellState>, mut comm
     let detail = client.call("orchestration.getThreadDetailSnapshot", json!({"threadId":thread}));
     handle.update(move |s, _| {
         if let Some(detail) = &detail {
+            #[cfg(target_os = "macos")]
+            s.quick_chat.update(&thread, detail);
+            #[cfg(target_os = "macos")]
+            crate::island::update(s, &thread, detail);
             if s.selected_thread.as_deref() == Some(&thread) {
                 crate::state::apply_thread_detail(s, detail);
             }
         }
         if !matches!(result, Ok(Some(_))) || detail.is_none() {
             s.interactions.failed(&command);
+                        s.mates.interactions.failed(&command);
+            #[cfg(target_os = "macos")]
+            s.quick_chat.interactions.failed(&command);
+            #[cfg(target_os = "macos")]
+            s.island.interactions.failed(&command);
             push_error_toast(s, "Could not confirm the response", "Check the conversation before trying again.");
         }
     });
@@ -4551,12 +4854,16 @@ fn delete_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Stri
             refresh_shell_snapshot(client, handle);
             handle.update(move |s, _tx| {
                 if s.selected_thread.as_deref() == Some(tid.as_str()) {
+                    crate::split_chat::switch_thread(s, None);
                     s.reset_draft_workspace();
                     s.selected_thread = None;
+                    sync_thread_streams(s);
                     s.messages.clear();
                     s.composer_resume_target_available = false;
                 }
                 s.thread_menu_delete_confirm = None;
+                s.split_chat.drafts.remove(&Some(tid.clone()));
+                s.split_chat.history.remove(&tid);
                 s.archive_delete_confirm = None;
                 s.terminal_workspaces.remove(&tid);
                 let terminal_prefix = format!("{tid}:");
@@ -4590,6 +4897,8 @@ fn edit_keybindings(client: &Client, handle: &AppHandle<ShellState>, edits: Vec<
     match client.call_result("server.editKeybindings", json!({ "edits": edits })) {
         Ok(Some(result)) => {
             let keybindings = keybinding_rows(&result);
+            #[cfg(target_os = "macos")]
+            crate::quick_chat::sync(handle, &keybindings);
             handle.update(move |s, _tx| {
                 s.keybindings = keybindings;
                 s.keybindings_loaded = true;
@@ -4672,6 +4981,8 @@ fn refresh_keybindings(client: &Client, handle: &AppHandle<ShellState>) {
             .unwrap_or_default()
             .trim()
             .to_string();
+        #[cfg(target_os = "macos")]
+        crate::quick_chat::sync(handle, &keybindings);
         handle.update(move |s, _tx| {
             s.keybindings = keybindings;
             s.default_keybindings = default_keybindings;
@@ -4733,21 +5044,6 @@ fn preferred_editor_path() -> std::path::PathBuf {
     crate::desktop_identity::configured_home_dir().join("last-editor")
 }
 
-fn resolve_and_persist_preferred_editor(available: &[String]) -> Option<String> {
-    let stored = std::fs::read_to_string(preferred_editor_path())
-        .ok()
-        .map(|value| value.trim().to_string());
-    let selected = choose_preferred_editor(stored.as_deref(), available)?;
-    if stored.as_deref() != Some(selected.as_str()) {
-        let path = preferred_editor_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, &selected);
-    }
-    Some(selected)
-}
-
 fn available_editors(config: &Value) -> Vec<String> {
     config["availableEditors"].as_array().into_iter().flatten()
         .filter_map(Value::as_str)
@@ -4791,12 +5087,20 @@ fn open_editor_target(client: &Arc<Client>, target: String) -> Result<(), String
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "The backend returned an empty config reply.".to_string())?;
     let available = available_editors(&config);
-    let editor = resolve_and_persist_preferred_editor(&available)
+    let path = preferred_editor_path();
+    let stored = std::fs::read_to_string(&path).ok();
+    let editor = choose_preferred_editor(stored.as_deref().map(str::trim), &available)
         .ok_or_else(|| "No available editors found.".to_string())?;
     client
         .call_result("shell.openInEditor", json!({"cwd": target, "editor": editor}))
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "The backend returned an empty editor reply.".to_string())?;
+    if stored.as_deref().map(str::trim) != Some(&editor) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, editor);
+    }
     Ok(())
 }
 
@@ -4951,24 +5255,26 @@ pub(crate) fn push_error_toast(s: &mut ShellState, title: &str, body: &str) {
     });
 }
 
-fn restore_failed_send(
-    handle: &AppHandle<ShellState>,
-    text: String,
-    attachments: Vec<String>,
-    status: String,
-    toast_body: String,
-) {
-    handle.update(move |s, _tx| {
-        if s.prompt.text.trim().is_empty() {
-            s.prompt = rune::TextEdit::new(text.clone());
+fn restore_failed_send(handle: &AppHandle<ShellState>, request: OutgoingMessage, error: String) {
+    handle.update(move |s, _| {
+        let (prompt, attachments) = if s.selected_thread == request.thread {
+            (&mut s.prompt, &mut s.attachments)
+        } else {
+            let draft = s.split_chat.drafts.entry(request.thread).or_default();
+            (&mut draft.0, &mut draft.1)
+        };
+        if prompt.text.trim().is_empty() {
+            *prompt = rune::TextEdit::new(request.text);
+        } else if !request.text.is_empty() {
+            *prompt = rune::TextEdit::new(format!("{}\n{}", request.text, prompt.text));
         }
-        for attachment in attachments {
-            if !s.attachments.contains(&attachment) {
-                s.attachments.push(attachment);
+        for attachment in request.attachments {
+            if !attachments.contains(&attachment) {
+                attachments.push(attachment);
             }
         }
-        s.status = status;
-        push_error_toast(s, "Message not sent", &toast_body);
+        s.status = format!("send failed: {error}");
+        push_error_toast(s, "Message not sent", &error);
     });
 }
 
@@ -5025,12 +5331,33 @@ fn upload_pasted_images(thread_id: &str, names: &[String]) -> Result<Vec<Value>,
     Ok(uploaded)
 }
 
+pub(super) struct ThreadOptions {
+    pub selection: Value,
+    pub runtime: String,
+    pub interaction: String,
+}
+
+impl ThreadOptions {
+    fn current(handle: &AppHandle<ShellState>, selection: Value) -> Self {
+        Self { selection, runtime: runtime_mode(handle), interaction: interaction_mode(handle) }
+    }
+}
+
 fn turn_command(
     handle: &AppHandle<ShellState>,
     tid: &str,
     text: &str,
     uploaded_attachments: Vec<Value>,
     selection: Value,
+) -> Value {
+    turn_with_options(tid, text, uploaded_attachments, &ThreadOptions::current(handle, selection))
+}
+
+pub(super) fn turn_with_options(
+    tid: &str,
+    text: &str,
+    uploaded_attachments: Vec<Value>,
+    options: &ThreadOptions,
 ) -> Value {
     json!({
         "type": "thread.turn.start",
@@ -5042,105 +5369,186 @@ fn turn_command(
             "text": text,
             "attachments": uploaded_attachments,
         },
-        "runtimeMode": runtime_mode(handle),
-        "interactionMode": interaction_mode(handle),
-        "modelSelection": selection,
+        "runtimeMode": options.runtime,
+        "interactionMode": options.interaction,
+        "modelSelection": options.selection,
         "createdAt": now_iso(),
     })
 }
 
-fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: String, attachments: Vec<String>) {
-    let trimmed = text.trim();
-    if let Some(rest) = trimmed.strip_prefix('/') {
-        let mut parts = rest.splitn(2, char::is_whitespace);
+#[cfg(target_os = "macos")]
+fn send_quick_chat(client: &Arc<Client>, handle: &AppHandle<ShellState>, mut request: crate::quick_chat::Request) {
+    let result = (|| -> Result<(), String> {
+        let options = ThreadOptions {
+            selection: request.selection.clone(),
+            runtime: request.runtime.clone(),
+            interaction: request.interaction.clone(),
+        };
+        if !model_selection_provider_enabled(handle, &options.selection) {
+            return Err("Provider is disabled in Synara settings.".into());
+        }
+        if request.thread.is_none() {
+            let title: String = request.text.trim().chars().take(40).collect();
+            let project = match &request.project {
+                Some(id) => id.clone(),
+                None => canvas_chat::ensure_home_project(client, &request.home)?,
+            };
+            request.thread = Some(dispatch_thread_create(client, &project, &title, None, &options)?);
+        }
+        let tid = request.thread.as_deref().unwrap();
+        let command = turn_with_options(tid, &request.text, vec![], &options);
+        client.call_result("orchestration.dispatchCommand", command)?.ok_or("Missing send confirmation.")?;
+        Ok(())
+    })();
+    request.finish(handle, result);
+}
+
+// Capture the destination and composer options in the same UI event as the draft.
+// A tab change while the executor is uploading files must not redirect a turn.
+pub struct OutgoingMessage {
+    thread: Option<String>,
+    start: Arc<OnceLock<String>>,
+    project: Option<(String, Option<String>)>,
+    text: String,
+    attachments: Vec<String>,
+    options: ThreadOptions,
+    dispatch: &'static str,
+    delivery: &'static str,
+    title_words: usize,
+    slash_context: Option<Value>,
+}
+
+pub(crate) fn submit_message(s: &mut ShellState, text: String, attachments: Vec<String>, opposite: bool) {
+    let project = s.draft_project().map(|p| {
+        let worktree = s.draft_mode() == "worktree" && p.kind == "project";
+        (p.id.clone(), worktree.then(|| p.root.clone()))
+    });
+    let options = ThreadOptions {
+        selection: composer_selection(s, None),
+        runtime: s.runtime_mode.clone(),
+        interaction: s.interaction_mode.clone(),
+    };
+    // The executor runs sends in order. Two submits before the first create
+    // returns belong to the same draft and must share the new thread ID.
+    let target = s.selected_thread.clone().map(ComposerTarget::Thread)
+        .or_else(|| project.as_ref().map(|(id, _)| ComposerTarget::Project(id.clone())));
+    let starting = &mut s.split_chat.starting;
+    starting.retain(|_, pending| pending.strong_count() > 0);
+    let pending = target.as_ref().and_then(|key| starting.get(key)?.upgrade());
+    let active = pending.is_some() || (s.selected_thread.is_some() && s.working);
+    let start = pending.unwrap_or_default();
+    if let Some(key) = target {
+        starting.insert(key, Arc::downgrade(&start));
+    }
+    let dispatch = crate::general::follow_up_mode(s.general.follow_up, active, opposite);
+    let delivery = if s.settings_toggles.get("chats-stream") == Some(&false) {
+        "buffered"
+    } else {
+        "streaming"
+    };
+    let slash_context = text.trim_start().starts_with('/').then(|| current_mod_context(s));
+    send(ShellCommand::SendMessage(OutgoingMessage {
+        thread: s.selected_thread.clone(),
+        start,
+        project,
+        text,
+        attachments,
+        options,
+        dispatch,
+        delivery,
+        title_words: s.general.title_words.parse().unwrap_or(6),
+        slash_context,
+    }));
+}
+
+fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, mut request: OutgoingMessage) {
+    if request.thread.is_none() {
+        request.thread = request.start.get().cloned();
+    }
+    if let Some(title) = rename_argument(&request.text).map(str::to_owned) {
+        rename_from_composer(client, handle, request, &title);
+        return;
+    }
+    if let Some(mut ctx) = request.slash_context.take() {
+        ctx["threadId"] = json!(request.thread);
+        let mut parts = request.text.trim()[1..].splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("").trim();
         let args = parts.next().unwrap_or("").trim();
-        if !cmd.is_empty() && mods_run_slash(client, handle, cmd, args) {
+        if !cmd.is_empty() && mods_run_slash(client, handle, cmd, args, ctx) {
             return;
         }
     }
-    let selection = model_selection(handle);
-    if !model_selection_provider_enabled(handle, &selection) {
-        restore_failed_send(
-            handle,
-            text,
-            attachments,
-            "send failed: provider disabled".to_string(),
-            "Provider is disabled in Synara settings.".to_string(),
-        );
+    if !model_selection_provider_enabled(handle, &request.options.selection) {
+        restore_failed_send(handle, request, "Provider is disabled in Synara settings.".into());
         return;
     }
-    let tid = handle_thread_target(handle);
-    let tid = match tid {
-        Some(t) => t,
-        None => match create_thread(client, handle, &text) {
-            Ok(t) => t,
-            Err(error) => {
-                restore_failed_send(
-                    handle,
-                    text,
-                    attachments,
-                    format!("send failed: {error}"),
-                    error,
-                );
-                return;
+    let mut initial_title = None;
+    let tid = match &request.thread {
+        Some(id) => id.clone(),
+        None => {
+            let title = draft_title(&request.text, request.title_words);
+            match create_thread(client, handle, &request, &title) {
+                Ok(tid) => {
+                    let seed = request.text.trim().trim_end_matches(['!', '.', '?']).to_lowercase();
+                    let greeting = matches!(seed.as_str(), "hi" | "hello" | "hey" | "ciao" | "hola" | "bonjour");
+                    if !greeting || !request.attachments.is_empty() {
+                        initial_title = Some(title);
+                    }
+                    request.thread = Some(tid.clone());
+                    tid
+                }
+                Err(error) => return restore_failed_send(handle, request, error),
             }
         },
     };
-    let uploaded_attachments = match upload_pasted_images(&tid, &attachments) {
+    let uploaded = match upload_pasted_images(&tid, &request.attachments) {
         Ok(uploaded) => uploaded,
-        Err(error) => {
-            restore_failed_send(
-                handle,
-                text,
-                attachments,
-                format!("send failed: {error}"),
-                error,
-            );
+        Err(error) => return restore_failed_send(handle, request, error),
+    };
+    let mut cmd = turn_with_options(&tid, &request.text, uploaded, &request.options);
+    cmd["dispatchMode"] = json!(request.dispatch);
+    cmd["assistantDeliveryMode"] = json!(request.delivery);
+    let optimistic = request.text.clone();
+    let created_at = now_iso();
+    let message_id = cmd["message"]["messageId"].as_str().unwrap().to_owned();
+    let pending = message_id.clone();
+    handle.update(move |s, tx| {
+        if s.selected_thread.as_ref() == Some(&tid) {
+            s.messages.push(crate::state::MessageRow {
+                id: crate::state::MessageId::Pending(pending.clone()),
+                role: "user".into(),
+                body: optimistic,
+                created_at,
+            });
+            crate::transcript_view::sent(s, pending, tx);
+        }
+    });
+    let error = match client.call_result("orchestration.dispatchCommand", cmd) {
+        Ok(Some(_)) => {
+            handle.update(|s, _| s.status = "sent".into());
+            if let (Some(title), Some(id)) = (initial_title, request.thread) {
+                generate_title(client, handle, id, Some(title));
+            }
             return;
         }
+        Ok(None) => "empty reply".to_string(),
+        Err(error) => error,
     };
-    let cmd = turn_command(handle, &tid, &text, uploaded_attachments, selection);
-    // optimistic: upstream renders the user bubble immediately on send
-    let optimistic = text.clone();
-    handle.update(move |s, _tx| {
-        s.messages.push(crate::state::MessageRow {
-            role: "user".into(),
-            body: optimistic,
-            created_at: now_iso(),
-        });
+    let target = request.thread.clone();
+    handle.update(move |s, _| {
+        let keep = |msg: &crate::state::MessageRow| {
+            !matches!(&msg.id, crate::state::MessageId::Pending(id) if id == &message_id)
+        };
+        if s.selected_thread == target {
+            s.messages.retain(keep);
+            if s.sent_anchor.as_ref() == Some(&message_id) {
+                s.sent_anchor = None;
+            }
+        } else if let Some(history) = target.and_then(|id| s.split_chat.history.get_mut(&id)) {
+            history.retain(keep);
+        }
     });
-    let result = client.call_result("orchestration.dispatchCommand", cmd);
-    match result {
-        Ok(Some(_)) => {
-            handle.update(|s, _tx| {
-                s.status = "sent".into();
-            });
-        }
-        other => {
-            let error = match other {
-                Ok(None) => "empty reply".to_string(),
-                Err(e) => e,
-                _ => unreachable!(),
-            };
-            let optimistic = text.clone();
-            handle.update(move |s, _tx| {
-                if s.messages
-                    .last()
-                    .is_some_and(|message| message.role == "user" && message.body == optimistic)
-                {
-                    s.messages.pop();
-                }
-            });
-            restore_failed_send(
-                handle,
-                text,
-                attachments,
-                format!("send failed: {error}"),
-                format!("The backend rejected the message: {error}"),
-            );
-        }
-    }
+    restore_failed_send(handle, request, error);
 }
 
 fn claude_compaction_lock() -> &'static Mutex<()> {
@@ -5402,6 +5810,7 @@ fn compact_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, thread_i
                 .is_some_and(|message| message.role == "user" && message.body == "/compact")
         {
             s.messages.push(crate::state::MessageRow {
+                id: Default::default(),
                 role: "user".into(),
                 body: "/compact".into(),
                 created_at: now_iso(),
@@ -5469,18 +5878,23 @@ fn compact_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, thread_i
     }
 }
 
-fn stop_turn(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
-    let tid = match handle_thread_target(handle) {
-        Some(t) => t,
-        None => return,
-    };
+fn stop_turn(client: &Client, handle: &AppHandle<ShellState>, tid: String) {
     let cmd = json!({
         "type": "thread.turn.interrupt",
         "commandId": uuid(),
         "threadId": tid,
         "createdAt": now_iso(),
     });
-    let _ = client.call_result("orchestration.dispatchCommand", cmd);
+    if let Err(error) = client.call_result("orchestration.dispatchCommand", cmd) {
+        handle.update(move |s, _| {
+            #[cfg(target_os = "macos")]
+            if s.quick_chat.thread.as_ref() == Some(&tid) {
+                s.quick_chat.error = error;
+                return;
+            }
+            push_error_toast(s, "Could not stop turn", &error);
+        });
+    }
 }
 
 /// Upstream composer Resume / Continue-task dispatch: `thread.turn.resume`
@@ -5525,12 +5939,6 @@ fn handle_thread_target(handle: &AppHandle<ShellState>) -> Option<String> {
     rx.recv().ok().flatten()
 }
 
-fn dump_detail_once(detail: &Value) {
-    if let Ok(pretty) = serde_json::to_string_pretty(detail) {
-        let _ = std::fs::write("/tmp/thread-detail.json", pretty);
-    }
-}
-
 fn prepare_draft_worktree(client: &Client, root: &str) -> Result<Value, String> {
     // The relay sends the checkout in the completed event, before an empty Exit.
     let mut checkout = None;
@@ -5549,10 +5957,10 @@ fn prepare_draft_worktree(client: &Client, root: &str) -> Result<Value, String> 
 
 fn dispatch_thread_create(
     client: &Arc<Client>,
-    handle: &AppHandle<ShellState>,
     project_id: &str,
     title: &str,
     worktree_root: Option<&str>,
+    options: &ThreadOptions,
 ) -> Result<String, String> {
     let tid = uuid();
     let mut create = json!({
@@ -5561,15 +5969,15 @@ fn dispatch_thread_create(
         "threadId": tid,
         "projectId": project_id,
         "title": title,
-        "runtimeMode": runtime_mode(handle),
-        "interactionMode": interaction_mode(handle),
+        "runtimeMode": options.runtime,
+        "interactionMode": options.interaction,
+        "modelSelection": options.selection,
         "envMode": "local",
         "createdAt": now_iso(),
     });
     for key in ["branch", "worktreePath", "associatedWorktreePath", "associatedWorktreeBranch", "associatedWorktreeRef"] {
         create[key] = Value::Null;
     }
-    create["modelSelection"] = model_selection(handle);
     if let Some(root) = worktree_root {
         let checkout = prepare_draft_worktree(client, root)?;
         create["envMode"] = json!("worktree");
@@ -5613,30 +6021,109 @@ fn open_created_thread(handle: &AppHandle<ShellState>, tid: &str) {
     crate::commands::send(ShellCommand::OpenThread(tid.to_string()));
 }
 
-fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &str) -> Result<String, String> {
-    let (tx, rx) = channel();
-    handle.update(move |s, _tx| {
-        let target = s.draft_project().map(|p| {
-            let worktree = s.draft_mode() == "worktree" && p.kind == "project";
-            (p.id.clone(), worktree.then(|| p.root.clone()))
-        });
-        let _ = tx.send(target);
+fn draft_title(text: &str, max_words: usize) -> String {
+    let words = text
+        .split(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}')
+        .map(|word| {
+            word.trim_start_matches(['"', '\'', '`', '(', '[', '{'])
+                .trim_end_matches(['"', '\'', '`', ')', ']', '}', ':', ';', ',', '.', '!', '?'])
+        })
+        .filter(|word| !word.is_empty())
+        .take(max_words)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if words.is_empty() {
+        return "New thread".into();
+    }
+    let mut units = 0;
+    for (index, ch) in words.char_indices() {
+        units += ch.len_utf16();
+        if units > 60 {
+            return format!("{}...", &words[..index]);
+        }
+    }
+    words
+}
+
+fn rename_argument(text: &str) -> Option<&str> {
+    let mut parts = text.trim().splitn(2, char::is_whitespace);
+    parts.next()?.eq_ignore_ascii_case("/rename").then(|| parts.next().unwrap_or("").trim())
+}
+
+fn generate_title(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: String, initial: Option<String>) {
+    let client = client.clone();
+    let handle = handle.clone();
+    std::thread::spawn(move || {
+        let mut payload = json!({"threadId":id});
+        if let Some(title) = &initial {
+            payload["initialTitle"] = json!(title);
+        }
+        let result = client.call_result("orchestration.regenerateThreadTitle", payload);
+        refresh_shell_snapshot(&client, &handle);
+        if initial.is_some() {
+            return;
+        }
+        let (title, body) = match result {
+            Ok(Some(value)) => match value["status"].as_str() {
+                Some("renamed") => ("Thread renamed", value["title"].as_str().unwrap_or_default().to_owned()),
+                Some("stale") => ("Newer thread title kept", String::new()),
+                Some("no-context") => ("Nothing to rename yet", "Send a message before generating a thread title.".into()),
+                _ => ("Thread title is unchanged", String::new()),
+            },
+            error => ("Rename is unavailable", error.err().unwrap_or_default()),
+        };
+        handle.update(move |s, _| push_error_toast(s, title, &body));
     });
-    let Some((pid, root)) = rx.recv().ok().flatten() else {
+}
+
+fn rename_from_composer(client: &Arc<Client>, handle: &AppHandle<ShellState>, request: OutgoingMessage, title: &str) {
+    if title.is_empty() {
+        if let Some(id) = request.thread {
+            generate_title(client, handle, id, None);
+        } else {
+            handle.update(|s, _| push_error_toast(s, "Nothing to rename yet", "Send a message before generating a thread title."));
+        }
+        return;
+    }
+    let result = if let Some(id) = &request.thread {
+        client.call_result("orchestration.dispatchCommand", json!({
+            "type":"thread.meta.update", "commandId":uuid(), "threadId":id, "title":title, "createdAt":now_iso()
+        })).and_then(|value| value.map(|_| ()).ok_or_else(|| "Missing server confirmation.".to_owned()))
+    } else {
+        create_thread(client, handle, &request, title).map(|_| ())
+    };
+    if let Err(error) = result {
+        restore_failed_send(handle, request, error);
+        return;
+    }
+    refresh_shell_snapshot(client, handle);
+    handle.update(|s, _| push_error_toast(s, "Thread renamed", ""));
+}
+
+fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, request: &OutgoingMessage, title: &str) -> Result<String, String> {
+    let Some((pid, root)) = &request.project else {
         return Err("Add a project before sending.".to_string());
     };
-    let title: String = if text.trim().is_empty() {
-        "New thread".to_string()
-    } else {
-        text.chars().take(40).collect()
-    };
-    let tid = dispatch_thread_create(client, handle, &pid, &title, root.as_deref())?;
-    open_created_thread(handle, &tid);
+    let tid = dispatch_thread_create(client, pid, title, root.as_deref(), &request.options)?;
+    let _ = request.start.set(tid.clone());
+    let pending = Arc::downgrade(&request.start);
+    let id = tid.clone();
+    let project = pid.clone();
+    handle.update(move |s, tx| {
+        s.split_chat.starting.insert(ComposerTarget::Thread(id.clone()), pending);
+        s.split_chat.starting.remove(&ComposerTarget::Project(project.clone()));
+        if s.selected_thread.is_none() && s.draft_project().is_some_and(|p| p.id == project) {
+            // Keep anything typed during creation in this conversation.
+            s.selected_thread = Some(id.clone());
+            open_thread(s, id, tx);
+        }
+    });
     Ok(tid)
 }
 
 fn create_terminal_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str) {
-    match dispatch_thread_create(client, handle, project_id, "New terminal", None) {
+    let options = ThreadOptions::current(handle, model_selection(handle));
+    match dispatch_thread_create(client, project_id, "New terminal", None, &options) {
         Ok(tid) => {
             let state_thread = tid.clone();
             handle.update(move |s, _tx| {
@@ -5882,6 +6369,29 @@ fn workspace_select_terminal(client: &Arc<Client>, handle: &AppHandle<ShellState
     }
 }
 
+pub(super) fn open_thread_path(s: &mut ShellState, id: String, tx: &mut rune::Tx) {
+    let Some(path) = thread_workspace_cwd(s, &id) else {
+        push_error_toast(s, "Path unavailable", "This thread does not have a workspace path to open.");
+        return;
+    };
+    if path.chars().any(char::is_control) || !std::path::Path::new(&path).is_absolute() {
+        push_error_toast(s, "Path unavailable", "The workspace path is invalid.");
+        return;
+    }
+    let (_, terminal) = s.workspace_terminal_key_for(&id);
+    let key = ShellState::terminal_storage_key(&id, &terminal);
+    if s.terminal_activity_running.contains(&key) {
+        push_error_toast(s, "Terminal is busy", "Stop its command before opening another path.");
+        return;
+    }
+    open_thread(s, id.clone(), tx);
+    // Windows may start either cmd or PowerShell. Supply the cwd directly
+    // to a fresh PTY instead of interpreting it in an unknown shell.
+    #[cfg(windows)]
+    let terminal = format!("terminal-{}", uuid::Uuid::new_v4());
+    send(ShellCommand::OpenThreadPath(id, terminal, path));
+}
+
 fn terminal_open(
     client: &Arc<Client>,
     handle: &AppHandle<ShellState>,
@@ -5907,6 +6417,18 @@ fn terminal_open(
         });
         return;
     };
+    open_terminal_session(client, handle, workspace, tid, term, cwd, false);
+}
+
+fn open_terminal_session(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    workspace: bool,
+    tid: String,
+    term: String,
+    cwd: String,
+    navigate: bool,
+) {
     let key = ShellState::terminal_storage_key(&tid, &term);
     let initial_size = {
         let (tx, rx) = channel();
@@ -5936,6 +6458,19 @@ fn terminal_open(
         }),
     );
     if let Some(snap) = result {
+        if navigate && snap["status"] != "running" {
+            handle.update(|s, _| push_error_toast(s, "Terminal failed to open", "Check the workspace path."));
+            return;
+        }
+        #[cfg(unix)]
+        if navigate {
+            let data = format!("cd '{}'\r", cwd.replace('\'', "'\\''"));
+            let payload = json!({"threadId":tid,"terminalId":term,"data":data,"onlyIfIdle":true});
+            if let Err(error) = client.call_result("terminal.write", payload) {
+                handle.update(move |s, _| push_error_toast(s, "Cannot open path in terminal", &error));
+                return;
+            }
+        }
         let history = snap
             .get("history")
             .and_then(Value::as_str)
@@ -5965,6 +6500,9 @@ fn terminal_open(
             }
             if workspace {
                 let workspace_state = s.terminal_workspace_mut(&state_thread);
+                if navigate {
+                    workspace_state.workspace_active_tab = "terminal".into();
+                }
                 workspace_state.has_session = true;
                 workspace_state.terminal_open = true;
                 if !workspace_state.terminal_ids.iter().any(|id| id == &state_terminal) {
@@ -6462,10 +7000,10 @@ fn import_scan(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
 pub fn open_project_folder_dialog(tx: &mut rune::Tx) {
     let mut options = rune::FileDialogOptions::new();
     options.title = "Open a project in Synara".to_string();
-    tx.open_folder(options, |_s: &mut ShellState, result, _tx| {
+    tx.open_folder(options, |s: &mut ShellState, result, _tx| {
         if let Ok(Some(path)) = result {
             send(ShellCommand::CreateProjectAtPath(
-                path.to_string_lossy().into_owned(),
+                path.to_string_lossy().into_owned(), s.active_space_id.clone(),
             ));
         }
     });
@@ -6505,7 +7043,7 @@ fn create_hub(client: &Arc<Client>, handle: &AppHandle<ShellState>, mut request:
 }
 
 /// Create a project through the orchestration engine, same command bots use.
-fn create_project_at_path(client: &Arc<Client>, handle: &AppHandle<ShellState>, path: String) {
+fn create_project_at_path(client: &Arc<Client>, handle: &AppHandle<ShellState>, path: String, space: Option<String>) {
     let title = std::path::Path::new(&path)
         .file_name().and_then(|v| v.to_str()).filter(|v| !v.is_empty())
         .unwrap_or(path.as_str()).to_string();
@@ -6513,6 +7051,7 @@ fn create_project_at_path(client: &Arc<Client>, handle: &AppHandle<ShellState>, 
     let payload = json!({
         "type": "project.create",
         "commandId": format!("shell-open-project:{project_id}"),
+        "spaceId": space,
         "projectId": project_id,
         "title": title,
         "workspaceRoot": path,
@@ -7140,7 +7679,7 @@ pub fn parse_provider_quota_tile(v: &Value) -> Option<(String, String, String)> 
         other => other,
     };
     let limit = pick.get("limits")?.as_array()?.first()?;
-    let window = limit.get("label").and_then(|x| x.as_str()).unwrap_or("weekly");
+    let window = limit.get("label").or_else(|| limit.get("window")).and_then(|x| x.as_str()).unwrap_or("weekly");
     let rem = limit
         .get("remainingPercent")
         .and_then(|x| x.as_f64())
@@ -7159,30 +7698,60 @@ pub fn parse_provider_quota_tile(v: &Value) -> Option<(String, String, String)> 
     Some((format!("Left on {display_prov}, {window}"), pct, reset))
 }
 
-fn fetch_provider_usage(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
-    if let Ok(Some(v)) = client.call_result("server.listProviderUsage", json!({})) {
-        let (title, value, detail) = parse_provider_quota_tile(&v).unwrap_or_default();
-        handle.update(move |s, _tx| {
-            s.quota_title = title;
-            s.quota_value = value;
-            s.quota_detail = detail;
+fn fetch_profile(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    let offset = chrono::Local::now().offset().local_minus_utc() / 60;
+    let args = json!({"utcOffsetMinutes": offset});
+    let stats = client.call("stats.getProfileStats", args.clone()).unwrap_or_default();
+    let failed = stats.is_null();
+    handle.update(move |s, _| {
+        s.profile_stats = stats.clone();
+        s.profile_tokens = Value::Null;
+        if failed {
+            s.profile_loading = false;
+        }
+    });
+    if !failed {
+        let tokens = client.call("stats.getProfileTokenStats", args).unwrap_or_default();
+        handle.update(move |s, _| {
+            s.profile_tokens = tokens.clone();
+            s.profile_loading = false;
         });
     }
+}
+
+fn fetch_provider_usage(client: &Arc<Client>, handle: &AppHandle<ShellState>, generation: u64) {
+    let result = client.call_result("server.listProviderUsage", json!({}));
+    handle.update(move |s, _tx| {
+        if s.rail_usage.generation != generation { return; }
+        s.rail_usage.loading = false;
+        s.rail_usage.failed = !matches!(result, Ok(Some(_)));
+        if let Ok(Some(v)) = result {
+            let (title, value, detail) = parse_provider_quota_tile(&v).unwrap_or_default();
+            s.quota_title = title;
+            s.rail_usage.snapshots = v;
+            s.quota_value = value;
+            s.quota_detail = detail;
+        }
+    });
 }
 
 fn mod_ui_context(handle: &AppHandle<ShellState>) -> Value {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
-        let msg_count = s.messages.len();
-        let _ = tx.send(json!({
-            "threadId": s.selected_thread,
-            "model": s.model_slug,
-            "messageCount": msg_count,
-            "usedTokens": (msg_count as u64).saturating_mul(650),
-            "maxTokens": 200_000,
-        }));
+        let _ = tx.send(current_mod_context(s));
     });
     rx.recv().unwrap_or_else(|_| json!({}))
+}
+
+fn current_mod_context(s: &ShellState) -> Value {
+    let msg_count = s.messages.len();
+    json!({
+        "threadId": s.selected_thread,
+        "model": s.model_slug,
+        "messageCount": msg_count,
+        "usedTokens": (msg_count as u64).saturating_mul(650),
+        "maxTokens": 200_000,
+    })
 }
 
 fn parse_mod_list(v: &Value) -> Vec<crate::mods_ui::ShellModItem> {
@@ -7324,8 +7893,8 @@ fn mods_run_slash(
     handle: &AppHandle<ShellState>,
     command: &str,
     args: &str,
+    ctx: Value,
 ) -> bool {
-    let ctx = mod_ui_context(handle);
     if let Ok(Some(res)) = client.call_result(
         "mods.runSlash",
         json!({

@@ -187,7 +187,7 @@ impl Plans {
                     .gap(5.)
                     .child(button("Request changes").disabled(blocked).on_press_tx(
                         |s: &mut ShellState, tx| {
-                            s.interaction_mode = "plan".into();
+                            crate::commands::set_chat_mode(s, crate::commands::ChatMode::Interaction("plan"));
                             tx.focus("prompt", false);
                         },
                     ))

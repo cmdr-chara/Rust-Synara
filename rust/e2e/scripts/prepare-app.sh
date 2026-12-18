@@ -41,6 +41,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 cp "$SHELL_BIN" "$APP/Contents/MacOS/synara-shell-bin"
+swiftc "$E2E_DIR/scripts/island-ax.swift" -o "$RUNTIME/island-ax"
+node "$RUST_DIR/native/scripts/build-appsnap-helper.mjs" --arch "$(node -p process.arch)" \
+  --output "$APP/Contents/Helpers/synara-appsnap-helper"
 
 # A fixed port can attach this suite to a different Synara home, including
 # a running Alto development backend. Pick a port for this bundle instead.
@@ -67,6 +70,13 @@ if [[ -f "\$request" ]]; then
     export SYNARA_HOME="$RUNTIME/home/\$directory"
     export HOME="\$SYNARA_HOME"
     export SYNARA_DESIGN_CANVAS=1
+    if [ -e "\$SYNARA_HOME/mates-enabled" ]; then
+      export SYNARA_DESKTOP_FLAVOR=canary
+    fi
+    export SYNARA_NODE="$(command -v node)"
+    export PATH="\$SYNARA_HOME/bin:\${SYNARA_NODE%/*}:\$PATH"
+    # Keep the isolated workspace's gh and editor ahead of the login shell's tools.
+    export SYNARA_PATH_HYDRATED=1
     export SYNARA_CODEX_CLI="$E2E_DIR/scripts/local-codex.py"
   fi
 fi

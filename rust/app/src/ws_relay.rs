@@ -1277,10 +1277,9 @@ async fn intercept_todo(
         return Some(None);
     }
 
-    if tag == "server.consumeCodexResetCredit" {
-        // Upstream evaluates independent RPCs concurrently. Reset redemption
-        // blocks on a child app-server, so it must leave the socket read loop
-        // for active-reset dedupe to observe simultaneous attempts.
+    if crate::provider_usage::handles(tag) {
+        // Live usage and reset redemption perform blocking HTTP or CLI work.
+        // Keep the socket available for chat and concurrent reset requests.
         let tx = native_tx.clone();
         let rid = request_id.clone();
         let tag_owned = tag.to_string();
@@ -1294,7 +1293,7 @@ async fn intercept_todo(
             {
                 Ok(outcome) => outcome,
                 Err(error) => Err(crate::todo::WsErr(
-                    format!("codex reset task failed: {error}"),
+                    format!("provider usage task failed: {error}"),
                     Some("PROVIDER"),
                 )),
             };
@@ -1314,27 +1313,60 @@ async fn intercept_todo(
         tag,
         "provider.listCommands" | "provider.listModels" | "provider.listAgents"
     ) && payload.get("provider").and_then(|v| v.as_str()) == Some("claudeAgent");
-    if concurrent_claude_discovery {
-        // Effect-RPC evaluates independent requests concurrently upstream.
-        // Claude discovery can block on a child process for seconds, so run it
-        // off the socket read loop; same-key cold lookups then actually join
-        // claude_runner's in-flight discovery instead of arriving serialized.
+    let generation = matches!(tag, "server.generateThreadTitle" | "server.generateBranchName"
+        | "server.generateComposerPrediction" | "orchestration.regenerateThreadTitle" | "git.summarizeDiff");
+    let mate_request = crate::bots::handles(tag) && tag != "bots.subscribe";
+    if concurrent_claude_discovery || tag == "orchestration.importThread" || generation
+        || mate_request || matches!(tag, "account.status" | "account.billingStatus" | "provider.listSkillsCatalog")
+    {
+        // Provider discovery and session loads can block on a CLI. OpenCode
+        // imports also use a blocking HTTP client outside the Tokio runtime.
         let tx = native_tx.clone();
         let rid = request_id.clone();
         let tag_owned = tag.to_string();
-        tokio::spawn(async move {
-            let payload2 = payload.clone();
-            let tag2 = tag_owned.clone();
+        let principal = attachment_principal.clone();
+        let stream_key = rpc_id_key(&request_id);
+        let cancellation_key = format!("{stream_namespace}:{stream_key}");
+        let cancellation = generation.then(|| crate::projects_provision::begin_stream_cancellation(&cancellation_key));
+        let task = tokio::spawn(async move {
             let outcome = match tokio::task::spawn_blocking(move || {
-                crate::provider_cache::handle(&tag2, &payload2)
+                if generation {
+                    let result = match tag_owned.as_str() {
+                        "git.summarizeDiff" => crate::git_domain::summarize_diff(&payload, cancellation),
+                        "orchestration.regenerateThreadTitle" => {
+                            crate::orchestration_engine::regenerate_thread_title(&payload, cancellation)
+                        }
+                        _ => crate::textgen::handle_cancellable(&tag_owned, &payload, cancellation),
+                    };
+                    crate::projects_provision::end_stream_cancellation(&cancellation_key);
+                    result
+                } else if mate_request {
+                    crate::bots::handle(&tag_owned, &payload)
+                } else if matches!(tag_owned.as_str(), "account.status" | "account.billingStatus") {
+                    crate::account::handle(&tag_owned, &payload)
+                } else if tag_owned == "provider.listSkillsCatalog" {
+                    crate::skills_catalog::handle(&tag_owned, &payload)
+                } else if concurrent_claude_discovery {
+                    crate::provider_cache::handle(&tag_owned, &payload)
+                } else {
+                    crate::orchestration_engine::handle_with_principal(
+                        &tag_owned, &payload, principal,
+                    )
+                }
             })
             .await
             {
                 Ok(outcome) => outcome,
-                Err(error) => Err(crate::todo::WsErr(
-                    format!("provider discovery task failed: {error}"),
-                    Some("PROVIDER"),
-                )),
+                Err(_) => {
+                    // The worker may have committed before it stopped. A
+                    // defect must not authorize deletion of the target thread.
+                    let exit = serde_json::json!({
+                        "_tag":"Failure", "cause":[{"_tag":"Die","defect":"Provider task stopped unexpectedly."}]
+                    });
+                    let reply = serde_json::json!({"_tag":"Exit","requestId":rid,"exit":exit});
+                    let _ = tx.send(ClientMessage::Text(reply.to_string().into()));
+                    return;
+                }
             };
             let exit = match outcome {
                 Ok(value) => serde_json::json!({"_tag": "Success", "value": value}),
@@ -1346,6 +1378,10 @@ async fn intercept_todo(
             let reply = serde_json::json!({"_tag": "Exit", "requestId": rid, "exit": exit});
             let _ = tx.send(ClientMessage::Text(reply.to_string().into()));
         });
+        if generation && let Ok(mut map) = streams.lock() {
+            map.retain(|_, handle| !handle.is_finished());
+            map.insert(stream_key, task);
+        }
         return Some(None);
     }
     if tag == "git.createDetachedWorktree" {
@@ -2258,7 +2294,9 @@ async fn intercept_todo(
         let task = tokio::spawn(async move {
             let mut last: Option<serde_json::Value> = None;
             loop {
-                match crate::bots::snapshot() {
+                let result = tokio::task::spawn_blocking(crate::bots::checked_snapshot)
+                    .await.unwrap_or_else(|_| Err(crate::todo::WsErr("Mates stopped.".into(), None)));
+                match result {
                     Ok(snapshot) => {
                         let events = match last.as_ref() {
                             None => vec![serde_json::json!({"type":"snapshot","snapshot":snapshot.clone()})],
@@ -2275,7 +2313,14 @@ async fn intercept_todo(
                         }
                         last = Some(snapshot);
                     }
-                    Err(_) => {}
+                    Err(error) => {
+                        let exit = serde_json::json!({
+                            "_tag":"Exit", "requestId":rid,
+                            "exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":error_json(error)}]}
+                        });
+                        let _ = tx.send(ClientMessage::Text(exit.to_string().into()));
+                        return;
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             }
@@ -2804,10 +2849,6 @@ async fn intercept_todo(
         crate::voice_transcription::handle(tag, &payload)
             .map(Some)
             .map_err(error_json)
-    } else if crate::provider_usage::handles(tag) {
-        crate::provider_usage::handle(tag, &payload)
-            .map(Some)
-            .map_err(error_json)
     } else if crate::textgen::handles(tag) {
         crate::textgen::handle(tag, &payload)
             .map(Some)
@@ -2834,10 +2875,6 @@ async fn intercept_todo(
             .map_err(error_json)
     } else if crate::project_agent::handles(tag) {
         crate::project_agent::handle(tag, &payload)
-            .map(Some)
-            .map_err(error_json)
-    } else if crate::bots::handles(tag) {
-        crate::bots::handle(tag, &payload)
             .map(Some)
             .map_err(error_json)
     } else if crate::automation::handles(tag) {

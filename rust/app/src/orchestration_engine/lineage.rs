@@ -1,5 +1,5 @@
 use super::{
-    Connection, Map, OutEvent, Value, WsErr, auto_runtime_issue, commit_events,
+    Connection, Map, OutEvent, Value, WsErr, append_events, auto_runtime_issue,
     default_model_selection, err, is_group_container_kind, json,
     model_selection_with_provider_default, open_state_rw, opt, out_event, params,
     persisted_event_sequence, project_message_sent, project_thread_created, require_command_id,
@@ -166,6 +166,7 @@ fn imported_user_message_text(text: &str, message_id: &str) -> String {
 fn source_thread_imported_messages(
     conn: &Connection,
     source_thread_id: &str,
+    through: Option<&str>,
 ) -> Result<Vec<Value>, WsErr> {
     let mut stmt = conn
         .prepare(
@@ -212,6 +213,12 @@ fn source_thread_imported_messages(
         message.insert("createdAt".into(), json!(created_at));
         message.insert("updatedAt".into(), json!(updated_at));
         out.push(Value::Object(message));
+        if through == Some(source_message_id.as_str()) {
+            return Ok(out);
+        }
+    }
+    if through.is_some() {
+        return Err(err("Selected message is missing or still streaming."));
     }
     Ok(out)
 }
@@ -232,8 +239,12 @@ pub(super) fn lineage_create(
         s(command, "sourceThreadId").ok_or_else(|| err("missing sourceThreadId"))?;
     let created_at = s(command, "createdAt").ok_or_else(|| err("missing createdAt"))?;
 
-    let conn = open_state_rw()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+    let mut db = open_state_rw()?;
+    db.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    // Keep the source snapshot, fork title, command receipt and projections consistent.
+    let conn = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| err(e.to_string()))?;
 
     let project_kind: String = conn
@@ -469,7 +480,17 @@ pub(super) fn lineage_create(
         ));
     }
     let imported_messages: Vec<Value> = if copy_source_transcript {
-        source_thread_imported_messages(&conn, &source_thread_id)?
+        source_thread_imported_messages(&conn, &source_thread_id, None)?
+    } else if command.get("importedMessages").and_then(Value::as_str)
+        == Some("source-through-message")
+    {
+        if is_handoff || !sidechat_source.is_null() || src_sc_tid.is_some() || src_sc_ctx.is_some()
+        {
+            return Err(err("Only a regular thread can be forked at a message."));
+        }
+        let through =
+            s(command, "throughMessageId").ok_or_else(|| err("missing throughMessageId"))?;
+        source_thread_imported_messages(&conn, &source_thread_id, Some(&through))?
     } else {
         command
             .get("importedMessages")
@@ -513,11 +534,13 @@ pub(super) fn lineage_create(
 
     // Projections (upstream projector semantics).
     project_thread_created(&conn, &ep)?;
-    let seq = commit_events(&conn, &events, command)?;
+    let seq = append_events(&conn, &events, command)?;
     for ev in events.iter().skip(1) {
         let event_sequence = persisted_event_sequence(&conn, &ev.event_id)?;
         project_message_sent(&conn, &thread_id, &ev.payload, event_sequence)?;
     }
+    conn.commit().map_err(|e| err(e.to_string()))?;
+    crate::orchestration_reads::notify_domain_event();
     Ok(json!({ "sequence": seq }))
 }
 

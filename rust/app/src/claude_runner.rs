@@ -8468,7 +8468,7 @@ fn run_turn(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                crate::provider_usage::persist("claudeAgent", &v);
+                crate::provider_usage::persist("claudeAgent", instance_id, &v);
                 if let Some(next) =
                     crate::usage_limit::claude_usage_limit_windows(&usage_windows, &v, now_ms)
                 {
@@ -10978,6 +10978,7 @@ for line in sys.stdin:
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let previous = ["SYNARA_HOME", "SYNARA_CLAUDE_CLI"].map(|key| (key, std::env::var_os(key)));
         unsafe {
             std::env::set_var("SYNARA_HOME", &home);
             std::env::set_var("SYNARA_CLAUDE_CLI", &wrapper);
@@ -11054,7 +11055,14 @@ for line in sys.stdin:
                     )
                     .ok();
                 if let Some(t) = text {
-                    if t.contains("token storage") {
+                    // Child progress precedes the parent's final cumulative usage projection.
+                    let completed = c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM projection_thread_activities
+                         WHERE thread_id='claude-parent-1' AND kind='turn.completed')",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    ).unwrap_or(false);
+                    if completed && t.contains("token storage") {
                         child_text = t;
                         break;
                     }
@@ -11127,7 +11135,12 @@ for line in sys.stdin:
             "assistant and result usage should both project: {update_count}"
         );
         unsafe {
-            std::env::remove_var("SYNARA_CLAUDE_CLI");
+            for (key, value) in previous {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(&home);
     }

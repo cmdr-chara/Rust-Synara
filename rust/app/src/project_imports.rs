@@ -361,84 +361,31 @@ struct Source {
 }
 
 fn sources(providers: &[&str]) -> Vec<Source> {
-    let settings = crate::server_settings::current();
-    let instances = settings
-        .get("providerInstances")
-        .cloned()
-        .unwrap_or(json!({}));
-    let mut out: Vec<Source> = Vec::new();
+    sources_from_settings(&crate::server_settings::current(), providers)
+}
+
+fn sources_from_settings(settings: &Value, providers: &[&str]) -> Vec<Source> {
+    let mut instances = crate::provider_instances::derive_instances(settings);
+    instances.sort_by_key(|instance| !instance.is_default);
+    let mut out = Vec::new();
     for provider in providers {
-        let default_id = provider.to_string();
-        // instanceId -> (config, enabled, display_name)
-        let mut merged: BTreeMap<String, (Value, bool, Option<String>)> = BTreeMap::new();
-        let prov_cfg = settings
-            .get("providers")
-            .and_then(|p| p.get(*provider))
-            .cloned()
-            .unwrap_or(json!({}));
-        let default_enabled = prov_cfg
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        merged.insert(default_id.clone(), (prov_cfg, default_enabled, None));
-        if let Some(map) = instances.as_object() {
-            for (id, inst) in map {
-                let driver = inst
-                    .get("driver")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(id.as_str());
-                if driver != *provider {
-                    continue;
-                }
-                if id == &default_id {
-                    // Merges over the built-in default config.
-                    let mut cfg = merged[&default_id].0.clone();
-                    if let Some(ex) = inst.get("config") {
-                        if cfg.is_object() && ex.is_object() {
-                            for (k, v) in ex.as_object().unwrap() {
-                                cfg[k] = v.clone();
-                            }
-                        }
-                    }
-                    let en = inst
-                        .get("enabled")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true)
-                        && cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                    merged.insert(default_id.clone(), (cfg, en, None));
-                    continue;
-                }
-                let cfg = inst.get("config").cloned().unwrap_or(json!({}));
-                let en = inst
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true)
-                    && cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                merged.insert(
-                    id.clone(),
-                    (cfg, en, inst.get("displayName").and_then(|v| text(v))),
-                );
-            }
-        }
-        for (id, (cfg, enabled, display)) in merged {
-            let is_default = id == default_id;
-            if !enabled && !is_default {
-                continue;
-            }
-            let environment: HashMap<String, String> = cfg
+        for instance in instances.iter().filter(|instance| {
+            instance.driver == *provider && (instance.is_default || instance.enabled)
+        }) {
+            let cfg = &instance.config;
+            let id = instance.instance_id.clone();
+            let is_default = instance.is_default;
+            let label = (!is_default).then(|| instance.display_name.clone());
+            // Older settings stored variables in config.environment. The
+            // resolved account's launch environment takes precedence.
+            let mut environment: HashMap<String, String> = cfg
                 .get("environment")
-                .and_then(|e| e.as_object())
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let label = if is_default {
-                None
-            } else {
-                display.or(Some(id.clone()))
-            };
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| text(v).map(|value| (k.clone(), value)))
+                .collect();
+            environment.extend(crate::provider_instances::instance_start_environment(instance));
             if *provider == "codex" {
                 let home = cfg
                     .get("homePath")
@@ -500,61 +447,6 @@ fn sources(providers: &[&str]) -> Vec<Source> {
     out
 }
 
-/// Config-directory candidates for importing one Claude account boundary.
-/// Reuses the same source derivation as the import catalog so transcript
-/// import sees explicit config dirs, profile dirs, provider homes, explicit
-/// CLAUDE_CONFIG_DIR values, and isolated non-default account homes.
-pub(crate) fn claude_config_dirs_for_import(instance_id: Option<&str>) -> Vec<String> {
-    let mut dirs = Vec::new();
-    if let Ok(value) = std::env::var("CLAUDE_CONFIG_DIR") {
-        if !value.trim().is_empty() {
-            dirs.push(value);
-        }
-    }
-    if dirs.is_empty() {
-        dirs.push(format!("{}/.claude", home_dir().trim_end_matches('/')));
-    }
-    for source in sources(&["claudeAgent"]) {
-        if instance_id.is_some_and(|id| id != source.instance_id) {
-            continue;
-        }
-        if let Some(dir) = source.claude_config_dir {
-            dirs.push(dir);
-        }
-    }
-    // Include the exact canonical storage root each matching Claude instance
-    // resolves for continuation identity, including provider-instance
-    // environment entries and explicit home precedence.
-    let settings = crate::server_settings::current();
-    let platform = crate::usage_limit_binding::current_platform();
-    let base_env: Vec<(String, String)> = std::env::vars().collect();
-    let home = crate::server_lifecycle::canonical_workspace_roots()
-        .0
-        .to_string_lossy()
-        .into_owned();
-    for instance in crate::provider_instances::derive_instances(&settings) {
-        if instance.driver != "claudeAgent" {
-            continue;
-        }
-        if instance_id.is_some_and(|id| id != instance.instance_id) {
-            continue;
-        }
-        if !instance.enabled && !instance.is_default {
-            continue;
-        }
-        let options = crate::usage_limit_binding::claude_provider_start_options(&instance);
-        dirs.push(crate::usage_limit_binding::claude_storage_root_path(
-            platform,
-            &base_env,
-            &home,
-            options.as_ref(),
-        ));
-    }
-    dirs.sort();
-    dirs.dedup();
-    dirs
-}
-
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -568,6 +460,7 @@ struct NativeProject {
 }
 
 struct NativeSession {
+    transcript: Option<PathBuf>,
     id: String,
     title: String,
     cwd: String,
@@ -762,6 +655,7 @@ fn discover_codex(src: &Source) -> Result<Catalog, String> {
                 "archived",
                 "thread_source",
                 "parent_thread_id",
+                "rollout_path",
             ];
             let selected: Vec<&str> = wanted
                 .iter()
@@ -870,6 +764,7 @@ fn discover_codex(src: &Source) -> Result<Catalog, String> {
                     .and_then(iso_from_f64_ms)
                     .ok_or("Codex thread metadata has an unsupported timestamp.")?;
                 sessions.push(NativeSession {
+                    transcript: text(&get("rollout_path")).map(PathBuf::from),
                     title: text(&get("name"))
                         .or_else(|| text(&get("title")))
                         .unwrap_or_else(|| id.clone()),
@@ -1025,6 +920,7 @@ fn discover_claude(src: &Source) -> Result<Catalog, String> {
         project_ids.insert(cwd.clone());
         let _ = read;
         sessions.push(NativeSession {
+            transcript: Some(file.clone()),
             id: id.clone(),
             title: summary.unwrap_or_else(|| basename(&cwd)),
             cwd: cwd.clone(),
@@ -1370,7 +1266,17 @@ fn list_project_imports(payload: &Value) -> Result<Value, WsErr> {
                     || (!origin_by_key.contains_key(&tkey)
                         && known.contains(&format!("{provider}:{external}")));
                 t.as_object_mut().unwrap().remove("_externalId");
+                if payload["includeSessionIds"] == true {
+                    t["externalId"] = json!(external);
+                }
                 t["alreadyImported"] = json!(already);
+                if already
+                    && let Some(origin) = origins
+                        .iter()
+                        .find(|o| o["sourceKey"] == tkey && o["status"] == "completed")
+                {
+                    t["importedThreadId"] = origin["threadId"].clone();
+                }
                 t.clone()
             })
             .collect();
@@ -1534,6 +1440,7 @@ fn write_import_catalog(projects: &HashMap<String, OutProject>) {
                 sessions.insert(
                     tkey.to_string(),
                     json!({"projectKey": pkey,
+                           "providerInstanceId": t.get("providerInstanceId").unwrap_or(&t["provider"]),
                            "provider": t.get("provider").and_then(Value::as_str).unwrap_or(""),
                            "externalId": t.get("_externalId").and_then(Value::as_str).unwrap_or(""),
                            "expiresAt": now + CATALOG_TTL_MS}),
@@ -1559,11 +1466,12 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// `importProject` without a thread selection links (or reuses) a Synara
-/// project for the catalog entry. Thread copies go through
-/// `providerService.importExternalThread`, which has no provider runtime
-/// here — matching upstream's own missing-capability error.
+/// Project links may also include a selected independent history copy.
 fn import_project(payload: &Value) -> Result<Value, WsErr> {
+    static IMPORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = IMPORT
+        .lock()
+        .map_err(|_| err("Project import interrupted."))?;
     let project_key_in = payload
         .get("projectKey")
         .and_then(Value::as_str)
@@ -1749,9 +1657,8 @@ fn import_project(payload: &Value) -> Result<Value, WsErr> {
         }
         return Ok(json!({"projectId": project_id, "threadId": thread_id, "status": "imported"}));
     }
-    // The project link is already committed, matching upstream's ordering —
-    // the thread copy then fails at the provider-capability check.
-    Err(err("Native conversation copying is unavailable."))
+    let key = thread_key.ok_or_else(|| err("Missing conversation key."))?;
+    copy_history(&conn, &project_id, &workspace_root, key, &session_entry)
 }
 
 // (existing projects, live thread->project map, live project ids, origins, native bindings)
@@ -1899,5 +1806,157 @@ fn ensure_project(
     });
     if !entry.providers.contains(&provider) {
         entry.providers.push(provider);
+    }
+}
+
+fn copy_history(
+    conn: &Connection,
+    project_id: &str,
+    root: &str,
+    key: &str,
+    entry: &Value,
+) -> Result<Value, WsErr> {
+    use rusqlite::OptionalExtension;
+    let previous = conn
+        .query_row(
+            "SELECT o.project_id, o.thread_id FROM project_import_origins o
+         JOIN projection_threads t ON t.thread_id=o.thread_id AND t.project_id=o.project_id
+         WHERE o.source_key=?1 AND t.deleted_at IS NULL AND o.status='completed'",
+            [key],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    if let Some((project, thread)) = previous {
+        return Ok(json!({"projectId":project,"threadId":thread,"status":"already-imported"}));
+    }
+    let provider = entry["provider"]
+        .as_str()
+        .filter(|p| matches!(*p, "codex" | "claudeAgent"))
+        .ok_or_else(|| err("Unsupported project source."))?;
+    let instance = entry["providerInstanceId"].as_str().unwrap_or(provider);
+    let source = sources(&[provider])
+        .into_iter()
+        .find(|src| src.instance_id == instance)
+        .ok_or_else(|| err("The selected account is no longer available."))?;
+    // Re-resolve from the provider's own catalog. Never accept a transcript path
+    // or arbitrary account directory from an RPC or the preview cache.
+    let catalog = if provider == "codex" {
+        discover_codex(&source)
+    } else {
+        discover_claude(&source)
+    }
+    .map_err(err)?;
+    let home = canonical_import_path(&catalog.source_home);
+    let session = catalog
+        .sessions
+        .into_iter()
+        .find(|s| project_key(&[provider, &home, &s.id]) == key)
+        .ok_or_else(|| err("Refresh the project list before importing."))?;
+    let path = session
+        .transcript
+        .as_ref()
+        .and_then(|p| p.canonicalize().ok())
+        .filter(|path| safe_transcript(path, provider, Path::new(&home), &session.id))
+        .ok_or_else(|| err("The source transcript is unavailable in this account."))?;
+    let default: Option<String> = conn
+        .query_row(
+            "SELECT default_model_selection_json FROM projection_projects WHERE project_id=?1",
+            [project_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| err(e.to_string()))?;
+    let mut selection = default
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|m| {
+            m["provider"] == provider && m["instanceId"].as_str().unwrap_or(provider) == instance
+        })
+        .unwrap_or_else(|| {
+            crate::orchestration_engine::default_model_selection_for_provider(provider)
+        });
+    selection["instanceId"] = json!(instance);
+    let tid = crate::orchestration_engine::uuid_v4();
+    let cwd = canonical_import_path(&session.cwd);
+    let working = (dir_exists(&cwd) && root_within(&cwd, root)).then_some(&cwd);
+    let create = json!({"type":"thread.create","commandId":format!("project-import:{tid}:create"),
+        "threadId":tid,"projectId":project_id,"title":session.title,"createdAt":session.created_at,
+        "modelSelection":selection,"runtimeMode":"approval-required","interactionMode":"default",
+        "envMode":"local","worktreePath":null,"branch":null,"workingDirectory":working});
+    crate::orchestration_engine::copy_project_history(
+        &create,
+        key,
+        &home,
+        &session.id,
+        &path,
+        &cwd,
+    )?;
+    Ok(json!({"projectId":project_id,"threadId":tid,"status":"imported"}))
+}
+
+fn safe_transcript(path: &Path, provider: &str, home: &Path, id: &str) -> bool {
+    let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+        return false;
+    };
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return false;
+    }
+    match provider {
+        "claudeAgent" => path.starts_with(home.join("projects")) && file == format!("{id}.jsonl"),
+        "codex" => {
+            (path.starts_with(home.join("sessions"))
+                || path.starts_with(home.join("archived_sessions")))
+                && file.ends_with(&format!("-{id}.jsonl"))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    #[test]
+    fn history_discovery_uses_each_accounts_launch_environment() {
+        let settings = json!({
+            "providers": {"codex":{"enabled":false}},
+            "providerInstances":{
+                "alpha":{"driver":"claudeAgent","environment":[{"name":"CLAUDE_CONFIG_DIR","value":"/accounts/a"}]},
+                "beta":{"driver":"claudeAgent","config":{"homePath":"/accounts/b"}},
+                "gamma":{"driver":"claudeAgent","config":{}},
+                "off":{"driver":"claudeAgent","enabled":false},
+                "work":{"driver":"codex","config":{"homePath":"/accounts/work"}}
+            }
+        });
+        let rows = sources_from_settings(&settings, &["claudeAgent", "codex"]);
+        let ids: Vec<_> = rows.iter().map(|row| row.instance_id.as_str()).collect();
+        assert_eq!(ids, ["claudeAgent","alpha","beta","gamma","codex","work"]);
+        assert_eq!(rows[1].claude_config_dir.as_deref(), Some("/accounts/a"));
+        assert_eq!(rows[2].claude_config_dir.as_deref(), Some("/accounts/b/.claude"));
+        assert!(rows[3].claude_config_dir.as_ref().unwrap().ends_with("provider-homes/claude/instance-67616d6d61/.claude"));
+        assert_eq!(rows[5].codex_home.as_deref(), Some("/accounts/work"));
+    }
+
+    #[test]
+    fn transcript_must_belong_to_the_previewed_account_and_session() {
+        let home = Path::new("/alice");
+        let rollout = Path::new("/alice/sessions/2026/rollout-2026-abc.jsonl");
+        assert!(safe_transcript(rollout, "codex", home, "abc"));
+        assert!(!safe_transcript(rollout, "codex", home, "bc"));
+        assert!(!safe_transcript(rollout, "codex", Path::new("/bob"), "abc"));
+        assert!(safe_transcript(
+            Path::new("/alice/projects/work/demo.jsonl"),
+            "claudeAgent",
+            home,
+            "demo"
+        ));
+        assert!(!safe_transcript(
+            Path::new("/alice/other/demo.jsonl"),
+            "claudeAgent",
+            home,
+            "demo"
+        ));
     }
 }

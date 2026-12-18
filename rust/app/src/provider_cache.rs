@@ -6423,7 +6423,7 @@ fn normalize_codex_version_token(token: &str) -> Option<String> {
     })
 }
 
-fn parse_codex_cli_version(output: &str) -> Option<String> {
+pub(crate) fn parse_codex_cli_version(output: &str) -> Option<String> {
     let token = parse_generic_cli_version_output(output)?;
     normalize_codex_version_token(&token)
 }
@@ -6468,7 +6468,7 @@ fn compare_prerelease_identifier(left: &str, right: &str) -> std::cmp::Ordering 
     left.cmp(right)
 }
 
-fn compare_codex_versions(left: &str, right: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_codex_versions(left: &str, right: &str) -> std::cmp::Ordering {
     let (Some(left), Some(right)) = (
         parse_semver_for_compare(left),
         parse_semver_for_compare(right),

@@ -1,3 +1,6 @@
+pub(crate) mod workspace;
+pub(crate) mod imports;
+use workspace::Mode;
 use crate::feedback::open_feedback_dialog;
 use crate::{
     Color, El, Kit, ShellState, col, el, motion, open_new_chat_landing, provider_glyph, row,
@@ -156,6 +159,11 @@ fn palette_theme_command_title(mode: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SidebarPaletteTarget {
+    Import(imports::Choice),
+    View(workspace::View),
+    Location(workspace::Location),
+    Editor(&'static str),
+    Fix(usize),
     BrowseUp,
     Folder(String),
     Action(&'static str),
@@ -251,6 +259,14 @@ fn sidebar_palette_actions() -> &'static [SidebarPaletteActionDef] {
             description: "Open the new chat landing screen.",
             keywords: &["chat", "new", "home"],
             shortcut_command: Some("chat.newChat"),
+            group: "quick",
+        },
+        SidebarPaletteActionDef {
+            id: "import-thread",
+            label: "Import thread from…",
+            description: "Import a conversation from another provider.",
+            keywords: &["import", "chat", "thread", "session"],
+            shortcut_command: Some("sidebar.importThread"),
             group: "quick",
         },
         SidebarPaletteActionDef {
@@ -371,6 +387,9 @@ fn sidebar_palette_shortcut_label(s: &ShellState, command: Option<&str>) -> Stri
 }
 
 fn sidebar_palette_rows(s: &ShellState) -> Vec<SidebarPaletteRow> {
+    if s.workspace_palette.mode != Mode::General {
+        return workspace::rows(s);
+    }
     let raw_query = s.sidebar_palette_input.text.trim();
     let query = palette_normalize(&s.sidebar_palette_input.text);
     let mut rows = Vec::new();
@@ -575,6 +594,7 @@ fn sidebar_palette_rows(s: &ShellState) -> Vec<SidebarPaletteRow> {
 }
 
 pub(super) fn close_sidebar_palette(s: &mut ShellState) {
+    s.workspace_palette = Default::default();
     s.sidebar_palette_open = false;
     s.sidebar_palette_input = rune::TextEdit::default();
     s.sidebar_palette_selected = 0;
@@ -586,6 +606,7 @@ pub(super) fn close_sidebar_palette(s: &mut ShellState) {
 }
 
 pub(super) fn open_sidebar_palette(s: &mut ShellState) {
+    s.workspace_palette = Default::default();
     s.sidebar_hidden = false;
     s.sidebar_palette_open = true;
     s.sidebar_palette_input = rune::TextEdit::default();
@@ -633,7 +654,7 @@ fn submit_browse_path(s: &mut ShellState, target: Option<&SidebarPaletteTarget>)
         let _ = std::fs::create_dir(&path);
     }
     close_sidebar_palette(s);
-    crate::commands::send(crate::commands::ShellCommand::CreateProjectAtPath(path));
+    crate::commands::send(crate::commands::ShellCommand::CreateProjectAtPath(path, s.active_space_id.clone()));
 }
 
 fn activate_sidebar_palette_target(s: &mut ShellState, target: SidebarPaletteTarget) {
@@ -674,7 +695,9 @@ fn activate_sidebar_palette_target_inner(
         close_sidebar_palette(s);
     }
     match target {
-        SidebarPaletteTarget::BrowseUp | SidebarPaletteTarget::Folder(_) => {}
+        SidebarPaletteTarget::Import(_) | SidebarPaletteTarget::View(_) | SidebarPaletteTarget::Location(_)
+        | SidebarPaletteTarget::Editor(_) | SidebarPaletteTarget::Fix(_)
+        | SidebarPaletteTarget::BrowseUp | SidebarPaletteTarget::Folder(_) => {}
         SidebarPaletteTarget::ThemeMode(mode) => {
             if s.theme_mode != mode {
                 assign_theme_mode(s, mode);
@@ -764,6 +787,18 @@ pub(super) fn activate_sidebar_palette_target_tx(
     tx: &mut rune::Tx,
     target: SidebarPaletteTarget,
 ) {
+    if let SidebarPaletteTarget::Import(choice) = target {
+        imports::activate(s, choice, tx);
+        return;
+    }
+    if target == SidebarPaletteTarget::Action("import-thread") {
+        imports::open(s, tx);
+        return;
+    }
+    if s.workspace_palette.mode != Mode::General {
+        workspace::activate(s, target, tx);
+        return;
+    }
     let settings_target = match &target {
         SidebarPaletteTarget::Settings(entry) => Some(settings_search_entry_target(entry)),
         _ => None,
@@ -797,9 +832,13 @@ pub(super) fn handle_palette_key(s: &mut ShellState, ev: &rune::KeyEvent, tx: &m
             s.sidebar_palette_selected = (s.sidebar_palette_selected + count - 1) % count;
         }
         rune::Key::Enter => {
+            if s.workspace_palette.mode == Mode::Rename {
+                workspace::rename(s,tx);
+                return true;
+            }
             let selected = rows.get(s.sidebar_palette_selected.min(count.saturating_sub(1)));
             let target = selected.map(|row| &row.target);
-            let browsing = sidebar_palette_is_browse_query(s.sidebar_palette_input.text.trim());
+            let browsing = s.workspace_palette.mode == Mode::General && sidebar_palette_is_browse_query(s.sidebar_palette_input.text.trim());
             let submit_path = match target {
                 Some(SidebarPaletteTarget::BrowseUp) => false,
                 Some(SidebarPaletteTarget::Folder(_)) => ev.mods.cmd || ev.mods.ctrl,
@@ -812,6 +851,9 @@ pub(super) fn handle_palette_key(s: &mut ShellState, ev: &rune::KeyEvent, tx: &m
             }
         }
         _ => return false,
+    }
+    if matches!(ev.key, rune::Key::Down | rune::Key::Up) {
+        tx.scroll_into_view_in("sidebar-palette-list", format!("palette-row-{}",s.sidebar_palette_selected));
     }
     true
 }
@@ -833,6 +875,8 @@ fn sidebar_palette_row_icon(
                 .color(k.c.text_muted)
                 .into()
         }
+        SidebarPaletteTarget::Import(_) | SidebarPaletteTarget::Location(_) | SidebarPaletteTarget::Editor(_) | SidebarPaletteTarget::Fix(_)
+        | SidebarPaletteTarget::View(_) => rune::icon(&rune_theme_opencode::icons::CHEVRON_RIGHT,14.).color(k.c.text_muted).into(),
         SidebarPaletteTarget::Project(_) | SidebarPaletteTarget::Folder(_) | SidebarPaletteTarget::BrowseUp => {
             rune::icon(&rune_theme_opencode::icons::FOLDER, 14.0)
                 .color(k.c.text_muted)
@@ -866,7 +910,7 @@ pub(super) fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
         return el().key("sidebar-palette-none").w(0.0).h(0.0).into();
     }
     let rows = sidebar_palette_rows(s);
-    let browsing = sidebar_palette_is_browse_query(s.sidebar_palette_input.text.trim());
+    let browsing = s.workspace_palette.mode == Mode::General && sidebar_palette_is_browse_query(s.sidebar_palette_input.text.trim());
     let browse_leaf = sidebar_palette_browse_leaf(s.sidebar_palette_input.text.trim());
     let exact_browse_entry = !browse_leaf.is_empty()
         && s
@@ -925,6 +969,11 @@ pub(super) fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
         }
         let target = palette_row.target.clone();
         let title = palette_row.title.clone();
+        let accessible_title = if matches!(target, SidebarPaletteTarget::Import(imports::Choice::Open(_))) {
+            format!("Open imported chat {title}")
+        } else {
+            title.clone()
+        };
         let meta = palette_row.meta.clone();
         let snippet = palette_row.snippet.clone();
         let is_selected = index == selected;
@@ -980,7 +1029,7 @@ pub(super) fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
         list = list.child(
             row().key(format!("palette-row-{index}"))
                 .role("button")
-                .label(title)
+                .label(accessible_title)
                 .w_full()
                 .min_h(if palette_row.snippet.is_some() { 46.0 } else { 30.0 })
                 .px(10.0)
@@ -1016,7 +1065,7 @@ pub(super) fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
                 .px(10.0)
                 .py(10.0)
                 .child(
-                    text("No results")
+                    text(if s.workspace_palette.message.is_empty() { "No results".to_string() } else { s.workspace_palette.message.clone() })
                         .font(type_::body())
                         .color(k.c.text_muted),
                 ),
@@ -1025,8 +1074,8 @@ pub(super) fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
 
     let input = rune::text_input(&s.sidebar_palette_input, rune::TextStyle::new(14.0, 400.0).lh(20.0))
         .key("sidebar-palette-input")
-        .label("Search chats or run a command")
-        .placeholder("Search chats or run a command…", k.c.text_faint)
+        .label(s.workspace_palette.mode.label())
+        .placeholder(format!("{}…",s.workspace_palette.mode.label()), k.c.text_faint)
         .grow(1.0)
         .color(k.c.text_base)
         .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
@@ -1034,7 +1083,7 @@ pub(super) fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h
         .on_edit(|s: &mut ShellState| &mut s.sidebar_palette_input)
         .on_input_change(|s: &mut ShellState, _tx| {
             s.sidebar_palette_selected = 0;
-            crate::commands::signal_sidebar_palette_query_changed();
+            workspace::query_changed(s);
         });
     let add_button: El = if browsing {
         let has_highlighted_folder = rows

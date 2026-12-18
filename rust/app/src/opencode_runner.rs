@@ -2263,6 +2263,9 @@ fn finish_opencode_discovery_server<T>(
     result
 }
 
+mod text_generation;
+pub(crate) use text_generation::generate_text;
+
 /// Discover the server-side model inventory through a temporary official
 /// OpenCode server. The server owns provider credentials and availability;
 /// Synara only reads its public model metadata.

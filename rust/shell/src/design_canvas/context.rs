@@ -45,7 +45,23 @@ impl CanvasEditorState {
             ))
         };
         let selection = self.selection.items.clone();
+        // A native menu callback can arrive after Back to library. Bind the
+        // explicit cover change to the document and frame shown in the menu.
+        let cover_change = self.selection.single()
+            .filter(|item| self.can_persist() && item.layer.is_none())
+            .map(|item| {
+                let cover = (self.cover.as_ref() != Some(&item.frame)).then_some(&item.frame);
+                json!({"id":work,"coverFrameId":cover})
+            });
         tx.popup_menu(menu, anchor, move |s: &mut ShellState, choice, tx| {
+            if choice == Some("cover") {
+                if let Some(payload) = &cover_change {
+                    crate::commands::send(crate::commands::ShellCommand::CanvasLibraryUpdate(
+                        payload.clone(),
+                    ));
+                }
+                return;
+            }
             if !chrome::editor_visible(s) {
                 return;
             }
@@ -228,14 +244,6 @@ impl CanvasEditorState {
             "children" => self.select_children(),
             "deselect" => self.clear_selection(),
             "export" => self.export_selection(),
-            "cover" if self.can_persist() => {
-                if let Some(item) = self.selection.single().filter(|item| item.layer.is_none()) {
-                    let cover = (self.cover.as_ref() != Some(&item.frame)).then_some(&item.frame);
-                    crate::commands::send(crate::commands::ShellCommand::CanvasLibraryUpdate(
-                        json!({"id":self.active_work_id,"coverFrameId":cover}),
-                    ));
-                }
-            }
             _ => self.edit(match action {
                 "duplicate" => Edit::Duplicate,
                 "delete" => Edit::Delete,

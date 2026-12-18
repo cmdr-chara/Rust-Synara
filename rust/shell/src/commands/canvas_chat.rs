@@ -95,36 +95,36 @@ pub fn submit(s: &mut ShellState) {
     send(ShellCommand::CanvasSend(request));
 }
 
-impl Request {
-    fn resolve_project(&self, client: &Client) -> Result<String, String> {
-        if let Some(id) = &self.project {
-            return Ok(id.clone());
-        }
-        // Like the web composer, create the Home chat container on first use.
-        // A concurrent first send can claim the same root before this request.
-        let id = uuid();
-        let create = json!({
-            "type":"project.create", "commandId":uuid(), "projectId":id,
-            "kind":"chat", "title":"Home", "workspaceRoot":self.home, "createdAt":now_iso()
-        });
-        let failure = match client.call_result("orchestration.dispatchCommand", create) {
-            Ok(Some(_)) => return Ok(id),
-            Ok(None) => "Missing Home project confirmation.".to_owned(),
-            Err(error) => error,
-        };
-        let snapshot = client.call("orchestration.getShellSnapshot", json!({}));
-        snapshot
-            .as_ref()
-            .and_then(|snap| snap["projects"].as_array())
-            .and_then(|rows| {
-                rows.iter()
-                    .find(|p| p["kind"] == "chat" && p["workspaceRoot"] == self.home)
-            })
-            .and_then(|p| p["id"].as_str())
-            .map(str::to_owned)
-            .ok_or(failure)
+pub(super) fn ensure_home_project(client: &Client, home: &str) -> Result<String, String> {
+    if home.is_empty() {
+        return Err("Home chat is unavailable.".into());
     }
+    // Like the web composer, create the Home chat container on first use.
+    // A concurrent first send can claim the same root before this request.
+    let id = uuid();
+    let create = json!({
+        "type":"project.create", "commandId":uuid(), "projectId":id,
+        "kind":"chat", "title":"Home", "workspaceRoot":home, "createdAt":now_iso()
+    });
+    let failure = match client.call_result("orchestration.dispatchCommand", create) {
+        Ok(Some(_)) => return Ok(id),
+        Ok(None) => "Missing Home project confirmation.".to_owned(),
+        Err(error) => error,
+    };
+    let snapshot = client.call("orchestration.getShellSnapshot", json!({}));
+    snapshot
+        .as_ref()
+        .and_then(|snap| snap["projects"].as_array())
+        .and_then(|rows| {
+            rows.iter()
+                .find(|p| p["kind"] == "chat" && p["workspaceRoot"] == home)
+        })
+        .and_then(|p| p["id"].as_str())
+        .map(str::to_owned)
+        .ok_or(failure)
+}
 
+impl Request {
     pub(super) fn failed(self, handle: &AppHandle<ShellState>, error: String) {
         handle.update(move |s, _| {
             if s.canvas.active_work_id == self.work {
@@ -144,6 +144,7 @@ impl Request {
         if !model_selection_provider_enabled(handle, &selection) {
             return Err("Provider is disabled in Synara settings.".into());
         }
+        let options = ThreadOptions::current(handle, selection);
         let tid = match &self.thread {
             Some(id) => id.clone(),
             None => {
@@ -152,8 +153,11 @@ impl Request {
                 } else {
                     self.text.chars().take(40).collect()
                 };
-                let project = self.resolve_project(client)?;
-                let id = dispatch_thread_create(client, handle, &project, &title, None)?;
+                let project = match &self.project {
+                    Some(id) => id.clone(),
+                    None => ensure_home_project(client, &self.home)?,
+                };
+                let id = dispatch_thread_create(client, &project, &title, None, &options)?;
                 self.thread = Some(id.clone());
                 id
             }
@@ -167,7 +171,7 @@ impl Request {
             .call_result("canvas.setChatSelection", payload)?
             .ok_or("Missing selection confirmation.")?;
         let attachments = upload_pasted_images(&tid, &self.attachments)?;
-        let command = turn_command(handle, &tid, &self.text, attachments, selection);
+        let command = turn_with_options(&tid, &self.text, attachments, &options);
         client
             .call_result("orchestration.dispatchCommand", command)?
             .ok_or("Missing send confirmation.")?;
@@ -180,7 +184,7 @@ impl Request {
                 let work = self.work;
                 refresh_shell_snapshot(client, handle);
                 let linked = tid.clone();
-                open_thread(client, handle, tid, Some(work.clone()));
+                open_canvas_thread(client, handle, tid, work.clone());
                 handle.update(move |s, _| {
                     if s.canvas.active_work_id == work {
                         s.canvas.chat_ids.retain(|id| id != &linked);

@@ -155,6 +155,8 @@ mod stats;
 mod studio;
 mod subagent_threads;
 mod terminal;
+#[path = "../../shared/model_metadata.rs"]
+mod model_metadata;
 mod textgen;
 mod thread_export;
 mod thread_git_metadata;

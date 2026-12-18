@@ -159,6 +159,7 @@ fn new_chat_action_and_keybinding_open_empty_landing() {
     s.surface = "settings".into();
     s.selected_thread = Some("new".into());
     s.messages.push(state::MessageRow {
+        id: Default::default(),
         role: "assistant".into(),
         body: "existing transcript".into(),
         created_at: "2026-01-02T00:00:00Z".into(),
@@ -172,6 +173,7 @@ fn new_chat_action_and_keybinding_open_empty_landing() {
     key_state.surface = "settings".into();
     key_state.selected_thread = Some("new".into());
     key_state.messages.push(state::MessageRow {
+        id: Default::default(),
         role: "assistant".into(),
         body: "existing transcript".into(),
         created_at: "2026-01-02T00:00:00Z".into(),

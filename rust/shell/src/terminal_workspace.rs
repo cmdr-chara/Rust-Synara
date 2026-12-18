@@ -90,7 +90,7 @@ pub(super) fn terminal_thread_target_project(s: &ShellState) -> Option<String> {
         .and_then(|selected| s.threads.iter().find(|thread| thread.id == selected))
         .map(|thread| thread.project_id.clone())
         .filter(|project_id| s.projects.iter().any(|project| &project.id == project_id))
-        .or_else(|| s.projects.first().map(|project| project.id.clone()))
+        .or_else(|| s.projects.iter().find(|p| s.project_in_space(p)).map(|p| p.id.clone()))
 }
 
 fn terminal_workspaces_path() -> std::path::PathBuf {
@@ -1591,7 +1591,7 @@ pub(super) fn should_prompt_for_terminal_close(s: &ShellState, thread_id: &str, 
         && terminal_key_has_running_activity(s, thread_id, terminal_id)
 }
 
-fn request_close_active_terminal(s: &mut ShellState) {
+pub(super) fn request_close_active_terminal(s: &mut ShellState) {
     let (thread_id, terminal_id) = s.workspace_terminal_key();
     if should_prompt_for_terminal_close(s, &thread_id, &terminal_id) {
         s.terminal_close_confirm = Some((thread_id, terminal_id));

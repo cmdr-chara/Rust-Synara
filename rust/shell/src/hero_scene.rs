@@ -1,4 +1,4 @@
-//! Port of upstream EmptyChatBackdrop.tsx "temple" style (light mode): the onboarding
+//! Port of upstream EmptyChatBackdrop.tsx temple and gradient styles: the onboarding
 //! temple scene dithered into fine accent dots. Faithful reproduction of the upstream
 //! pipeline: cover-scaled scene sampling with blur, unsharp masking, inverted tone curve,
 //! vertical fade/thinning, ground dimming, quiet zones, Bayer 8x8 ordered dither,
@@ -7,6 +7,9 @@
 //! Units follow upstream: everything in logical px, CELL_PX = 2 per dot cell.
 
 use std::sync::OnceLock;
+
+mod motion;
+pub(super) use motion::Animation;
 
 const CELL_PX: f64 = 2.0;
 const SCENE_MIN_WIDTH_PX: f64 = 1600.0;
@@ -61,7 +64,6 @@ fn smoothstep(e0: f64, e1: f64, v: f64) -> f64 {
 
 /// Bayer thresholds: upstream `Math.round(((value + 0.5) / 64) * 255)` of the classic matrix.
 #[inline]
-#[cfg(test)]
 pub(crate) fn bayer(col: usize, row: usize) -> u8 {
     BAYER_8[((row & 7) << 3) | (col & 7)]
 }
@@ -203,10 +205,12 @@ fn dot_coverage_lut(dot_r: f64, scale: usize) -> Vec<f32> {
     lut
 }
 
+#[derive(Default)]
 pub struct HeroScene {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    field: Option<motion::Field>,
 }
 
 /// Build the light-mode hero backdrop bitmap at 2x logical resolution.
@@ -239,20 +243,12 @@ pub fn build_hero_scene_themed(
             (LOW, HIGH, MAX, THIN_FROM, THIN_TO, SHARPEN, THIN_RIGHT, true, 2.0)
         };
     if !pane_w.is_finite() || !pane_h.is_finite() || pane_w <= 0.0 || pane_h <= 0.0 {
-        return HeroScene {
-            width: 0,
-            height: 0,
-            rgba: Vec::new(),
-        };
+        return HeroScene::default();
     }
     let cols = (pane_w / CELL_PX).ceil() as usize;
     let rows = (pane_h / CELL_PX).ceil() as usize;
     if cols == 0 || rows == 0 {
-        return HeroScene {
-            width: 0,
-            height: 0,
-            rgba: Vec::new(),
-        };
+        return HeroScene::default();
     }
     let width = cols as f64 * CELL_PX;
     let height = rows as f64 * CELL_PX;
@@ -340,6 +336,7 @@ pub fn build_hero_scene_themed(
 
     // density field + ordered dither in one pass
     let mut dots = vec![0u8; cols * rows];
+    let mut density = vec![0u8; cols * rows];
     let fade_start = top + scene_h * FADE_FROM;
     let fade_end = top + scene_h * FADE;
     let inv_ground_ry = 1.0 / (height * GROUND_RY);
@@ -393,6 +390,7 @@ pub fn build_hero_scene_themed(
             let d = (base_scale * tone * quiet * right * ground)
                 .round()
                 .clamp(0.0, 255.0) as u8;
+            density[index] = d;
             if d > BAYER_8[bayer_row | (col & 7)] {
                 dots[index] = 1;
             }
@@ -535,12 +533,9 @@ pub fn build_hero_scene_themed(
         // paper wash: vertical gradient accent 3% -> 9% at 55% of height, fused with dot stamping
         // color-mix with transparent preserves the accent's chroma and
         // changes its alpha. Composite that wash once onto the white paper.
-        let row_bg: Vec<[u8; 4]> = (0..out_h).map(|py| {
-            let fraction = ((py as f64 + 0.5) / out_h as f64 / 0.55).min(1.0);
-            let alpha = LIGHT_PAPER_PERCENT / 300.0 * (1.0 + 2.0 * fraction);
-            let blend = |c: u8| (255.0 - (255 - c) as f64 * alpha).round() as u8;
-            [blend(accent.0), blend(accent.1), blend(accent.2), 255]
-        }).collect();
+        let row_bg: Vec<[u8; 4]> = (0..out_h)
+            .map(|py| paper_row(accent, py, out_h))
+            .collect();
         let row_stride = out_w * 4;
         let dot_row_bytes = scale * 4;
         let n_threads = std::thread::available_parallelism()
@@ -614,7 +609,15 @@ pub fn build_hero_scene_themed(
         width: out_w as u32,
         height: out_h as u32,
         rgba,
+        field: Some(motion::Field::Temple { density, dots: clean, ink, accent }),
     }
+}
+
+fn paper_row(accent: (u8,u8,u8), py: usize, height: usize) -> [u8;4] {
+    let fraction = ((py as f64 + 0.5) / height as f64 / 0.55).min(1.0);
+    let alpha = LIGHT_PAPER_PERCENT / 300.0 * (1.0 + 2.0 * fraction);
+    let blend = |c: u8| (255.0 - (255 - c) as f64 * alpha).round() as u8;
+    [blend(accent.0), blend(accent.1), blend(accent.2), 255]
 }
 
 #[derive(Clone, Copy)]
@@ -699,9 +702,8 @@ fn gradient_noise(x: f64, y: f64) -> f64 {
     top + (bottom - top) * fy
 }
 
-/// Build the upstream empty-chat `gradient` backdrop at a fixed animation frame.
-/// Rune does not yet drive the upstream 6-15fps canvas animation; time zero keeps
-/// the fixed-seed field deterministic until frame scheduling is ported.
+/// Build the first gradient frame. Haze, quiet zones and falloff stay fixed
+/// while the worker advances the noise lattice.
 pub fn build_gradient_scene_themed(
     pane_w: f64,
     pane_h: f64,
@@ -711,16 +713,12 @@ pub fn build_gradient_scene_themed(
     px_per_cell: usize,
 ) -> HeroScene {
     if !pane_w.is_finite() || !pane_h.is_finite() || pane_w <= 0.0 || pane_h <= 0.0 {
-        return HeroScene {
-            width: 0,
-            height: 0,
-            rgba: Vec::new(),
-        };
+        return HeroScene::default();
     }
-    let width = pane_w.max(2.0);
-    let height = pane_h.max(2.0);
-    let cols = (width / CELL_PX).ceil().max(1.0) as usize;
-    let rows = (height / CELL_PX).ceil().max(1.0) as usize;
+    let cols = (pane_w / CELL_PX).ceil().max(1.0) as usize;
+    let rows = (pane_h / CELL_PX).ceil().max(1.0) as usize;
+    let width = cols as f64 * CELL_PX;
+    let height = rows as f64 * CELL_PX;
     let diagonal_squared = width * width + height * height;
     let scale = px_per_cell.max(2);
     let out_w = cols * scale;
@@ -729,7 +727,6 @@ pub fn build_gradient_scene_themed(
     let dot_r = if dark { 1.6 } else { 2.0 };
     let cov_lut = dot_coverage_lut(dot_r * scale as f64 / 4.0, scale);
     let background = if dark { 17.0 } else { 255.0 };
-    let row_stride = out_w * 4;
     let accentf = (accent.0 as f32, accent.1 as f32, accent.2 as f32);
 
     let mut cells = vec![
@@ -740,7 +737,7 @@ pub fn build_gradient_scene_themed(
         };
         cols * rows
     ];
-    let mut base = vec![0.0f64; cols * rows];
+    let mut base = vec![0.0f32; cols * rows];
     let mut active_rows = 0usize;
     for row in 0..rows {
         let y = row as f64 * CELL_PX + CELL_PX / 2.0;
@@ -763,11 +760,12 @@ pub fn build_gradient_scene_themed(
                 let nx = dx / (width * radius * 1.4);
                 let ny = dy / (height * radius * 1.2);
                 let ellipse = (nx * nx + ny * ny).sqrt();
-                let alpha = strength * GRADIENT_HAZE_PERCENT * (1.0 - ellipse / 0.7).max(0.0);
+                let haze = (strength * GRADIENT_HAZE_PERCENT * 100.).round() / 100.;
+                let alpha = haze * (1.0 - ellipse / 0.7).max(0.0);
                 haze_transparent *= 1.0 - alpha.min(1.0);
             }
             let quiet = if zones.is_empty() { 1.0 } else { quiet_factor(x, y, zones) };
-            base[row * cols + col] = glow.min(1.0) * falloff * quiet;
+            base[row * cols + col] = (glow.min(1.0) * falloff * quiet) as f32;
             let haze_a = ((1.0 - haze_transparent) * haze_mask).clamp(0.0, 1.0) as f32;
             cells[row * cols + col] = GradientCell {
                 bg: [
@@ -781,25 +779,47 @@ pub fn build_gradient_scene_themed(
         }
     }
 
-    // Match upstream's coarse time-zero motion lattice, then bilinearly interpolate it
+    let mut density = vec![0; cols * rows];
+    gradient_density(&mut density, &base, cols, active_rows, 0.);
+    for (index, cell) in cells.iter_mut().enumerate().take(active_rows * cols) {
+        cell.has_dot = density[index] > bayer(index % cols, index / cols);
+        cell.opacity = gradient_opacity(density[index]);
+    }
+    render_gradient(&mut rgba, cols, scale, &cov_lut, &cells, accent);
+    HeroScene {
+        width: out_w as u32,
+        height: out_h as u32,
+        rgba,
+        field: Some(motion::Field::Gradient { base, active_rows, cells, density, ink: accent }),
+    }
+}
+
+fn gradient_opacity(density: u8) -> f32 {
+    let level = (density as f64 / (255.0 * GRADIENT_MAX_DENSITY)).min(1.0);
+    (255. * (GRADIENT_MIN_OPACITY + (1.0 - GRADIENT_MIN_OPACITY) * level)).round() as f32 / 255.
+}
+
+fn gradient_density(density: &mut [u8], base: &[f32], cols: usize, active_rows: usize, seconds: f64) {
+    // Match upstream's coarse motion lattice, then bilinearly interpolate it
     // into individual dot cells. Sampling the noise per cell makes the bands far too busy.
     let step = GRADIENT_LATTICE_CELLS;
     let lattice_cols = cols.div_ceil(step) + 1;
     let lattice_rows = active_rows.div_ceil(step) + 1;
-    let mut lattice = vec![0.0f64; lattice_cols * lattice_rows];
+    // Electron stores both arrays in Float32Array, then interpolates in f64.
+    let mut lattice = vec![0.0f32; lattice_cols * lattice_rows];
     for ly in 0..lattice_rows {
         let y = ly as f64 * step as f64 * CELL_PX;
         for lx in 0..lattice_cols {
             let x = lx as f64 * step as f64 * CELL_PX;
             let u = x * GRADIENT_COS - y * GRADIENT_SIN;
             let v = x * GRADIENT_SIN + y * GRADIENT_COS;
-            let noise = 0.65 * gradient_noise(u / GRADIENT_PATCH_PX, v / GRADIENT_PATCH_PX)
-                + 0.35 * gradient_noise(u / GRADIENT_DETAIL_PX + 31.0, v / GRADIENT_DETAIL_PX + 7.0);
+            let noise = 0.65 * gradient_noise(u / GRADIENT_PATCH_PX + seconds * 0.035, v / GRADIENT_PATCH_PX - seconds * 0.02)
+                + 0.35 * gradient_noise(u / GRADIENT_DETAIL_PX + 31.0 - seconds * 0.06, v / GRADIENT_DETAIL_PX + 7.0 + seconds * 0.03);
             let patch = 1.0 - GRADIENT_PATCHINESS
                 + GRADIENT_PATCHINESS * smoothstep(0.3, 0.72, noise);
-            let band = 0.5 + 0.5 * (u / GRADIENT_WAVE_LENGTH_PX + noise * 4.0).sin();
+            let band = 0.5 + 0.5 * (u / GRADIENT_WAVE_LENGTH_PX - seconds * 0.55 + noise * 4.0).sin();
             lattice[ly * lattice_cols + lx] =
-                patch * (1.0 - GRADIENT_WAVE_DEPTH + GRADIENT_WAVE_DEPTH * band);
+                (patch * (1.0 - GRADIENT_WAVE_DEPTH + GRADIENT_WAVE_DEPTH * band)) as f32;
         }
     }
     for row in 0..active_rows {
@@ -809,39 +829,38 @@ pub fn build_gradient_scene_themed(
         let bottom = (ly + 1).min(lattice_rows - 1) * lattice_cols;
         for col in 0..cols {
             let index = row * cols + col;
-            let level = base[index];
+            let level = base[index] as f64;
             if level == 0.0 {
                 continue;
             }
             let lx = col / step;
             let fx = (col - lx * step) as f64 / step as f64;
             let lx1 = (lx + 1).min(lattice_cols - 1);
-            let upper = lattice[top + lx] + (lattice[top + lx1] - lattice[top + lx]) * fx;
-            let lower = lattice[bottom + lx] + (lattice[bottom + lx1] - lattice[bottom + lx]) * fx;
+            let interpolate = |offset: usize| {
+                let left = lattice[offset + lx] as f64;
+                left + (lattice[offset + lx1] as f64 - left) * fx
+            };
+            let upper = interpolate(top);
+            let lower = interpolate(bottom);
             let motion = upper + (lower - upper) * fy;
-            let density = (255.0 * GRADIENT_MAX_DENSITY * level * motion)
+            density[index] = (255.0 * GRADIENT_MAX_DENSITY * level * motion)
                 .round()
                 .clamp(0.0, 255.0) as u8;
-            let has_dot = density > BAYER_8[((row & 7) << 3) | (col & 7)];
-            let cell = &mut cells[index];
-            cell.has_dot = has_dot;
-            cell.opacity = if has_dot {
-                let dot_level = (density as f64 / (255.0 * GRADIENT_MAX_DENSITY)).min(1.0);
-                (GRADIENT_MIN_OPACITY + (1.0 - GRADIENT_MIN_OPACITY) * dot_level) as f32
-            } else {
-                0.0
-            };
         }
     }
+}
 
+fn render_gradient(rgba: &mut [u8], cols: usize, scale: usize, cov_lut: &[f32], cells: &[GradientCell], accent: (u8,u8,u8)) {
+    let row_stride = cols * scale * 4;
+    let out_h = rgba.len() / row_stride;
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get().min(8))
         .unwrap_or(1);
     if n_threads > 1 && out_h >= 128 {
         let chunk_py = out_h.div_ceil(n_threads);
         let chunk_bytes = chunk_py * row_stride;
-        let cov_ref = &cov_lut;
-        let cells_ref = &cells;
+        let cov_ref = cov_lut;
+        let cells_ref = cells;
         std::thread::scope(|scope| {
             for (t_idx, chunk) in rgba.chunks_mut(chunk_bytes).enumerate() {
                 let py_start = t_idx * chunk_py;
@@ -860,13 +879,7 @@ pub fn build_gradient_scene_themed(
             }
         });
     } else {
-        render_gradient_rows(0, &mut rgba, cols, scale, row_stride, &cov_lut, &cells, accent);
-    }
-
-    HeroScene {
-        width: out_w as u32,
-        height: out_h as u32,
-        rgba,
+        render_gradient_rows(0, rgba, cols, scale, row_stride, cov_lut, cells, accent);
     }
 }
 

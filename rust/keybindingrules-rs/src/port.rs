@@ -15,9 +15,9 @@ fn is_undef(v: &Value) -> bool {
 
 fn prop_err(receiver: &Value, key: &str) -> String {
     if receiver.is_null() {
-        format!("Cannot read properties of null (reading '{key}')")
+        format!("TypeError: Cannot read properties of null (reading '{key}')")
     } else {
-        format!("Cannot read properties of undefined (reading '{key}')")
+        format!("TypeError: Cannot read properties of undefined (reading '{key}')")
     }
 }
 
@@ -128,7 +128,7 @@ fn parse_shortcut(value: &Value) -> Result<Option<Value>, String> {
         Value::String(s) => s.clone(),
         Value::Null => return Err(prop_err(value, "toLowerCase")),
         _ if is_undef(value) => return Err(prop_err(value, "toLowerCase")),
-        _ => return Err("value.toLowerCase is not a function".into()),
+        _ => return Err("TypeError: value.toLowerCase is not a function".into()),
     };
     let lowered = text.to_lowercase();
     let mut parts: Vec<&str> = lowered.split('+').map(js_trim).collect();
@@ -335,7 +335,7 @@ fn encode_shortcut(shortcut: &Value) -> Result<Option<String>, String> {
             }
         }
         Value::Array(items) => items.iter().map(to_text).collect::<Vec<_>>().join(","),
-        _ => return Err("shortcut.key.includes is not a function".into()),
+        _ => return Err("TypeError: shortcut.key.includes is not a function".into()),
     };
     parts.push(key_text);
     Ok(Some(parts.join("+")))

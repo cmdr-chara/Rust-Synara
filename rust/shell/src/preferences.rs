@@ -125,6 +125,12 @@ pub(super) fn save_appearance_settings(s: &ShellState) {
     object.insert("canvasDockInspector".into(), serde_json::json!(s.canvas.dock_inspector));
     object.insert("canvasListView".into(), serde_json::json!(s.canvas_library.list_view));
     object.insert("timestampFormat".into(), serde_json::json!(s.general.timestamp_format));
+    object.insert("followUpBehavior".into(), serde_json::json!(s.general.follow_up));
+    object.insert("railUsageInstanceIds".into(), serde_json::json!(s.rail_usage.ids));
+    object.insert("railUsageWindow".into(), s.rail_usage.window.into());
+    object.insert("voiceEnterBehavior".into(), s.general.voice_enter.into());
+    object.insert("sidebarProjectSortOrder".into(), s.general.project_order.into());
+    object.insert("sidebarThreadSortOrder".into(), s.general.thread_order.into());
     object.insert("chatFontSizePx".into(), serde_json::json!(s.chat_font_size_px));
     object.insert(
         "uiDensity".to_string(),
@@ -162,7 +168,22 @@ pub(super) fn save_appearance_settings(s: &ShellState) {
 }
 
 pub(super) fn apply_startup_appearance(s: &mut ShellState) {
-    apply_settings_object(s, &read_settings_file_object());
+    let object = read_settings_file_object();
+    apply_settings_object(s, &object);
+    s.restore_navigation = true;
+    s.thread_visits = serde_json::from_value(object.get("threadVisits").cloned().unwrap_or_default()).unwrap_or_default();
+    s.recent_views = serde_json::from_value(object.get("recentViews").cloned().unwrap_or_default()).unwrap_or_default();
+    s.split_chat.layout = serde_json::from_value(object.get("splitChat").cloned().unwrap_or_default()).unwrap_or_default();
+    s.space_threads = serde_json::from_value(object.get("spaceThreads").cloned().unwrap_or_default()).unwrap_or_default();
+    s.space_projects = serde_json::from_value(object.get("spaceProjects").cloned().unwrap_or_default()).unwrap_or_default();
+    s.active_space_id = object.get("activeSpaceId").and_then(|id| id.as_str()).map(str::to_owned);
+    for (key, values) in [("openThreadTabs", &mut s.thread_tabs), ("railPins", &mut s.rail_pins), ("projectOrder", &mut s.sidebar_order.manual)] {
+        if let Some(ids) = object.get(key).and_then(|ids| ids.as_array()) {
+            let mut seen = std::collections::HashSet::new();
+            *values = ids.iter().filter_map(|id| id.as_str())
+                .filter(|id| !id.is_empty() && seen.insert(*id)).map(str::to_owned).collect();
+        }
+    }
 }
 
 fn apply_settings_object(s: &mut ShellState, object: &serde_json::Map<String, serde_json::Value>) {
@@ -170,6 +191,12 @@ fn apply_settings_object(s: &mut ShellState, object: &serde_json::Map<String, se
         read_appearance_settings(object);
     s.settings_toggles = default_layout_toggles();
     merge_settings_toggles_from_object(&mut s.settings_toggles, object);
+    s.rail_usage.load(object, &s.settings_toggles);
+    s.general.voice_enter = if object.get("voiceEnterBehavior").is_some_and(|v| v == "send") {
+        "send"
+    } else {
+        "stop"
+    };
     for (variant, fonts) in ["light", "dark"].into_iter().zip(&mut s.theme_fonts) {
         let stored = object.get(&format!("{variant}ThemeFonts"));
         let field = |key: &str| {
@@ -181,6 +208,13 @@ fn apply_settings_object(s: &mut ShellState, object: &serde_json::Map<String, se
     s.applied_font_slot = None;
     s.canvas.dock_inspector = object.get("canvasDockInspector").and_then(serde_json::Value::as_bool).unwrap_or(false);
     s.canvas_library.list_view = object.get("canvasListView").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    use crate::general::Menu;
+    s.general.project_order = Menu::ProjectOrder.read_key(object.get("sidebarProjectSortOrder").and_then(serde_json::Value::as_str));
+    s.general.thread_order = Menu::ThreadOrder.read_key(object.get("sidebarThreadSortOrder").and_then(serde_json::Value::as_str));
+    s.general.follow_up = match object.get("followUpBehavior").and_then(serde_json::Value::as_str) {
+        Some("steer") => "steer",
+        _ => "queue",
+    };
     s.general.timestamp_format = match object.get("timestampFormat").and_then(serde_json::Value::as_str) {
         Some("12-hour") => "12-hour",
         Some("24-hour") => "24-hour",
@@ -270,6 +304,18 @@ pub(super) fn shortcut_any_customized(s: &ShellState) -> bool {
 
 pub(super) fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static str> {
     let mut labels = Vec::new();
+    use crate::general::Menu;
+    for menu in [Menu::TitleWords, Menu::ProjectOrder, Menu::ThreadOrder] {
+        if menu.current(s).0 != menu.default_key() {
+            labels.push(menu.title());
+        }
+    }
+    if s.general.git_model_changed() {
+        labels.push("Git writing model");
+    }
+    if s.general.writing_changed() {
+        labels.push("Source control writing style");
+    }
     if s.general.default_mode != "local" {
         labels.push("New threads");
     }
@@ -278,6 +324,12 @@ pub(super) fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static st
     }
     if s.general.timestamp_format != "locale" {
         labels.push("Time format");
+    }
+    if s.general.follow_up != "queue" {
+        labels.push("Follow-up behavior");
+    }
+    if s.general.sidechat_expiry != 0 {
+        labels.push("Side chat expiry");
     }
     if s.theme_mode != "system" {
         labels.push("Theme");
@@ -379,7 +431,13 @@ pub(super) fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static st
     if toggle_changed(&["chats-effort-bars", "chats-effort-label"]) {
         labels.push("Effort in the composer");
     }
-    if toggle_changed(&[
+    if s.rail_usage.window != "both" {
+        labels.push("Sidebar usage rings");
+    }
+    if s.general.voice_enter != "stop" {
+        labels.push("Enter while dictating");
+    }
+    if s.rail_usage.ids != ["codex", "claudeAgent"] || toggle_changed(&[
         "usage-side-codex",
         "usage-side-claude",
         "usage-side-cursor",
@@ -399,7 +457,13 @@ pub(super) fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static st
 }
 
 pub(super) fn apply_default_settings_state(s: &mut ShellState) {
+    s.general.project_order = crate::general::Menu::ProjectOrder.default_key();
+    s.general.thread_order = crate::general::Menu::ThreadOrder.default_key();
+    s.sidebar_order.held.clear();
     s.general.timestamp_format = "locale";
+    s.general.follow_up = "queue";
+    s.general.voice_enter = "stop";
+    s.rail_usage.reset_preferences();
     s.general.menu = None;
     s.theme_mode = "system".to_string();
     s.dark_theme = crate::system_dark_mode();
@@ -435,6 +499,15 @@ pub(super) fn font_smoothing(s: &ShellState) -> rune::FontSmoothing {
 pub(super) fn restore_default_settings(s: &mut ShellState, tx: &mut rune::Tx) {
     let had_disabled_providers = !s.disabled_providers.is_empty();
     let rollback_disabled_providers = s.disabled_providers.clone();
+    if s.general.writing_changed() {
+        s.general.reset_writing();
+    }
+    if s.general.git_model_changed() {
+        crate::general::reset_git_model(s);
+    }
+    if s.settings_toggles.get("models-attribution") == Some(&false) {
+        update_attribution(true);
+    }
     s.general.restore_server_defaults();
     apply_default_settings_state(s);
     tx.set_font_smoothing(font_smoothing(s));
@@ -492,6 +565,8 @@ pub(super) fn default_layout_toggles() -> std::collections::HashMap<String, bool
         ("notif-desktop", true),
         ("notif-toast", true),
         ("notif-subagents", true),
+        #[cfg(target_os = "macos")]
+        ("notch-island", true),
         ("archive-auto", false),
         ("usage-side-codex", true),
         ("usage-side-claude", true),
@@ -561,6 +636,8 @@ fn settings_toggle_persisted_key(key: &str) -> Option<&'static str> {
         "notif-desktop" => "enableSystemTaskCompletionNotifications",
         "notif-toast" => "enableTaskCompletionToasts",
         "notif-subagents" => "notifyAfterSubagentsFinish",
+        #[cfg(target_os = "macos")]
+        "notch-island" => "notchIslandEnabled",
         "archive-auto" => "archiveCompletedThreads",
         "usage-side-codex" => "railUsageShowCodex",
         "usage-side-claude" => "railUsageShowClaude",
@@ -593,6 +670,23 @@ fn settings_toggle_persisted_key(key: &str) -> Option<&'static str> {
         "font-smoothing" => "enableNativeFontSmoothing",
         _ => return None,
     })
+}
+
+pub(super) fn save_navigation(s: &ShellState) {
+    if cfg!(test) {
+        return;
+    }
+    let mut object = read_settings_file_object();
+    object.insert("threadVisits".into(), serde_json::json!(s.thread_visits));
+    object.insert("projectOrder".into(), serde_json::json!(s.sidebar_order.manual));
+    object.insert("recentViews".into(), serde_json::json!(s.recent_views));
+    object.insert("splitChat".into(), serde_json::json!(s.split_chat.layout));
+    object.insert("spaceThreads".into(), serde_json::json!(s.space_threads));
+    object.insert("spaceProjects".into(), serde_json::json!(s.space_projects));
+    object.insert("activeSpaceId".into(), serde_json::json!(s.active_space_id));
+    object.insert("openThreadTabs".into(), serde_json::json!(s.thread_tabs));
+    object.insert("railPins".into(), serde_json::json!(s.rail_pins));
+    write_settings_file_object(object);
 }
 
 fn read_settings_file_object() -> serde_json::Map<String, serde_json::Value> {
@@ -996,8 +1090,28 @@ pub(super) fn save_settings_toggles(
     write_settings_file_object(object);
 }
 
+fn update_attribution(enabled: bool) {
+    crate::commands::send(crate::commands::ShellCommand::UpdateGeneral(
+        serde_json::json!({"gitAttributionEnabled":enabled}),
+    ));
+}
+
 pub(super) fn toggle_setting_key(s: &mut ShellState, key: &str) {
+    if key == "chats-move-top" {
+        s.sent_anchor = None;
+    }
+    if key == "chats-fold" {
+        s.expanded_turns.clear();
+    }
+    if key == "layout-working-top" {
+        s.sidebar_order.held.clear();
+    }
     let current = s.settings_toggles.get(key).copied().unwrap_or(false);
+    if key == "models-attribution" {
+        s.settings_toggles.insert(key.to_string(), !current);
+        update_attribution(!current);
+        return;
+    }
     s.settings_toggles.insert(key.to_string(), !current);
     save_settings_toggles(&s.settings_toggles);
 }

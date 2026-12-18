@@ -333,6 +333,33 @@ pub(crate) fn derive_provider_account_options(
     options
 }
 
+pub(crate) fn account_models(s: &ShellState) -> Vec<(String, state::StickyModelSelection)> {
+    let mut choices = Vec::new();
+    for account in &s.provider_account_options {
+        if !account.enabled || !crate::provider_enabled(s, &account.provider) {
+            continue;
+        }
+        for model in s.models.iter().filter(|m| m.provider == account.provider) {
+            if !crate::picker::model_available_for_instance(
+                s,
+                &model.provider,
+                &model.slug,
+                &account.instance_id,
+            ) {
+                continue;
+            }
+            let selection = state::StickyModelSelection {
+                provider: model.provider.clone(),
+                instance_id: account.instance_id.clone(),
+                slug: model.slug.clone(),
+                options: None,
+            };
+            choices.push((format!("{} · {}", account.label, model.name), selection));
+        }
+    }
+    choices
+}
+
 pub(crate) fn new_chat_account_options(s: &ShellState) -> Vec<state::ProviderAccountOption> {
     s.provider_account_options
         .iter()
@@ -420,6 +447,10 @@ pub(crate) fn sticky_model_selection_for_new_chat(
     if s.selected_thread.is_some() {
         return None;
     }
+    sticky_model_for_independent_draft(s)
+}
+
+pub(crate) fn sticky_model_for_independent_draft(s: &ShellState) -> Option<state::StickyModelSelection> {
     let selection = s
         .sticky_model_selections
         .get(s.sticky_active_instance_id.trim())?

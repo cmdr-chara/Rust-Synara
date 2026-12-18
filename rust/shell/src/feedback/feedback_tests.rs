@@ -37,6 +37,7 @@ fn feedback_submission_uses_upstream_shape_and_privacy_safe_diagnostics() {
         ..Default::default()
     });
     s.messages.push(state::MessageRow {
+        id: Default::default(),
         role: "user".into(),
         body: "secret prompt".into(),
         created_at: "now".into(),

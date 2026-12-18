@@ -7,12 +7,15 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use crate::process_command::CliCancellationToken;
 use serde_json::Value;
+use std::sync::atomic::Ordering;
 
 const COMPLETED_ACTIONS_TO_KEEP: usize = 256;
 
 pub struct ActionEntry {
     pub fingerprint: String,
+    generation: Option<(String, CliCancellationToken)>,
     // Full ordered event history. Replaying it converges to the same client
     // state as upstream's structural compaction because events are ordered.
     pub events: Vec<Value>,
@@ -117,6 +120,7 @@ pub fn attach(action_id: &str, fp: &str, resume: bool) -> Attach {
                 action_id.to_string(),
                 ActionEntry {
                     fingerprint: fp.to_string(),
+                    generation: None,
                     events: Vec::new(),
                     outcome: None,
                     subscribers: vec![tx],
@@ -145,6 +149,54 @@ pub fn attach(action_id: &str, fp: &str, resume: bool) -> Attach {
             }
         }
     }
+}
+
+/// Only the named generation can be cancelled. Detaching a subscriber,
+/// replaying events or cancelling an earlier phase cannot stop a mutation.
+pub fn cancel_generation(action: &str, id: &str) -> bool {
+    let reg = registry().lock().expect("registry");
+    let Some((current, token)) = reg
+        .actions
+        .get(action)
+        .and_then(|entry| entry.generation.as_ref())
+    else {
+        return false;
+    };
+    if id != current {
+        return false;
+    }
+    token.store(true, Ordering::Release);
+    true
+}
+
+pub fn with_generation<T>(
+    action: &str,
+    phase: &str,
+    label: &str,
+    generate: impl FnOnce(CliCancellationToken) -> T,
+) -> Option<T> {
+    let token = CliCancellationToken::default();
+    let id = crate::orchestration_engine::uuid_v4();
+    {
+        let mut reg = registry().lock().expect("registry");
+        if let Some(entry) = reg.actions.get_mut(action) {
+            entry.generation = Some((id.clone(), token.clone()));
+        }
+    }
+    publish(
+        action,
+        &serde_json::json!({
+            "kind":"phase_started", "actionId":action, "phase":phase,
+            "label":label, "generationId":id,
+        }),
+    );
+    let result = generate(token.clone());
+    // Close the cancellation window under the same lock used by the RPC.
+    let mut reg = registry().lock().expect("registry");
+    if let Some(entry) = reg.actions.get_mut(action) {
+        entry.generation = None;
+    }
+    (!token.load(Ordering::Acquire)).then_some(result)
 }
 
 /// Publish one progress event: append to history and fan out live.
@@ -176,6 +228,39 @@ pub fn finish(action_id: &str, outcome: Result<(), String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_is_scoped_to_one_generation_and_survives_resume() {
+        let action = crate::orchestration_engine::uuid_v4();
+        let Attach::New { mut rx } = attach(&action, "fp", false) else {
+            panic!()
+        };
+        let mut first = String::new();
+        let result = with_generation(&action, "commit", "Writing", |token| {
+            first = rx.try_recv().unwrap()["generationId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            drop(rx);
+            assert!(matches!(
+                attach(&action, "fp", true),
+                Attach::Existing { .. }
+            ));
+            assert!(!token.load(Ordering::Acquire));
+            assert!(!cancel_generation("other", &first));
+            assert!(cancel_generation(&action, &first));
+            assert!(token.load(Ordering::Acquire));
+        });
+        assert_eq!(result, None);
+        assert!(!cancel_generation(&action, &first));
+        assert_eq!(
+            with_generation(&action, "pr", "Writing", |_| cancel_generation(
+                &action, &first
+            )),
+            Some(false)
+        );
+        finish(&action, Err("cancelled".into()));
+    }
 
     #[test]
     fn fingerprint_ignores_transport_flags() {

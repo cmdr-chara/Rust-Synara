@@ -52,6 +52,7 @@ pub fn handles(tag: &str) -> bool {
             | "git.pullRequestSnapshot"
             | "git.preparePullRequestThread"
             | "git.runStackedAction"
+            | "git.cancelGeneration"
     )
 }
 
@@ -62,6 +63,12 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
         "git.pullRequestSnapshot" => pull_request_snapshot(&cwd_of(payload)?, payload).map(Some),
         "git.preparePullRequestThread" => {
             prepare_pull_request_thread(&cwd_of(payload)?, payload).map(Some)
+        }
+        "git.cancelGeneration" => {
+            let cancelled = crate::git_action_registry::cancel_generation(
+                str_arg(payload, "actionId")?, str_arg(payload, "generationId")?,
+            );
+            Ok(Some(json!({"cancelled":cancelled})))
         }
         "git.runStackedAction" => run_stacked_action(&cwd_of(payload)?, payload).map(Some),
 
@@ -1600,30 +1607,57 @@ fn fallback_commit_suggestion(staged_summary: &str, include_branch: bool) -> Com
     }
 }
 
-fn prepare_commit_context(
+fn stage_commit_files(
     cwd: &str,
     file_paths: &[String],
-) -> Result<Option<(String, String)>, WsErr> {
-    if file_paths.is_empty() {
-        let output = git_mutation_output(cwd, &["add", "-A"])
-            .map_err(|e| err(format!("git add failed: {}", e.0)))?;
-        if !output.succeeded() {
-            return Err(err(format!("git add failed: {}", output.stderr.trim())));
-        }
-    } else {
+    index: Option<&Path>,
+) -> Result<(), WsErr> {
+    let mut args = vec!["--literal-pathspecs", "add", "-A"];
+    if !file_paths.is_empty() {
         if file_paths.iter().any(|path| path.contains('\0')) {
             return Err(err("Selected file paths cannot contain NUL characters."));
         }
-        let _ = git_mutation_output(cwd, &["reset"]);
-        let mut args = vec!["add", "-A", "--"];
-        args.extend(file_paths.iter().map(String::as_str));
-        let output = git_mutation_output(cwd, &args)
-            .map_err(|e| err(format!("git add failed: {}", e.0)))?;
-        if !output.succeeded() {
-            return Err(err(format!("git add failed: {}", output.stderr.trim())));
+        if file_paths.iter().any(|path| !crate::git_domain::workspace_relative_path_safe(path)) {
+            return Err(err("Selected files must be workspace-relative paths."));
         }
+        // Preview only the selected files. Keep other staged work in the real index.
+        if index.is_some() {
+            let base = if read_head_ref(cwd).is_some() { "HEAD" } else { "--empty" };
+            let reset = git_index_output(cwd, &["read-tree", base], index)?;
+            if !reset.succeeded() {
+                return Err(err(format!("git read-tree failed: {}", reset.stderr.trim())));
+            }
+        }
+        args.push("--");
+        args.extend(file_paths.iter().map(String::as_str));
     }
-    let summary_output = git_mutation_output(cwd, &["diff", "--cached", "--name-status"])?;
+    let output = git_index_output(cwd, &args, index)
+        .map_err(|e| err(format!("git add failed: {}", e.0)))?;
+    if !output.succeeded() {
+        return Err(err(format!("git add failed: {}", output.stderr.trim())));
+    }
+    Ok(())
+}
+
+fn index_tree(cwd: &str, index: Option<&Path>) -> Result<String, WsErr> {
+    let result = git_index_output(cwd, &["write-tree"], index)?;
+    if !result.succeeded() {
+        return Err(err(format!("git write-tree failed: {}", result.stderr.trim())));
+    }
+    Ok(result.stdout.trim().to_owned())
+}
+
+// Never stage the user's files just to show a provider the proposed commit.
+fn prepare_commit_context(
+    cwd: &str,
+    file_paths: &[String],
+) -> Result<Option<(String, String, String)>, WsErr> {
+    let guard = crate::git_domain::copy_git_index(cwd)
+        .map_err(|e| err(format!("git add failed: {}", e.0)))?;
+    let path = guard.path();
+    let index = Some(path.as_path());
+    stage_commit_files(cwd, file_paths, index)?;
+    let summary_output = git_index_output(cwd, &["diff", "--cached", "--name-status"], index)?;
     if !summary_output.succeeded() {
         return Err(err(format!(
             "git diff: {}",
@@ -1639,7 +1673,7 @@ fn prepare_commit_context(
     if staged_summary.is_empty() {
         return Ok(None);
     }
-    let patch_output = git_mutation_output(
+    let patch_output = git_index_output(
         cwd,
         &[
             "diff",
@@ -1649,6 +1683,7 @@ fn prepare_commit_context(
             "--no-ext-diff",
             "--no-textconv",
         ],
+        index,
     )?;
     if !patch_output.succeeded() {
         return Err(err(format!(
@@ -1661,7 +1696,7 @@ fn prepare_commit_context(
                 .unwrap_or("git failed")
         )));
     }
-    Ok(Some((staged_summary, patch_output.stdout)))
+    Ok(Some((staged_summary, patch_output.stdout, index_tree(cwd, index)?)))
 }
 
 pub(crate) fn configured_git_textgen_payload(payload: &Value) -> Value {
@@ -1672,33 +1707,9 @@ pub(crate) fn configured_git_textgen_payload(payload: &Value) -> Value {
         return payload.clone();
     }
     let settings = crate::server_settings::current();
-    let configured = settings
-        .get("textGenerationModelSelection")
-        .filter(|selection| selection.is_object())
-        .cloned();
-    let with_call_options = |selection: Value| {
-        let mut generation = json!({"textGenerationModelSelection": selection});
-        if let Some(provider_options) = payload.get("providerOptions") {
-            generation["providerOptions"] = provider_options.clone();
-        }
-        if let Some(model) = payload.get("textGenerationModel") {
-            generation["textGenerationModel"] = model.clone();
-        }
-        generation
-    };
-    if configured
-        .as_ref()
-        .and_then(|selection| selection.get("provider"))
-        .and_then(Value::as_str)
-        == Some("claudeAgent")
-    {
-        return with_call_options(configured.unwrap_or(Value::Null));
-    }
-    // Transitional fallback until the provider router and non-Claude textgen
-    // backends exist: Git text generation degrades to the historical Claude path.
-    with_call_options(crate::orchestration_engine::default_model_selection_for_provider(
-        "claudeAgent",
-    ))
+    let mut generation = payload.clone();
+    generation["textGenerationModelSelection"] = settings["textGenerationModelSelection"].clone();
+    generation
 }
 
 fn recent_pull_request_titles(cwd: &str) -> Vec<String> {
@@ -1785,14 +1796,14 @@ fn resolve_commit_suggestion(
     include_branch: bool,
     staged_summary: &str,
     staged_patch: &str,
-) -> CommitSuggestion {
+) -> Result<CommitSuggestion, WsErr> {
     if let Some(custom) = custom_message.and_then(parse_custom_commit_message) {
         let (subject, body) = custom;
-        return CommitSuggestion {
+        return Ok(CommitSuggestion {
             branch: include_branch.then(|| crate::textgen::sanitize_feature_branch_name(&subject)),
             subject,
             body,
-        };
+        });
     }
     let prompt = crate::textgen::build_commit_message_prompt(
         branch,
@@ -1821,8 +1832,14 @@ fn resolve_commit_suggestion(
             "required": ["subject", "body"],
         })
     };
-    let generation_payload = configured_git_textgen_payload(payload);
-    match crate::textgen::claude_json_generate_with_payload(&prompt, &schema, &generation_payload) {
+    let phase = if include_branch { "branch" } else { "commit" };
+    let generated = crate::git_action_registry::with_generation(
+        payload["actionId"].as_str().unwrap_or_default(),
+        phase,
+        "Generating commit message...",
+        |cancel| crate::textgen::generate_json(&prompt, &schema, payload, Some(cancel)),
+    ).ok_or_else(|| err("Generation cancelled."))?;
+    Ok(match generated {
         Ok(generated)
             if generated.get("subject").is_some_and(Value::is_string)
                 && generated.get("body").is_some_and(Value::is_string)
@@ -1852,8 +1869,10 @@ fn resolve_commit_suggestion(
                     .to_string(),
             }
         }
-        _ => fallback_commit_suggestion(staged_summary, include_branch),
-    }
+        Err(error) if payload["textGenerationModelSelection"].is_object() => return Err(error),
+        Ok(_) => return Err(err("Invalid generated commit message.")),
+        Err(_) => fallback_commit_suggestion(staged_summary, include_branch),
+    })
 }
 
 fn conflict_component(existing: &std::collections::HashSet<String>, name: &str) -> Option<usize> {
@@ -2022,6 +2041,7 @@ fn git_bounded_output_with_optional_timeout(
         max_output_bytes,
         timeout,
         crate::process_command::CliOutputMode::Error,
+        None,
     )
 }
 
@@ -2031,9 +2051,13 @@ fn git_bounded_output_with_optional_timeout_and_mode(
     max_output_bytes: usize,
     timeout: Option<std::time::Duration>,
     output_mode: crate::process_command::CliOutputMode,
+    index: Option<&Path>,
 ) -> Result<BoundedGitOutput, WsErr> {
     let _admission = crate::git_command_admission::acquire("git", cwd, args, timeout.is_none())?;
     let mut command = Command::new("git");
+    if let Some(path) = index {
+        command.env("GIT_INDEX_FILE", path);
+    }
     command
         .arg("-C")
         .arg(cwd)
@@ -2063,12 +2087,17 @@ fn git_bounded_output_with_optional_timeout_and_mode(
 /// Local git mutation using upstream `GIT_MUTATION_OPTIONS`: no timeout and
 /// truncated stdout/stderr capture bounded by `DEFAULT_MAX_OUTPUT_BYTES`.
 pub(crate) fn git_mutation_output(cwd: &str, args: &[&str]) -> Result<BoundedGitOutput, WsErr> {
+    git_index_output(cwd, args, None)
+}
+
+fn git_index_output(cwd: &str, args: &[&str], index: Option<&Path>) -> Result<BoundedGitOutput, WsErr> {
     git_bounded_output_with_optional_timeout_and_mode(
         cwd,
         args,
         DEFAULT_MAX_OUTPUT_BYTES,
         None,
         crate::process_command::CliOutputMode::Truncate,
+        index,
     )
 }
 
@@ -3207,8 +3236,12 @@ fn generate_pr_content(
         },
         "required": ["title", "body"],
     });
-    let generation_payload = configured_git_textgen_payload(payload);
-    let generated = crate::textgen::claude_json_generate_with_payload(&prompt, &schema, &generation_payload)
+    let generated = crate::git_action_registry::with_generation(
+        payload["actionId"].as_str().unwrap_or_default(),
+        "pr",
+        "Generating PR content...",
+        |cancel| crate::textgen::generate_json(&prompt, &schema, payload, Some(cancel)),
+    ).ok_or_else(|| err("Generation cancelled."))?
         .map_err(|error| err(format!("PR content generation: {}", error.0)))?;
     if !generated.get("title").is_some_and(Value::is_string)
         || !generated.get("body").is_some_and(Value::is_string)
@@ -3788,12 +3821,20 @@ fn resolve_push_remote_name(cwd: &str, branch: &str) -> Option<String> {
     primary_remote_name(cwd).ok()
 }
 
-fn push_current_branch(cwd: &str, fallback_branch: Option<&str>) -> Result<Value, WsErr> {
+fn verify_branch(cwd: &str, expected: Option<&str>) -> Result<(), WsErr> {
+    let actual = stdout(cwd, &["branch", "--show-current"], "git branch")?;
+    if actual.trim() != expected.unwrap_or_default() {
+        return Err(err("The current branch changed. Review the changes again."));
+    }
+    Ok(())
+}
+
+fn push_current_branch(cwd: &str, expected_branch: Option<&str>) -> Result<Value, WsErr> {
     let details = read_action_status(cwd)?;
-    let branch = details
-        .branch
-        .clone()
-        .or_else(|| fallback_branch.map(str::to_string));
+    if expected_branch.is_some() && details.branch.as_deref() != expected_branch {
+        return Err(err("The current branch changed. Review the changes again."));
+    }
+    let branch = details.branch.clone();
     let Some(branch) = branch.filter(|value| !value.trim().is_empty()) else {
         return Err(err("Cannot push from detached HEAD."));
     };
@@ -3824,6 +3865,7 @@ fn push_current_branch(cwd: &str, fallback_branch: Option<&str>) -> Result<Value
         let Some(publish_remote) = resolve_push_remote_name(cwd, &branch) else {
             return Err(err("Cannot push because no git remote is configured for this repository."));
         };
+        verify_branch(cwd, Some(&branch))?;
         git_mutation(
             cwd,
             &["push", "-u", &publish_remote, &branch],
@@ -3838,7 +3880,8 @@ fn push_current_branch(cwd: &str, fallback_branch: Option<&str>) -> Result<Value
     }
 
     if let Some(upstream) = resolve_current_upstream(cwd) {
-        let destination = format!("HEAD:{}", upstream.upstream_branch);
+        let destination = format!("refs/heads/{branch}:refs/heads/{}", upstream.upstream_branch);
+        verify_branch(cwd, Some(&branch))?;
         git_mutation(
             cwd,
             &["push", &upstream.remote_name, &destination],
@@ -3852,6 +3895,7 @@ fn push_current_branch(cwd: &str, fallback_branch: Option<&str>) -> Result<Value
         }));
     }
 
+    verify_branch(cwd, Some(&branch))?;
     git_mutation(cwd, &["push"], "git push failed")?;
     let mut result = serde_json::Map::new();
     result.insert("status".into(), json!("pushed"));
@@ -3975,6 +4019,13 @@ pub(crate) fn run_stacked_action_streaming(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let initial_status = read_action_status(cwd)?;
+    if let Some(expected) = payload["expectedBranch"].as_str() {
+        if initial_status.branch.as_deref().unwrap_or_default() != expected {
+            return Err(err("The current branch changed. Review the changes again."));
+        }
+    }
+    let generation_payload = configured_git_textgen_payload(payload);
+    let payload = &generation_payload;
     let wants_push = matches!(action.as_str(), "push" | "commit_push" | "commit_push_pr")
         || (action == "create_pr"
             && (feature_branch || !initial_status.has_upstream() || initial_status.ahead_count > 0));
@@ -4033,7 +4084,12 @@ pub(crate) fn run_stacked_action_streaming(
                 .collect()
         })
         .unwrap_or_default();
-    let commit_context = if wants_commit || feature_branch {
+    if wants_pr && initial_status.behind_count > 0 {
+        return Err(err("The current branch is behind upstream. Pull before creating a PR."));
+    }
+    let initial_head = read_head_ref(cwd);
+    let initial_index = if wants_commit { Some(index_tree(cwd, None)?) } else { None };
+    let commit_context = if wants_commit {
         prepare_commit_context(cwd, &file_paths)?
     } else {
         None
@@ -4054,36 +4110,45 @@ pub(crate) fn run_stacked_action_streaming(
                     .map(str::to_string)
             })?
         });
-    let mut pre_resolved_commit_suggestion: Option<CommitSuggestion> = None;
+    let initial_branch = initial_status.branch.as_deref();
+    let suggestion = if let Some((summary, patch, tree)) = commit_context {
+        let suggestion = resolve_commit_suggestion(
+            cwd,
+            initial_branch,
+            custom_commit_message.as_deref(),
+            payload,
+            feature_branch,
+            &summary,
+            &patch,
+        )?;
+        verify_branch(cwd, initial_branch)?;
+        if Some(index_tree(cwd, None)?) != initial_index {
+            return Err(err("The Git index changed. Review the changes again."));
+        }
+        let check = crate::git_domain::copy_git_index(cwd)?;
+        stage_commit_files(cwd, &file_paths, Some(&check.path()))?;
+        if index_tree(cwd, Some(&check.path()))? != tree || read_head_ref(cwd) != initial_head {
+            return Err(err("The files changed. Review the changes again."));
+        }
+        Some((suggestion, tree))
+    } else {
+        None
+    };
 
     // -- branch step -------------------------------------------------------------
+    let mut branch_status = "skipped_not_requested";
+    let mut branch_name = Value::Null;
     if feature_branch {
         let mut m = serde_json::Map::new();
         m.insert("phase".into(), json!("branch"));
         m.insert("label".into(), json!("Preparing feature branch..."));
         emit("phase_started", m);
-    }
-    let mut branch_status = "skipped_not_requested";
-    let mut branch_name = Value::Null;
-    if feature_branch {
-        let initial_branch = initial_status.branch.clone();
-        let suggestion = commit_context.as_ref().map(|(staged_summary, staged_patch)| {
-            resolve_commit_suggestion(
-                cwd,
-                initial_branch.as_deref(),
-                custom_commit_message.as_deref(),
-                payload,
-                true,
-                staged_summary,
-                staged_patch,
-            )
-        });
         if suggestion.is_none() && wants_commit {
             return Err(err(
                 "Cannot create a feature branch because there are no changes to commit.",
             ));
         }
-        let preferred = if let Some(suggestion) = suggestion.clone() {
+        let preferred = if let Some((suggestion, _)) = &suggestion {
             suggestion
                 .branch
                 .clone()
@@ -4101,20 +4166,19 @@ pub(crate) fn run_stacked_action_streaming(
                 });
             latest_subject.unwrap_or_else(|| {
                 initial_branch
-                    .as_deref()
                     .map(|branch| format!("{branch}-update"))
                     .unwrap_or_else(|| "feature/update".to_string())
             })
         };
-        pre_resolved_commit_suggestion = suggestion;
         let name = resolve_auto_feature_branch_name(&local_branch_names(cwd), Some(&preferred));
+        verify_branch(cwd, initial_branch)?;
         let out = git_mutation_output(cwd, &["checkout", "-b", &name])
             .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
         if !out.succeeded() {
             return Err(err(out.stderr.trim().to_string()));
         }
         if let (Some(original_branch), Some(restore_ref)) = (
-            initial_branch.as_deref(),
+            initial_branch,
             committed_head_restore_ref.as_deref(),
         ) {
             git_mutation(
@@ -4135,58 +4199,48 @@ pub(crate) fn run_stacked_action_streaming(
     };
     let mut commit_sha = Value::Null;
     let mut commit_subject = Value::Null;
-    if wants_commit {
-        let staged = !stdout(cwd, &["diff", "--cached", "--name-only"], "git diff")?
-            .trim()
-            .is_empty();
-        if staged {
-            if pre_resolved_commit_suggestion.is_none() && custom_commit_message.is_none() {
-                let mut m = serde_json::Map::new();
-                m.insert("phase".into(), json!("commit"));
-                m.insert("label".into(), json!("Generating commit message..."));
-                emit("phase_started", m);
-            }
-            let (staged_summary, staged_patch) = commit_context
-                .clone()
-                .unwrap_or_else(|| (String::new(), String::new()));
-            let current_branch = crate::git_domain::current_branch(cwd);
-            let suggestion = pre_resolved_commit_suggestion.clone().unwrap_or_else(|| {
-                resolve_commit_suggestion(
-                    cwd,
-                    current_branch.as_deref(),
-                    custom_commit_message.as_deref(),
-                    payload,
-                    false,
-                    &staged_summary,
-                    &staged_patch,
-                )
-            });
-            {
-                let mut m = serde_json::Map::new();
-                m.insert("phase".into(), json!("commit"));
-                m.insert("label".into(), json!("Committing..."));
-                emit("phase_started", m);
-            }
-            let mut args = vec![
-                "commit".to_string(),
-                "-m".to_string(),
-                suggestion.subject.clone(),
-            ];
-            if !suggestion.body.trim().is_empty() {
-                args.push("-m".to_string());
-                args.push(suggestion.body.trim().to_string());
-            }
-            run_git_commit_with_progress(cwd, &args, &mut |kind, extra| {
-                emit(kind, extra);
-            })?;
-            commit_status = "created";
-            commit_sha = json!(
-                stdout(cwd, &["rev-parse", "HEAD"], "rev-parse")?
-                    .trim()
-                    .to_string()
-            );
-            commit_subject = json!(suggestion.subject);
+    let expected_branch = branch_name.as_str().or(initial_branch);
+    if let Some((suggestion, tree)) = suggestion {
+        {
+            let mut m = serde_json::Map::new();
+            m.insert("phase".into(), json!("commit"));
+            m.insert("label".into(), json!("Committing..."));
+            emit("phase_started", m);
         }
+        let mut args = vec![
+            "commit".to_string(),
+            "-m".to_string(),
+            suggestion.subject.clone(),
+        ];
+        if !suggestion.body.trim().is_empty() {
+            args.push("-m".to_string());
+            args.push(suggestion.body.trim().to_string());
+        }
+        verify_branch(cwd, expected_branch)?;
+        if read_head_ref(cwd) != initial_head || Some(index_tree(cwd, None)?) != initial_index {
+            return Err(err("The Git index changed. Review the changes again."));
+        }
+        stage_commit_files(cwd, &file_paths, None)?;
+        if file_paths.is_empty() {
+            if index_tree(cwd, None)? != tree {
+                return Err(err("The files changed. Review the changes again."));
+            }
+        } else {
+            args.insert(0, "--literal-pathspecs".into());
+            args.extend(["--only".into(), "--".into()]);
+            args.extend(file_paths);
+        }
+        verify_branch(cwd, expected_branch)?;
+        run_git_commit_with_progress(cwd, &args, &mut |kind, extra| {
+            emit(kind, extra);
+        })?;
+        commit_status = "created";
+        commit_sha = json!(
+            stdout(cwd, &["rev-parse", "HEAD"], "rev-parse")?
+                .trim()
+                .to_string()
+        );
+        commit_subject = json!(suggestion.subject);
     }
 
     // -- push step ---------------------------------------------------------------
@@ -4201,10 +4255,7 @@ pub(crate) fn run_stacked_action_streaming(
     let mut push_upstream = Value::Null;
     let mut set_upstream = false;
     if wants_push {
-        let fallback_branch = branch_name
-            .as_str()
-            .or(initial_status.branch.as_deref());
-        let pushed = push_current_branch(cwd, fallback_branch)?;
+        let pushed = push_current_branch(cwd, expected_branch)?;
         push_status = match pushed.get("status").and_then(Value::as_str) {
             Some("skipped_up_to_date") => "skipped_up_to_date",
             _ => "pushed",
@@ -4234,8 +4285,8 @@ pub(crate) fn run_stacked_action_streaming(
     let mut pr_head = Value::Null;
     let mut pr_title = Value::Null;
     if wants_pr {
-        let local_head =
-            crate::git_domain::current_branch(cwd).ok_or_else(|| err("not on a branch"))?;
+        verify_branch(cwd, expected_branch)?;
+        let local_head = expected_branch.ok_or_else(|| err("not on a branch"))?.to_owned();
         let upstream_ref = crate::git_domain::upstream_branch(cwd);
         if upstream_ref.is_none() {
             return Err(err(
@@ -4279,6 +4330,7 @@ pub(crate) fn run_stacked_action_streaming(
             } else {
                 head_context.remote_name.clone()
             };
+            let pr_head_commit = read_head_ref(cwd);
             let generated = if explicit_title.is_none() || explicit_body.is_none() {
                 Some(generate_pr_content(
                     cwd,
@@ -4296,6 +4348,10 @@ pub(crate) fn run_stacked_action_streaming(
             let body = explicit_body
                 .or_else(|| generated.map(|(_, body)| body))
                 .unwrap_or_default();
+            verify_branch(cwd, expected_branch)?;
+            if read_head_ref(cwd) != pr_head_commit || crate::git_domain::upstream_branch(cwd) != upstream_ref {
+                return Err(err("The PR branch changed. Review the changes again."));
+            }
             let body_file = std::env::temp_dir().join(format!(
                 "synara-pr-body-{}-{}.md",
                 std::process::id(),
@@ -5479,13 +5535,14 @@ a
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
         std::fs::write(dir.join("b.txt"), "two\n").unwrap();
 
-        let (summary, patch) = prepare_commit_context(cwd, &[]).unwrap().unwrap();
+        let (summary, patch, _) = prepare_commit_context(cwd, &[]).unwrap().unwrap();
         assert!(summary.contains("a.txt"), "{summary}");
         assert!(summary.contains("b.txt"), "{summary}");
         assert!(patch.contains("+one"), "{patch}");
 
+        assert!(stdout(cwd, &["diff", "--cached", "--name-only"], "git diff").unwrap().trim().is_empty());
         let selected = vec!["b.txt".to_string()];
-        let (summary, patch) = prepare_commit_context(cwd, &selected).unwrap().unwrap();
+        let (summary, patch, _) = prepare_commit_context(cwd, &selected).unwrap().unwrap();
         assert_eq!(summary, "A\tb.txt");
         assert!(!patch.contains("a.txt"), "{patch}");
         assert!(patch.contains("+two"), "{patch}");
@@ -5511,7 +5568,7 @@ a
         let big = format!("{}\n", "x".repeat(DEFAULT_MAX_OUTPUT_BYTES + 1_000));
         std::fs::write(dir.join("big.txt"), big).unwrap();
 
-        let (summary, patch) = prepare_commit_context(cwd, &[]).unwrap().unwrap();
+        let (summary, patch, _) = prepare_commit_context(cwd, &[]).unwrap().unwrap();
         assert_eq!(summary, "A\tbig.txt");
         assert_eq!(patch.len(), DEFAULT_MAX_OUTPUT_BYTES);
         assert!(patch.starts_with("diff --git a/big.txt b/big.txt"));
@@ -6481,6 +6538,25 @@ mod push_fetch_branch_tests {
         let dir = temp_path(tag);
         git(&dir, &["init", "-q", "--bare", "-b", "main"]);
         dir
+    }
+
+    #[test]
+    fn selected_commit_preserves_other_staged_work_and_literal_paths() {
+        let repo = init_repo("selected");
+        std::fs::write(repo.join("a.txt"), "staged").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        std::fs::write(repo.join("a.txt"), "unstaged").unwrap();
+        std::fs::write(repo.join("[x].txt"), "selected").unwrap();
+        std::fs::write(repo.join("x.txt"), "unselected").unwrap();
+        run_stacked_action(repo.to_str().unwrap(), &json!({
+            "action":"commit", "commitMessage":"Only one", "filePaths":["[x].txt"]
+        })).unwrap();
+        assert_eq!(git(&repo, &["show", "HEAD:[x].txt"]), "selected");
+        assert_eq!(git(&repo, &["show", ":a.txt"]), "staged");
+        assert_eq!(git(&repo, &["show", "HEAD:a.txt"]).trim(), "one");
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "unstaged");
+        assert_eq!(git(&repo, &["ls-files", "--others"]).trim(), "x.txt");
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

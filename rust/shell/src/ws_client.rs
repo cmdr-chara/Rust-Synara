@@ -24,6 +24,29 @@ pub enum RpcFailure {
 }
 
 impl RpcFailure {
+    fn from_exit(tag: &str, exit: &Value) -> Self {
+        let message = exit["message"]
+            .as_str()
+            .or_else(|| exit["error"].as_str())
+            .or_else(|| exit["defect"].as_str())
+            .or_else(|| {
+                exit.pointer("/cause/0/error/message")
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| exit.pointer("/cause/0/defect").and_then(Value::as_str))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{tag} failed."));
+        if exit["_tag"] == "Failure"
+            && exit["cause"].as_array().is_some_and(|causes| {
+                !causes.is_empty() && causes.iter().all(|cause| cause["_tag"] == "Fail")
+            })
+        {
+            Self::Rejected(message)
+        } else {
+            Self::Unconfirmed(message)
+        }
+    }
+
     pub fn message(self) -> String {
         match self {
             Self::Rejected(message) | Self::Unconfirmed(message) => message,
@@ -157,16 +180,17 @@ impl Client {
             .set("Origin", base)
             .set("Content-Type", "application/json")
             .send_string(&bootstrap_body);
-        eprintln!("ws_client: bootstrap resp err={:?}", bootstrap_resp.as_ref().err().map(|e| e.to_string()));
-        let cookie = bootstrap_resp
-            .ok()
-            .and_then(|r| {
-                let all = r.all("set-cookie");
-                eprintln!("ws_client: set-cookie count={}", all.len());
-                all.into_iter()
-                    .next()
-                    .map(|c| c.split(';').next().unwrap_or("").to_string())
-            });
+        eprintln!(
+            "ws_client: bootstrap resp err={:?}",
+            bootstrap_resp.as_ref().err().map(|e| e.to_string())
+        );
+        let cookie = bootstrap_resp.ok().and_then(|r| {
+            let all = r.all("set-cookie");
+            eprintln!("ws_client: set-cookie count={}", all.len());
+            all.into_iter()
+                .next()
+                .map(|c| c.split(';').next().unwrap_or("").to_string())
+        });
         eprintln!("ws_client: cookie present={}", cookie.is_some());
         if let Some(cookie) = cookie.as_ref().filter(|c| c.contains('=')) {
             if let Some(parent) = session_file.parent() {
@@ -361,21 +385,49 @@ impl Client {
 
     /// One request -> one Success value, preserving the server's failure text.
     pub fn call_result(&self, tag: &str, payload: Value) -> Result<Option<Value>, String> {
-        self.call_result_with_chunks(tag, payload, |_| {}).map_err(RpcFailure::message)
+        self.call_result_with_chunks(tag, payload, |_| {})
+            .map_err(RpcFailure::message)
     }
 
     pub fn call_result_with_chunks(
         &self,
         tag: &str,
         payload: Value,
+        on_chunk: impl FnMut(&Value),
+    ) -> Result<Option<Value>, RpcFailure> {
+        self.call_inner(tag, payload, on_chunk, None)
+    }
+
+    pub fn call_cancellable(
+        &self,
+        tag: &str,
+        payload: Value,
+        cancel: &Receiver<()>,
+    ) -> Result<Option<Value>, String> {
+        self.call_inner(tag, payload, |_| {}, Some(cancel))
+            .map_err(RpcFailure::message)
+    }
+
+    fn call_inner(
+        &self,
+        tag: &str,
+        payload: Value,
         mut on_chunk: impl FnMut(&Value),
+        cancel: Option<&Receiver<()>>,
     ) -> Result<Option<Value>, RpcFailure> {
         let Some((id, rx)) = self.request(tag, payload) else {
-            return Err(RpcFailure::Unconfirmed("Could not send the request.".into()));
+            return Err(RpcFailure::Unconfirmed(
+                "Could not send the request.".into(),
+            ));
         };
         let mut out = None;
         let mut failure = None;
-        for _ in 0..600 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
+            if cancel.is_some_and(|rx| rx.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty)) {
+                self.interrupt_stream(&id);
+                return Err(RpcFailure::Unconfirmed("Cancelled".into()));
+            }
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(msg) => {
                     if msg["_tag"] == "Chunk" {
@@ -392,26 +444,34 @@ impl Client {
                     if exit.get("_tag").and_then(Value::as_str) == Some("Success") {
                         out = Some(exit.get("value").cloned().unwrap_or(Value::Null));
                     } else {
-                        failure = Some(RpcFailure::Rejected(
-                            exit.get("message")
-                                .and_then(Value::as_str)
-                                .or_else(|| exit.get("error").and_then(Value::as_str))
-                                .or_else(|| exit.get("defect").and_then(Value::as_str))
-                                .or_else(|| exit.pointer("/cause/0/error/message").and_then(Value::as_str))
-                                .map(str::to_string)
-                                .unwrap_or_else(|| format!("{tag} failed.")),
-                        ));
+                        failure = Some(RpcFailure::from_exit(tag, &exit));
                     }
                     break;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => {
-                    failure = Some(RpcFailure::Unconfirmed("Connection closed before the server answered.".into()));
+                    failure = Some(RpcFailure::Unconfirmed(
+                        "Connection closed before the server answered.".into(),
+                    ));
                     break;
                 }
             }
         }
-        let _ = self.pending.lock().map(|mut m| m.remove(&id));
+        if out.is_none()
+            && failure.is_none()
+            && matches!(
+                tag,
+                "orchestration.regenerateThreadTitle"
+                    | "server.generateThreadTitle"
+                    | "server.generateBranchName"
+                    | "server.generateComposerPrediction"
+                    | "git.summarizeDiff"
+            )
+        {
+            self.interrupt_stream(&id);
+        } else {
+            let _ = self.pending.lock().map(|mut m| m.remove(&id));
+        }
         if let Some(failure) = failure {
             Err(failure)
         } else if out.is_some() {
@@ -432,12 +492,53 @@ impl Client {
         &self,
         tag: &str,
         payload: Value,
-        mut on_chunk: impl FnMut(Vec<Value>),
+        on_chunk: impl FnMut(Vec<Value>),
     ) -> (Option<String>, Option<Value>) {
         let Some((id, rx)) = self.request(tag, payload) else {
             return (None, None);
         };
-        let mut out = None;
+        self.read_stream(tag, id, rx, on_chunk)
+    }
+
+    pub(crate) fn interrupt_stream(&self, id: &str) {
+        if self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(id))
+            .is_none()
+        {
+            return;
+        }
+        let frame = json!({"_tag":"Interrupt","requestId":id});
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = writer.send(Message::Text(frame.to_string().into()));
+        }
+    }
+
+    pub(crate) fn stream_pending(&self, id: &str) -> bool {
+        self.pending.lock().is_ok_and(|map| map.contains_key(id))
+    }
+
+    pub(crate) fn read_stream(
+        &self,
+        tag: &str,
+        id: String,
+        rx: Receiver<Value>,
+        on_chunk: impl FnMut(Vec<Value>),
+    ) -> (Option<String>, Option<Value>) {
+        let (request, result) = self.read_stream_result(tag, id, rx, on_chunk);
+        (Some(request), result.ok().flatten())
+    }
+
+    pub(crate) fn read_stream_result(
+        &self,
+        tag: &str,
+        id: String,
+        rx: Receiver<Value>,
+        mut on_chunk: impl FnMut(Vec<Value>),
+    ) -> (String, Result<Option<Value>, (String, String)>) {
+        let mut out = Err(("disconnected".into(), format!("{tag} disconnected.")));
         loop {
             match rx.recv() {
                 Ok(msg) => match msg.get("_tag").and_then(Value::as_str) {
@@ -454,9 +555,11 @@ impl Client {
                     Some("Exit") => {
                         let exit = msg.get("exit").cloned().unwrap_or(Value::Null);
                         if exit.get("_tag").and_then(Value::as_str) == Some("Success") {
-                            out = exit.get("value").cloned();
+                            out = Ok(exit.get("value").cloned());
                         } else {
-                            eprintln!("ws_client: {tag} stream failed: {msg}");
+                            let code = exit.pointer("/cause/0/error/code").and_then(Value::as_str)
+                                .unwrap_or_default().to_owned();
+                            out = Err((code, RpcFailure::from_exit(tag, &exit).message()));
                         }
                         break;
                     }
@@ -466,13 +569,32 @@ impl Client {
             }
         }
         let _ = self.pending.lock().map(|mut m| m.remove(&id));
-        (Some(id), out)
+        (id, out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_typed_rejection_can_trigger_import_cleanup() {
+        for cause in ["Die", "Interrupt", "Fail"] {
+            let exit = json!({"_tag":"Failure","cause":[{"_tag":cause,"error":{"message":"unknown session"}}]});
+            let failure = RpcFailure::from_exit("import", &exit);
+            assert_eq!(matches!(failure, RpcFailure::Rejected(_)), cause == "Fail");
+            assert_eq!(failure.message(), "unknown session");
+        }
+        assert!(matches!(
+            RpcFailure::from_exit("import", &Value::Null),
+            RpcFailure::Unconfirmed(_)
+        ));
+        let mixed = json!({"_tag":"Failure","cause":[{"_tag":"Fail"},{"_tag":"Die"}]});
+        assert!(matches!(
+            RpcFailure::from_exit("import", &mixed),
+            RpcFailure::Unconfirmed(_)
+        ));
+    }
 
     #[test]
     fn derives_ws_url_from_http_base() {

@@ -500,11 +500,19 @@ pub(super) fn parse_iso(ts: &str) -> i64 {
         })
 }
 
+pub(super) fn sent(s: &mut ShellState, id: String, tx: &mut rune::Tx) {
+    s.sent_anchor = (s.settings_toggles.get("chats-move-top") != Some(&false)).then_some(id);
+    tx.scroll_to_bottom_instant("transcript");
+}
+
 pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
     // upstream MessagesTimeline: user rows are right-aligned bubbles
     // (w-max max-w-[28rem] squircle rounded-[1rem] px-3.5 py-2.5), assistant rows are
     // full-width markdown with no role label, in the same 736px chat column as the composer.
     let mut list = col().key("transcript-list").gap(28.0).px(16.0).pt(16.0).pb(24.0).w_full();
+    let viewport = (win_h - 160.0 - crate::cache_review::estimated_panel_height(s)
+        - crate::interactions::extra_height(s)).max(120.0);
+    let mut before_anchor = None;
     let total_msgs = s.messages.len();
     let visible_limit = s.transcript_visible_limit.max(40);
     let start_idx = total_msgs.saturating_sub(visible_limit);
@@ -544,8 +552,18 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 ),
         );
     }
-    let mut work_block: Option<El> = None;
+    let mut work_block: Option<(El, bool)> = None;
+    let fold = s.settings_toggles.get("chats-fold") != Some(&false);
+    let background_work = s.selected_thread.as_deref().is_some_and(|id| {
+        s.threads.iter().any(|t| t.parent_thread_id == id && crate::state::turn_active(&t.turn_status))
+    });
     for (i, m) in s.messages.iter().enumerate().skip(start_idx) {
+        // The last send and its reply share one viewport. Growth consumes the
+        // reserve before Rune's normal end-follow starts moving the reader.
+        if m.role == "user" && s.sent_anchor.as_ref().is_some_and(|id| m.id.matches(id)) {
+            before_anchor = Some(list);
+            list = col().key("sent-turn").gap(28.).w_full().min_h(viewport - 16. - 24.);
+        }
         if m.role == "assistant" {
             // upstream interleaving: inside one turn each intermediate assistant
             // text renders italic muted inside the work block, followed by the
@@ -570,7 +588,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
             }
             let batch: Vec<usize> = (batch_start..tool_idx).collect();
             // the turn is live while working and no further user input has arrived
-            let is_live = s.working && !s.messages[i + 1..].iter().any(|n| n.role == "user");
+            let is_live = (s.working || background_work) && !s.messages[i + 1..].iter().any(|n| n.role == "user");
             if (!batch.is_empty() || is_intermediate) && work_block.is_none() {
                 // trigger row — duration spans the whole turn's tools
                 let start_ts = parse_iso(&m.created_at);
@@ -591,14 +609,14 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                     format!("{}s", secs)
                 };
                 let tkey = format!("turn-{}", m.created_at);
-                let expanded = is_live || s.expanded_turns.contains(&tkey);
+                let expanded = !fold || is_live || s.expanded_turns.contains(&tkey);
                 let label = if is_live {
                     format!("Working for {}", dur)
                 } else {
                     format!("Worked for {}", dur)
                 };
                 let chev = if expanded && !is_live { "\u{2304}" } else { "\u{203a}" };
-                let label_text = if is_live { label.clone() } else { format!("{} {}", label, chev) };
+                let label_text = if is_live || !fold { label.clone() } else { format!("{} {}", label, chev) };
                 let tk = tkey.clone();
                 let row_el = row().key(format!("{tkey}-row"))
                     // upstream trigger measures 28.5px tall, text-ui 13px muted 49%
@@ -608,7 +626,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 // the whole work block — trigger plus rows — is one tight container
                 // child; upstream packs these rows without the transcript's 28px gap.
                 let mut blk = col().key(format!("{tkey}-block")).w_full();
-                if is_live {
+                if is_live || !fold {
                     blk = blk.child(el().key(tkey.clone()).child(row_el));
                 } else {
                     blk = blk.child(
@@ -625,15 +643,15 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                             .child(row_el),
                     );
                 }
-                work_block = Some(blk);
+                work_block = Some((blk, expanded));
             }
-            if let Some(mut blk) = work_block.take() {
-                if is_intermediate && !m.body.trim().is_empty() {
+            if let Some((mut blk, expanded)) = work_block.take() {
+                if expanded && is_intermediate && !m.body.trim().is_empty() {
                     // intermediate narration: italic muted, inside the block
                     let mut ifont = type_::body();
                     ifont.italic = true;
                     blk = blk.child(
-                        el().key(format!("msg-{i}-inter"))
+                        crate::thread_find::highlight(s, i, el().key(format!("msg-{i}-inter"))
                             .py(2.0)
                             .child(
                                 text(m.body.clone())
@@ -642,18 +660,17 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                                     .wrap()
                                     .max_w(560.0)
                                     .min_w(0.0),
-                            ),
+                            )),
                     );
                 }
-                let tkey2 = format!("turn-{}", m.created_at);
-                if !batch.is_empty() && (is_live || s.expanded_turns.contains(&tkey2)) {
+                if expanded && !batch.is_empty() {
                     blk = emit_tool_batch(blk, s, k, &batch);
                 }
-                work_block = Some(blk);
+                work_block = Some((blk, expanded));
             }
         }
         if m.role == "user" {
-            if let Some(blk) = work_block.take() { list = list.child(blk); }
+            if let Some((blk, _)) = work_block.take() { list = list.child(blk); }
             let bubble = col()
                 .key(format!("msg-{i}-bubble"))
                 .w_fit()
@@ -668,10 +685,10 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .child({
                 // upstream UserMessageCollapsibleText: collapsed clamp at 12 lines
                 // with a Show more/less toggle under the text.
-                let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
+                let expanded = crate::thread_find::active(s, i) || s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
                 let t = text(m.body.clone()).font(type_::body()).color(k.c.text_base).wrap();
                 let t = if !expanded { t.max_lines(12) } else { t };
-                t.max_w(420.0).min_w(0.0)
+                crate::thread_find::highlight(s, i, t.max_w(420.0).min_w(0.0))
             })
             .child({
                 // rough line estimate: chars per line at 7px/char over the 560 cap
@@ -739,7 +756,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
             let ukey = m.created_at.clone();
             let ukey2 = ukey.clone();
             let ufoot = if s.hover_user_msg.as_deref() == Some(ukey.as_str()) {
-                ufooter.into()
+                crate::commands::message_actions::buttons(ufooter, s, i, k)
             } else {
                 el().key(format!("msg-{i}-ufooter-none")).h(0.0).into()
             };
@@ -777,29 +794,8 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                         .on_press_tx(move |_s: &mut ShellState, tx: &mut rune::Tx| {
                             tx.copy(copy_body.clone());
                         }),
-                )
-                .child(
-                    el().key(format!("fork-{i}"))
-                        .role("button")
-                        .label("Fork from message")
-                        .size(16.0, 16.0)
-                        .center()
-                        .child(
-                            rune::icon(&crate::central_icons::CI_FORK, 12.0)
-                                .color(k.c.text_muted),
-                        ),
-                )
-                .child(
-                    el().key(format!("pin-msg-{i}"))
-                        .role("button")
-                        .label("Pin message")
-                        .size(16.0, 16.0)
-                        .center()
-                        .child(
-                            rune::icon(&crate::central_icons::CI_PIN, 12.0)
-                                .color(k.c.text_muted),
-                        ),
-                )
+                );
+            let actions = crate::commands::message_actions::buttons(actions, s, i, k)
                 .child(
                     text(time_label).font(type_::body()).color(k.c.text_faint),
                 );
@@ -808,18 +804,19 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .take_while(|n| n.role != "user")
                 .any(|n| n.role == "assistant");
             if !is_intermediate {
-                if let Some(blk) = work_block.take() { list = list.child(blk); }
+                if let Some((blk, _)) = work_block.take() { list = list.child(blk); }
                 list = list.child(
                     col().key(format!("msg-{i}"))
                         .w_full()
                         .gap(2.0)
-                        .child(crate::visuals::render_assistant_content(&s.plans.assistant_body(s, &m.body), &s.visuals, &format!("msg-{i}"), s, k))
+                        .child(crate::thread_find::highlight(s, i,
+                            crate::visuals::render_assistant_content(&s.plans.assistant_body(s, &m.body), &s.visuals, &format!("msg-{i}"), s, k)))
                         .child(actions),
                 );
             }
         }
     }
-    if let Some(blk) = work_block.take() { list = list.child(blk); }
+    if let Some((blk, _)) = work_block.take() { list = list.child(blk); }
     if tool_idx < s.tools.len() {
         let batch: Vec<usize> = (tool_idx..s.tools.len()).collect();
         let block = col().key("trailing-tools-block").w_full();
@@ -847,12 +844,14 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .color(k.c.text_faint),
         );
     }
+    if let Some(prefix) = before_anchor {
+        list = prefix.child(list);
+    }
     // explicit viewport height: the flex chain does not propagate bounded
     // heights reliably in the real window, so the composer gets pushed out.
     // window minus the 36pt tab strip, the composer wrap (112) and slack.
     col().key("transcript")
-        .h((win_h - 160.0 - crate::cache_review::estimated_panel_height(s)
-            - crate::interactions::extra_height(s)).max(120.0))
+        .h(viewport)
         .w_full()
         .px(20.0 * crate::type_scale::ui_density_scale(s.appearance_density))
         .items_center()

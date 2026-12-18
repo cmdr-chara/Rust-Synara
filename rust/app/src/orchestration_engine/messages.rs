@@ -612,6 +612,28 @@ pub(super) fn project_message_sent(
 }
 
 pub(super) fn messages_import(command: &Map<String, Value>) -> Result<Value, WsErr> {
+    let mut conn = open_state_rw()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| err(e.to_string()))?;
+    if let Err(error) = super::claim_attachments_for_accepted_command(&tx, command) {
+        drop(tx);
+        if error.0.starts_with("Managed attachment claim was rejected:") {
+            super::insert_invariant_rejected_receipt(&conn, command, &error.0);
+        }
+        return Err(error);
+    }
+    let result = import_in_transaction(&tx, command)?;
+    tx.commit().map_err(|e| err(e.to_string()))?;
+    crate::orchestration_reads::notify_domain_event();
+    Ok(result)
+}
+
+pub(super) fn import_in_transaction(
+    conn: &rusqlite::Transaction<'_>,
+    command: &Map<String, Value>,
+) -> Result<Value, WsErr> {
     require_command_id(command)?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
     let created_at = s(command, "createdAt").ok_or_else(|| err("missing createdAt"))?;
@@ -620,10 +642,7 @@ pub(super) fn messages_import(command: &Map<String, Value>) -> Result<Value, WsE
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let conn = open_state_rw()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| err(e.to_string()))?;
-    require_thread(&conn, &thread_id)?;
+    require_thread(conn, &thread_id)?;
     if messages.is_empty() {
         return Err(err("Command produced no events."));
     }
@@ -664,10 +683,10 @@ pub(super) fn messages_import(command: &Map<String, Value>) -> Result<Value, WsE
             Value::Object(payload),
         ));
     }
-    let seq = commit_events(&conn, &events, command)?;
+    let seq = super::append_events(conn, &events, command)?;
     for ev in &events {
-        let event_sequence = persisted_event_sequence(&conn, &ev.event_id)?;
-        project_message_sent(&conn, &thread_id, &ev.payload, event_sequence)?;
+        let event_sequence = persisted_event_sequence(conn, &ev.event_id)?;
+        project_message_sent(conn, &thread_id, &ev.payload, event_sequence)?;
     }
     Ok(json!({ "sequence": seq }))
 }

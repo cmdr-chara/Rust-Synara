@@ -1,3 +1,6 @@
+mod profile;
+use crate::workspace_sidebar::usage;
+pub(crate) mod skills;
 use crate::general::{self, Menu};
 use crate::accounts::{
     DEFAULT_NEW_CHAT_PROVIDER, new_chat_account_label, new_chat_account_options,
@@ -79,6 +82,7 @@ macro_rules! settings_targeted_entry {
 
 pub(super) fn settings_search_entries() -> &'static [SettingsSearchEntry] {
     &[
+        settings_entry!("profile", "Profile", "Profile", "tokens prompts streak skills activity", "Your stats."),
         settings_entry!("accounts", "Accounts", "Accounts", "agent sign ins profiles", "Agent sign-ins."),
         settings_entry!("accounts", "Accounts", "Add account", "sign in agent provider", "Add an agent account."),
         settings_entry!("general", "General", "Agent and account", "default provider agent codex account", "New chats start on this account until you pick another in the model picker."),
@@ -96,6 +100,8 @@ pub(super) fn settings_search_entries() -> &'static [SettingsSearchEntry] {
         settings_entry!("appearance", "Appearance", "Terminal font size", "terminal text size monospace", "Set the terminal font size."),
         settings_entry!("appearance", "Appearance", "Terminal font", "terminal monospace jetbrains mono font", "Choose the terminal font family."),
         settings_entry!("appearance", "Appearance", "Font smoothing", "antialiasing crisp text rendering", "Use lighter, crisper text rendering."),
+        settings_entry!("layout", "Layout", "Project order", "manual recently active added sidebar", "Controls how projects are arranged in the main sidebar."),
+        settings_entry!("layout", "Layout", "Thread order", "recently active newest first sidebar", "Controls how threads are arranged inside each project in the main sidebar."),
         settings_entry!("layout", "Layout", "Working and unread on top", "recently active thread order sidebar", "Move working and unread threads above the rest."),
         settings_entry!("layout", "Layout", "Chats", "standalone chats list sidebar footer", "Show the standalone Chats list in the sidebar footer."),
         settings_entry!("layout", "Layout", "Hubs", "hubs tab sidebar switcher", "Show the Hubs tab in the sidebar switcher."),
@@ -110,12 +116,15 @@ pub(super) fn settings_search_entries() -> &'static [SettingsSearchEntry] {
         settings_entry!("chats", "Chats", "Show suggestions", "predicted next message composer suggestions tab", "Show a predicted next message in the empty composer."),
         settings_entry!("chats", "Chats", "Show effort slider in the composer", "reasoning effort slider fast mode model picker", "Show effort as a slider at the bottom of the composer's model picker."),
         settings_entry!("chats", "Chats", "Effort in the composer", "reasoning effort bars name model scroll click", "Show reasoning effort next to the model as bars, its name, or both."),
+        settings_entry!("chats", "Chats", "Diff line wrapping", "wrap diff lines by default", "Set the default wrap state when the diff panel opens."),
         settings_entry!("chats", "Chats", "Confirm thread archive", "ask before archiving thread safety confirmation", "Ask before archiving a thread."),
         settings_entry!("chats", "Chats", "Confirm thread deletion", "ask before deleting thread chat history safety confirmation", "Ask before deleting a thread and its chat history."),
         settings_entry!("chats", "Chats", "Confirm terminal tab close", "ask before closing terminal tab clearing history safety confirmation", "Ask before closing a terminal tab and clearing its history."),
         settings_entry!("notifications", "Notifications", "Activity toasts", "in app toast chat managed terminal agent finishes needs input", "Show an in-app toast when a chat or managed terminal agent finishes or needs input."),
         settings_entry!("notifications", "Notifications", "Desktop notifications", "os notification background terminal agent finish input", "Show an OS notification when a chat or managed terminal agent finishes or needs input."),
         settings_entry!("notifications", "Notifications", "Wait for subagents", "background subagents finished alert", "Alert once the agent and all of its background subagents have finished."),
+        #[cfg(target_os = "macos")]
+        settings_entry!("notifications", "Notifications", "Notch island", "dynamic island notch status working approval", "Show chat activity at the top of the screen."),
         settings_entry!("notifications", "Notifications", "AppSnap capture sound", "sound shutter appsnap capture", "Play a sound when an AppSnap is captured."),
         settings_entry!("shortcuts", "Keyboard shortcuts", "Keyboard shortcuts", "key bindings hotkeys advanced keybindings", "Review keyboard shortcuts."),
         settings_targeted_entry!("shortcuts", "Keyboard shortcuts", "Keybindings", "shortcuts keybindings json file advanced bindings preferred editor", "Open the persisted `keybindings.json` file to edit advanced bindings directly.", "setting-keybindings"),
@@ -135,13 +144,15 @@ pub(super) fn settings_search_entries() -> &'static [SettingsSearchEntry] {
         settings_entry!("providers", "Providers", "Ask before resuming a long idle session", "claude cache cold resume summary 70 minutes 100k tokens", "Hold a message before resuming a large long-idle Claude session and offer a summary."),
         settings_entry!("providers", "Providers", "OpenCode", "opencode cli agent provider", "Configure OpenCode."),
         settings_entry!("providers", "Providers", "Command Code", "command code cli agent provider", "Configure Command Code."),
-        settings_entry!("models", "Models", "Add Synara attribution", "created with synara pull requests commits attribution", "Add Synara attribution to pull requests and commits."),
+        settings_entry!("models", "Models", "Source control writing style", "repository conventional commits custom instructions", "How to write change descriptions."),
+        settings_entry!("models", "Models", "Add Synara attribution", "created with synara pull requests attribution", "Add Synara attribution to pull requests."),
+        settings_entry!("models", "Models", "Git writing model", "provider account commit branch pull request", "Model used to write Git messages."),
         settings_entry!("models", "Models", "Saved model slugs", "custom models provider model slug add remove reset", "Add custom model slugs for supported providers."),
         settings_entry!("usage", "Usage", "Usage popovers", "usage summary provider composer model picker", "Show a usage summary when opening a provider or the composer model picker."),
         settings_entry!("usage", "Usage", "Show details by default", "usage details default popovers", "Show usage details by default in usage popovers."),
         settings_entry!("usage", "Usage", "Show banked resets", "banked resets usage quota", "Show banked resets in usage popovers."),
         settings_entry!("usage", "Usage", "Show credits and token totals", "credits token totals quota usage", "Show credits and token totals in usage popovers."),
-        settings_entry!("usage", "Usage", "Show usage at the bottom of the sidebar", "sidebar bottom quota usage", "Show usage at the bottom of the sidebar."),
+        settings_entry!("usage", "Usage", "Sidebar usage rings", "sidebar weekly 5h quota usage", "Show both limits as two rings, or a single ring for one of them."),
         settings_entry!("usage", "Usage", "Rate limit warnings", "provider close to rate limit warning", "Warn when a provider reports that you are close to a rate limit."),
         settings_entry!("computer", "Computer use", "Live preview", "desktop control computer preview agent acts", "Show the live preview the first time an agent acts on the desktop."),
         settings_entry!("appsnap", "AppSnap", "Capture sound", "shutter sound appsnap capture", "Play a sound when an AppSnap is captured."),
@@ -161,6 +172,10 @@ pub(super) fn settings_search_entry_target(entry: &SettingsSearchEntry) -> Strin
 }
 
 pub(super) fn settings_search_entry_is_visible(s: &ShellState, entry: &SettingsSearchEntry) -> bool {
+    #[cfg(target_os = "macos")]
+    if entry.title == "Notch island" {
+        return s.island.supported();
+    }
     if entry.title == "Keep computer awake" && !s.general.power_available {
         return false;
     }
@@ -190,12 +205,17 @@ pub(super) fn ranked_settings_search_entries(query: &str) -> Vec<&'static Settin
 }
 
 pub(super) fn select_settings_section(s: &mut ShellState, section: &str) {
+    s.general.git_model_open = false;
     s.settings_section = section.to_string();
     s.settings_search_input = rune::TextEdit::default();
-    if s.settings_section == "alto" {
+    if section == "profile" {
+        profile::refresh(s);
+    } else if section == "skills" {
+        skills::refresh(s);
+    } else if section == "alto" {
         crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
     } else if s.settings_section == "usage" {
-        crate::commands::send(crate::commands::ShellCommand::FetchProviderUsage);
+        usage::refresh(s);
     }
 }
 
@@ -745,12 +765,7 @@ pub(super) fn settings_surface(s: &ShellState, k: &Kit) -> El {
                     rowel = rowel.fill(k.c.text_base.alpha(0.03));
                 }
                 nav = nav.child(rowel.on_press(move |s: &mut ShellState| {
-                    s.settings_section = idstr.clone();
-                    if idstr == "alto" {
-                        crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
-                    } else if idstr == "usage" {
-                        crate::commands::send(crate::commands::ShellCommand::FetchProviderUsage);
-                    }
+                    select_settings_section(s, &idstr);
                 }));
             }
         }
@@ -1128,7 +1143,7 @@ fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
-fn set_card(key: &str, k: &Kit, density_scale: f32, children: Vec<El>) -> El {
+pub(super) fn set_card(key: &str, k: &Kit, density_scale: f32, children: Vec<El>) -> El {
     // Electron SETTINGS_CARD_CLASS_NAME + SETTINGS_STACKED_ROWS_DIVIDER_CLASS_NAME:
     // rounded-xl (12px), 1px border, soft fill, and 1px hairline dividers between rows.
     // General uses 20px minimum title rows. Account for Rune's half-pixel
@@ -1168,9 +1183,13 @@ fn set_subhead(label: &str, k: &Kit) -> El {
         .child(text(label.to_string()).font(type_::body()).color(k.c.text_muted))
 }
 
-fn set_tog_slim(key: &'static str, label: &str, icon_key: &str, k: &Kit, toggles: &std::collections::HashMap<String, bool>) -> El {
-    let on = toggles.get(key).copied().unwrap_or(false);
-    let mut r = row().key(setting_row_anchor_id(label))
+fn usage_account(s: &ShellState, account: &state::ProviderAccountOption, k: &Kit) -> El {
+    let key = account.instance_id.clone();
+    let label = usage::label(s, account);
+    let icon_key = usage::icon_name(&account.provider);
+    let selected = usage::selected(s);
+    let on = selected.iter().any(|a| a.instance_id == key);
+    let mut r = row().key(format!("usage-{key}"))
         .w_full()
         .py(5.0)
         .gap(8.0)
@@ -1184,11 +1203,11 @@ fn set_tog_slim(key: &'static str, label: &str, icon_key: &str, k: &Kit, toggles
             ),
         )
         .child(
-            rune_kit::Switch::new(on).hide_label()
+            rune_kit::Switch::new(on).label(format!("Show usage for {label}")).hide_label()
                 .on_toggle(move |s: &mut ShellState| {
-                    toggle_setting_key(s, key);
+                    usage::toggle(s, &key);
                 })
-                .build(k),
+                .build(k).disabled(!on && selected.len() >= usage::MAX_ACCOUNTS),
         )
         .into()
 }
@@ -1319,7 +1338,7 @@ fn set_tog(key: &'static str, label: &str, caption: &str, k: &Kit, toggles: &std
                     text(label.to_string()).font(type_::body()).color(k.c.text_base),
                 ))
                 .child(
-                    rune_kit::Switch::new(on).hide_label()
+                    rune_kit::Switch::new(on).label(label).hide_label()
                         .on_toggle(move |s: &mut ShellState| {
                             toggle_setting_key(s, key);
                         })
@@ -1625,13 +1644,85 @@ fn default_new_chat_account_row(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
-fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
-    select_row(label, caption, control, None, k)
+fn git_model_row(s: &ShellState, k: &Kit) -> El {
+    let selected = &s.general.git_model;
+    let name = s.models.iter()
+        .find(|model| model.provider == selected.provider && model.slug == selected.slug)
+        .map(|model| model.name.as_str())
+        .unwrap_or(&selected.slug);
+    let label = s.provider_account_options.iter()
+        .find(|account| account.instance_id == selected.instance_id &&
+            account.label != provider_display_name(&selected.provider))
+        .map(|account| format!("{} / {name}", account.label))
+        .unwrap_or_else(|| name.to_owned());
+    select_row("Git writing model", "Used for generated commit messages, PR titles, and branch names.",
+        &label, None, s.general.git_model_changed(), k)
+}
+
+pub(super) fn git_model_menu(s: &ShellState, k: &Kit) -> El {
+    let mut panel = motion::popover_motion(
+        col().key("git-model-menu").w(280.).max_h(320.)
+            .scroll(rune::ScrollSpec::default()).px(4.).py(4.)
+            .radius(10.).fill(k.c.layer_01).border(1., k.c.border_base),
+    );
+    let mut empty = true;
+    for (label, model) in crate::accounts::account_models(s) {
+        if !matches!(model.provider.as_str(), "codex" | "claudeAgent" | "cursor" | "droid" | "opencode") {
+            continue;
+        }
+        empty = false;
+        let label = label.replacen(" · ", " / ", 1);
+        panel = panel.child(
+            row().key(format!("git-model-{}-{}", model.instance_id, model.slug))
+                .role("button").label(label.clone()).focusable(true)
+                .press_on_return().tab_always(true)
+                .w_full().px(8.).py(5.).radius(6.).hover_fill(k.c.layer_02)
+                .child(text(label).font(type_::body()).color(k.c.text_base).truncate())
+                .on_press(move |s: &mut ShellState| general::select_git_model(s, &model)),
+        );
+    }
+    if empty {
+        panel = panel.child(settings_caption("No available models", k));
+    }
+    let menu = rune_kit::popover::anchored(k, panel, "src-Git writing model-c", rune_kit::Placement::BottomEnd, 4.);
+    el().key("git-model-layer")
+        .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+        .on_press(|s: &mut ShellState| s.general.git_model_open = false)
+        .child(menu)
+}
+
+fn writing_style_row(s: &ShellState, k: &Kit) -> El {
+    let menu = Menu::WritingStyle;
+    let (style, label) = menu.current(s);
+    let caption = match style {
+        "conventional" => "Use Conventional Commit prefixes and keep change request text concise.",
+        "custom" => "Use your instructions for change descriptions and change requests.",
+        _ => "In each project, matches recent change descriptions and change request titles.",
+    };
+    let selection = select_row(menu.title(), caption, label, Some(menu), s.general.writing_changed(), k);
+    if style != "custom" {
+        return selection;
+    }
+    let input = rune::text_input(&s.general.instructions, type_::body())
+        .key("git-instructions")
+        .label("Custom source control writing instructions")
+        .input_budget(rune::InputBudget::utf16_user(4096))
+        .w_full()
+        .placeholder("Keep titles concise. Use short bullet points in descriptions.", k.c.text_muted)
+        .on_edit(|s: &mut ShellState| &mut s.general.instructions)
+        .on_input_change(|s: &mut ShellState, tx| {
+            s.general.instructions_due = Some(tx.clock() + 0.2);
+            tx.wake_after(std::time::Duration::from_millis(200));
+        });
+    col().w_full().gap(12.).child(selection).child(
+        el().w_full().radius(8.).px(10.).py(8.).border(1., k.c.border_base)
+            .child(rune::auto_grow(input, 5, 10)),
+    )
 }
 
 fn general_select(menu: Menu, caption: &str, s: &ShellState, k: &Kit) -> El {
     let (value, label) = menu.current(s);
-    select_row(menu.title(), caption, label, Some((menu, value != menu.choices()[0].0)), k)
+    select_row(menu.title(), caption, label, Some(menu), value != menu.default_key(), k)
 }
 
 fn setting_title(label: &str, reset: Option<fn(&mut ShellState)>, k: &Kit) -> El {
@@ -1658,7 +1749,7 @@ fn setting_title(label: &str, reset: Option<fn(&mut ShellState)>, k: &Kit) -> El
     title
 }
 
-fn select_row(label: &str, caption: &str, control: &str, menu: Option<(Menu, bool)>, k: &Kit) -> El {
+fn select_row(label: &str, caption: &str, control: &str, menu: Option<Menu>, dirty: bool, k: &Kit) -> El {
     // Electron SettingsRow + SettingsSelectControl / Button outline:
     // h-8 px-3 rounded-lg border-border bg-background.
     let mut trigger = row().key(format!("src-{label}-c"))
@@ -1674,11 +1765,12 @@ fn select_row(label: &str, caption: &str, control: &str, menu: Option<(Menu, boo
         .child(el().key(format!("src-{label}-spacer")).grow(1.0))
         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(k.c.text_muted));
     let mut reset: Option<fn(&mut ShellState)> = None;
-    if let Some((menu, dirty)) = menu {
+    if let Some(menu) = menu {
         trigger = trigger.role("button")
             .label(match menu {
                 Menu::Threads => "Default thread mode",
                 Menu::Time => "Timestamp format",
+                _ => menu.title(),
             })
             .focusable(true)
             .press_on_return()
@@ -1686,9 +1778,20 @@ fn select_row(label: &str, caption: &str, control: &str, menu: Option<(Menu, boo
             .on_press(move |s: &mut ShellState| s.general.menu = Some(menu));
         if dirty {
             reset = Some(match menu {
+                Menu::WritingStyle => |s| s.general.reset_writing(),
                 Menu::Threads => |s| Menu::Threads.select(s, "local"),
                 Menu::Time => |s| Menu::Time.select(s, "locale"),
+                Menu::TitleWords => |s| Menu::TitleWords.select(s, "6"),
+                Menu::ProjectOrder | Menu::SidebarOrder => |s| Menu::ProjectOrder.select(s, "manual"),
+                Menu::ThreadOrder => |s| Menu::ThreadOrder.select(s, "updated_at"),
             });
+        }
+    } else {
+        trigger = trigger.role("button").label("Git text generation model")
+            .focusable(true).press_on_return().tab_always(true)
+            .on_press(|s: &mut ShellState| s.general.git_model_open = true);
+        if dirty {
+            reset = Some(general::reset_git_model);
         }
     }
     row().key(setting_row_anchor_id(label))
@@ -1700,7 +1803,7 @@ fn select_row(label: &str, caption: &str, control: &str, menu: Option<(Menu, boo
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .pb(if matches!(menu, Some((Menu::Time, _))) { 1.0 } else { 0.0 })
+                .pb(if menu == Some(Menu::Time) { 1.0 } else { 0.0 })
                 .child(setting_title(label, reset, k))
                 .child(text(caption.to_string()).w_full().wrap().font(type_::body()).color(k.c.text_muted)),
         )
@@ -1738,16 +1841,45 @@ fn set_row_action(label: &str, caption: &str, control: &str, k: &Kit, action: fn
         .into()
 }
 
-fn set_row_segmented(label: &str, caption: &str, options: &[&str], active: usize, k: &Kit) -> El {
-    set_row_segmented_with_status(label, caption, None, options, active, k)
+#[derive(Clone, Copy)]
+enum Segment {
+    Power,
+    FollowUp,
+    SidechatExpiry,
+    VoiceEnter,
+    UsageWindow,
 }
 
-fn set_row_segmented_with_status(
+impl Segment {
+    fn select(self, s: &mut ShellState, index: usize) {
+        match self {
+            Self::Power => general::set_power(index),
+            Self::VoiceEnter => {
+                s.general.voice_enter = if index == 1 { "send" } else { "stop" };
+                save_appearance_settings(s);
+            }
+            Self::UsageWindow => {
+                s.rail_usage.window = usage::WINDOWS[index];
+                save_appearance_settings(s);
+            }
+            Self::FollowUp => {
+                s.general.follow_up = if index == 1 { "steer" } else { "queue" };
+                save_appearance_settings(s);
+            }
+            Self::SidechatExpiry => crate::commands::send(crate::commands::ShellCommand::UpdateGeneral(
+                serde_json::json!({"sidechatExpiry": general::SIDECHAT_EXPIRY[index]}),
+            )),
+        }
+    }
+}
+
+fn segmented_setting(
     label: &str,
     caption: &str,
     status: Option<&str>,
     options: &[&str],
     active: usize,
+    setting: Option<Segment>,
     k: &Kit,
 ) -> El {
     // Electron SettingsSegmentedControl (SettingControls.tsx):
@@ -1768,22 +1900,26 @@ fn set_row_segmented_with_status(
                         .font(type_::body())
                         .color(if on { k.c.text_base } else { k.c.text_muted }),
                 );
-        let button = if status.is_some() {
+        let button = if let Some(setting) = setting {
             button.role("button")
                 .label(format!("{label}: {opt}"))
+                .description(if on { "Selected" } else { "" })
                 .focusable(true)
                 .press_on_return()
                 .tab_always(true)
-                .on_press(move |_: &mut ShellState| general::set_power(i))
+                .on_press(move |s: &mut ShellState| setting.select(s, i))
         } else {
             button
         };
         seg = seg.child(button);
     }
-    let reset: Option<fn(&mut ShellState)> = if status.is_some() && active != 2 {
-        Some(|_| general::set_power(2))
-    } else {
-        None
+    let reset: Option<fn(&mut ShellState)> = match setting {
+        Some(Segment::Power) if active != 2 => Some(|s| Segment::Power.select(s, 2)),
+        Some(Segment::VoiceEnter) if active != 0 => Some(|s| Segment::VoiceEnter.select(s, 0)),
+        Some(Segment::UsageWindow) if active != 0 => Some(|s| Segment::UsageWindow.select(s, 0)),
+        Some(Segment::FollowUp) if active != 0 => Some(|s| Segment::FollowUp.select(s, 0)),
+        Some(Segment::SidechatExpiry) if active != 0 => Some(|s| Segment::SidechatExpiry.select(s, 0)),
+        _ => None,
     };
     let mut left = col().key(format!("srs-{label}-l"))
         .grow(1.0)
@@ -1906,7 +2042,6 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
     let section = s.settings_section.as_str();
     let toggles = &s.settings_toggles;
     let s_dark_theme = s.ui_dark_theme();
-    let s_installed_plugins_len = s.plugins_installed_count + s.skills_enabled_count;
     let density_scale = crate::type_scale::ui_density_scale(s.appearance_density);
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
@@ -2718,12 +2853,13 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
             .children(s.general.power_available.then(|| [
                 set_subhead("Power", k).mb(2.0),
                 set_card("sb-gen-power", k, density_scale, vec![
-                    set_row_segmented_with_status(
+                    segmented_setting(
                         "Keep computer awake",
                         "Uses macOS caffeinate. On: Keep this computer awake at all times. Agent: Keep this computer awake while an agent is working. Off: Let the system sleep normally.",
                         Some(&s.general.power_status),
                         &general::POWER.map(|(_, label)| label),
                         s.general.power_index,
+                        Some(Segment::Power),
                         k,
                     ),
                 ]),
@@ -2745,6 +2881,14 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                 set_tog("notif-toast", "Activity toasts", "Show an in-app toast when a chat or managed terminal agent finishes or needs input.", k, toggles),
                 set_tog("notif-desktop", "Desktop notifications", "Show an OS notification when a chat or managed terminal agent finishes or needs input while the app is in the background. Allow browser notifications to get alerts when chats or terminal agents finish or need input in the background.", k, toggles),
                 set_tog("notif-subagents", "Wait for subagents", "Alert once the agent and all of its background subagents have finished. Turn this off to be alerted each time the agent or one of its subagents stops.", k, toggles),
+                #[cfg(target_os = "macos")]
+                if s.island.supported() && crate::island::needs_alto(s) {
+                    set_row_action("Notch island", "Show chat activity in the notch. Included with Synara Alto.", "View Alto plans", k, |s| select_settings_section(s, "alto"))
+                } else if s.island.supported() {
+                    set_tog("notch-island", "Notch island", "Show chat activity at the top of the screen, in the notch or as a small pill on displays without one. Hover it to see your chats.", k, toggles)
+                } else {
+                    el().into()
+                },
             ]))
             .child(set_subhead("Sounds", k))
             .child(set_card("sb-notif-sounds", k, density_scale, vec![
@@ -2755,10 +2899,12 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
             .gap(4.0)
             .child(set_subhead("Conversation", k))
             .child(set_card("sb-chats-conv", k, density_scale, vec![
-                set_row_segmented("Follow-up behavior", "Choose whether messages sent during an active turn wait in the queue or steer the current run. Ctrl/Cmd+Enter uses the opposite behavior for one message.", &["Queue", "Steer"], 0, k),
-                set_row_segmented("Side chat expiry", "Expire a side chat after it sits idle, unviewed and not running, for this long. Expired side chats are read-only and unload their provider session.", &["1 hour", "24 hours", "Never"], 2, k),
-                set_row_control("Max title words", "Auto-generated thread titles use at most this many words. Titles you set yourself are not changed.", "6 words", k),
-                set_row_segmented("Enter while dictating", "Choose what Enter does while a voice note is recording: stop and transcribe into the composer, or stop and send the message once it is transcribed.", &["Stop", "Stop and send"], 0, k),
+                segmented_setting("Follow-up behavior", "Choose whether messages sent during an active turn wait in the queue or steer the current run. Ctrl/Cmd+Enter uses the opposite behavior for one message.",
+                    None, &["Queue", "Steer"], usize::from(s.general.follow_up == "steer"), Some(Segment::FollowUp), k),
+                segmented_setting("Side chat expiry", "Expire a side chat after it sits idle, unviewed and not running, for this long. Expired side chats are read-only and unload their provider session.",
+                    None, &["1 hour", "24 hours", "Never"], s.general.sidechat_expiry, Some(Segment::SidechatExpiry), k),
+                general_select(Menu::TitleWords, "Auto-generated thread titles use at most this many words. Titles you set yourself are not changed.", s, k),
+                segmented_setting("Enter while dictating", "Choose what Enter does while a voice note is recording: stop and transcribe into the composer, or stop and send the message once it is transcribed.", None, &["Stop", "Stop and send"], usize::from(s.general.voice_enter == "send"), Some(Segment::VoiceEnter), k),
                 set_tog("chats-stream", "Assistant output", "Show token-by-token output while a response is in progress.", k, toggles),
                 set_tog("chats-fold", "Fold finished turns", "Hide a finished turn's tool calls and intermediate messages behind a single \"Worked for…\" line. A turn stays open while it runs or while its background subagents are active.", k, toggles),
                 set_tog("chats-move-top", "Move sent messages to top", "Move each sent message to the top of the conversation. Turn off to keep it at the bottom and follow replies as they stream.", k, toggles),
@@ -2768,6 +2914,10 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
             .child(set_card("sb-chats-composer", k, density_scale, vec![
                 set_tog("chats-effort-slider", "Show effort slider in the composer", "Show effort as a slider at the bottom of the composer's model picker, with fast mode and reset controls.", k, toggles),
                 set_effort_display_row(k, toggles),
+            ]))
+            .child(set_subhead("Changes", k))
+            .child(set_card("sb-chats-changes", k, density_scale, vec![
+                set_tog("chats-diff-wrap", "Diff line wrapping", "Set the default wrap state when the diff panel opens.", k, toggles),
             ]))
             .child(set_subhead("Safety confirmations", k))
             .child(set_card("sb-chats-safety", k, density_scale, vec![
@@ -2951,21 +3101,13 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                     ),
             )
             .child(set_subhead("Sidebar · up to 4 accounts", k))
-            .child(set_card("sb-usage-providers", k, density_scale, [
-                ("usage-side-codex", "Codex", "codex", "codex"),
-                ("usage-side-claude", "Claude", "claude", "claudeAgent"),
-                ("usage-side-cursor", "Cursor", "cursor", "cursor"),
-                ("usage-side-antigravity", "Antigravity", "antigravity", "antigravity"),
-                ("usage-side-grok", "Grok", "grok", "grok"),
-                ("usage-side-droid", "Droid", "droid", "droid"),
-                ("usage-side-opencode", "OpenCode", "opencode", "opencode"),
-                ("usage-side-pi", "Pi", "pi", "pi"),
-                ("usage-side-devin", "Devin", "devin", "devin"),
-            ]
-                .into_iter()
-                .filter(|(_, _, _, provider)| provider_enabled(s, provider))
-                .map(|(key, label, icon, _)| set_tog_slim(key, label, icon, k, toggles))
+            .child(set_card("sb-usage-providers", k, density_scale, usage::available(s)
+                .map(|account| usage_account(s, account, k))
                 .collect::<Vec<_>>()))
+            .child(set_card("sb-usage-sidebar", k, density_scale, vec![
+                segmented_setting("Sidebar usage rings", "Show both limits as two rings, or a single ring for one of them.", None, &["Both", "5h", "Weekly"],
+                    usage::WINDOWS.iter().position(|w| *w == s.rail_usage.window).unwrap_or(0), Some(Segment::UsageWindow), k),
+            ]))
             .child(set_subhead("Usage popovers", k))
             .child(set_card("sb-usage-popovers", k, density_scale, [
                 ("usage-popovers", "Usage popovers", "Show a usage summary when opening a provider or the composer model picker.", None),
@@ -2977,16 +3119,19 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                 .filter(|(_, _, _, provider)| provider.is_none_or(|provider| provider_enabled(s, provider)))
                 .map(|(key, label, caption, _)| set_tog(key, label, caption, k, toggles))
                 .collect::<Vec<_>>()))
-            .child(set_subhead("Ring", k))
-            .child(set_card("sb-usage-sidebar", k, density_scale, vec![
-                set_row_segmented("Sidebar usage rings", "Show both limits as two rings, or a single ring for one of them.", &["Both", "5h", "Weekly"], 0, k),
-                set_tog("usage-sidebar-bottom", "Show usage at the bottom of the sidebar", "Show usage at the bottom of the sidebar.", k, toggles),
-            ]))
             .child(set_subhead("When you hit a limit", k))
             .child(set_card("sb-usage-limits", k, density_scale, vec![
                 set_tog("usage-rate-warnings", "Rate limit warnings", "Warn when a provider reports that you are close to a rate limit.", k, toggles),
-                settings_caption("No usage data reported yet.", k),
             ]))
+            .child(set_subhead("Provider usage", k))
+            .child(set_card("sb-usage-details", k, density_scale, {
+                let mut cards = vec![set_row_action("Provider usage",
+                    if s.rail_usage.failed { "Could not load provider usage." }
+                    else if s.rail_usage.loading { "Loading provider usage…" }
+                    else { "Usage is read locally from each provider CLI." }, "Refresh", k, usage::refresh)];
+                cards.extend(usage::available(s).filter_map(|a| usage::details(s,a,k,false)));
+                cards
+            }))
             .into(),
         "layout" => {
             // upstream Layout panel verbatim from the reference capture: eyebrow-labelled
@@ -3108,8 +3253,8 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                 ),
             ]);
             let org_card = set_card("sb-layout-org", k, density_scale, vec![
-                set_row_control("Project order", "Controls how projects are arranged in the main sidebar.", "Manual order", k),
-                set_row_control("Thread order", "Controls how threads are arranged inside each project in the main sidebar.", "Recently active", k),
+                general_select(Menu::ProjectOrder, "Controls how projects are arranged in the main sidebar.", s, k),
+                general_select(Menu::ThreadOrder, "Controls how threads are arranged inside each project in the main sidebar.", s, k),
                 set_tog("layout-working-top", "Working and unread on top", "With Recently active order, move working and unread threads above the rest. The list holds still while your pointer is over it.", k, toggles),
             ]);
             let sect_card = set_card("sb-layout-sect", k, density_scale, vec![
@@ -3226,39 +3371,9 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
             ]))
             .into(),
         "archive" => col().key("sb-archive-unreachable").into(),
-        "profile" => col().key("sb-profile")
-            .gap(4.0)
-            .child(set_subhead("Synara account", k))
-            .child(set_card("sb-profile-account", k, density_scale, vec![
-                settings_row("Account", "Not signed in", k),
-                settings_caption("Sign in to sync your profile and share your stats.", k),
-            ]))
-            .child(set_subhead("Activity insights", k))
-            .child(set_card("sb-profile-stats", k, density_scale, vec![
-                settings_row("Lifetime tokens", "\u{2014}", k),
-                settings_row("Total prompts", "\u{2014}", k),
-                settings_row("Current streak", "\u{2014}", k),
-                settings_row("Longest streak", "\u{2014}", k),
-                settings_row("Peak day", "\u{2014}", k),
-                settings_row("Most used provider", "\u{2014}", k),
-                settings_row("Total threads", "\u{2014}", k),
-                settings_row("Total skills used", "\u{2014}", k),
-                settings_caption("Claude token totals use verifiable records. Older history and other providers are estimates.", k),
-            ]))
-            .into(),
-        "accounts" => col().key("sb-accounts")
-            .gap(4.0)
-            .child(set_subhead("Accounts", k))
-            .child(set_card("sb-accounts-main", k, density_scale, vec![
-                settings_row("Command Code", "Connected", k),
-                settings_row("Codex", "Not installed", k),
-                settings_row("Claude", "Not installed", k),
-                settings_caption("Enable an agent under Providers to add its accounts. Not installed agents can be installed under Providers to add their accounts.", k),
-            ]))
-            .child(set_card("sb-accounts-footnote", k, density_scale, vec![
-                settings_caption("A chat stays on the account it started with. Pick the account for a new chat in the model picker.", k),
-            ]))
-            .into(),
+        "synbot" => crate::mates::settings(s, k),
+        "profile" => profile::body(s, k, density_scale),
+        "accounts" => profile::accounts(s, k, density_scale),
         "models" => {
             let mut rows: Vec<El> = Vec::new();
             for m in s.models
@@ -3275,9 +3390,9 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                 .gap(4.0)
                 .child(set_subhead("Generation defaults", k))
                 .child(set_card("sb-models-gen", k, density_scale, vec![
-                    set_row_control("Source control writing style", "In each project, matches recent change descriptions and change request titles.", "Repository conventions", k),
+                    writing_style_row(s, k),
                     set_tog("models-attribution", "Add Synara attribution", "Adds a \"Created with Synara\" link to the end of pull request descriptions that Synara creates. Commits and branch names are never changed.", k, toggles),
-                    set_row_control("Git writing model", "Used for generated commit messages, PR titles, and branch names.", "GPT-6 Luna", k),
+                    git_model_row(s, k),
                 ]))
                 .child(set_subhead("Custom models", k))
                 .child(set_card("sb-models-custom", k, density_scale, vec![
@@ -3288,18 +3403,18 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                 .into()
         }
         "skills" => {
-            let inst_count = s_installed_plugins_len;
+            let catalog = &s.skill_catalog;
             col().key("sb-skills")
                 .gap(4.0)
                 .child(set_subhead("Portable skills & plugins", k))
                 .child(set_card("sb-skills-folder", k, density_scale, vec![
-                    settings_row("Synara skills folder", &format!("{inst_count} installed"), k),
+                    settings_row("Synara skills folder", &catalog.count(), k),
                     settings_caption("Skills placed here are available on every provider. When a provider already ships its own copy of a skill, that copy is used, otherwise Synara's copy is the fallback.", k),
                     row().key("sb-skills-browse-row")
                         .w_full()
                         .py(6.0)
                         .items_center()
-                        .child(text("~/.synara/skills").font(type_::mono_caption()).color(k.c.text_muted))
+                        .child(el().shrink().child(text(catalog.folder.clone()).font(type_::mono_caption()).color(k.c.text_muted).truncate()))
                         .child(el().key("sb-skills-sp").grow(1.0))
                         .child(
                             el().key("sb-skills-open-library")
@@ -3319,11 +3434,7 @@ fn settings_body(s: &ShellState, k: &Kit) -> El {
                         )
                         .into(),
                 ]))
-                .child(set_subhead("Skills", k))
-                .child(set_card("sb-skills-list", k, density_scale, vec![
-                    settings_row("Active skills & plugins", &format!("{inst_count} enabled"), k),
-                    settings_caption("Add a skill folder containing a SKILL.md to the Synara skills folder above, or install skills for any supported provider.", k),
-                ]))
+                .child(skills::sections(catalog, k, density_scale))
                 .into()
         },
         "privacy" => col().key("sb-privacy")
@@ -3851,7 +3962,11 @@ pub(super) fn general_menu_overlay(menu: Menu, k: &Kit) -> El {
                 .on_press(move |s: &mut ShellState| menu.select(s, value)),
         );
     }
-    let anchor = format!("src-{}-c", menu.title());
+    let anchor = if menu == Menu::SidebarOrder {
+        "proj-h-sort".to_string()
+    } else {
+        format!("src-{}-c", menu.title())
+    };
     let popover = rune_kit::popover::anchored(k, panel, &anchor, rune_kit::Placement::BottomEnd, 4.0);
     el().key("general-menu-layer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
