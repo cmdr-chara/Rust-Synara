@@ -2615,7 +2615,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
 }
 
 fn send_button(s: &ShellState, t: &Synara) -> El {
-    let canvas = crate::design_canvas::chrome::active(s);
+    let canvas = crate::design_canvas::chrome::chat_active(s);
     let has_content = if canvas {
         !s.canvas.read_only && !s.canvas.sending
             && (!s.canvas.prompt.text.trim().is_empty() || !s.canvas.attachments.is_empty())
@@ -2720,7 +2720,7 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
             }),
         )
         .on_press(|s: &mut ShellState| {
-            if crate::design_canvas::chrome::active(s) {
+            if crate::design_canvas::chrome::chat_active(s) {
                 return crate::commands::canvas_chat::submit(s);
             }
             if !composer_has_sendable_content(s) {
@@ -3263,7 +3263,7 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
     } else {
         t.muted_foreground
     };
-    if crate::design_canvas::chrome::active(s) {
+    if crate::design_canvas::chrome::chat_active(s) {
         let field = text_input(&s.canvas.prompt, type_::body())
             .key("prompt")
             .label("Canvas message")
@@ -3360,7 +3360,7 @@ fn started_status_right_controls(s: &ShellState, t: &Synara) -> El {
 /// Shared composer attachment chips (`ComposerReferenceAttachments`): upstream
 /// renders them above the editor in both the home and started-thread layouts.
 fn composer_attachments_row(s: &ShellState, t: &Synara, horizontal_padding: f32) -> El {
-    let canvas = crate::design_canvas::chrome::active(s);
+    let canvas = crate::design_canvas::chrome::chat_active(s);
     let attachments = if canvas { &s.canvas.attachments } else { &s.attachments };
     if attachments.is_empty() {
         return el().key("composer-attachments-none");
@@ -3543,7 +3543,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // upstream home/empty-state composer: three rows inside the card —
     // project/branch + workspace row, editor row with change-model hint,
     // footer row with + / full-access / model chip / send.
-    let canvas = crate::design_canvas::chrome::active(s);
+    let canvas = crate::design_canvas::chrome::chat_active(s);
     let attach_row = composer_attachments_row(s, t, 12.0);
 
     // upstream: the editor row is only the input; "Change model" is the chip's
@@ -3761,7 +3761,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
 }
 
 pub fn composer(s: &ShellState, t: &Synara) -> El {
-    if s.selected_thread.is_some() && !crate::design_canvas::chrome::active(s) {
+    if s.selected_thread.is_some() && !crate::design_canvas::chrome::chat_active(s) {
         pill_composer(s, t)
     } else {
         block_composer(s, t)
@@ -3776,9 +3776,9 @@ pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
         .grow(1.0)
         .max_w(chat_column_max(s.appearance_chat_width))
         .min_w(0.0)
-        .children((!crate::design_canvas::chrome::active(s)).then(|| crate::cache_review::panel(s, t)))
-        .children((!crate::design_canvas::chrome::active(s)).then(|| crate::mods_ui::render_composer_bands(s, t)))
-        .child(composer(s, t));
+        .children((!crate::design_canvas::chrome::chat_active(s)).then(|| crate::cache_review::panel(s, t)))
+        .children((!crate::design_canvas::chrome::chat_active(s)).then(|| crate::mods_ui::render_composer_bands(s, t)))
+        .child(crate::interactions::panel(s, t).unwrap_or_else(|| composer(s, t)));
     row().key("composer-wrap")
         .w_full()
         .px(20.0 * crate::type_scale::ui_density_scale(s.appearance_density))

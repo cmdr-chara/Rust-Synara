@@ -461,7 +461,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let turn_id = uuid_v4();
     let assistant_msg_id = uuid_v4();
     let now = iso_now_ms();
-    crate::acp_runner::adopt_or_insert_turn(
+    let mut plan_source = crate::acp_runner::adopt_or_insert_turn(
         &conn,
         thread_id,
         &turn_id,
@@ -698,6 +698,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             };
             let frame_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
             if frame_type == "event" {
+                plan_source.started(&conn, thread_id);
                 let event = frame.get("event").cloned().unwrap_or(Value::Null);
                 let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
                 if let Some(session) = event

@@ -2,9 +2,66 @@
 //! `packages/shared/src/designCanvasCode.ts`: React with inline styles or
 //! Tailwind classes, pure logic, design content escaped for its position.
 
-use crate::design_canvas_edit::declared_styles;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+
+pub const DESIGN_CANVAS_MAX_DEPTH: usize = 64;
+
+/// Parse inline declarations exactly as written (no shorthand expansion),
+/// last one wins — port of upstream `declaredStyles`, quote- and
+/// paren-aware so `;` inside values does not split.
+pub fn declared_styles(style: &str) -> Vec<(String, String)> {
+    let mut result: Vec<(String, String)> = Vec::new();
+    let mut index_of: HashMap<String, usize> = HashMap::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start = 0usize;
+    let chars: Vec<char> = style.chars().collect();
+    let mut take =
+        |end: usize, result: &mut Vec<(String, String)>, index_of: &mut HashMap<String, usize>| {
+            let part: String = chars[start..end].iter().collect();
+            if let Some(colon) = part.find(':') {
+                let property = part[..colon].trim().to_string();
+                let value = part[colon + 1..].trim().to_string();
+                if !property.is_empty() && !value.is_empty() {
+                    let key = if property.starts_with("--") {
+                        property
+                    } else {
+                        property.to_lowercase()
+                    };
+                    if let Some(&i) = index_of.get(&key) {
+                        result[i] = (key, value);
+                    } else {
+                        index_of.insert(key.clone(), result.len());
+                        result.push((key, value));
+                    }
+                }
+            }
+            start = end + 1;
+        };
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' {
+                i += 1;
+            } else if c == q {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth = depth.max(1) - 1;
+        } else if c == ';' && depth == 0 {
+            take(i, &mut result, &mut index_of);
+        }
+        i += 1;
+    }
+    take(chars.len(), &mut result, &mut index_of);
+    result
+}
 
 fn own_str<'a>(table: &'a [(&'a str, &'a str)], key: &str) -> Option<&'a str> {
     table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
@@ -432,9 +489,6 @@ fn arbitrary(value: &str) -> Option<String> {
     if value.contains(['_', '[', ']']) || value.starts_with("--") {
         return None;
     }
-    let mut token = String::new();
-    let mut pending_space = false;
-    let mut chars = value.trim().chars().peekable();
     // commas: strip following whitespace; other whitespace runs become `_`
     let mut raw = String::new();
     let mut prev_space = false;
@@ -449,7 +503,6 @@ fn arbitrary(value: &str) -> Option<String> {
             prev_space = false;
         }
     }
-    let _ = &mut chars;
     let mut out = String::new();
     let mut iter = raw.chars().peekable();
     while let Some(c) = iter.next() {
@@ -464,7 +517,7 @@ fn arbitrary(value: &str) -> Option<String> {
             out.push(c);
         }
     }
-    token = out;
+    let token = out;
     if token.is_empty()
         || !token
             .chars()
@@ -489,7 +542,6 @@ fn arbitrary(value: &str) -> Option<String> {
     if depth == 0 {
         Some(format!("[{token}]"))
     } else {
-        let _ = pending_space;
         None
     }
 }
@@ -508,10 +560,6 @@ fn all_converted(classes: Vec<Option<String>>) -> Option<Vec<String>> {
     } else {
         None
     }
-}
-
-fn keyword_class(table: &[(&str, &str)], value: &str) -> Option<String> {
-    own_str(table, &value.to_lowercase()).map(str::to_string)
 }
 
 fn keywords(prefix: &str, values: &str, aliases: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -2113,7 +2161,7 @@ pub fn canvas_node_to_react(
         ) -> String,
         flavor: &str,
     ) -> Vec<String> {
-        if depth > crate::design_canvas::DESIGN_CANVAS_MAX_DEPTH {
+        if depth > DESIGN_CANVAS_MAX_DEPTH {
             return Vec::new();
         }
         #[derive(Clone)]
@@ -2348,7 +2396,7 @@ pub fn canvas_node_to_react(
                 let mut ancestors: Vec<Value> = Vec::new();
                 let mut cursor = parents.get(id).cloned();
                 while let Some(pid) = cursor {
-                    if ancestors.len() > crate::design_canvas::DESIGN_CANVAS_MAX_DEPTH {
+                    if ancestors.len() > DESIGN_CANVAS_MAX_DEPTH {
                         break;
                     }
                     let Some(parent) = nodes.get(&pid) else { break };

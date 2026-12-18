@@ -122,6 +122,7 @@ pub(super) fn save_appearance_settings(s: &ShellState) {
             "ui": fonts.ui.text.trim(), "code": fonts.code.text.trim(),
         }));
     }
+    object.insert("canvasDockInspector".into(), serde_json::json!(s.canvas.dock_inspector));
     object.insert("canvasListView".into(), serde_json::json!(s.canvas_library.list_view));
     object.insert("timestampFormat".into(), serde_json::json!(s.general.timestamp_format));
     object.insert("chatFontSizePx".into(), serde_json::json!(s.chat_font_size_px));
@@ -178,6 +179,7 @@ fn apply_settings_object(s: &mut ShellState, object: &serde_json::Map<String, se
         fonts.code = field("code");
     }
     s.applied_font_slot = None;
+    s.canvas.dock_inspector = object.get("canvasDockInspector").and_then(serde_json::Value::as_bool).unwrap_or(false);
     s.canvas_library.list_view = object.get("canvasListView").and_then(serde_json::Value::as_bool).unwrap_or(false);
     s.general.timestamp_format = match object.get("timestampFormat").and_then(serde_json::Value::as_str) {
         Some("12-hour") => "12-hour",

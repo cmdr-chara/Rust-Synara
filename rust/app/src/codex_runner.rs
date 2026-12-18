@@ -3644,7 +3644,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let turn_id = uuid_v4();
     let assistant_msg_id = uuid_v4();
     let now = iso_now_ms();
-    crate::acp_runner::adopt_or_insert_turn(
+    let mut plan_source = crate::acp_runner::adopt_or_insert_turn(
         &conn,
         thread_id,
         &turn_id,
@@ -3980,6 +3980,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             },
         });
         let turn_res = rpc.call("turn/start", turn_params)?;
+        plan_source.started(&conn, thread_id);
         let provider_turn_id = turn_res
             .pointer("/turn/id")
             .and_then(Value::as_str)
@@ -4012,6 +4013,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         let mut flushed_first_word = false;
         let mut last_flush = std::time::Instant::now();
         let mut completion_text: Option<String> = None;
+        let mut completed_plan = None;
         // codex multi-agent v2: agentThreadId -> (child thread id, child message id)
         let mut subagent_threads: std::collections::HashMap<String, (String, String)> =
             std::collections::HashMap::new();
@@ -4073,6 +4075,12 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             let child_owned = owner
                 .as_ref()
                 .is_some_and(|thread| subagent_threads.contains_key(thread));
+            if plan_mode && !child_owned && method == "item/completed"
+                && params["item"]["type"] == "plan"
+            {
+                completed_plan = params["item"]["text"].as_str().map(str::trim)
+                    .filter(|plan| !plan.is_empty()).map(str::to_owned);
+            }
             if let Some(runtime_sequence) = runtime_sequence {
                 apply_codex_assistant_runtime_event(
                     &conn,
@@ -4273,6 +4281,22 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             &attachments_dir,
         ) {
             eprintln!("codex_runner: final assistant settle failed: {}", error.0);
+        }
+        if plan_mode && terminal_status == "completed" {
+            let markdown = completed_plan.or_else(|| {
+                crate::acp_runner::extract_proposed_plan_markdown(completion_text.as_deref()?)
+            });
+            if let Some(markdown) = markdown {
+                let now = iso_now_ms();
+                let plan = json!({
+                    "id": format!("codex-plan-{turn_id}"), "turnId": turn_id,
+                    "planMarkdown": markdown, "implementedAt": null,
+                    "implementationThreadId": null, "createdAt": now, "updatedAt": now,
+                });
+                if let Err(error) = crate::orchestration_engine::upsert_proposed_plan_projection(thread_id, &plan) {
+                    eprintln!("codex_runner: failed to save proposed plan: {}", error.0);
+                }
+            }
         }
         // Keep the finalized tracker available for late provider events; the
         // next turn boundary or exit settles any held late buffered text.

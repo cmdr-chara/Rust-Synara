@@ -918,6 +918,8 @@ pub(super) fn close_space_creator(s: &mut ShellState) {
     }
     s.canvas_library.close_menu();
     s.canvas_library.naming = None;
+    s.canvas_library.renaming = None;
+    s.canvas_library.organizing = false;
     s.hub_form = Default::default();
     s.space_creator_project = None;
     s.space_creator_input = TextEdit::default();
@@ -982,7 +984,13 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
     let canvas = s.canvas_library.naming.is_some();
     let busy = s.hub_form.saving || s.canvas_library.creating;
     let (title, description, create) = if let Some(resource) = s.canvas_library.naming {
-        (resource.title(), "", "Save")
+        let title = match (s.canvas_library.renaming.is_some(), resource) {
+            _ if s.canvas_library.organizing => "Rename and organize",
+            (true, crate::canvas_library::Resource::Canvas) => "Rename canvas",
+            (true, crate::canvas_library::Resource::Folder) => "Rename folder",
+            _ => resource.title(),
+        };
+        (title, "", "Save")
     } else if hub {
         ("New hub", "Create a hub for coordinated work across repositories.", "Create hub")
     } else {
@@ -1054,7 +1062,7 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
                     ),
             ),
     );
-    if canvas {
+    if canvas && (s.canvas_library.renaming.is_none() || s.canvas_library.organizing) {
         card = card.child(crate::canvas_library::fields(s, k));
     }
     if hub {
@@ -1105,7 +1113,7 @@ pub(super) fn space_creator_overlay(s: &ShellState, k: &Kit) -> El {
                     .on_press(|s: &mut ShellState| submit_space_creator(s)),
             );
     if canvas {
-        card = card.pb(74.0).child(buttons.pin(Some(16.0), None, Some(16.0), Some(-84.0)));
+        card = card.child(buttons.mt(14.0));
     } else {
         card = card.child(buttons);
     }

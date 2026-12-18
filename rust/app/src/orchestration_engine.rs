@@ -2875,9 +2875,8 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
     // sourceProposedPlan: validate exactly like upstream — the plan must
     // exist on the source thread, and the source thread must share the
-    // target project. Proposed plans persist as turn.proposed.completed
-    // activities keyed by payload planId (upstream keeps them in the
-    // in-memory projection; activities are the native durable analog).
+    // target project. Claude and Codex use the plan projection. Older ACP
+    // threads may only have a turn.proposed.completed activity.
     let source_proposed_plan = command.get("sourceProposedPlan").cloned();
     if let Some(spp) = source_proposed_plan.as_ref().and_then(Value::as_object) {
         let src_thread = spp.get("threadId").and_then(Value::as_str).unwrap_or("");
@@ -2897,7 +2896,11 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         }
         let plan_exists: bool = conn_v
             .query_row(
-                "SELECT COUNT(*) FROM projection_thread_activities                  WHERE thread_id = ?1 AND kind = 'turn.proposed.completed'                  AND json_extract(payload_json, '$.planId') = ?2",
+                "SELECT EXISTS(SELECT 1 FROM projection_thread_proposed_plans \
+                     WHERE thread_id = ?1 AND plan_id = ?2) OR EXISTS( \
+                     SELECT 1 FROM projection_thread_activities \
+                     WHERE thread_id = ?1 AND kind = 'turn.proposed.completed' \
+                     AND json_extract(payload_json, '$.planId') = ?2)",
                 params![src_thread, plan_id],
                 |r| r.get::<_, i64>(0),
             )

@@ -5,20 +5,31 @@ use rune::Phase;
 pub(super) struct Drawing {
     start: [f64; 2],
     end: [f64; 2],
+    mods: rune::Mods,
 }
 
 impl Drawing {
     fn bounds(&self) -> [f64; 4] {
         let [x, y] = self.start;
-        let [u, v] = self.end;
-        [x.min(u), y.min(v), (x - u).abs(), (y - v).abs()]
+        let mut dx = self.end[0] - x;
+        let mut dy = self.end[1] - y;
+        if self.mods.shift {
+            let side = dx.abs().max(dy.abs());
+            dx = side.copysign(dx);
+            dy = side.copysign(dy);
+        }
+        if self.mods.alt {
+            [x - dx.abs(), y - dy.abs(), 2.0 * dx.abs(), 2.0 * dy.abs()]
+        } else {
+            [x + dx.min(0.0), y + dy.min(0.0), dx.abs(), dy.abs()]
+        }
     }
 
     fn world_rect(self, camera: &DesignViewport) -> [f64; 4] {
         let [x, y, w, h] = self.bounds();
         let zoom = camera.zoom;
         // A click places a 100-unit square centered on the pointer at any zoom.
-        if w < 4.0 && h < 4.0 {
+        if (self.end[0] - self.start[0]).abs() < 4.0 && (self.end[1] - self.start[1]).abs() < 4.0 {
             [
                 (self.start[0] - camera.x) / zoom - 50.0,
                 (self.start[1] - camera.y) / zoom - 50.0,
@@ -54,7 +65,7 @@ impl CanvasEditorState {
         self.tool = tool.into();
     }
 
-    pub(super) fn stage_drag(&mut self, drag: &rune::Drag) {
+    pub(super) fn stage_drag(&mut self, drag: &rune::Drag, mods: rune::Mods) {
         if drag.cancelled() {
             self.drawing = None;
             if let Some((x, y)) = self.drag_pan_origin.take() {
@@ -65,8 +76,8 @@ impl CanvasEditorState {
             }
             return;
         }
-        if !matches!(self.tool.as_str(), "frame" | "rectangle" | "text") {
-            if self.tool == "hand" {
+        if self.space_held || !matches!(self.tool.as_str(), "frame" | "rectangle" | "text") {
+            if self.space_held || self.tool == "hand" {
                 apply_stage_pan(self, drag.phase, drag.dx, drag.dy);
             }
             return;
@@ -75,6 +86,9 @@ impl CanvasEditorState {
             return;
         }
         let point = [drag.x as f64, drag.y as f64];
+        if let Some(drawing) = &mut self.drawing {
+            drawing.mods = mods;
+        }
         self.draw_at(drag.phase, point);
     }
 
@@ -84,6 +98,7 @@ impl CanvasEditorState {
                 self.drawing = Some(Drawing {
                     start: point,
                     end: point,
+                    mods: Default::default(),
                 });
             }
             Phase::Move => {
@@ -255,6 +270,17 @@ impl CanvasEditorState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reverse_draw_supports_square_and_center() {
+        let mut drawing = Drawing { start: [50.,60.], end: [30.,70.], mods: Default::default() };
+        drawing.mods.shift = true;
+        assert_eq!(drawing.bounds(), [30.,60.,20.,20.]);
+        drawing.mods.alt = true;
+        assert_eq!(drawing.bounds(), [30.,40.,40.,40.]);
+        drawing.mods.shift = false;
+        assert_eq!(drawing.bounds(), [30.,50.,40.,20.]);
+    }
+
     use super::*;
 
     #[test]

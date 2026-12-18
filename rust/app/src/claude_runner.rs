@@ -8029,7 +8029,7 @@ fn run_turn(
     let turn_id = explicit_turn_id.unwrap_or_else(uuid_v4);
     let assistant_msg_id = uuid_v4();
     let now = iso_now_ms();
-    crate::acp_runner::adopt_or_insert_turn(
+    let mut plan_source = crate::acp_runner::adopt_or_insert_turn(
         &conn,
         thread_id,
         &turn_id,
@@ -8303,6 +8303,11 @@ fn run_turn(
                 return Err(err("claude exited before turn result"));
             };
             let base_type = v.get("type").and_then(Value::as_str).unwrap_or("unknown");
+            if matches!(base_type, "stream_event" | "assistant" | "control_request")
+                || (base_type == "result" && v["is_error"] != true)
+            {
+                plan_source.started(&conn, thread_id);
+            }
             let durable_session = base_type != "system"
                 || !matches!(
                     v.get("subtype").and_then(Value::as_str),

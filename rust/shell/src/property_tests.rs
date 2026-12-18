@@ -5956,6 +5956,34 @@ fn ordered_effort_ladder_rejects_unordered_and_nonreasoning_selects() {
 }
 
 #[test]
+fn effort_shortcut_wraps_and_traits_shortcut_hides_the_model_list() {
+    let mut s = effort_bars_test_state();
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.surface = "chat".into();
+    for expected in ["medium", "high", "low"] {
+        assert!(crate::picker::cycle_effort(&mut s));
+        assert_eq!(crate::model_options::current_effort(&s).as_deref(), Some(expected));
+    }
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.);
+    rt.update(|s, tx| {
+        tx.instant();
+        assert!(crate::dispatch_keybinding_command(s, "traitsPicker.toggle", tx));
+    });
+    rt.frame(0.016);
+    assert!(rt.state.picker_open && rt.state.picker_traits_only);
+    assert!(rt.presented("model-chip").is_some());
+    assert!(rt.presented("picker-panel").is_some());
+    assert!(rt.presented("picker-trait-footer").is_some());
+    assert!(rt.presented("picker-search-input").is_none());
+    rt.update(|s, tx| {
+        assert!(crate::dispatch_keybinding_command(s, "traitsPicker.toggle", tx));
+    });
+    assert!(!rt.state.picker_open);
+}
+
+#[test]
 fn ordered_effort_ladder_commits_only_ordered_values() {
     let mut s = effort_bars_test_state();
     assert!(crate::picker::commit_ordered_effort_ladder_index(&mut s, 2));

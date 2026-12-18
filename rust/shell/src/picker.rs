@@ -158,11 +158,13 @@ pub(crate) fn freeze_model_chip_label(s: &mut ShellState) {
 
 pub(crate) fn close_picker(s: &mut ShellState) {
     s.picker_open = false;
+    s.picker_traits_only = false;
     s.picker_trait_menu.clear();
     s.model_chip_frozen_label = None;
 }
 
 pub fn prepare_open(s: &mut ShellState) {
+    s.picker_traits_only = false;
     freeze_model_chip_label(s);
     s.picker_tabs_scroll_x.snap(0.0);
     s.picker_trait_menu.clear();
@@ -1107,7 +1109,7 @@ fn trait_rows(s: &ShellState, t: &Synara) -> El {
     rows
 }
 
-fn has_trait_footer(s: &ShellState) -> bool {
+pub(crate) fn has_trait_footer(s: &ShellState) -> bool {
     if s.hub_form.open {
         return false;
     }
@@ -1146,7 +1148,11 @@ pub(crate) fn ultrathink_prompt_controlled(s: &ShellState) -> bool {
         && crate::model_traits::effort_levels_for_model(&provider, &slug, descriptor)
             .iter()
             .any(|level| level.control == crate::model_metadata::StaticEffortControl::PromptPrefix)
-        && contains_ultrathink_word(&s.prompt.text)
+        && contains_ultrathink_word(if crate::design_canvas::chrome::chat_active(s) {
+            &s.canvas.prompt.text
+        } else {
+            &s.prompt.text
+        })
 }
 
 fn apply_ultrathink_prompt_prefix(text: &str) -> String {
@@ -1175,7 +1181,12 @@ fn commit_effort_value(s: &mut ShellState, value: &str) -> bool {
     if provider == "claudeAgent"
         && level.control == crate::model_metadata::StaticEffortControl::PromptPrefix
     {
-        s.prompt = rune::TextEdit::new(apply_ultrathink_prompt_prefix(&s.prompt.text));
+        let prompt = if crate::design_canvas::chrome::chat_active(s) {
+            &mut s.canvas.prompt
+        } else {
+            &mut s.prompt
+        };
+        *prompt = rune::TextEdit::new(apply_ultrathink_prompt_prefix(&prompt.text));
         return true;
     }
     crate::commit_model_options_patch(
@@ -1218,6 +1229,19 @@ fn commit_effort_ladder_index(s: &mut ShellState, index: usize) -> bool {
     };
     let value = level.value.clone();
     commit_effort_value(s, &value)
+}
+
+pub(crate) fn cycle_effort(s: &mut ShellState) -> bool {
+    if ultrathink_prompt_controlled(s) {
+        return false;
+    }
+    let mut levels = current_effort_levels(s);
+    levels.retain(|level| level.control != crate::model_metadata::StaticEffortControl::PromptPrefix);
+    if levels.len() < 2 {
+        return false;
+    }
+    let next = (effort_ladder_index(s, &levels) + 1) % levels.len();
+    commit_effort_value(s, &levels[next].value)
 }
 
 fn step_effort_ladder(s: &mut ShellState, direction: isize) {
@@ -1739,6 +1763,10 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
 }
 
 pub fn picker_panel(s: &ShellState, t: &Synara, k: &Kit) -> El {
+    if s.picker_traits_only {
+        let body = col().key("picker-panel").w(PICKER_W).child(composer_trait_footer(s, t));
+        return crate::motion::popover_motion(rune_kit::popover::raised(k, body, 12.0));
+    }
     let search_placeholder = if s.picker_tab == "starred" {
         "Search starred…"
     } else {

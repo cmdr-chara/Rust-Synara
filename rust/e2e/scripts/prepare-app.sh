@@ -56,6 +56,20 @@ cat > "$APP/Contents/MacOS/synara-shell" <<WRAP
 #!/bin/bash
 # e2e test launcher: isolated home and port, managed backend
 export SYNARA_HOME="$RUNTIME/home"
+unset SYNARA_DESIGN_CANVAS
+# The desktop driver launches bundles through LaunchServices, so test
+# process environment overrides do not reach the managed backend.
+request="$RUNTIME/library-launch"
+if [[ -f "\$request" ]]; then
+  read -r worker directory < "\$request"
+  rm -f "\$request"
+  if [[ "\$worker" =~ ^[0-9]+$ && "\$directory" =~ ^library-[a-zA-Z0-9]+$ ]] && kill -0 "\$worker" 2>/dev/null; then
+    export SYNARA_HOME="$RUNTIME/home/\$directory"
+    export HOME="\$SYNARA_HOME"
+    export SYNARA_DESIGN_CANVAS=1
+    export SYNARA_CODEX_CLI="$E2E_DIR/scripts/local-codex.py"
+  fi
+fi
 export PORT=$E2E_PORT
 unset SYNARA_HTTP SYNARA_WS
 export SYNARA_NATIVE=1

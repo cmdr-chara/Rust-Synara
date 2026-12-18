@@ -124,11 +124,15 @@ mod rail_icons;
 mod logo;
 mod composer;
 mod cache_review;
+mod interactions;
+mod plans;
 mod context_window;
 mod model_metadata;
 mod model_options;
 mod model_traits;
 mod design_canvas;
+#[path = "../../app/src/design_canvas_code.rs"]
+mod design_canvas_code;
 mod canvas_library;
 mod motion;
 mod mods_ui;
@@ -649,6 +653,9 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32, dock_width: f32, comp
                 .child(text("Open local canvas").font(type_::body()).color(k.c.text_muted))
                 .on_press(|s: &mut ShellState| {
                     s.canvas.unlocked_local = true;
+                    if s.canvas.active_work_id == "work-local" {
+                        s.canvas.status_msg = "Preview".into();
+                    }
                     crate::commands::send(crate::commands::ShellCommand::CanvasList(canvas_library::Section::Recent));
                 }),
         );
@@ -874,11 +881,12 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
         return el().key("toasts-empty").h(0.0);
     }
     let mut stack = col().key("toast-stack").gap(8.0).items_center();
-    for t in s.toasts.iter().take(3) {
+    for t in s.toasts.iter().rev().take(3).rev() {
         let id = t.id;
         let provider_actions = t.provider_actions;
         let action_label = t.action_label.clone();
         let action_thread_id = t.action_thread_id.clone();
+        let canvas_id = t.action_canvas_id.clone();
         let action_path = t.action_path.clone();
         let archive_cleanup_sequence = t.archive_cleanup_sequence;
         let mut text_col = col().key(format!("toast-text-{id}"))
@@ -930,7 +938,7 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                     ),
             );
         }
-        if !action_label.is_empty() && (!action_thread_id.is_empty() || !action_path.is_empty()) {
+        if !action_label.is_empty() && (!action_thread_id.is_empty() || !action_path.is_empty() || canvas_id.is_some()) {
             let action_tid = action_thread_id.clone();
             let action_target_path = t.action_path.clone();
             text_col = text_col.child(
@@ -947,7 +955,11 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                             .radius(6.0)
                             .child(text(action_label).font(type_::body()).color(k.c.text_base))
                             .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
-                                if !action_tid.is_empty() {
+                                if let Some(target) = &canvas_id {
+                                    if !s.canvas_library.updating {
+                                        s.canvas_library.update(serde_json::json!({"id":target,"archived":false}));
+                                    }
+                                } else if !action_tid.is_empty() {
                                     if crate::commands::archive_undo_pending(&action_tid) {
                                         return;
                                     }
@@ -1535,6 +1547,9 @@ fn runtime_menu_overlay(s: &ShellState, k: &Kit) -> El {
         panel = panel.child(
             row().key(format!("runtime-{mode}"))
                 .role("button")
+                .label(label)
+                .focusable(true)
+                .press_on_return()
                 .w_full()
                 .px(8.0)
                 .py(5.0)
@@ -1706,8 +1721,10 @@ fn render_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     }
     // Only build overlays that are actually open instead of allocating 19 empty overlay trees per frame.
     let mut overlays: Vec<El> = Vec::new();
-    if s.surface == "design" && !s.canvas_library.visible {
+    if design_canvas::chrome::editor_visible(s) {
         overlays.extend(design_canvas::chrome::menu(s, &k, win_w, win_h));
+    } else if s.surface == "design" {
+        overlays.extend(canvas_library::menu(s, &k, win_w, win_h));
     }
     if win_w < COMPACT_WIDTH && s.compact_rail_open {
         overlays.push(
@@ -1861,6 +1878,17 @@ fn render_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
 
 fn effort_bars_ladder_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = false;
+    if s.effort_preview_until > 0.0 {
+        if clock >= s.effort_preview_until {
+            s.effort_preview_until = 0.0;
+            if s.effort_bars_preview_index.is_none() {
+                s.effort_bars_ladder_open = false;
+                changed = true;
+            }
+        } else {
+            tx.wake_after(std::time::Duration::from_secs_f64(s.effort_preview_until - clock));
+        }
+    }
     if s.effort_bars_hover_due_clock > 0.0 {
         let due = s.effort_bars_hover_due_clock;
         if due <= clock {
@@ -2224,7 +2252,11 @@ fn keybinding_context(s: &ShellState, name: &str) -> bool {
         "terminalFocus" => s.terminal_input.focused || s.workspace_terminal_input.focused,
         "terminalOpen" => s.terminal_active || terminal_workspace_open(s),
         "terminalWorkspaceOpen" => terminal_workspace_open(s),
-        "composerFocus" => s.prompt.focused,
+        "composerFocus" => !s.picker_open && if design_canvas::chrome::chat_active(s) {
+            s.canvas.prompt.focused
+        } else {
+            s.prompt.focused
+        },
         _ => false,
     }
 }
@@ -2470,6 +2502,36 @@ fn dispatch_keybinding_command(s: &mut ShellState, command: &str, tx: &mut rune:
             s.picker_open = true;
             crate::picker::prepare_open(s);
             crate::picker::reveal_active_tab(s, tx);
+            true
+        }
+        "model.effort.next" => {
+            if !keybinding_context(s, "composerFocus") || s.interactions.visible(s)
+                || !picker::cycle_effort(s)
+            {
+                return false;
+            }
+            if composer::composer_effort_bars_summary(s).is_some() {
+                s.effort_bars_preview_index = None;
+                s.effort_bars_ladder_open = true;
+                s.effort_preview_until = tx.clock() + 1.5;
+                tx.wake_after(std::time::Duration::from_millis(1500));
+            }
+            true
+        }
+        "traitsPicker.toggle" => {
+            if (s.surface != "chat" && !design_canvas::chrome::active(s))
+                || s.interactions.visible(s) || !picker::has_trait_footer(s)
+            {
+                return false;
+            }
+            if s.picker_open && s.picker_traits_only {
+                picker::close_picker(s);
+            } else {
+                picker::prepare_open(s);
+                s.picker_open = true;
+                s.picker_traits_only = true;
+            }
+            tx.focus("prompt", false);
             true
         }
         "model.next" => cycle_model(s, 1),
@@ -2930,13 +2992,37 @@ fn main() {
             }
             return false;
         }
-        if design_canvas::chrome::active(s) && ev.key == rune::Key::Escape && s.canvas.menu.take().is_some() {
+        if ev.key == rune::Key::Escape && s.canvas_library.dismiss_actions() {
             return true;
         }
-        if s.surface == "design" && !s.canvas_library.visible
+        if s.surface == "design" && s.canvas_library.visible
+            && !s.picker_open && !s.feedback_open && !s.sidebar_palette_open
+            && tx.focused() != Some("dc-search") && (ev.mods.logo || ev.mods.ctrl)
+            && matches!(ev.key, rune::Key::Down | rune::Key::Up)
+        {
+            if ev.key == rune::Key::Down {
+                tx.scroll_to_bottom_instant("dc-library");
+            } else {
+                tx.scroll_to("dc-library", 0., 0.);
+            }
+            return true;
+        }
+        if s.interactions.visible(s) && tx.focused().is_some_and(|id| id.starts_with("question-input-")) {
+            return false;
+        }
+        if design_canvas::chrome::editor_visible(s) && ev.key == rune::Key::Escape && s.canvas.menu.take().is_some() {
+            return true;
+        }
+        if design_canvas::chrome::active(s) && ev.is_command('d') && ev.mods.shift
+            && !matches!(tx.focused(), Some("prompt" | "dc-edit")) && !s.picker_open && !s.feedback_open && !s.sidebar_palette_open {
+            s.canvas.menu = None;
+            s.canvas_library.show(canvas_library::Section::Recent);
+            return true;
+        }
+        if design_canvas::chrome::editor_visible(s)
             && (s.canvas.unlocked_local || s.billing_access == "granted")
             && !s.picker_open && !s.feedback_open && !s.sidebar_palette_open
-            && !matches!(tx.focused(), Some("prompt" | "dc-edit")) && s.canvas.handle_key(ev)
+            && !matches!(tx.focused(), Some("prompt" | "dc-edit")) && s.canvas.handle_key(ev, tx)
         {
             return true;
         }
@@ -3114,6 +3200,16 @@ fn main() {
         if dispatch_dynamic_keybinding(s, ev, tx) {
             return true;
         }
+        if use_fallback_keybindings && !terminal_chord_blocked {
+            if primary_chord('e', true, false) {
+                return dispatch_keybinding_command(s, "traitsPicker.toggle", tx);
+            }
+            if ev.key == rune::Key::Tab && ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt
+                && keybinding_context(s, "composerFocus")
+            {
+                return dispatch_keybinding_command(s, "model.effort.next", tx);
+            }
+        }
         if use_fallback_keybindings && primary_chord('j', false, false) {
             toggle_terminal_workspace(s);
             if terminal_workspace_terminal_tab_active(s) {
@@ -3247,7 +3343,7 @@ fn main() {
                 return true;
             }
         }
-        if s.picker_open {
+        if s.picker_open && !s.picker_traits_only {
             if ev.key == rune::Key::Tab {
                 let tabs = picker::provider_tabs(s);
                 if !tabs.is_empty() {

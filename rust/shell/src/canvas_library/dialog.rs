@@ -109,9 +109,9 @@ pub fn fields(s: &ShellState, k: &Kit) -> El {
         )
 }
 
-pub fn popup(s: &ShellState, k: &Kit) -> Option<El> {
+pub(super) fn destinations<'a>(s: &'a ShellState, project: bool, exclude: Option<&str>) -> Vec<(Option<&'a str>, &'a str, usize)> {
     let library = &s.canvas_library;
-    let field = library.draft.menu?;
+    let field = if project { Field::Project } else { Field::Folder };
     let mut options = vec![(None, field.default_name(), 0)];
     match field {
         Field::Folder => {
@@ -127,7 +127,7 @@ pub fn popup(s: &ShellState, k: &Kit) -> Option<El> {
                         .folders
                         .iter()
                         .rev()
-                        .filter(|f| f.parent.as_ref() == id)
+                        .filter(|f| f.parent.as_ref() == id && Some(f.id.as_str()) != exclude)
                         .map(|f| (Some(f), depth + 1)),
                 );
             }
@@ -139,6 +139,13 @@ pub fn popup(s: &ShellState, k: &Kit) -> Option<El> {
                 .map(|p| (Some(p.id.as_str()), p.name.as_str(), 0)),
         ),
     }
+    options
+}
+
+pub fn popup(s: &ShellState, k: &Kit) -> Option<El> {
+    let library = &s.canvas_library;
+    let field = library.draft.menu?;
+    let options = destinations(s, field == Field::Project, None);
     let mut list = col()
         .key("dc-picker-options")
         .pin(

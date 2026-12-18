@@ -813,7 +813,7 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                     col().key(format!("msg-{i}"))
                         .w_full()
                         .gap(2.0)
-                        .child(crate::visuals::render_assistant_content(&m.body, &s.visuals, &format!("msg-{i}"), s, k))
+                        .child(crate::visuals::render_assistant_content(&s.plans.assistant_body(s, &m.body), &s.visuals, &format!("msg-{i}"), s, k))
                         .child(actions),
                 );
             }
@@ -825,7 +825,8 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
         let block = col().key("trailing-tools-block").w_full();
         list = list.child(emit_tool_batch(block, s, k, &batch));
     }
-    if s.working {
+    list = list.children(s.plans.card(s, k));
+    if s.working && !s.interactions.visible(s) {
         // upstream: plain shimmering text, text-ui-lg font-medium muted — no icon prefix
         list = list.child(
             row().key("working-row")
@@ -850,7 +851,8 @@ pub(super) fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
     // heights reliably in the real window, so the composer gets pushed out.
     // window minus the 36pt tab strip, the composer wrap (112) and slack.
     col().key("transcript")
-        .h((win_h - 160.0 - crate::cache_review::estimated_panel_height(s)).max(120.0))
+        .h((win_h - 160.0 - crate::cache_review::estimated_panel_height(s)
+            - crate::interactions::extra_height(s)).max(120.0))
         .w_full()
         .px(20.0 * crate::type_scale::ui_density_scale(s.appearance_density))
         .items_center()

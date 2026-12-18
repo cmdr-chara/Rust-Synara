@@ -25,7 +25,7 @@ pub const DESIGN_CANVAS_MAX_ASSETS: usize = 192;
 pub const DESIGN_CANVAS_MAX_ASSET_BYTES: usize = 2_097_152;
 pub const DESIGN_CANVAS_MAX_WORK_BYTES: usize = 8 * 1024 * 1024;
 pub const DESIGN_CANVAS_MAX_LAYERS: usize = 3000;
-pub const DESIGN_CANVAS_MAX_DEPTH: usize = 64;
+pub use crate::design_canvas_code::DESIGN_CANVAS_MAX_DEPTH;
 pub const DESIGN_CANVAS_MAX_SVG_LAYERS: usize = 1000;
 pub const DESIGN_FRAME_MIN_SIZE: i64 = 16;
 pub const DESIGN_FRAME_MAX_WIDTH: i64 = 4096;
@@ -470,6 +470,8 @@ pub struct DesignPage {
     pub comment_threads: Vec<DesignCommentThread>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 /// Work metadata as stored in the library file (version 3).
@@ -602,7 +604,7 @@ pub fn validate_frame(frame: &DesignFrame) -> Result<(), WsErr> {
         return Err(err(format!("invalid frame id {:?}", frame.id)));
     }
     let title = frame.title.trim();
-    if title.is_empty() || title.len() > TITLE_MAX_LEN {
+    if title.is_empty() || title.encode_utf16().count() > TITLE_MAX_LEN {
         return Err(err("frame title out of bounds"));
     }
     if !valid_coordinate(frame.x) || !valid_coordinate(frame.y) {
@@ -1207,6 +1209,7 @@ pub fn empty_work(id: &str, title: &str) -> DesignWork {
             frames: Vec::new(),
             comment_threads: Vec::new(),
             icon: None,
+            color: None,
             export_settings: None,
         }],
         assets: Vec::new(),

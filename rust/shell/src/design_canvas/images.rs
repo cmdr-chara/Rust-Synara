@@ -11,8 +11,8 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(super) struct LayerImage {
-    asset: String,
-    hash: String,
+    pub(super) asset: String,
+    pub(super) hash: String,
     pub(super) pixels: Pixels,
     filtered: std::sync::Arc<std::sync::Mutex<Option<Filtered>>>,
 }

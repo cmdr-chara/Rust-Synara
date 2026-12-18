@@ -321,6 +321,8 @@ pub struct ShellState {
     pub tools: Vec<ToolRow>,
     pub fast_mode_notice: Option<FastModeNotice>,
     pub fast_mode_notice_thread_id: String,
+    pub(crate) interactions: crate::interactions::Interactions,
+    pub(crate) plans: crate::plans::Plans,
     pub context_window_runtime: Option<crate::context_window::ContextWindowRuntime>,
     pub context_window_runtime_thread_id: String,
     pub cumulative_cost_usd: Option<f64>,
@@ -376,6 +378,7 @@ pub hover_user_msg: Option<String>,
     /// draft. Unlike sticky state, this keeps thread-local Claude context.
     pub landing_model_options: std::collections::BTreeMap<String, serde_json::Value>,
     pub picker_open: bool,
+    pub picker_traits_only: bool,
     pub model_chip_frozen_label: Option<FrozenModelChipLabel>,
     pub picker_search: TextEdit,
     pub models: Vec<ModelOption>,
@@ -413,6 +416,7 @@ pub hover_user_msg: Option<String>,
     pub effort_bars_preview_index: Option<usize>,
     /// Hover deadline for the compact effort ladder tooltip, in shell clock seconds.
     pub effort_bars_hover_due_clock: f64,
+    pub effort_preview_until: f64,
     /// Whether the compact effort ladder tooltip is open.
     pub effort_bars_ladder_open: bool,
     /// Hover deadline for the fast-badge detail tooltip, in shell clock seconds.
@@ -544,6 +548,7 @@ pub struct ToastRow {
     /// `action_path` is a file target opened in an available editor.
     pub action_label: String,
     pub action_thread_id: String,
+    pub action_canvas_id: Option<String>,
     pub action_path: String,
     pub archive_cleanup_sequence: Option<i64>,
 }
@@ -1233,6 +1238,8 @@ impl Default for ShellState {
         tools: Vec::new(),
             fast_mode_notice: None,
             fast_mode_notice_thread_id: String::new(),
+            interactions: Default::default(),
+            plans: Default::default(),
             context_window_runtime: None,
             context_window_runtime_thread_id: String::new(),
             cumulative_cost_usd: None,
@@ -1276,6 +1283,7 @@ impl Default for ShellState {
             prompt: TextEdit::new(""),
             composer_menu_highlighted_id: None,
             model_name: "Sol 6.2".into(),
+            picker_traits_only: false,
             picker_open: std::env::var("SYNARA_PICKER_OPEN").is_ok(),
             model_chip_frozen_label: None,
             picker_search: TextEdit::new(""),
@@ -1303,6 +1311,7 @@ impl Default for ShellState {
             effort_wheel_last_at: None,
             effort_bars_preview_index: None,
             effort_bars_hover_due_clock: 0.0,
+            effort_preview_until: 0.0,
             effort_bars_ladder_open: false,
             fast_badge_hover_due_clock: 0.0,
             fast_badge_tooltip_open: false,
@@ -1459,6 +1468,8 @@ pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
         .unwrap_or("")
         .to_string();
     if let Some(thread) = detail.get("thread") {
+        s.interactions.sync(thread);
+        s.plans.sync(thread);
         crate::commands::forget_observed_claude_compaction(
             &s.fast_mode_notice_thread_id,
             thread,

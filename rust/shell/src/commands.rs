@@ -71,6 +71,8 @@ pub enum ShellCommand {
     StopTurn,
     ResumeTurn,
     CompactThread(String),
+    RespondInteraction(Value),
+    ImplementPlan(crate::plans::Plan),
     RespondClaudeCacheReview {
         thread_id: String,
         review_id: String,
@@ -124,6 +126,8 @@ pub enum ShellCommand {
     SubmitFeedback(Value),
 
     CanvasList(crate::canvas_library::Section),
+    CanvasLibraryUpdate(Value),
+    CanvasDuplicate(String),
     CanvasOpen(String),
     CanvasOpenChat { work: String, thread: String },
     CanvasPaste(String),
@@ -135,14 +139,15 @@ pub enum ShellCommand {
         folder: Option<String>,
         project: Option<String>,
     },
-    CanvasAddPage(Value),
+    CanvasChangePages(Value),
+    CanvasComment(Value),
     CanvasPutFrame(Value),
     CanvasEditLayers(Value),
     CanvasRestore(Value),
     CanvasPlaceImage(crate::design_canvas::images::Placement),
     CanvasLoadImage { work: String, asset: String, hash: Option<String>, pixels: rune_image::Pixels },
     CanvasSaveLayout(serde_json::Value),
-    CanvasExportPng(crate::design_canvas::CanvasPage),
+    CanvasExportTarget(crate::design_canvas::export::Job),
     PasteClipboardImage,
     BrowserNavigate(String),
     BrowserOpenNative(String),
@@ -1553,10 +1558,30 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 continue;
             }
             let Some(client) = shared_client() else {
-                if let ShellCommand::CanvasSend(request) = cmd {
+                if let ShellCommand::CanvasExportTarget(job) = cmd {
+                    export_targets(handle.clone(), job);
+                } else if let ShellCommand::CanvasSend(request) = cmd {
                     request.failed(&handle, "Server disconnected.".into());
+                } else if let ShellCommand::RespondInteraction(command) = cmd {
+                    handle.update(move |s, _| {
+                        s.interactions.failed(&command);
+                        push_error_toast(s, "Could not send the response", "Server disconnected.");
+                    });
+                } else if let ShellCommand::ImplementPlan(plan) = cmd {
+                    handle.update(move |s, _| {
+                        if s.plans.sending.as_ref() == Some(&plan) {
+                            s.plans.sending = None;
+                        }
+                        push_error_toast(s, "Could not start implementation", "Server disconnected.");
+                    });
+                } else if matches!(cmd, ShellCommand::CanvasLibraryUpdate(_) | ShellCommand::CanvasDuplicate(_)) {
+                    canvas_error(&handle, "canvas.update", "Server disconnected.".into());
                 } else if matches!(cmd, ShellCommand::CanvasCreate { .. }) {
                     canvas_error(&handle, "canvas.create", "Server disconnected.".into());
+                } else if matches!(cmd, ShellCommand::CanvasChangePages(_)) {
+                    canvas_error(&handle, "canvas.changePages", "Server disconnected.".into());
+                } else if matches!(cmd, ShellCommand::CanvasComment(_)) {
+                    canvas_error(&handle, "canvas.changeComments", "Server disconnected.".into());
                 } else if matches!(cmd, ShellCommand::CanvasRestore(_)) {
                     canvas_error(&handle, "canvas.restoreFrames", "Server disconnected.".into());
                 } else if matches!(cmd, ShellCommand::CanvasSaveLayout(_)) {
@@ -1595,6 +1620,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
                 ShellCommand::ResumeTurn => resume_turn(&client, &handle),
                 ShellCommand::CompactThread(tid) => compact_thread(&client, &handle, tid),
+                ShellCommand::RespondInteraction(command) => respond_interaction(&client, &handle, command),
+                ShellCommand::ImplementPlan(plan) => implement_plan(&client, &handle, plan),
                 ShellCommand::RespondClaudeCacheReview {
                     thread_id,
                     review_id,
@@ -1816,6 +1843,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::OpenKeybindingsFile(target) => open_keybindings_file(&client, &handle, target),
                 ShellCommand::SubmitFeedback(submission) => submit_feedback(&handle, submission),
                 ShellCommand::CanvasList(section) => canvas_list(&client, &handle, section),
+                ShellCommand::CanvasLibraryUpdate(payload) => canvas_write(&client, &handle, "canvas.update", payload),
+                ShellCommand::CanvasDuplicate(id) => canvas_write(&client, &handle, "canvas.duplicate", json!({"id":id})),
                 ShellCommand::CanvasPaste(work) => {
                     let image = crate::composer::paste_clipboard_image();
                     handle.update(move |s, _| {
@@ -1851,7 +1880,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     };
                     canvas_write(&client, &handle, method, payload);
                 }
-                ShellCommand::CanvasAddPage(payload) => canvas_write(&client, &handle, "canvas.changePages", payload),
+                ShellCommand::CanvasChangePages(payload) => canvas_write(&client, &handle, "canvas.changePages", payload),
+                ShellCommand::CanvasComment(payload) => canvas_write(&client, &handle, "canvas.changeComments", payload),
                 ShellCommand::CanvasPutFrame(payload) => canvas_write(&client, &handle, "canvas.putFrame", payload),
                 ShellCommand::CanvasEditLayers(payload) => canvas_write(&client, &handle, "canvas.editLayers", payload),
                 ShellCommand::CanvasRestore(payload) => canvas_write(&client, &handle, "canvas.restoreFrames", payload),
@@ -1869,7 +1899,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     }
                 }
                 ShellCommand::CanvasSaveLayout(payload) => canvas_write(&client, &handle, "canvas.layout", payload),
-                ShellCommand::CanvasExportPng(page) => canvas_export_png(&handle, page),
+                ShellCommand::CanvasExportTarget(job) => export_targets(handle.clone(), job),
                 ShellCommand::PasteClipboardImage => {
                     if let Some(name) = crate::composer::paste_clipboard_image() {
                         handle.update(move |s, _tx| {
@@ -2269,7 +2299,7 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
         let tid = tid.clone();
         move |s, _tx| {
             if let Some(work_id) = canvas {
-                if s.canvas.active_work_id != work_id || !crate::design_canvas::chrome::active(s) {
+                if s.canvas.active_work_id != work_id || !crate::design_canvas::chrome::chat_active(s) {
                     return;
                 }
                 s.canvas.chat_id = Some(tid.clone());
@@ -3894,6 +3924,57 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
                 },
             );
             publish_plugin_library_cache_len(s.plugin_library_cache.len());
+        }
+    });
+}
+
+fn implement_plan(client: &Client, handle: &AppHandle<ShellState>, plan: crate::plans::Plan) {
+    let selection = model_selection_for_thread(handle, Some(plan.thread.clone()));
+    let result = if !model_selection_provider_enabled(handle, &selection) {
+        Err("Provider is disabled in Synara settings.".to_owned())
+    } else {
+        let mut command = turn_command(handle, &plan.thread, &plan.prompt(), vec![], selection);
+        command["interactionMode"] = json!("default");
+        command["sourceProposedPlan"] = plan.source();
+        client.call_result("orchestration.dispatchCommand", command)
+            .and_then(|value| value.ok_or_else(|| "Missing confirmation.".into()))
+    };
+    let detail = client.call("orchestration.getThreadDetailSnapshot", json!({"threadId":plan.thread}));
+    handle.update(move |s, _| {
+        if s.plans.sending.as_ref() == Some(&plan) {
+            s.plans.sending = None;
+        }
+        if s.selected_thread.as_ref() == Some(&plan.thread) {
+            if let Some(detail) = detail {
+                crate::state::apply_thread_detail(s, &detail);
+            }
+            if result.is_ok() {
+                s.interaction_mode = "default".into();
+            }
+        }
+        if let Err(error) = result {
+            push_error_toast(s, "Could not start implementation", &error);
+        }
+    });
+}
+
+fn respond_interaction(client: &Client, handle: &AppHandle<ShellState>, mut command: Value) {
+    let Some(thread) = command["threadId"].as_str().map(str::to_owned) else {return};
+    command["commandId"] = json!(uuid());
+    command["createdAt"] = json!(now_iso());
+    let result = client.call_result("orchestration.dispatchCommand", command.clone());
+    // Acceptance and provider settlement are separate. Re-read the authoritative
+    // pending rows even on failure, including a response from another window.
+    let detail = client.call("orchestration.getThreadDetailSnapshot", json!({"threadId":thread}));
+    handle.update(move |s, _| {
+        if let Some(detail) = &detail {
+            if s.selected_thread.as_deref() == Some(&thread) {
+                crate::state::apply_thread_detail(s, detail);
+            }
+        }
+        if !matches!(result, Ok(Some(_))) || detail.is_none() {
+            s.interactions.failed(&command);
+            push_error_toast(s, "Could not confirm the response", "Check the conversation before trying again.");
         }
     });
 }
@@ -6578,8 +6659,19 @@ fn billing_redirect(client: &Arc<Client>, handle: &AppHandle<ShellState>, tag: &
 fn canvas_error(handle: &AppHandle<ShellState>, method: &'static str, error: String) {
     let creation = matches!(method, "canvas.create" | "canvas.createFolder");
     handle.update(move |s, _| {
+        if matches!(method, "canvas.update" | "canvas.duplicate") {
+            s.canvas_library.updating = false;
+            if s.canvas_library.renaming.is_some() {
+                s.canvas_library.creating = false;
+                s.space_creator_error = error;
+                return;
+            }
+        }
         if method == "canvas.restoreFrames" {
             s.canvas.restore_failed();
+        }
+        if method == "canvas.changeComments" {
+            s.canvas.comment_result(false);
         }
         if method == "canvas.layout" {
             s.canvas.drag_frame_origin = None;
@@ -6659,6 +6751,10 @@ fn canvas_get(client: &Client, handle: &AppHandle<ShellState>, id: String, open:
 pub(crate) fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, method: &'static str, payload: Value) {
     let work_id = payload["workId"].as_str().unwrap_or_default().to_owned();
     let target = payload["frameId"].as_str().map(str::to_owned);
+    let page_op = payload.pointer("/operations/0").cloned().unwrap_or_default();
+    let comment_page = payload["pageId"].as_str().map(str::to_owned);
+    let archived = payload["archived"].as_bool();
+    let resource_id = payload["id"].as_str().map(str::to_owned);
     let layout_ids: Vec<_> = payload["frames"].as_array().into_iter().flatten()
         .filter_map(|frame| frame["id"].as_str().map(str::to_owned)).collect();
     match client.call_result(method, payload) {
@@ -6674,6 +6770,46 @@ pub(crate) fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, meth
             canvas_get(client, handle, work_id, false, frame);
         }
         Ok(Some(v)) => handle.update(move |s, _| {
+            if matches!(method, "canvas.update" | "canvas.duplicate") {
+                s.canvas_library.updating = false;
+                let editor = crate::design_canvas::chrome::editor_visible(s)
+                    && resource_id.as_deref() == Some(&s.canvas.active_work_id);
+                if editor && method == "canvas.duplicate" {
+                    if let Some(id) = v["work"]["id"].as_str() {
+                        send(ShellCommand::CanvasOpen(id.into()));
+                    }
+                } else if editor && v["work"]["id"] == s.canvas.active_work_id {
+                    s.canvas.load_document(&v);
+                    if let Some(archived) = archived {
+                        s.canvas.read_only = archived;
+                        if !archived {
+                            canvas_chat::restore(s);
+                        }
+                    }
+                    s.canvas.status_msg = "Saved".into();
+                }
+                if s.canvas_library.renaming.is_some() && s.canvas_library.renaming == resource_id {
+                    s.canvas_library.creating = false;
+                    crate::close_space_creator(s);
+                }
+                if let Some(archive) = archived {
+                    let entry = v.get("folder").unwrap_or(&v["work"]);
+                    if let Some(target) = entry["id"].as_str() {
+                        s.toasts.retain(|t| t.action_canvas_id.as_deref() != Some(target));
+                        if archive {
+                            s.toasts.push(crate::state::ToastRow {
+                                id: s.toasts.iter().map(|t| t.id).max().unwrap_or(0) + 1,
+                                title: format!("Archived {}", entry["title"].as_str().unwrap_or_default()),
+                                action_label: "Undo".into(),
+                                action_canvas_id: Some(target.into()),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                send(ShellCommand::CanvasList(s.canvas_library.section));
+                return;
+            }
             if method == "canvas.createFolder" {
                 s.canvas_library.creating = false;
                 crate::close_space_creator(s);
@@ -6689,6 +6825,8 @@ pub(crate) fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, meth
                 s.canvas.restored(&v);
                 return;
             }
+            let old_index=s.canvas.active_page_idx;
+            let old_page=s.canvas.active_page().map(|p|p.id.clone());
             let edited: Vec<_> = layout_ids.iter().map(String::as_str).collect();
             if !s.canvas.load_edit(&v, &edited) {
                 s.canvas.drag_frame_origin = None;
@@ -6700,13 +6838,19 @@ pub(crate) fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, meth
                 s.canvas_library.visible = false;
                 s.canvas_library.search = Default::default();
             }
-            if method == "canvas.changePages" {
+            if method == "canvas.changePages" && page_op["type"]=="add" {
                 s.canvas.select_page(s.canvas.pages.len() - 1);
                 s.canvas.clear_selection();
+            } else if method=="canvas.changePages" && page_op["type"]=="delete"
+                && old_page.as_deref()==page_op["id"].as_str(){
+                s.canvas.select_page(old_index.min(s.canvas.pages.len()-1));
+            }
+            if method == "canvas.changeComments" && comment_page==old_page {
+                s.canvas.comment_result(true);
             }
             s.canvas.status_msg = "Saved".into();
         }),
-        Err(error) if method == "canvas.layout" => {
+        Err(error) if matches!(method, "canvas.layout" | "canvas.restoreFrames") => {
             canvas_error(handle, method, error);
             canvas_get(client, handle, work_id, false, None);
         }
@@ -6715,40 +6859,28 @@ pub(crate) fn canvas_write(client: &Client, handle: &AppHandle<ShellState>, meth
     }
 }
 
-fn canvas_export_png(
-    handle: &AppHandle<ShellState>,
-    page: crate::design_canvas::CanvasPage,
-) {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let slug: String = page
-        .title
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-        .collect();
-    let ts = chrono::Utc::now().timestamp();
-    let out_path = std::path::PathBuf::from(home)
-        .join("Desktop")
-        .join(format!("synara-design-{}-{}.png", slug.trim_matches('-'), ts));
-    match crate::design_canvas::export_page_png(&page, &out_path) {
-        Ok((w, h)) => {
-            let label = format!("Exported {w}×{h} → {}", out_path.display());
-            handle.update(move |s, _tx| {
-                s.canvas.status_msg = format!("Exported {w}×{h}");
-                s.toasts.push(crate::state::ToastRow {
-                    id: s.toasts.len() as u64 + 1,
-                    title: "Synara Design".into(),
-                    body: label,
-                    provider_actions: false,
-                    ..Default::default()
-                });
-            });
-        }
-        Err(err) => {
-            handle.update(move |s, _tx| {
-                s.canvas.status_msg = format!("Export failed: {err}");
-            });
-        }
-    }
+fn export_targets(handle: AppHandle<ShellState>, job: crate::design_canvas::export::Job) {
+    std::thread::spawn(move || {
+        let result = job.save();
+        handle.update(move |s, _| {
+            s.canvas.exporting = false;
+            match result {
+                Ok(message) => {
+                    s.canvas.status_msg = message.clone();
+                    s.toasts.push(crate::state::ToastRow {
+                        id: s.toasts.iter().map(|t|t.id).max().unwrap_or_default() + 1,
+                        title: "Synara Design".into(),
+                        body: message,
+                        ..Default::default()
+                    });
+                }
+                Err(error) => {
+                    s.canvas.status_msg = "Export failed".into();
+                    push_error_toast(s, "Export failed", &error);
+                }
+            }
+        });
+    });
 }
 
 pub fn extract_html_title_and_text(html: &str) -> (String, String) {

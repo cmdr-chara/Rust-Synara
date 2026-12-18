@@ -12,61 +12,7 @@ use crate::design_canvas::{DesignFrame, DesignLayer, DesignLayerTree, validate_d
 use crate::orchestration_engine::uuid_v4;
 use crate::todo::WsErr;
 
-/// Parse inline declarations exactly as written (no shorthand expansion),
-/// last one wins — port of upstream `declaredStyles`, quote- and
-/// paren-aware so `;` inside values does not split.
-pub fn declared_styles(style: &str) -> Vec<(String, String)> {
-    let mut result: Vec<(String, String)> = Vec::new();
-    let mut index_of: HashMap<String, usize> = HashMap::new();
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut start = 0usize;
-    let chars: Vec<char> = style.chars().collect();
-    let mut take =
-        |end: usize, result: &mut Vec<(String, String)>, index_of: &mut HashMap<String, usize>| {
-            let part: String = chars[start..end].iter().collect();
-            if let Some(colon) = part.find(':') {
-                let property = part[..colon].trim().to_string();
-                let value = part[colon + 1..].trim().to_string();
-                if !property.is_empty() && !value.is_empty() {
-                    let key = if property.starts_with("--") {
-                        property
-                    } else {
-                        property.to_lowercase()
-                    };
-                    if let Some(&i) = index_of.get(&key) {
-                        result[i] = (key, value);
-                    } else {
-                        index_of.insert(key.clone(), result.len());
-                        result.push((key, value));
-                    }
-                }
-            }
-            start = end + 1;
-        };
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        if let Some(q) = quote {
-            if c == '\\' {
-                i += 1;
-            } else if c == q {
-                quote = None;
-            }
-        } else if c == '"' || c == '\'' {
-            quote = Some(c);
-        } else if c == '(' {
-            depth += 1;
-        } else if c == ')' {
-            depth = depth.max(1) - 1;
-        } else if c == ';' && depth == 0 {
-            take(i, &mut result, &mut index_of);
-        }
-        i += 1;
-    }
-    take(chars.len(), &mut result, &mut index_of);
-    result
-}
+pub use crate::design_canvas_code::declared_styles;
 
 /// Serialize declarations back into an inline style string.
 pub fn serialize_styles(decls: &[(String, String)]) -> String {

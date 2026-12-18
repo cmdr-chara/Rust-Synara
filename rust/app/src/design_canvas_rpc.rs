@@ -425,6 +425,260 @@ fn library_preview(work: &design_canvas::DesignWork, remaining: &mut usize) -> O
     Some(preview)
 }
 
+#[path = "design_canvas_pages.rs"]
+mod pages;
+
+fn copy_assets(work: &mut design_canvas::DesignWork, source: &Value) -> Result<Vec<Value>, WsErr> {
+    let source_work_id = source
+        .get("workId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("canvas.copyAssets missing source workId"))?;
+    let wanted_refs = source
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err("canvas.copyAssets missing source assets"))?;
+    if wanted_refs.is_empty() || wanted_refs.len() > design_canvas::DESIGN_CANVAS_MAX_ASSETS
+    {
+        return Err(err("canvas.copyAssets source assets out of bounds"));
+    }
+    for reference in wanted_refs {
+        let id = reference.get("id").and_then(Value::as_str);
+        let hash = reference.get("sha256").and_then(Value::as_str);
+        if !id.is_some_and(design_canvas::valid_id)
+            || !hash
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(err("Copied canvas asset is unavailable."));
+        }
+    }
+    let (source_work, source_inline) =
+        design_canvas::load_work_with_assets(source_work_id)?;
+    let by_id: std::collections::HashMap<&str, &Value> = source_work
+        .assets
+        .iter()
+        .filter_map(|a| a.get("id").and_then(Value::as_str).map(|id| (id, a)))
+        .collect();
+    let mut wanted: Vec<Value> = Vec::new();
+    for reference in wanted_refs {
+        let id = reference.get("id").and_then(Value::as_str).unwrap_or("");
+        let hash = reference
+            .get("sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match by_id.get(id) {
+            Some(asset) if asset.get("sha256").and_then(Value::as_str) == Some(hash) => {
+                wanted.push((*asset).clone())
+            }
+            _ => return Err(err("Copied canvas asset is unavailable.")),
+        }
+    }
+    // Verify byte availability before mutating.
+    let mut bytes_by_hash: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
+    for asset in &wanted {
+        let hash = asset
+            .get("sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if bytes_by_hash.contains_key(&hash) {
+            continue;
+        }
+        let bytes = match source_inline.get(&hash) {
+            Some(bytes) => bytes.clone(),
+            None => crate::design_canvas::get_asset(&hash)
+                .map_err(|_| err("Copied canvas asset is unavailable."))?,
+        };
+        bytes_by_hash.insert(hash, bytes);
+    }
+    let font_family = |asset: &Value| -> String {
+        asset
+            .get("font")
+            .and_then(|f| f.get("family"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "Canvas-{}",
+                    asset.get("id").and_then(Value::as_str).unwrap_or("")
+                )
+            })
+    };
+    let mut assets: Vec<Value> = work.assets.clone();
+    // Resolve font family aliasing per upstream.
+    let mut font_families: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for source_asset in &wanted {
+        if source_asset.get("mimeType").and_then(Value::as_str) != Some("font/woff2") {
+            continue;
+        }
+        let family = font_family(source_asset);
+        let name = family.to_lowercase();
+        if font_families.contains_key(&name) {
+            continue;
+        }
+        let mut hashes: Vec<String> = wanted
+            .iter()
+            .filter(|a| {
+                a.get("mimeType").and_then(Value::as_str) == Some("font/woff2")
+                    && font_family(a).to_lowercase() == name
+            })
+            .filter_map(|a| a.get("sha256").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        hashes.sort();
+        let occupied = assets.iter().any(|a| {
+            a.get("mimeType").and_then(Value::as_str) == Some("font/woff2")
+                && font_family(a).to_lowercase() == name
+                && !hashes
+                    .iter()
+                    .any(|h| Some(h.as_str()) == a.get("sha256").and_then(Value::as_str))
+        });
+        let alias = crate::design_canvas::sha256_hex(
+            serde_json::to_string(&json!([name, hashes]))
+                .unwrap_or_default()
+                .as_bytes(),
+        )[..20]
+            .to_string();
+        font_families.insert(
+            name,
+            if occupied {
+                format!("Canvas {alias}")
+            } else {
+                family
+            },
+        );
+    }
+    let compatible = |asset: &Value, source_asset: &Value, family: Option<&String>| {
+        if asset.get("sha256") != source_asset.get("sha256")
+            || asset.get("mimeType") != source_asset.get("mimeType")
+        {
+            return false;
+        }
+        if source_asset.get("mimeType").and_then(Value::as_str) != Some("font/woff2") {
+            return true;
+        }
+        let weight_of = |a: &Value| -> String {
+            a.get("font")
+                .and_then(|f| f.get("weight"))
+                .and_then(Value::as_str)
+                .unwrap_or("100 900")
+                .to_string()
+        };
+        let style_of = |a: &Value| -> String {
+            a.get("font")
+                .and_then(|f| f.get("style"))
+                .and_then(Value::as_str)
+                .unwrap_or("normal")
+                .to_string()
+        };
+        let range_of =
+            |a: &Value| a.get("font").and_then(|f| f.get("unicodeRange")).cloned();
+        family.is_some_and(|family| *family == font_family(asset))
+            && weight_of(asset) == weight_of(source_asset)
+            && style_of(asset) == style_of(source_asset)
+            && range_of(asset) == range_of(source_asset)
+    };
+    let mut mapped: Vec<Value> = Vec::new();
+    let mut imported: Vec<(String, Vec<u8>)> = Vec::new();
+    for source_asset in &wanted {
+        let source_id = source_asset
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let is_font =
+            source_asset.get("mimeType").and_then(Value::as_str) == Some("font/woff2");
+        let family = if is_font {
+            font_families
+                .get(&font_family(source_asset).to_lowercase())
+                .cloned()
+        } else {
+            None
+        };
+        let occupied = assets
+            .iter()
+            .position(|a| a.get("id").and_then(Value::as_str) == Some(source_id.as_str()));
+        let id = match occupied {
+            Some(pos) if !compatible(&assets[pos], source_asset, family.as_ref()) => {
+                let key = crate::design_canvas::sha256_hex(
+                    serde_json::to_string(&json!([
+                        source_id,
+                        source_asset.get("sha256"),
+                        family
+                    ]))
+                    .unwrap_or_default()
+                    .as_bytes(),
+                );
+                format!("copy_{key}")
+            }
+            _ => source_id.clone(),
+        };
+        let existing = assets
+            .iter()
+            .position(|a| a.get("id").and_then(Value::as_str) == Some(id.as_str()));
+        if let Some(pos) = existing {
+            if !compatible(&assets[pos], source_asset, family.as_ref()) {
+                return Err(err("Copied canvas asset ID is occupied."));
+            }
+        }
+        let destination = match existing {
+            Some(pos) => assets[pos].clone(),
+            None => {
+                let mut dest = source_asset.clone();
+                dest["id"] = json!(id);
+                if let Some(family) = &family {
+                    if source_asset.get("font").is_some()
+                        || id != source_id
+                        || family != &font_family(source_asset)
+                    {
+                        let mut font = json!({"weight": "100 900", "style": "normal"});
+                        if let Some(source_font) =
+                            source_asset.get("font").and_then(Value::as_object)
+                        {
+                            if let Some(target) = font.as_object_mut() {
+                                for (key, value) in source_font {
+                                    target.insert(key.clone(), value.clone());
+                                }
+                            }
+                        }
+                        if let Some(target) = font.as_object_mut() {
+                            target.insert("family".to_string(), json!(family));
+                        }
+                        dest["font"] = font;
+                    }
+                }
+                assets.push(dest.clone());
+                let hash = dest
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let bytes = bytes_by_hash
+                    .get(&hash)
+                    .cloned()
+                    .ok_or_else(|| err("Copied canvas asset is unavailable."))?;
+                imported.push((hash, bytes));
+                dest
+            }
+        };
+        mapped.push(json!({
+            "source": source_asset,
+            "destination": destination,
+        }));
+    }
+    if assets.len() > crate::design_canvas::DESIGN_CANVAS_MAX_ASSETS {
+        return Err(err("A canvas holds at most 192 assets."));
+    }
+    let mut candidate = work.clone();
+    candidate.assets = assets;
+    design_canvas::validate_work_storage(&candidate)?;
+    for (hash, bytes) in &imported {
+        design_canvas::store_asset_bytes(hash, bytes)?;
+    }
+    work.assets = candidate.assets;
+    Ok(mapped)
+}
+
 fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
     match tag {
         "canvas.create" => {
@@ -539,6 +793,16 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             }
             let currently_archived = design_canvas::is_archived(id)?;
             let mut work = load_work(id)?;
+            if let Some(project) = payload.get("projectId") {
+                if currently_archived {
+                    return Err(err("Restore this canvas from Archive before editing."));
+                }
+                work.project_id = match project {
+                    Value::Null => None,
+                    Value::String(id) if !id.trim().is_empty() && id.len() <= 512 => Some(id.clone()),
+                    _ => return Err(err("Invalid canvas project.")),
+                };
+            }
             if let Some(title) = payload.get("title").and_then(Value::as_str) {
                 let title = title.trim();
                 if title.is_empty() || title.encode_utf16().count() > 120 {
@@ -558,11 +822,15 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             if let Some(archived) = payload.get("archived").and_then(Value::as_bool) {
                 work.archived = if archived { Some(true) } else { None };
             }
-            if let Some(cover) = payload.get("coverFrameId").and_then(Value::as_str) {
+            if let Some(cover) = payload.get("coverFrameId") {
                 if currently_archived {
                     return Err(err("Restore this canvas from Archive before editing."));
                 }
-                work.cover_frame_id = Some(cover.to_string());
+                work.cover_frame_id = match cover {
+                    Value::Null => None,
+                    Value::String(id) if work.pages.iter().flat_map(|p| &p.frames).any(|f| &f.id == id) => Some(id.clone()),
+                    _ => return Err(err("Choose a frame in this canvas.")),
+                };
             }
             if let Some(tokens) = payload.get("tokens") {
                 if !tokens.is_object() && !tokens.is_null() {
@@ -594,7 +862,12 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             )
             .map_err(|e| err(e.to_string()))?;
             copy.id = new_id.clone();
-            copy.title = format!("{} copy", source.title);
+            // Leave room for the suffix in the UTF-16 title limit.
+            let prefix: String = source.title.chars().scan(105_usize, |available, ch| {
+                *available = available.checked_sub(ch.len_utf16())?;
+                Some(ch)
+            }).collect();
+            copy.title = format!("{prefix} copy");
             copy.created_at = design_canvas::canvas_now();
             copy.archived = None;
             if source_archived {
@@ -750,49 +1023,14 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| err("canvas.changePages missing workId"))?;
             let mut work = load_editable_work(work_id)?;
-            let ops = payload
-                .get("operations")
-                .and_then(Value::as_array)
-                .ok_or_else(|| err("canvas.changePages missing operations"))?;
-            for op in ops {
-                match op.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "add" => {
-                        let id = format!("page-{}", uuid_v4().chars().take(8).collect::<String>());
-                        let title = op
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Page")
-                            .to_string();
-                        work.pages.push(DesignPage {
-                            id,
-                            title,
-                            camera: design_canvas::DesignViewport {
-                                x: 0.0,
-                                y: 0.0,
-                                zoom: 1.0,
-                            },
-                            frames: Vec::new(),
-                            comment_threads: Vec::new(),
-                            icon: None,
-                            export_settings: None,
-                        });
-                    }
-                    "rename" => {
-                        let pid = op.get("pageId").and_then(Value::as_str).unwrap_or("");
-                        let title = op.get("title").and_then(Value::as_str).unwrap_or("Page");
-                        if let Some(page) = work.pages.iter_mut().find(|p| p.id == pid) {
-                            page.title = title.to_string();
-                        }
-                    }
-                    "delete" => {
-                        let pid = op.get("pageId").and_then(Value::as_str).unwrap_or("");
-                        if work.pages.len() <= 1 {
-                            return Err(err("cannot delete the last page"));
-                        }
-                        work.pages.retain(|p| p.id != pid);
-                    }
-                    other => return Err(err(format!("unknown page op {other}"))),
+            if let Some(ops) = payload["operations"].as_array() {
+                for op in ops {
+                    pages::apply(&mut work, op)?;
                 }
+            } else if let Some(op) = payload.get("operation") {
+                pages::apply(&mut work, op)?;
+            } else {
+                return Err(err("canvas.changePages missing operations"));
             }
             save_work(&mut work)?;
             Ok(json!({"work": work}))
@@ -1020,7 +1258,7 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                     Some(t.id.as_str()) == op.get("threadId").and_then(Value::as_str)
                 });
                 let check_text = |text: &str| -> Result<(), WsErr> {
-                    if text.trim().is_empty() || text.len() > MAX_LEN {
+                    if text.trim().is_empty() || text.encode_utf16().count() > MAX_LEN {
                         return Err(err("comment text out of bounds"));
                     }
                     Ok(())
@@ -1246,6 +1484,11 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                     return Err(err("Canvas changed before the edit could be restored."));
                 }
             }
+            // Paste images in the same document transaction as their frame.
+            let mapped = match payload.get("source") {
+                Some(source) => copy_assets(&mut work, source)?,
+                None => Vec::new(),
+            };
             {
                 let page = work
                     .pages
@@ -1256,12 +1499,22 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 for restored in restored_list {
                     let mut frame: DesignFrame = serde_json::from_value(restored)
                         .map_err(|e| err(format!("canvas.restoreFrames invalid frame: {e}")))?;
-                    let current_revision = page
-                        .frames
-                        .iter()
-                        .find(|f| f.id == frame.id)
-                        .map(|f| f.revision)
-                        .unwrap_or(0);
+                    let current = page.frames.iter().find(|f| f.id == frame.id);
+                    let current_revision = current.map(|f| f.revision).unwrap_or(0);
+                    if !mapped.is_empty() {
+                        for node in &mut frame.layers.nodes {
+                            let design_canvas::DesignLayer::Element {id, tag, attributes, ..} = node else { continue };
+                            // An existing image in the target can already own the source ID.
+                            if tag != "img" || current.is_some_and(|f| f.layers.nodes.iter().any(|n| n.id() == id)) {
+                                continue;
+                            }
+                            let Some(source) = attributes.get("src").and_then(|s| s.strip_prefix("synara-asset:")) else { continue };
+                            let dest = mapped.iter().find(|m| m["source"]["id"] == source)
+                                .and_then(|m| m["destination"]["id"].as_str())
+                                .ok_or_else(|| err("Pasted image is missing from source assets."))?;
+                            attributes.insert("src".into(),format!("synara-asset:{dest}"));
+                        }
+                    }
                     frame.revision = frame.revision.max(current_revision) + 1;
                     validate_frame(&frame)?;
                     if let Some(pos) = page.frames.iter().position(|f| f.id == frame.id) {
@@ -1274,6 +1527,19 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 }
                 if page.frames.len() > 48 {
                     return Err(err("A canvas page holds at most 48 views."));
+                }
+                // Undo can reinsert several non-adjacent frames in one transaction.
+                if let Some(order) = payload.get("order") {
+                    let order: Vec<String> = serde_json::from_value(order.clone())
+                        .map_err(|_| err("Invalid restore order."))?;
+                    let positions: std::collections::HashMap<_, _> = order.iter().enumerate()
+                        .map(|(index, id)| (id, index)).collect();
+                    if order.len() != page.frames.len() || positions.len() != order.len()
+                        || page.frames.iter().any(|f| !positions.contains_key(&f.id))
+                    {
+                        return Err(err("Restore order must contain each frame exactly once."));
+                    }
+                    page.frames.sort_by_key(|frame| positions[&frame.id]);
                 }
                 page.comment_threads
                     .retain(|thread| !removed.contains(thread.frame_id.as_deref().unwrap_or("")));
@@ -1748,261 +2014,10 @@ fn handle_request(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         }
 
         "canvas.copyAssets" => {
-            let work_id = payload
-                .get("workId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| err("canvas.copyAssets missing workId"))?;
-            let source = payload
-                .get("source")
-                .ok_or_else(|| err("canvas.copyAssets missing source"))?;
-            let source_work_id = source
-                .get("workId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| err("canvas.copyAssets missing source workId"))?;
-            let wanted_refs = source
-                .get("assets")
-                .and_then(Value::as_array)
-                .ok_or_else(|| err("canvas.copyAssets missing source assets"))?;
-            if wanted_refs.is_empty() || wanted_refs.len() > design_canvas::DESIGN_CANVAS_MAX_ASSETS
-            {
-                return Err(err("canvas.copyAssets source assets out of bounds"));
-            }
-            for reference in wanted_refs {
-                let id = reference.get("id").and_then(Value::as_str);
-                let hash = reference.get("sha256").and_then(Value::as_str);
-                if !id.is_some_and(design_canvas::valid_id)
-                    || !hash
-                        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                {
-                    return Err(err("Copied canvas asset is unavailable."));
-                }
-            }
-            let (source_work, source_inline) =
-                design_canvas::load_work_with_assets(source_work_id)?;
-            let by_id: std::collections::HashMap<&str, &Value> = source_work
-                .assets
-                .iter()
-                .filter_map(|a| a.get("id").and_then(Value::as_str).map(|id| (id, a)))
-                .collect();
-            let mut wanted: Vec<Value> = Vec::new();
-            for reference in wanted_refs {
-                let id = reference.get("id").and_then(Value::as_str).unwrap_or("");
-                let hash = reference
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                match by_id.get(id) {
-                    Some(asset) if asset.get("sha256").and_then(Value::as_str) == Some(hash) => {
-                        wanted.push((*asset).clone())
-                    }
-                    _ => return Err(err("Copied canvas asset is unavailable.")),
-                }
-            }
-            // Verify byte availability before mutating.
-            let mut bytes_by_hash: std::collections::HashMap<String, Vec<u8>> =
-                std::collections::HashMap::new();
-            for asset in &wanted {
-                let hash = asset
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if bytes_by_hash.contains_key(&hash) {
-                    continue;
-                }
-                let bytes = match source_inline.get(&hash) {
-                    Some(bytes) => bytes.clone(),
-                    None => crate::design_canvas::get_asset(&hash)
-                        .map_err(|_| err("Copied canvas asset is unavailable."))?,
-                };
-                bytes_by_hash.insert(hash, bytes);
-            }
-            let font_family = |asset: &Value| -> String {
-                asset
-                    .get("font")
-                    .and_then(|f| f.get("family"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        format!(
-                            "Canvas-{}",
-                            asset.get("id").and_then(Value::as_str).unwrap_or("")
-                        )
-                    })
-            };
+            let work_id = payload["workId"].as_str().ok_or_else(|| err("canvas.copyAssets missing workId"))?;
+            let source = payload.get("source").ok_or_else(|| err("canvas.copyAssets missing source"))?;
             let mut work = load_editable_work(work_id)?;
-            let mut assets: Vec<Value> = work.assets.clone();
-            // Resolve font family aliasing per upstream.
-            let mut font_families: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-            for source_asset in &wanted {
-                if source_asset.get("mimeType").and_then(Value::as_str) != Some("font/woff2") {
-                    continue;
-                }
-                let family = font_family(source_asset);
-                let name = family.to_lowercase();
-                if font_families.contains_key(&name) {
-                    continue;
-                }
-                let mut hashes: Vec<String> = wanted
-                    .iter()
-                    .filter(|a| {
-                        a.get("mimeType").and_then(Value::as_str) == Some("font/woff2")
-                            && font_family(a).to_lowercase() == name
-                    })
-                    .filter_map(|a| a.get("sha256").and_then(Value::as_str).map(str::to_string))
-                    .collect();
-                hashes.sort();
-                let occupied = assets.iter().any(|a| {
-                    a.get("mimeType").and_then(Value::as_str) == Some("font/woff2")
-                        && font_family(a).to_lowercase() == name
-                        && !hashes
-                            .iter()
-                            .any(|h| Some(h.as_str()) == a.get("sha256").and_then(Value::as_str))
-                });
-                let alias = crate::design_canvas::sha256_hex(
-                    serde_json::to_string(&json!([name, hashes]))
-                        .unwrap_or_default()
-                        .as_bytes(),
-                )[..20]
-                    .to_string();
-                font_families.insert(
-                    name,
-                    if occupied {
-                        format!("Canvas {alias}")
-                    } else {
-                        family
-                    },
-                );
-            }
-            let compatible = |asset: &Value, source_asset: &Value, family: Option<&String>| {
-                if asset.get("sha256") != source_asset.get("sha256")
-                    || asset.get("mimeType") != source_asset.get("mimeType")
-                {
-                    return false;
-                }
-                if source_asset.get("mimeType").and_then(Value::as_str) != Some("font/woff2") {
-                    return true;
-                }
-                let weight_of = |a: &Value| -> String {
-                    a.get("font")
-                        .and_then(|f| f.get("weight"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("100 900")
-                        .to_string()
-                };
-                let style_of = |a: &Value| -> String {
-                    a.get("font")
-                        .and_then(|f| f.get("style"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("normal")
-                        .to_string()
-                };
-                let range_of =
-                    |a: &Value| a.get("font").and_then(|f| f.get("unicodeRange")).cloned();
-                family.is_some_and(|family| *family == font_family(asset))
-                    && weight_of(asset) == weight_of(source_asset)
-                    && style_of(asset) == style_of(source_asset)
-                    && range_of(asset) == range_of(source_asset)
-            };
-            let mut mapped: Vec<Value> = Vec::new();
-            let mut imported: Vec<(String, Vec<u8>)> = Vec::new();
-            for source_asset in &wanted {
-                let source_id = source_asset
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let is_font =
-                    source_asset.get("mimeType").and_then(Value::as_str) == Some("font/woff2");
-                let family = if is_font {
-                    font_families
-                        .get(&font_family(source_asset).to_lowercase())
-                        .cloned()
-                } else {
-                    None
-                };
-                let occupied = assets
-                    .iter()
-                    .position(|a| a.get("id").and_then(Value::as_str) == Some(source_id.as_str()));
-                let id = match occupied {
-                    Some(pos) if !compatible(&assets[pos], source_asset, family.as_ref()) => {
-                        let key = crate::design_canvas::sha256_hex(
-                            serde_json::to_string(&json!([
-                                source_id,
-                                source_asset.get("sha256"),
-                                family
-                            ]))
-                            .unwrap_or_default()
-                            .as_bytes(),
-                        );
-                        format!("copy_{key}")
-                    }
-                    _ => source_id.clone(),
-                };
-                let existing = assets
-                    .iter()
-                    .position(|a| a.get("id").and_then(Value::as_str) == Some(id.as_str()));
-                if let Some(pos) = existing {
-                    if !compatible(&assets[pos], source_asset, family.as_ref()) {
-                        return Err(err("Copied canvas asset ID is occupied."));
-                    }
-                }
-                let destination = match existing {
-                    Some(pos) => assets[pos].clone(),
-                    None => {
-                        let mut dest = source_asset.clone();
-                        dest["id"] = json!(id);
-                        if let Some(family) = &family {
-                            if source_asset.get("font").is_some()
-                                || id != source_id
-                                || family != &font_family(source_asset)
-                            {
-                                let mut font = json!({"weight": "100 900", "style": "normal"});
-                                if let Some(source_font) =
-                                    source_asset.get("font").and_then(Value::as_object)
-                                {
-                                    if let Some(target) = font.as_object_mut() {
-                                        for (key, value) in source_font {
-                                            target.insert(key.clone(), value.clone());
-                                        }
-                                    }
-                                }
-                                if let Some(target) = font.as_object_mut() {
-                                    target.insert("family".to_string(), json!(family));
-                                }
-                                dest["font"] = font;
-                            }
-                        }
-                        assets.push(dest.clone());
-                        let hash = dest
-                            .get("sha256")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let bytes = bytes_by_hash
-                            .get(&hash)
-                            .cloned()
-                            .ok_or_else(|| err("Copied canvas asset is unavailable."))?;
-                        imported.push((hash, bytes));
-                        dest
-                    }
-                };
-                mapped.push(json!({
-                    "source": source_asset,
-                    "destination": destination,
-                }));
-            }
-            if assets.len() > crate::design_canvas::DESIGN_CANVAS_MAX_ASSETS {
-                return Err(err("A canvas holds at most 192 assets."));
-            }
-            let mut candidate = work.clone();
-            candidate.assets = assets;
-            design_canvas::validate_work_storage(&candidate)?;
-            for (hash, bytes) in &imported {
-                design_canvas::store_asset_bytes(hash, bytes)?;
-            }
-            work.assets = candidate.assets;
+            let mapped = copy_assets(&mut work, source)?;
             save_work(&mut work)?;
             Ok(json!({"work": work, "mapped": mapped}))
         }
@@ -2485,10 +2500,26 @@ mod tests {
                     ],
                 },
             });
+            let mut paste = json!({
+                "workId": dst_id, "pageId":created_dst["work"]["pages"][0]["id"],
+                "source":input["source"], "removeFrameIds":[],
+                "frames":[{"id":"pasted","title":"Image","x":0,"y":0,"width":80,"height":60,
+                    "revision":0,"layers":{"roots":["image"],"nodes":[{"type":"element","id":"image",
+                        "tag":"img","attributes":{"src":"synara-asset:photo"},"children":[]}]}}],
+                "order":["unknown"]
+            });
+            assert!(handle("canvas.restoreFrames", &paste).is_err());
+            let unchanged=load_work(&dst_id).unwrap();
+            assert_eq!(unchanged.assets.len(),2);
+            assert!(unchanged.pages[0].frames.is_empty());
+            paste["order"]=json!(["pasted"]);
+            let pasted=handle("canvas.restoreFrames",&paste).unwrap();
             let first = handle("canvas.copyAssets", &input).unwrap();
             let mapped = first["mapped"].as_array().unwrap();
             assert_eq!(mapped.len(), 2);
             let copied_image = &mapped[0]["destination"];
+            assert_eq!(pasted["work"]["pages"][0]["frames"][0]["layers"]["nodes"][0]["attributes"]["src"],
+                format!("synara-asset:{}",copied_image["id"].as_str().unwrap()));
             let copied_font = &mapped[1]["destination"];
             assert_ne!(copied_image["id"], json!("photo"));
             assert_eq!(
@@ -2557,6 +2588,56 @@ mod tests {
             )
             .unwrap_err();
             assert!(from_folder.0.contains("folder, not a canvas"));
+        });
+    }
+
+    #[test]
+    fn pages_keep_dividers_and_metadata_and_reject_partial_updates() {
+        with_home(|| {
+            let created = handle("canvas.create", &json!({"title":"Pages"})).unwrap();
+            let work = &created["work"];
+            let a = &work["pages"][0]["id"];
+            let change = |ops: Value| handle("canvas.changePages", &json!({"workId":work["id"],"operations":ops}));
+            let saved = change(json!([
+                {"type":"create","id":"b","title":"B"},
+                {"type":"set_icon","id":"b","icon":"phone"},
+                {"type":"set_color","id":"b","color":"#00cc44"},
+                {"type":"add_divider","id":"line","beforeId":a},
+                {"type":"move","id":"b","beforeId":a},
+                {"type":"rename","pageId":a,"title":"A"}
+            ])).unwrap();
+            assert_eq!(saved["work"]["pageDividers"][0]["beforePageId"],"b");
+            assert_eq!(saved["work"]["pages"][0]["icon"],"phone");
+            assert_eq!(saved["work"]["pages"][0]["color"],"#00cc44");
+            assert_eq!(saved["work"]["pages"][1]["title"],"A");
+            assert!(change(json!([{"type":"delete","id":"b"},{"type":"delete","id":a}])).is_err());
+            assert!(change(json!([{"type":"move","id":a,"beforeId":"unknown"}])).is_err());
+            assert!(change(json!([{"type":"set_color","id":"b","color":"bad"}])).is_err());
+            let loaded=handle("canvas.get",&json!({"id":work["id"]})).unwrap();
+            assert_eq!(loaded["work"]["pages"],saved["work"]["pages"]);
+            let after=change(json!([{"type":"delete","id":"b"}])).unwrap();
+            assert_eq!(&after["work"]["pageDividers"][0]["beforePageId"],a);
+        });
+    }
+
+    #[test]
+    fn restore_order_is_atomic_and_rejects_incomplete_permutations() {
+        with_home(|| {
+            let created = handle("canvas.create", &json!({"title":"Order"})).unwrap();
+            let work = &created["work"];
+            let mut request = json!({"workId":work["id"],"pageId":work["pages"][0]["id"],
+                "frames":[],"removeFrameIds":[],"order":["b","a"]});
+            for id in ["a","b"] {
+                request["frames"].as_array_mut().unwrap().push(json!({"id":id,"title":id,
+                    "width":100,"height":100,"revision":1,"x":0,"y":0,"layers":{"roots":[],"nodes":[]}}));
+            }
+            let result = handle("canvas.restoreFrames", &request).unwrap();
+            assert_eq!(result["work"]["pages"][0]["frames"][0]["id"], "b");
+            request["order"] = json!(["a","a"]);
+            request["frames"][0]["x"] = json!(91);
+            assert!(handle("canvas.restoreFrames", &request).is_err());
+            let saved = handle("canvas.get",&json!({"id":work["id"]})).unwrap();
+            assert_eq!(saved["work"]["pages"],result["work"]["pages"]);
         });
     }
 
@@ -3301,6 +3382,19 @@ mod tests {
             let frame = &loaded["work"]["pages"][0]["frames"][0];
             assert_eq!(frame["width"], 289);
             assert_eq!(frame["layers"]["nodes"], json!([]));
+            let cover = |id: &Value| handle("canvas.update", &json!({"id":work["id"],"coverFrameId":id}));
+            assert_eq!(cover(&frame["id"]).unwrap()["summary"]["coverFrameId"], frame["id"]);
+            let other = handle("canvas.putFrame", &json!({
+                "workId":work["id"],"width":152,"height":90,"title":"Cover","html":"<p>Two</p>"
+            })).unwrap();
+            let preview_width = || handle("canvas.list", &json!({"includePreviews": true}))
+                .unwrap()["works"][0]["preview"]["width"].clone();
+            assert_eq!(preview_width(), 289);
+            cover(&other["frame"]["id"]).unwrap();
+            assert_eq!(preview_width(), 152);
+            assert!(cover(&json!("missing")).is_err());
+            assert!(cover(&Value::Null).unwrap()["summary"]["coverFrameId"].is_null());
+            assert_eq!(preview_width(), 289);
         });
     }
 
@@ -3326,6 +3420,10 @@ mod tests {
             assert_eq!(created["work"]["folderId"], json!("inner"));
             let listing = handle("canvas.list", &json!({})).unwrap();
             assert_eq!(listing["works"][0]["folderId"], "inner");
+            let assigned = handle("canvas.update", &json!({"id":work_id, "projectId":"p1"})).unwrap();
+            assert_eq!(assigned["summary"]["projectId"], "p1");
+            let standalone = handle("canvas.update", &json!({"id":work_id,"projectId":null})).unwrap();
+            assert!(standalone["summary"]["projectId"].is_null());
             let page_id = created["work"]["pages"][0]["id"]
                 .as_str()
                 .unwrap()

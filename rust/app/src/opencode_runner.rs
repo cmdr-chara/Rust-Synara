@@ -2645,7 +2645,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let turn_id = uuid_v4();
     let assistant_msg_id = uuid_v4();
     let now = iso_now_ms();
-    crate::acp_runner::adopt_or_insert_turn(
+    let mut plan_source = crate::acp_runner::adopt_or_insert_turn(
         &conn,
         thread_id,
         &turn_id,
@@ -3089,6 +3089,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         if status >= 400 {
             return Err(err(format!("opencode prompt HTTP {status}: {body}")));
         }
+        plan_source.started(&conn, thread_id);
 
         let mut text_buf = String::new();
         let mut last_flush = std::time::Instant::now();

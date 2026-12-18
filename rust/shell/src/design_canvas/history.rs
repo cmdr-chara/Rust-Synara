@@ -69,6 +69,44 @@ mod tests {
     }
 
     #[test]
+    fn batch_undo_restores_sizes_layers_comments_and_noncontiguous_order() {
+        let mut cs = CanvasEditorState::default();
+        let original = json!({"work":{"id":"work","pages":[{"id":"p","commentThreads":[{"id":"comment","frameId":"c"}],"frames":[
+            {"id":"a","width":40},{"id":"b","width":70},{"id":"c","style":"background:red"}
+        ]}]}});
+        cs.load_document(&original);
+        let mut changed = original.clone();
+        changed["work"]["pages"][0]["frames"] = json!([{"id":"a","width":85},{"id":"b","width":70},{"id":"c","style":"background:blue"}]);
+        cs.load_edit(&changed, &["a", "c"]);
+        let step = &cs.history.pages["p"].past[0];
+        let patch = step.restore_payload(&changed["work"]["pages"][0]).unwrap();
+        assert_eq!(patch["frames"][0]["width"], 40);
+        assert_eq!(patch["frames"][1]["style"], "background:red");
+        let mut removed = changed.clone();
+        removed["work"]["pages"][0]["frames"] = json!([{"id":"b","width":70}]);
+        removed["work"]["pages"][0]["commentThreads"] = json!([]);
+        cs.load_edit(&removed, &["a", "c"]);
+        let patch = cs.history.pages["p"]
+            .past
+            .last()
+            .unwrap()
+            .restore_payload(&removed["work"]["pages"][0])
+            .unwrap();
+        assert_eq!(patch["order"], json!(["a", "b", "c"]));
+        assert_eq!(patch["comments"][0]["id"], "comment");
+        cs.replay(false);
+        cs.restored(&changed);
+        let inverse = cs.history.pages["p"]
+            .future
+            .last()
+            .unwrap()
+            .restore_payload(&changed["work"]["pages"][0])
+            .unwrap();
+        assert_eq!(inverse["removeFrameIds"], json!(["a", "c"]));
+        assert_eq!(inverse["order"], json!(["b"]));
+    }
+
+    #[test]
     fn preview_history_preserves_camera_and_discards_redo_after_new_edit() {
         let mut cs = CanvasEditorState::default();
         let original = cs.pages[0].frames.clone();
@@ -83,13 +121,13 @@ mod tests {
                 ..Default::default()
             },
         };
-        assert!(cs.handle_key(&command('z', false)));
+        assert!(cs.canvas_key(&command('z', false), Some('z')));
         assert_eq!(cs.pages[0].frames, original);
         assert_eq!(cs.pages[0].viewport.zoom, 2.0);
         assert!(cs.can_replay(true));
-        assert!(cs.handle_key(&command('z', true)));
+        assert!(cs.canvas_key(&command('z', true), Some('z')));
         assert_ne!(cs.pages[0].frames, original);
-        assert!(cs.handle_key(&command('z', false)));
+        assert!(cs.canvas_key(&command('z', false), Some('z')));
         cs.apply_styles("frame-hero", None, json!({"border-radius":"80px"}));
         assert!(!cs.can_replay(true));
     }
@@ -129,16 +167,30 @@ fn entries(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-// The only multi-frame operation is a translation. Store coordinates, not
-// copies of every layer tree for each drag in the 200-step history.
+fn frame_order(page: &Value) -> Vec<&str> {
+    entries(&page["frames"])
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect()
+}
+
+// Retain just the coordinates for translations, even on pages with large trees.
 #[derive(Clone)]
 enum Step {
     Frame(Entry),
     Move(Vec<(String, f64, f64)>),
+    Batch(Vec<Entry>, Option<Vec<String>>),
 }
 
 impl Step {
-    fn snapshot(page: &Value, ids: &[&str]) -> Option<Self> {
+    fn snapshot(page: &Value, ids: &[&str], positions_only: bool, reorder: bool) -> Option<Self> {
+        if reorder || (ids.len() > 1 && !positions_only) {
+            let order = reorder.then(|| frame_order(page).into_iter().map(str::to_owned).collect());
+            return Some(Self::Batch(
+                ids.iter().map(|id| Entry::snapshot(page, id)).collect(),
+                order,
+            ));
+        }
         match ids {
             [] => None,
             [id] => Some(Self::Frame(Entry::snapshot(page, id))),
@@ -156,6 +208,7 @@ impl Step {
     fn ids(&self) -> Vec<&str> {
         match self {
             Self::Frame(entry) => vec![entry.id.as_str()],
+            Self::Batch(batch, _) => batch.iter().map(|e| e.id.as_str()).collect(),
             Self::Move(points) => points.iter().map(|(id, _, _)| id.as_str()).collect(),
         }
     }
@@ -163,6 +216,22 @@ impl Step {
     fn restore_payload(&self, page: &Value) -> Option<Value> {
         let mut payload = json!({"frames": [], "removeFrameIds": []});
         match self {
+            Self::Batch(batch, order) => {
+                payload["frames"] = json!(batch
+                    .iter()
+                    .filter_map(|e| e.frame.as_ref())
+                    .collect::<Vec<_>>());
+                payload["removeFrameIds"] = json!(batch
+                    .iter()
+                    .filter(|e| e.frame.is_none())
+                    .map(|e| &e.id)
+                    .collect::<Vec<_>>());
+                payload["comments"] =
+                    json!(batch.iter().flat_map(|e| &e.comments).collect::<Vec<_>>());
+                if let Some(order) = order {
+                    payload["order"] = json!(order);
+                }
+            }
             Self::Frame(entry) => {
                 if let Some(frame) = &entry.frame {
                     payload["frames"] = json!([frame]);
@@ -222,6 +291,10 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn document(&self) -> &Value {
+        &self.document
+    }
+
     pub(super) fn updated_at(&self) -> &Value {
         &self.document["updatedAt"]
     }
@@ -252,7 +325,11 @@ impl History {
                 let matches = |f: &&Value| f["id"] == id;
                 before.iter().find(matches) != after.iter().find(matches)
             };
+            let order_changed = frame_order(page) != frame_order(old);
             let unchanged = |step: &Step| {
+                if order_changed && edited.is_empty() && matches!(step, Step::Batch(_, Some(_))) {
+                    return false;
+                }
                 step.ids()
                     .into_iter()
                     .all(|id| edited.contains(&id) || !changed(id))
@@ -260,7 +337,25 @@ impl History {
             stack.past.retain(unchanged);
             stack.future.retain(unchanged);
             let ids: Vec<_> = edited.iter().copied().filter(|id| changed(id)).collect();
-            let Some(prior) = Step::snapshot(old, &ids) else {
+            let positions_only = ids.iter().all(|&id| {
+                let Some(a) = before.iter().find(|f| f["id"] == id) else {
+                    return false;
+                };
+                let Some(b) = after.iter().find(|f| f["id"] == id) else {
+                    return false;
+                };
+                a.as_object().is_some_and(|obj| {
+                    obj.keys()
+                        .all(|key| matches!(key.as_str(), "x" | "y") || a[key] == b[key])
+                }) && b.as_object().is_some_and(|obj| {
+                    obj.keys()
+                        .all(|key| matches!(key.as_str(), "x" | "y") || a[key] == b[key])
+                })
+            });
+            let reorder = order_changed
+                && !edited.is_empty()
+                && (ids.len() != 1 || before.len() == after.len());
+            let Some(prior) = Step::snapshot(old, &ids, positions_only, reorder) else {
                 continue;
             };
             stack.future.clear();
@@ -307,6 +402,7 @@ impl CanvasEditorState {
 
     pub(super) fn can_replay(&self, redo: bool) -> bool {
         if self.read_only
+            || self.edits.busy()
             || self.history.pending.is_some()
             || self.inspector.resize.is_some()
             || self.drag_frame_origin.is_some()
@@ -380,10 +476,15 @@ impl CanvasEditorState {
     }
 
     pub(crate) fn restore_failed(&mut self) {
+        self.edits.failed();
         self.history.pending = None;
     }
 
     pub(crate) fn restored(&mut self, response: &Value) {
+        if self.edits.busy() {
+            self.finish_batch(response);
+            return;
+        }
         let Some((page, redo)) = self.history.pending.take() else {
             return;
         };
@@ -399,7 +500,12 @@ impl CanvasEditorState {
         let Some(step) = stack.steps(redo).pop() else {
             return;
         };
-        if let Some(inverse) = Step::snapshot(old, &step.ids()) {
+        if let Some(inverse) = Step::snapshot(
+            old,
+            &step.ids(),
+            matches!(step, Step::Move(_)),
+            matches!(step, Step::Batch(_, Some(_))),
+        ) {
             stack.steps(!redo).push(inverse);
         }
         self.history.document = response["work"].clone();
@@ -416,6 +522,13 @@ impl CanvasEditorState {
                 {
                     self.selection.set(Some(Item::new(&entry.id, None)));
                 }
+                Step::Batch(batch, _) if self.selection.items.is_empty() => {
+                    self.selection.items = batch
+                        .into_iter()
+                        .filter(|entry| entry.frame.is_some())
+                        .map(|entry| Item::new(&entry.id, None))
+                        .collect();
+                }
                 Step::Move(points) => {
                     if !points
                         .iter()
@@ -431,5 +544,9 @@ impl CanvasEditorState {
                 _ => {}
             }
         }
+    }
+
+    pub(super) fn restoring(&self) -> bool {
+        self.history.pending.is_some()
     }
 }

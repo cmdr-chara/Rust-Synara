@@ -1,9 +1,13 @@
 //! Design library. The native list RPC returns one archive scope at a time.
 mod dialog;
+mod actions;
+pub use actions::menu;
 use crate::central_icons::{CI_COLOR_PALETTE, CI_PLUS};
 use crate::commands::{ShellCommand, send};
 use crate::design_canvas::CanvasWorkSummary;
 use crate::{El, Kit, ShellState, TextEdit, col, el, row, text, type_};
+
+const PAGE_SIZE: usize = 50;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum Section {
@@ -30,6 +34,7 @@ impl Resource {
 
 #[derive(PartialEq)]
 struct Folder {
+    archived: bool,
     id: String,
     title: String,
     parent: Option<String>,
@@ -41,7 +46,12 @@ pub struct Library {
     pub section: Section,
     pub works: Vec<CanvasWorkSummary>,
     pub search: TextEdit,
+    offset: usize,
     pub naming: Option<Resource>,
+    pub(crate) renaming: Option<String>,
+    pub(crate) organizing: bool,
+    menu: Option<actions::Menu>,
+    pub(crate) updating: bool,
     folders: Vec<Folder>,
     folder_id: Option<String>,
     pub creating: bool,
@@ -49,7 +59,28 @@ pub struct Library {
     pub list_view: bool,
 }
 
+pub(crate) fn rename(s: &mut ShellState, kind: Resource, id: String, title: String, tx: &mut rune::Tx) {
+    s.canvas_library.dismiss_actions();
+    s.canvas_library.organizing = false;
+    s.canvas_library.renaming = Some(id);
+    s.canvas_library.naming = Some(kind);
+    s.space_creator_input = TextEdit::new(title);
+    s.space_creator_error.clear();
+    tx.focus("space-creator-input", true);
+}
+
 impl Library {
+    pub(crate) fn organize(&mut self, work: &serde_json::Value) {
+        self.organizing = true;
+        self.draft = dialog::Draft::default();
+        self.draft.folder = work["folderId"].as_str().map(str::to_owned);
+        self.draft.project = work["projectId"].as_str().map(str::to_owned);
+        self.renaming = work["id"].as_str().map(str::to_owned);
+        self.naming = Some(Resource::Canvas);
+        self.section = Section::Recent;
+        send(ShellCommand::CanvasList(self.section));
+    }
+
     pub fn load(&mut self, data: &serde_json::Value) {
         let mut works = crate::design_canvas::parse_canvas_list(data);
         let mut previous: std::collections::HashMap<_, _> = self.works.drain(..)
@@ -68,6 +99,7 @@ impl Library {
             .flatten()
             .filter_map(|item| {
                 Some(Folder {
+                    archived: item["archivedAt"].is_string(),
                     id: item["id"].as_str()?.to_owned(),
                     title: item["title"].as_str()?.to_owned(),
                     parent: item["folderId"].as_str().map(str::to_owned),
@@ -84,11 +116,14 @@ impl Library {
     }
 
     fn enter(&mut self, id: Option<String>) {
+        self.menu = None;
+        self.offset = 0;
         self.folder_id = id;
         self.search = TextEdit::default();
     }
 
     pub fn show(&mut self, section: Section) {
+        self.menu = None;
         if self.section != section {
             self.enter(None);
             self.works.clear();
@@ -123,6 +158,8 @@ pub fn new_button(resource: Resource, k: &Kit) -> El {
         .on_press_tx(move |s: &mut ShellState, tx| {
             let library = &mut s.canvas_library;
             library.draft = dialog::Draft::default();
+            library.renaming = None;
+            library.organizing = false;
             if library.section == Section::Files && library.search.text.trim().is_empty() {
                 library.draft.folder = library.folder_id.clone();
             }
@@ -147,6 +184,16 @@ pub fn submit(s: &mut ShellState) {
         return;
     };
     let library = &mut s.canvas_library;
+    if let Some(id) = &library.renaming {
+        let mut patch = serde_json::json!({"id":id,"title":title});
+        if library.organizing {
+            patch["folderId"] = serde_json::json!(library.draft.folder);
+            patch["projectId"] = serde_json::json!(library.draft.project);
+        }
+        library.creating = true;
+        library.update(patch);
+        return;
+    }
     let folder = library.draft.folder.clone();
     let project = library.draft.project.clone();
     if folder.as_ref().is_some_and(|id| !library.folders.iter().any(|f| &f.id == id)) {
@@ -166,10 +213,10 @@ pub fn submit(s: &mut ShellState) {
     });
 }
 
-fn option(label: &'static str, selected: bool, k: &Kit) -> El {
+fn option(label: &str, selected: bool, k: &Kit) -> El {
     el().key(format!("dc-option-{label}"))
         .role("button")
-        .label(label)
+        .label(label.to_owned())
         .focusable(true)
         .press_on_return()
         .px(12.0)
@@ -182,7 +229,7 @@ fn option(label: &'static str, selected: bool, k: &Kit) -> El {
             rune::Color::TRANSPARENT
         })
         .hover_fill(k.c.layer_02)
-        .child(text(label).font(type_::body()).color(if selected {
+        .child(text(label.to_owned()).font(type_::body()).color(if selected {
             k.c.text_base
         } else {
             k.c.text_muted
@@ -226,7 +273,10 @@ fn controls(library: &Library, k: &Kit, width: f32) -> El {
                     .min_w(0.0)
                     .placeholder("Search works", k.c.text_faint)
                     .color(k.c.text_base)
-                    .on_edit(|s: &mut ShellState| &mut s.canvas_library.search),
+                    .on_edit(|s: &mut ShellState| {
+                        s.canvas_library.offset = 0;
+                        &mut s.canvas_library.search
+                    }),
             ),
     );
     let mut layout = row()
@@ -310,6 +360,7 @@ fn work_card(work: &CanvasWorkSummary, width: f32, list: bool, k: &Kit) -> El {
     };
     let details = col()
         .key(format!("dc-details-{id}"))
+        .grow(1.)
         .min_w(0.0)
         .px(8.0)
         .py(8.0)
@@ -338,7 +389,7 @@ fn work_card(work: &CanvasWorkSummary, width: f32, list: bool, k: &Kit) -> El {
     } else {
         col().border(1.0, k.c.border_base).fill(k.c.layer_01)
     };
-    card.key(format!("dc-work-{id}"))
+    let card = card.key(format!("dc-work-{id}"))
         .role("button")
         .label(format!("Open {}", work.title))
         .focusable(true)
@@ -349,9 +400,10 @@ fn work_card(work: &CanvasWorkSummary, width: f32, list: bool, k: &Kit) -> El {
         .radius(8.0)
         .hover_fill(k.c.layer_02)
         .child(preview)
-        .child(details)
-        .on_press(move |_: &mut ShellState| send(ShellCommand::CanvasOpen(id.clone())))
-        .into()
+        .child(row().items_center().min_w(0.).grow(1.).child(details)
+            .child(actions::trigger(&id, &work.title, k)))
+        .on_press(move |_: &mut ShellState| send(ShellCommand::CanvasOpen(id.clone())));
+    actions::context(card, &work.id)
 }
 
 fn folder_bar(library: &Library, k: &Kit) -> El {
@@ -415,7 +467,7 @@ fn folder_bar(library: &Library, k: &Kit) -> El {
 
 fn folder_card(folder: &Folder, width: f32, k: &Kit) -> El {
     let id = folder.id.clone();
-    row()
+    let card = row()
         .key(format!("dc-folder-{id}"))
         .role("button")
         .label(format!("Open folder {}", folder.title))
@@ -433,12 +485,15 @@ fn folder_card(folder: &Folder, width: f32, k: &Kit) -> El {
         .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 16.0).color(k.c.text_muted))
         .child(
             text(folder.title.clone())
+                .grow(1.)
+                .min_w(0.)
                 .font(type_::ui_sm())
                 .color(k.c.text_base)
                 .truncate(),
         )
-        .on_press(move |s: &mut ShellState| s.canvas_library.enter(Some(id.clone())))
-        .into()
+        .child(actions::trigger(&id, &folder.title, k))
+        .on_press(move |s: &mut ShellState| s.canvas_library.enter(Some(id.clone())));
+    actions::context(card, &folder.id)
 }
 
 pub fn surface(library: &Library, k: &Kit, pane_width: f32) -> El {
@@ -457,6 +512,11 @@ pub fn surface(library: &Library, k: &Kit, pane_width: f32) -> El {
     if library.section == Section::Files {
         works.sort_by_cached_key(|w| w.title.to_lowercase());
     }
+    let total = works.len();
+    let last = total.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE;
+    let offset = library.offset.min(last);
+    let end = (offset + PAGE_SIZE).min(total);
+    let works = &works[offset..end];
     let mut content = col()
         .key("dc-library-content")
         .w(width)
@@ -525,6 +585,20 @@ pub fn surface(library: &Library, k: &Kit, pane_width: f32) -> El {
             rows = rows.child(line);
         }
         content = content.child(rows);
+    }
+    if total > PAGE_SIZE {
+        content = content.child(row().key("dc-pagination").w_full().center().gap(12.)
+            .child(option("Previous", false, k).disabled(offset == 0)
+                .on_press_tx(move |s: &mut ShellState, tx| {
+                    s.canvas_library.offset = offset.saturating_sub(PAGE_SIZE);
+                    tx.scroll_to("dc-library", 0., 0.);
+                }))
+            .child(text(format!("{}–{end} / {total}",offset+1)).font(type_::ui_sm()).color(k.c.text_muted))
+            .child(option("Next", false, k).disabled(end == total)
+                .on_press_tx(move |s: &mut ShellState, tx| {
+                    s.canvas_library.offset = end;
+                    tx.scroll_to("dc-library", 0., 0.);
+                })));
     }
     col()
         .key("dc-library")

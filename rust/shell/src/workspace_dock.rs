@@ -18,7 +18,7 @@ pub(super) fn dock_width(s: &ShellState, body_width: f32) -> f32 {
 
 pub(super) fn dock_panel(s: &ShellState, k: &Kit, dock_w: f32) -> El {
     if s.dock_panes.is_empty() {
-        return dock_chooser(k, dock_w);
+        return dock_chooser(s, k, dock_w);
     }
     // upstream right dock: a tab strip of open panes over the active pane body.
     let (dock_thread, dock_terminal) = s.dock_terminal_key();
@@ -124,11 +124,15 @@ pub(super) fn dock_panel(s: &ShellState, k: &Kit, dock_w: f32) -> El {
         .fill(dock_bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .child(tabs)
-        .child(dock_pane_body(&s.dock_active, k, dock_terminal_running, dock_output, s, &dock_thread, &dock_terminal))
+        .child(if crate::design_canvas::chrome::docked(s) {
+            crate::design_canvas::chrome::dock(s, k, dock_w)
+        } else {
+            dock_pane_body(&s.dock_active, k, dock_terminal_running, dock_output, s, &dock_thread, &dock_terminal)
+        })
         .into()
 }
 
-fn dock_chooser(k: &Kit, width: f32) -> El {
+fn dock_chooser(s: &ShellState, k: &Kit, width: f32) -> El {
     use crate::central_icons::*;
     let mut choices = col().key("dock-choices")
         .w((width - 32.0).clamp(1.0, 384.0))
@@ -139,7 +143,11 @@ fn dock_chooser(k: &Kit, width: f32) -> El {
         ("explorer", &rune_theme_opencode::icons::FOLDER),
         ("sidechat", &CI_CHAT_BUBBLES),
         ("device", &CI_COMPUTER_USE),
+        ("canvas", &CI_COLOR_PALETTE),
     ] {
+        if pane == "canvas" && !crate::design_canvas::chrome::linked_chat(s) {
+            continue;
+        }
         let label = dock_pane_label(pane);
         choices = choices.child(
             row().key(format!("dock-open-{pane}"))
@@ -537,6 +545,12 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
 fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellState, thread_id: &str, terminal_id: &str) -> El {
     match kind {
         "mods" => crate::mods_ui::render_mods_dock_pane(s, k),
+        "canvas" if s.canvas.unlocked_local || s.billing_access == "granted" => {
+            col().key("dock-canvas-library").grow(1.).center().child(
+                crate::design_canvas::chrome::library_button(k)
+                    .child(text("Synara Design").font(type_::body()).color(k.c.text_base))
+            )
+        }
         "canvas" => col().key("dock-canvas")
             .grow(1.0)
             .center()

@@ -43,9 +43,9 @@ pub(crate) fn adopt_or_insert_turn(
     message_id: &str,
     assistant_message_id: &str,
     now: &str,
-) -> Result<(), WsErr> {
+) -> Result<PendingPlan, WsErr> {
     let adopted = conn
-        .execute(
+        .query_row(
             "UPDATE projection_turns \
              SET turn_id = ?2, assistant_message_id = ?4, state = 'running', started_at = ?5 \
              WHERE rowid = ( \
@@ -53,12 +53,14 @@ pub(crate) fn adopt_or_insert_turn(
                WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
                  AND pending_message_id = ?3 \
                ORDER BY requested_at DESC, rowid DESC LIMIT 1 \
-             )",
+             ) RETURNING source_proposed_plan_thread_id, source_proposed_plan_id",
             params![thread_id, turn_id, message_id, assistant_message_id, now],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
         )
+        .optional()
         .map_err(|e| err(format!("adopt pending turn: {e}")))?;
-    if adopted != 0 {
-        return Ok(());
+    if let Some((source, plan)) = adopted {
+        return Ok(PendingPlan(source.zip(plan)));
     }
     conn.execute(
         "INSERT INTO projection_turns \
@@ -68,7 +70,48 @@ pub(crate) fn adopt_or_insert_turn(
         params![thread_id, turn_id, message_id, assistant_message_id, now],
     )
     .map_err(|e| err(format!("insert turn: {e}")))?;
-    Ok(())
+    Ok(PendingPlan(None))
+}
+
+// Local turn creation precedes provider admission and can still be rejected.
+// Consume the source once, on the first acknowledgement from the provider.
+pub(crate) struct PendingPlan(Option<(String, String)>);
+
+impl PendingPlan {
+    pub(crate) fn started(&mut self, conn: &Connection, target: &str) {
+        if let Some((source, id)) = self.0.take() {
+            if let Err(error) = mark_plan_started(conn, &source, &id, target, &iso_now_ms()) {
+                eprintln!("mark proposed plan implemented: {error}");
+            }
+        }
+    }
+}
+
+fn mark_plan_started(
+    conn: &Connection,
+    source: &str,
+    plan: &str,
+    target: &str,
+    now: &str,
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let changed = tx.execute(
+        "UPDATE projection_thread_proposed_plans SET implemented_at = ?3, \
+         implementation_thread_id = ?4, updated_at = ?3 \
+         WHERE thread_id = ?1 AND plan_id = ?2 AND implemented_at IS NULL",
+        params![source, plan, now, target],
+    )?;
+    if changed > 0 {
+        tx.execute(
+            "UPDATE projection_threads SET has_actionable_proposed_plan = COALESCE(( \
+             SELECT implemented_at IS NULL FROM projection_thread_proposed_plans \
+             WHERE thread_id = ?1 ORDER BY turn_id = (SELECT latest_turn_id \
+             FROM projection_threads WHERE thread_id = ?1) DESC, \
+             updated_at DESC, plan_id DESC LIMIT 1), 0) WHERE thread_id = ?1",
+            params![source],
+        )?;
+    }
+    tx.commit()
 }
 
 struct RunningTurn {
@@ -129,7 +172,7 @@ fn read_devin_plan_file(path: &str) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-fn extract_proposed_plan_markdown(text: &str) -> Option<String> {
+pub(crate) fn extract_proposed_plan_markdown(text: &str) -> Option<String> {
     let start = text.find("<proposed_plan>")? + "<proposed_plan>".len();
     let end = text[start..].find("</proposed_plan>")? + start;
     let plan = text[start..end].trim();
@@ -8134,7 +8177,7 @@ fn run_turn(
     let turn_id = uuid_v4();
     let assistant_msg_id = uuid_v4();
     let now = iso_now_ms();
-    adopt_or_insert_turn(
+    let mut plan_source = adopt_or_insert_turn(
         &conn,
         thread_id,
         &turn_id,
@@ -8795,6 +8838,7 @@ fn run_turn(
                 if v.get("method").and_then(Value::as_str) != Some("session/update") {
                     return;
                 }
+                plan_source.started(&conn, thread_id);
                 let mut update = v.pointer("/params/update").cloned().unwrap_or(Value::Null);
                 normalize_devin_fast_context_update(provider, &mut update);
                 let kind = update
@@ -8997,7 +9041,10 @@ fn run_turn(
                 }
             },
         ) {
-            Ok(result) => result,
+            Ok(result) => {
+                plan_source.started(&conn, thread_id);
+                result
+            }
             Err(error) => {
                 // Session exit/error still flushes the buffered or pending
                 // assistant text and settles reasoning as failed before the
@@ -10462,6 +10509,32 @@ mod tests {
             assert!(super::is_executable_file(&path));
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn implementation_marks_only_the_source_plan_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads(thread_id, latest_turn_id, has_actionable_proposed_plan);
+             CREATE TABLE projection_thread_proposed_plans(thread_id, plan_id, turn_id,
+                 implemented_at, implementation_thread_id, updated_at);
+             INSERT INTO projection_threads VALUES('source','b',1);
+             INSERT INTO projection_thread_proposed_plans VALUES
+                 ('source','one','a',NULL,NULL,'1'), ('source','two','b',NULL,NULL,'2');",
+        ).unwrap();
+        super::mark_plan_started(&conn, "source", "one", "target", "3").unwrap();
+        let actionable = || conn.query_row(
+            "SELECT has_actionable_proposed_plan FROM projection_threads", [], |r| r.get::<_,bool>(0),
+        ).unwrap();
+        assert!(actionable());
+        super::mark_plan_started(&conn, "source", "two", "target", "4").unwrap();
+        super::mark_plan_started(&conn, "source", "two", "other", "5").unwrap();
+        assert!(!actionable());
+        let target: String = conn.query_row(
+            "SELECT implementation_thread_id FROM projection_thread_proposed_plans WHERE plan_id='two'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(target, "target");
     }
 
     #[test]

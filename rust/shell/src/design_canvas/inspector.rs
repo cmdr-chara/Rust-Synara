@@ -118,7 +118,30 @@ impl CanvasEditorState {
         }
     }
 
-    fn begin_edit(&mut self, key: &'static str, value: String, tx: &mut rune::Tx) {
+    pub(super) fn edit_selected_text(&mut self, tx: &mut rune::Tx) -> bool {
+        let Some(item) = self.selection.single() else {
+            return false;
+        };
+        let Some(id) = item.layer.as_deref() else {
+            return false;
+        };
+        let Some(frame) = self
+            .active_page()
+            .and_then(|p| p.frames.iter().find(|f| f.id == item.frame && !f.locked))
+        else {
+            return false;
+        };
+        let Some((_, body)) = frame.child_text(id) else {
+            return false;
+        };
+        if !frame.layers.selectable(id) || self.ui_hidden || self.stage_size[0] == 0.0 {
+            return false;
+        }
+        self.begin_edit("Text", body.to_owned(), tx);
+        true
+    }
+
+    pub(super) fn begin_edit(&mut self, key: &'static str, value: String, tx: &mut rune::Tx) {
         let Some(item) = self.selection.single() else {
             return;
         };
@@ -140,6 +163,16 @@ impl CanvasEditorState {
             return;
         }
         let value = self.inspector.input.text.clone();
+        if field == "Name" {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && trimmed.encode_utf16().count() <= 120 {
+                self.edit_items(
+                    vec![Item { frame: id, layer }],
+                    edits::Edit::Rename(trimmed.to_owned()),
+                );
+            }
+            return;
+        }
         let persistent = self.can_persist();
         let Some(frame) = self
             .active_page_mut()
@@ -147,6 +180,9 @@ impl CanvasEditorState {
         else {
             return;
         };
+        if layer.as_deref().is_some_and(|id| !frame.layers.selectable(id)) {
+            return;
+        }
         if field == "Text" {
             let Some((node, old)) = layer.as_deref().and_then(|l| frame.child_text(l)) else {
                 return;
@@ -198,6 +234,9 @@ impl CanvasEditorState {
         else {
             return;
         };
+        if layer.as_deref().is_some_and(|id| !frame.layers.selectable(id)) {
+            return;
+        }
         if persistent {
             let operation = match layer {
                 Some(node) => json!({"type":"set_styles","nodeId":node,"styles":styles}),
@@ -227,7 +266,7 @@ impl CanvasEditorState {
 }
 
 impl DesignFrame {
-    fn patch_styles(&mut self, layer: Option<&str>, styles: &Value) {
+    pub(super) fn patch_styles(&mut self, layer: Option<&str>, styles: &Value) {
         let style = match layer {
             Some(node) => {
                 let Some(DesignLayer::Element { style, .. }) =
@@ -259,7 +298,7 @@ impl DesignFrame {
         *style = declarations.join(";");
     }
 
-    fn styles(&self, layer: Option<&str>) -> &str {
+    pub(super) fn styles(&self, layer: Option<&str>) -> &str {
         layer
             .and_then(|id| {
                 self.layers.nodes.iter().find_map(|n| match n {
@@ -296,6 +335,9 @@ fn style_value(
         _ if color_filters::function(field).is_some() => effects::edit(field, number?, style),
         "Opacity" => ("opacity", (number?.clamp(0.0, 100.0) / 100.0).to_string()),
         "Size" => ("font-size", pixels(number?.clamp(1.0, 512.0))),
+        "Weight" => ("font-weight", number?.round().clamp(1., 1000.).to_string()),
+        "Line height" => ("line-height", format!("{}px", number?.clamp(0., 4096.))),
+        "Letter spacing" => ("letter-spacing", format!("{}px", number?.clamp(-512., 512.))),
         "Fill" | "Color" => {
             let hex = value.trim().trim_start_matches('#');
             if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -357,6 +399,17 @@ fn field(
                 .color(k.c.text_base)
                 .on_edit(|s: &mut ShellState| &mut s.canvas.inspector.input)
                 .on_input_key(|s: &mut ShellState, ev: &rune::KeyEvent, tx| {
+                    if ev.key == rune::Key::Tab
+                        && s.canvas
+                            .inspector
+                            .target
+                            .as_ref()
+                            .is_some_and(|(_, _, key)| *key == "Name")
+                    {
+                        s.canvas.finish_edit();
+                        s.canvas.next_name(ev.mods.shift, tx);
+                        return true;
+                    }
                     if ev.key == rune::Key::Escape {
                         s.canvas.inspector.target = None;
                         tx.blur();
@@ -380,7 +433,14 @@ fn field(
         .label(format!("{label} {value}"))
         .focusable(true)
         .press_on_return()
-        .disabled(cs.read_only || frame.locked)
+        .disabled(
+            cs.read_only
+                || frame.locked
+                || cs
+                    .selection
+                    .layer()
+                    .is_some_and(|id| !frame.layers.selectable(id)),
+        )
         .child(
             text(value.clone())
                 .font(type_::body())
@@ -394,6 +454,14 @@ pub(super) fn fields(cs: &CanvasEditorState, frame: &DesignFrame, k: &Kit) -> El
     let layer = cs.selection.layer();
     let [x, y, w, h] = cs.selection_geometry(frame).map(|v| format!("{v:.0}"));
     let mut result = col().key("dc-fields").gap(8.0).w_full();
+    if cs
+        .inspector
+        .target
+        .as_ref()
+        .is_some_and(|(_, _, key)| *key == "Name")
+    {
+        result = result.child(field(cs, frame, "Name", String::new(), k));
+    }
     for (a, b) in [(("X", x), ("Y", y)), (("W", w), ("H", h))] {
         result = result.child(
             row()
@@ -469,22 +537,21 @@ pub(super) fn fields(cs: &CanvasEditorState, frame: &DesignFrame, k: &Kit) -> El
                 .children(layer.map(|id| {
                     chrome::blend_picker(
                         css.blend,
-                        cs.read_only || frame.locked || frame.layers.locked.contains(id),
+                        cs.read_only || frame.locked || !frame.layers.selectable(id),
                         k,
                     )
                 })),
         );
-    if let Some((_, body)) = layer.and_then(|id| frame.child_text(id)) {
+    if let Some((id, body)) = layer.and_then(|id| frame.child_text(id).map(|(_, body)| (id,body))) {
+        let computed = typography::Style::computed(frame, id);
         result = result
             .child(section("Text"))
             .child(field(cs, frame, "Text", body.to_owned(), k))
-            .child(field(
-                cs,
-                frame,
-                "Size",
-                css.font_size.unwrap_or(13.0).to_string(),
-                k,
-            ))
+            .child(computed.controls(cs.read_only || frame.locked || !frame.layers.selectable(id), k));
+        for (label, value) in computed.fields() {
+            result = result.child(field(cs, frame, label, value.to_string(), k));
+        }
+        result = result
             .child(field(
                 cs,
                 frame,
@@ -567,10 +634,75 @@ pub(super) fn fields(cs: &CanvasEditorState, frame: &DesignFrame, k: &Kit) -> El
     result
 }
 
+// Each component points toward the edge being dragged, or is zero on a fixed axis.
+#[derive(Clone, Copy)]
+struct Handle(i8, i8);
+
+impl Handle {
+    fn resize(self, [x, y, w, h]: [f32; 4], delta: [f32; 2], mods: rune::Mods) -> [f32; 4] {
+        let factor = if mods.alt { 2.0 } else { 1.0 };
+        let mut width = w + f32::from(self.0) * delta[0] * factor;
+        let mut height = h + f32::from(self.1) * delta[1] * factor;
+        if mods.shift && w > 0.0 && h > 0.0 {
+            if self.1 == 0 || (self.0 != 0 && (width / w).abs() >= (height / h).abs()) {
+                height = width * h / w;
+            } else {
+                width = height * w / h;
+            }
+        }
+        width = width.max(16.);
+        height = height.max(16.);
+        let offset = |side: i8, difference: f32| {
+            if mods.alt {
+                difference / 2.
+            } else if side < 0 {
+                difference
+            } else {
+                0.
+            }
+        };
+        [
+            x + offset(self.0, w - width),
+            y + offset(self.1, h - height),
+            width,
+            height,
+        ]
+        .map(|n| (n + 0.5).floor())
+    }
+}
+
+#[test]
+fn edges_resize_along_one_axis_and_modifiers_combine() {
+    let origin = [20., 30., 100., 50.];
+    let mut mods = rune::Mods::default();
+    assert_eq!(
+        Handle(-1, 0).resize(origin, [10., 80.], mods),
+        [30., 30., 90., 50.]
+    );
+    assert_eq!(
+        Handle(0, -1).resize(origin, [40., 100.], mods),
+        [20., 64., 100., 16.]
+    );
+    mods.shift = true;
+    assert_eq!(
+        Handle(0, 1).resize(origin, [0., 10.], mods),
+        [20., 30., 120., 60.]
+    );
+    mods.alt = true;
+    assert_eq!(
+        Handle(1, 0).resize(origin, [10., 42.], mods),
+        [10., 25., 120., 60.]
+    );
+    assert_eq!(
+        Handle(-1, -1).resize(origin, [-20., -5.], mods),
+        [0., 20., 140., 70.]
+    );
+}
+
 // The drag edits a temporary frame. Commit a single change on release, so
 // Escape and lost pointer capture leave the saved document intact.
 impl CanvasEditorState {
-    fn resize_corner(&mut self, drag: &mut rune::Drag, west: bool, north: bool) {
+    fn resize_handle(&mut self, drag: &mut rune::Drag, handle: Handle, mods: rune::Mods) {
         if drag.cancelled() || self.read_only {
             self.inspector.resize = None;
             return;
@@ -587,7 +719,16 @@ impl CanvasEditorState {
             let Some(frame) = page.frames.iter().find(|f| f.id == item.frame && !f.locked) else {
                 return;
             };
-            drag.set_data_rect(self.selection_geometry(frame).map(|n| n as f32));
+            let mut rect = self.selection_geometry(frame).map(|n| n as f32);
+            // The measured bounds include all ancestors. Offsets are relative to the parent.
+            if let Some(id) = layer.as_deref() {
+                let style = parse_inline_style(frame.styles(Some(id)));
+                if style.absolute {
+                    rect[0] = style.left.unwrap_or(0.);
+                    rect[1] = style.top.unwrap_or(0.);
+                }
+            }
+            drag.set_data_rect(rect);
             self.inspector.resize = Some(frame.clone());
             return;
         }
@@ -598,24 +739,25 @@ impl CanvasEditorState {
             return;
         }
         let [x, y, w, h] = drag.data_rect();
-        let dx = (drag.dx / zoom).round();
-        let dy = (drag.dy / zoom).round();
-        let min = if layer.is_some() { 1.0 } else { 16.0 };
-        let width = (w + if west { -dx } else { dx }).clamp(min, 4096.0);
-        let height = (h + if north { -dy } else { dy }).clamp(min, 16384.0);
-        let left = if west { x + w - width } else { x };
-        let top = if north { y + h - height } else { y };
+        let [left, top, width, height] =
+            handle.resize([x, y, w, h], [drag.dx / zoom, drag.dy / zoom], mods);
         let release = drag.phase == rune::Phase::Up;
         if release && width == w && height == h {
             return;
         }
         if let Some(node) = layer {
-            let mut patch = json!({"width":format!("{width}px"),"height":format!("{height}px")});
+            let mut patch = json!({});
+            if width != w {
+                patch["width"] = json!(format!("{width}px"));
+            }
+            if height != h {
+                patch["height"] = json!(format!("{height}px"));
+            }
             if parse_inline_style(frame.styles(Some(&node))).absolute {
-                if west {
+                if left != x {
                     patch["left"] = json!(format!("{left}px"));
                 }
-                if north {
+                if top != y {
                     patch["top"] = json!(format!("{top}px"));
                 }
             }
@@ -623,10 +765,17 @@ impl CanvasEditorState {
                 self.apply_styles(&frame.id, Some(node), patch);
                 return;
             }
+            // Rebuild from the press state so releasing a modifier restores untouched axes.
+            if let Some(original) = self
+                .active_page()
+                .and_then(|p| p.frames.iter().find(|f| f.id == item.frame))
+            {
+                frame = original.clone();
+            }
             frame.patch_styles(Some(&node), &patch);
         } else {
             [frame.x, frame.y, frame.width, frame.height] =
-                [left, top, width, height].map(f64::from);
+                [left, top, width.min(4096.), height.min(16384.)].map(f64::from);
             if release {
                 let id = frame.id.clone();
                 if let Some(saved) = self
@@ -669,7 +818,35 @@ pub(super) fn selection(
         .pin(Some(x), Some(y), None, None)
         .size(w, h)
         .border(1.0, accent);
-    if !cs.read_only && !f.locked && cs.selection.single().is_some() {
+    if !cs.read_only
+        && !f.locked
+        && cs.selection.single().is_some()
+        && !layer.is_some_and(|id| f.layers.locked.contains(id))
+    {
+        for (side, handle, x, y, length, cursor) in [
+            ("n", Handle(0, -1), 6., -3., w, rune::Cursor::ResizeNs),
+            ("s", Handle(0, 1), 6., h - 3., w, rune::Cursor::ResizeNs),
+            ("w", Handle(-1, 0), -3., 6., h, rune::Cursor::ResizeEw),
+            ("e", Handle(1, 0), w - 3., 6., h, rune::Cursor::ResizeEw),
+        ] {
+            if length < 24. {
+                continue;
+            }
+            let (width, height) = if handle.0 == 0 {
+                (length - 12., 6.)
+            } else {
+                (6., length - 12.)
+            };
+            outline = outline.child(
+                el().key(format!("dc-edge-{side}"))
+                    .pin(Some(x), Some(y), None, None)
+                    .size(width, height)
+                    .cursor(cursor)
+                    .on_drag(move |s: &mut ShellState, drag, tx| {
+                        s.canvas.resize_handle(drag, handle, tx.mods());
+                    }),
+            );
+        }
         for (index, (dx, dy)) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)]
             .into_iter()
             .enumerate()
@@ -689,9 +866,12 @@ pub(super) fn selection(
                             .border(1.0, accent)
                             .fill(crate::theme::c("#ffffff")),
                     )
-                    .on_drag(move |s: &mut ShellState, drag, _| {
-                        s.canvas
-                            .resize_corner(drag, index == 0 || index == 2, index < 2);
+                    .on_drag(move |s: &mut ShellState, drag, tx| {
+                        let handle = Handle(
+                            if index % 2 == 0 { -1 } else { 1 },
+                            if index < 2 { -1 } else { 1 },
+                        );
+                        s.canvas.resize_handle(drag, handle, tx.mods());
                     }),
             );
         }

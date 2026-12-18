@@ -66,8 +66,16 @@ impl Marquee {
 }
 
 impl DesignLayerTree {
-    fn selectable(&self, id: &str) -> bool {
-        !self.locked.contains(id)
+    pub(super) fn selectable(&self, id: &str) -> bool {
+        let mut cursor = Some(id);
+        for _ in 0..=self.nodes.len() {
+            let Some(current) = cursor else { break };
+            if self.locked.contains(current) {
+                return false;
+            }
+            cursor = self.parent(current);
+        }
+        cursor.is_none()
             && self
                 .nodes
                 .iter()
@@ -195,15 +203,12 @@ impl CanvasEditorState {
         }
         if mods.shift {
             if let Some(anchor) = &self.selection.anchor {
-                let mut rows = Vec::new();
-                for frame in page.frames.iter().filter(|f| !f.locked) {
-                    rows.push(Item::new(&frame.id, None));
-                    for id in &frame.layers.roots {
-                        if frame.layers.selectable(id) {
-                            rows.push(Item::new(&frame.id, Some(id)));
-                        }
-                    }
-                }
+                let rows: Vec<_> = self
+                    .layer_rows(page)
+                    .into_iter()
+                    .filter(|row| !row.locked)
+                    .map(|row| row.item)
+                    .collect();
                 let from = rows.iter().position(|row| row == anchor);
                 let to = rows.iter().position(|row| row == &item);
                 if let (Some(a), Some(b)) = (from, to) {
@@ -283,6 +288,17 @@ impl CanvasEditorState {
         frame.geometry(layer)
     }
 
+    pub(super) fn layer_at(&self, frame: &DesignFrame, x: f32, y: f32) -> Option<String> {
+        let bounds = self.selection.bounds.get(&frame.id)?;
+        let mut hits = Vec::new();
+        Marquee {
+            rect: [x, y, 0., 0.],
+            deep: true,
+        }
+        .layers(frame, bounds, &mut hits);
+        hits.pop()?.layer
+    }
+
     pub(super) fn drag_on_frame(&mut self, id: &str, drag: &rune::Drag, mods: rune::Mods) {
         if drag.phase == rune::Phase::Down {
             self.cancel_frame_drag();
@@ -302,15 +318,7 @@ impl CanvasEditorState {
                 let y = self.stage_origin[1]
                     + (page.viewport.y + frame.y * page.viewport.zoom) as f32
                     + drag.y;
-                if let Some(bounds) = self.selection.bounds.get(id) {
-                    let mut hits = Vec::new();
-                    Marquee {
-                        rect: [x, y, 0.0, 0.0],
-                        deep: true,
-                    }
-                    .layers(frame, bounds, &mut hits);
-                    item.layer = hits.pop().and_then(|hit| hit.layer);
-                }
+                item.layer = self.layer_at(frame, x, y);
             }
             if mods.shift {
                 self.selection.toggle(item);
